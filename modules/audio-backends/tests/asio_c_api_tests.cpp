@@ -2,6 +2,8 @@
 #include "asio_test_driver.h"
 #include "asio_output_c.h"
 #include "asio_format.h"
+#include "tpdf_dither.h"
+#include <algorithm>
 #include <thread>
 #include <limits>
 extern "C" uint32_t nsp_asio_c_config_size(void);
@@ -147,6 +149,72 @@ int main(){
         Expect(floating==1.f,"Legacy format behavior changed");
         spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true);
         Expect(integer==32767,"Integer format did not saturate");
+        // 16-bit TPDF dither: saturation, idle silence, -80 dBFS harmonic suppression, -98 dBFS tone recovery.
+        std::uint64_t dither=spatial::TpdfChannelSeed(0);
+        for(int i=0;i<1024;++i){
+            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true,&dither);
+            Expect(integer==32767,"Dithered Int16 positive saturation failed");
+            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,-2.5,true,&dither);
+            Expect(integer==-32768,"Dithered Int16 negative saturation failed");
+        }
+        integer=12345;
+        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,0.0,true,nullptr);
+        Expect(integer==0,"Idle silence was not exact zero");
+        constexpr double sampleRate=48000.0;
+        constexpr std::size_t toneFrames=48000;
+        auto measureBinDbfs=[&](const std::vector<double>& signal,double freqHz){
+            double re=0.0,im=0.0;
+            const double w=2.0*3.14159265358979323846*freqHz/sampleRate;
+            for(std::size_t n=0;n<signal.size();++n){
+                re+=signal[n]*std::cos(w*static_cast<double>(n));
+                im+=signal[n]*std::sin(w*static_cast<double>(n));
+            }
+            const double mag=2.0*std::hypot(re,im)/static_cast<double>(signal.size());
+            return 20.0*std::log10(std::max(mag,1e-15));
+        };
+        {
+            const double amp80=std::pow(10.0,-80.0/20.0);
+            std::vector<double> dithered(toneFrames);
+            std::uint64_t state=spatial::TpdfChannelSeed(0);
+            for(std::size_t n=0;n<toneFrames;++n){
+                const double x=amp80*std::sin(2.0*3.14159265358979323846*997.0*static_cast<double>(n)/sampleRate);
+                std::int16_t q=0;
+                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,true,&state);
+                dithered[n]=static_cast<double>(q)/32768.0;
+            }
+            const double f1=measureBinDbfs(dithered,997.0);
+            const double h3=measureBinDbfs(dithered,2991.0)-f1;
+            const double h5=measureBinDbfs(dithered,4985.0)-f1;
+            Expect(std::abs(f1-(-80.0))<0.5,"Dithered -80 dBFS fundamental level mismatch");
+            Expect(h3<-45.0,"Dithered Int16 H3 harmonic spur not suppressed");
+            Expect(h5<-45.0,"Dithered Int16 H5 harmonic spur not suppressed");
+        }
+        {
+            const double amp98=std::pow(10.0,-98.0/20.0);
+            std::vector<double> dithered(toneFrames);
+            std::uint64_t state=spatial::TpdfChannelSeed(1);
+            bool unditheredNonZero=false;
+            for(std::size_t n=0;n<toneFrames;++n){
+                const double x=amp98*std::sin(2.0*3.14159265358979323846*997.0*static_cast<double>(n)/sampleRate);
+                std::int16_t raw=0,q=0;
+                spatial::WriteAsioSample(&raw,ASIOSTInt16LSB,x,true,nullptr);
+                if(raw!=0)unditheredNonZero=true;
+                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,true,&state);
+                dithered[n]=static_cast<double>(q)/32768.0;
+            }
+            Expect(!unditheredNonZero,"Undithered -98 dBFS baseline was expected to quantize to zero");
+            const double f1=measureBinDbfs(dithered,997.0);
+            double noiseSum=0.0;
+            int noiseBins=0;
+            for(int hz=980;hz<=1014;++hz){
+                if(std::abs(hz-997)<=2)continue;
+                noiseSum+=measureBinDbfs(dithered,static_cast<double>(hz));
+                ++noiseBins;
+            }
+            const double noiseFloor=noiseSum/static_cast<double>(noiseBins);
+            Expect(std::abs(f1-(-98.0))<2.0,"Dithered -98 dBFS tone level mismatch");
+            Expect(f1-noiseFloor>20.0,"Dithered -98 dBFS tone did not rise above noise floor");
+        }
         // Synthetic-signal C API matrix with NSP_ASIO_CLOCK_SYNC enabled
         // (advanceOnStarvation = false): 1 kHz sine and linear ramp, 48/96 kHz,
         // 64/128/256 buffer frames, full (50.67 ms) and partial underruns.
@@ -258,6 +326,18 @@ int main(){
                     tick();
                     const auto st=getStats();
                     Expect(st.starvation_frames==starvedAfterFault,"Matrix C API starvation continued during recovery");
+                    if(i==0){
+                        // Ring was emptied by the fault; first recovery service refills all 3 software periods.
+                        const double expectedFirst=3.0*double(bufFrames)*nominalStep;
+                        const double firstDelta=st.source_frame-sourceAtRecovery;
+                        const double firstPpm=std::abs((firstDelta/expectedFirst-1.0)*1e6);
+                        Expect(firstPpm<=50.0,"Matrix C API first recovery refill rate exceeded 50 ppm");
+                    } else if(i==1){
+                        const double expectedNext=double(bufFrames)*nominalStep;
+                        const double nextDelta=st.source_frame-prevSource;
+                        const double nextPpm=std::abs((nextDelta/expectedNext-1.0)*1e6);
+                        Expect(nextPpm<=50.0,"Matrix C API second recovery callback rate exceeded 50 ppm");
+                    }
                     if(!verifiedWave&&recoveredOutFrames>=rampFrames){
                         for(long f=0;f<bufFrames;++f){
                             const double expectedPos=sourceAtRecovery+double(recoveredOutFrames+static_cast<std::uint64_t>(f))*nominalStep;

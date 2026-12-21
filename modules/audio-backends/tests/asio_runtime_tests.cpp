@@ -288,9 +288,10 @@ int main() {
                 t+=static_cast<std::uint64_t>(std::llround(periodNs));
                 consumed+=128.0;
                 stallServo.Observe(t,consumed);
+                if(i==0)Expect(std::abs(stallServo.Ppm())<=50.0,"First recovery observation after stall exceeded 50 ppm bound");
                 maxAbsPpm=std::max(maxAbsPpm,std::abs(stallServo.Ppm()));
             }
-            Expect(stallServo.Resets()>=1,"Stall did not re-anchor ClockRateServo");
+            Expect(stallServo.Resets()==1,"Healthy playback after stall triggered extra resets");
             Expect(maxAbsPpm<=50.0,"Stall recovery exceeded 50 ppm bound");
             Expect(std::abs(stallServo.Ppm())<=10.0,"Stall recovery end ppm exceeded 10 ppm");
             Expect(std::abs(stallServo.PhaseMs())<=1.0,"Stall recovery end phase exceeded 1 ms");
@@ -311,6 +312,7 @@ int main() {
                 t+=static_cast<std::uint64_t>(std::llround(periodNs));
                 consumed+=128.0;
                 gapServo.Observe(t,consumed);
+                if(i==0)Expect(std::abs(gapServo.Ppm())<=50.0,"First recovery observation after MarkDiscontinuity exceeded 50 ppm bound");
                 maxAbsPpm=std::max(maxAbsPpm,std::abs(gapServo.Ppm()));
             }
             Expect(gapServo.Resets()==1,"Healthy playback after MarkDiscontinuity triggered extra resets");
@@ -371,6 +373,7 @@ int main() {
                     tick();
                 }
                 Expect(driver.Stats()[0].starvationFrames==0,"Clean drain before fault starved");
+                Expect(driver.Stats()[0].clockDiscontinuities==0,"Warmup or clean drain triggered unexpected clock reset");
                 const double sourceBeforeFault=driver.Stats()[0].sourceFrame;
                 if(partialFault){
                     const auto ringBefore=driver.Stats()[0].asioRingFrames;
@@ -416,6 +419,7 @@ int main() {
                     tick();
                     driver.DiscardConsumed(pcm);
                     const auto st=driver.Stats()[0];
+                    if(i==0)Expect(std::abs(st.resampleAdjustmentPpm)<=50.0,"First recovery frame rate correction exceeded 50 ppm bound");
                     maxAbsPpm=std::max(maxAbsPpm,std::abs(st.resampleAdjustmentPpm));
                     Expect(st.starvationFrames==starvedAfterFault,"Starvation continued during healthy recovery");
                     if(!verifiedWave&&recoveredOutFrames>=rampFrames){
@@ -433,7 +437,7 @@ int main() {
                 }
                 Expect(verifiedWave,"Did not verify post-recovery waveform");
                 const auto endStats=driver.Stats()[0];
-                Expect(endStats.clockDiscontinuities>=1,"Starvation recovery did not record resets >= 1");
+                Expect(endStats.clockDiscontinuities==1,"Starvation recovery did not record exactly one reset per stall");
                 Expect(maxAbsPpm<=50.0,"Starvation recovery max(|ppm|) exceeded 50 ppm");
                 Expect(std::abs(endStats.resampleAdjustmentPpm)<=10.0,"Starvation recovery |end_ppm| exceeded 10 ppm");
                 Expect(std::abs(endStats.phaseErrorMilliseconds)<=1.0,"Starvation recovery |end_phase_ms| exceeded 1.0 ms");

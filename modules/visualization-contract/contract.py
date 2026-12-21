@@ -431,27 +431,93 @@ def _compile_shape(root):
             return compile_node(root["$defs"][schema["$ref"].split("/")[-1]])
         union = "oneOf" if "oneOf" in schema else "anyOf" if "anyOf" in schema else None
         if union:
-            options = tuple(compile_node(option) for option in schema[union])
+            raw_options = schema[union]
+            if union == "anyOf" and len(raw_options) == 2:
+                null_idx = next(
+                    (
+                        i
+                        for i, opt in enumerate(raw_options)
+                        if set(opt) == {"type"} and opt["type"] == "null"
+                    ),
+                    None,
+                )
+                if null_idx is not None:
+                    inner = compile_node(raw_options[1 - null_idx])
 
-            def check_union(value):
+                    def check_nullable(value):
+                        return value is None or inner(value)
+
+                    cache[id(schema)] = check_nullable
+                    return check_nullable
+            if union == "oneOf" and raw_options:
+                dispatch = {}
+                can_dispatch = True
+                for opt in raw_options:
+                    props = opt.get("properties")
+                    mt = props.get("messageType") if isinstance(props, dict) else None
+                    enum_list = mt.get("enum") if isinstance(mt, dict) else None
+                    if (
+                        opt.get("type") != "object"
+                        or "messageType" not in opt.get("required", ())
+                        or not enum_list
+                        or not all(type(v) is str for v in enum_list)
+                        or any(v in dispatch for v in enum_list)
+                    ):
+                        can_dispatch = False
+                        break
+                    compiled_opt = compile_node(opt)
+                    for v in enum_list:
+                        dispatch[v] = compiled_opt
+                if can_dispatch:
+
+                    def check_dispatch(value):
+                        if type(value) is not dict:
+                            return False
+                        msg_type = value.get("messageType")
+                        if type(msg_type) is not str:
+                            return False
+                        checker = dispatch.get(msg_type)
+                        return checker is not None and checker(value)
+
+                    cache[id(schema)] = check_dispatch
+                    return check_dispatch
+            options = tuple(compile_node(option) for option in raw_options)
+            if union == "anyOf":
+
+                def check_any_of(value):
+                    for option in options:
+                        if option(value):
+                            return True
+                    return False
+
+                cache[id(schema)] = check_any_of
+                return check_any_of
+
+            def check_one_of(value):
                 successes = 0
                 for option in options:
-                    try:
-                        option(value)
-                    except ValueError:
-                        continue
-                    successes += 1
-                    if union == "anyOf":
-                        return
-                if successes != 1:
-                    raise ValueError("union")
+                    if option(value):
+                        successes += 1
+                        if successes > 1:
+                            return False
+                return successes == 1
 
-            cache[id(schema)] = check_union
-            return check_union
+            cache[id(schema)] = check_one_of
+            return check_one_of
         kind = schema.get("type")
         enum_values = (
             tuple((type(v), v) for v in schema["enum"]) if "enum" in schema else None
         )
+        enum_single = enum_values[0] if enum_values and len(enum_values) == 1 else None
+        enum_homog_type = None
+        enum_homog_set = None
+        if enum_values and len(enum_values) > 1:
+            first_type = enum_values[0][0]
+            if first_type in (str, int) and all(
+                t is first_type for t, _ in enum_values
+            ):
+                enum_homog_type = first_type
+                enum_homog_set = frozenset(v for _, v in enum_values)
         minimum = schema.get("minimum")
         maximum = schema.get("maximum")
         min_length = schema.get("minItems", schema.get("minLength"))
@@ -462,64 +528,98 @@ def _compile_shape(root):
         }
         required = frozenset(schema.get("required", ()))
         allowed = frozenset(properties)
+        exact_keys = required == allowed
         items = compile_node(schema["items"]) if "items" in schema else None
 
         def check(value):
             typ = type(value)
-            if enum_values is not None:
+            if enum_single is not None:
+                if typ is not enum_single[0] or value != enum_single[1]:
+                    return False
+            elif enum_homog_set is not None:
+                if typ is not enum_homog_type or value not in enum_homog_set:
+                    return False
+            elif enum_values is not None:
                 if not any(
                     typ is expected and value == candidate
                     for expected, candidate in enum_values
                 ):
-                    raise ValueError("enum")
+                    return False
             if kind == "object":
-                if (
-                    typ is not dict
-                    or not required <= value.keys()
-                    or not value.keys() <= allowed
-                ):
-                    raise ValueError("object")
+                if typ is not dict:
+                    return False
+                if exact_keys:
+                    if value.keys() != required:
+                        return False
+                elif not required <= value.keys() or not value.keys() <= allowed:
+                    return False
                 for key, item in value.items():
-                    properties[key](item)
-            elif kind == "array":
+                    if not properties[key](item):
+                        return False
+                return True
+            if kind == "array":
                 if typ is not list:
-                    raise ValueError("array")
-                if min_length is not None and len(value) < min_length:
-                    raise ValueError("min length")
-                if max_length is not None and len(value) > max_length:
-                    raise ValueError("max length")
+                    return False
+                n = len(value)
+                if min_length is not None and n < min_length:
+                    return False
+                if max_length is not None and n > max_length:
+                    return False
                 for item in value:
-                    items(item)
-            elif kind == "number":
-                if typ not in (int, float) or not math.isfinite(value):
-                    raise ValueError("number")
-            elif kind == "integer":
+                    if not items(item):
+                        return False
+                return True
+            if kind == "number":
+                if (typ is not float and typ is not int) or not math.isfinite(value):
+                    return False
+                if minimum is not None and value < minimum:
+                    return False
+                if maximum is not None and value > maximum:
+                    return False
+                return True
+            if kind == "integer":
                 if typ is not int:
-                    raise ValueError("integer")
-            elif kind == "string":
+                    return False
+                if minimum is not None and value < minimum:
+                    return False
+                if maximum is not None and value > maximum:
+                    return False
+                return True
+            if kind == "string":
                 if typ is not str:
-                    raise ValueError("string")
-            elif kind == "boolean":
-                if typ is not bool:
-                    raise ValueError("boolean")
-            elif kind == "null":
-                if value is not None:
-                    raise ValueError("null")
-            elif kind:
-                raise ValueError("unsupported type")
+                    return False
+                n = len(value)
+                if min_length is not None and n < min_length:
+                    return False
+                if max_length is not None and n > max_length:
+                    return False
+                return True
+            if kind == "boolean":
+                return typ is bool
+            if kind == "null":
+                return value is None
+            if kind:
+                return False
             if minimum is not None and value < minimum:
-                raise ValueError("minimum")
+                return False
             if maximum is not None and value > maximum:
-                raise ValueError("maximum")
+                return False
             if min_length is not None and len(value) < min_length:
-                raise ValueError("min length")
+                return False
             if max_length is not None and len(value) > max_length:
-                raise ValueError("max length")
+                return False
+            return True
 
         cache[id(schema)] = check
         return check
 
-    return compile_node(root)
+    root_check = compile_node(root)
+
+    def check_root(value):
+        if not root_check(value):
+            raise ValueError("shape")
+
+    return check_root
 
 
 _compiled_shape = None
