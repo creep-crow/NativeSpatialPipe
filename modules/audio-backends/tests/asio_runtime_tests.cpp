@@ -453,6 +453,134 @@ int main() {
             Expect(opens==releases,"Starvation recovery matrix leaked driver");
             std::cout<<"ASIO starvation clock-servo matrix (24 cells: sine/ramp x 48/96 kHz x 64/128/256 x full/partial) passed\n";
         }
+        // Recovery path when a device reset arrives during a starvation stall
+        // (both serviced stall with format change 48 kHz/128 -> 96 kHz/256 and
+        // unserviced stall before Fill observes clockGapEpoch).
+        {
+            constexpr double kTwoPi=6.28318530717958647692;
+            const auto runStallReset=[&](bool serviceDuringStall){
+                double curRate=48000.0;
+                long curBuf=128;
+                preferred=curBuf;driverRate=curRate;
+                std::uint64_t simClockNs=1'000'000'000ULL;
+                testClockNs=0;
+                AsioDeviceConfig cfg;
+                cfg.name=L"Stall reset recovery";cfg.endpointFilter=L"asio:test";
+                cfg.sourceChannels=2;cfg.sourceChannelIndices={0,1};cfg.physicalChannels={0,1};
+                cfg.asioBufferFrames=curBuf;cfg.asioSampleRate=curRate;
+                cfg.reopenOnReset=true;cfg.legacyOutputClamp=false;cfg.advanceOnStarvation=false;
+                AsioRenderer driver(cfg);driver.EnableClockSync(true);
+                InterleavedPcmQueue pcm(2);
+                const auto sampleValue=[&](double framePos)->double{
+                    return 0.5*std::sin(kTwoPi*1000.0*framePos/48000.0);
+                };
+                const auto appendTo=[&](std::uint64_t targetEnd){
+                    const auto first=pcm.EndFrame();
+                    if(targetEnd<=first)return;
+                    std::vector<float> block;
+                    block.reserve(static_cast<std::size_t>(targetEnd-first)*2);
+                    for(auto f=first;f<targetEnd;++f){
+                        const float v=static_cast<float>(sampleValue(double(f)));
+                        block.push_back(v);block.push_back(-v);
+                    }
+                    pcm.AppendFloat(std::move(block));
+                };
+                const auto tick=[&](){
+                    simClockNs+=static_cast<std::uint64_t>(std::llround(double(curBuf)*1e9/curRate));
+                    testClockNs=simClockNs;
+                    current->Tick();
+                };
+                const std::uint64_t sincRadius=144;
+                appendTo(static_cast<std::uint64_t>(curBuf*3)+sincRadius);
+                driver.Prime(pcm);driver.Start();
+                const unsigned warmupTicks=static_cast<unsigned>(std::lround(0.25*curRate/double(curBuf)));
+                for(unsigned i=0;i<warmupTicks;++i){
+                    tick();
+                    const auto s=driver.Stats()[0];
+                    appendTo(static_cast<std::uint64_t>(std::ceil(s.sourceFrame+double(curBuf)))+sincRadius);
+                    driver.Service(pcm,true,0);
+                    driver.DiscardConsumed(pcm);
+                }
+                Expect(driver.Stats()[0].starvationFrames==0,"Stall-reset warmup unexpectedly starved");
+                for(unsigned guard=0;guard<16&&driver.Stats()[0].asioRingFrames>=static_cast<std::uint32_t>(curBuf);++guard){
+                    driver.Service(pcm,true,0);
+                    tick();
+                }
+                Expect(driver.Stats()[0].starvationFrames==0&&driver.Stats()[0].clockDiscontinuities==0,"Stall-reset clean drain failed");
+                // Induce a starvation stall while advanceOnStarvation == false.
+                for(unsigned i=0;i<6;++i){
+                    tick();
+                    if(serviceDuringStall&&i<4)driver.Service(pcm,true,0);
+                }
+                const auto stalledStats=driver.Stats()[0];
+                Expect(stalledStats.starvationFrames>0,"Stall-reset did not enter starvation");
+                const std::uint64_t expectedDiscontinuities=serviceDuringStall?1ULL:0ULL;
+                Expect(stalledStats.clockDiscontinuities==expectedDiscontinuities,"Unexpected discontinuity count during stall before reset");
+                const double sourceAtReset=stalledStats.sourceFrame;
+                const std::uint64_t starvedBeforePendingReset=stalledStats.starvationFrames;
+                const int opensBeforeReset=opens;
+                // Trigger a driver reset with format change during the stall.
+                preferred=256;driverRate=96000.0;
+                Expect(current->callbacks.asioMessage(kAsioBufferSizeChange,256,nullptr,nullptr)==1,"Stall-reset buffer size change rejected");
+                current->callbacks.sampleRateDidChange(96000.0);
+                Expect(current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr)==1,"Stall-reset request rejected");
+                // Callback while reset is pending must output silence and must not count starvation.
+                tick();
+                for(unsigned c=0;c<2;++c)
+                    for(float v:current->memory[c*2])
+                        Expect(v==0.0f,"Callback during pending reset in stall was not silent");
+                Expect(driver.Stats()[0].starvationFrames==starvedBeforePendingReset,"Pending-reset silence callback counted starvation");
+                // Refill PCM and service the reset.
+                appendTo(static_cast<std::uint64_t>(std::ceil(sourceAtReset))+4096);
+                driver.Service(pcm,true,0);
+                Expect(opens==opensBeforeReset+1,"Stall-reset did not reopen driver");
+                const auto reopened=driver.Stats()[0];
+                Expect(reopened.sampleRate==96000.0&&reopened.bufferFrames==256,"Stall-reset did not adopt new driver format");
+                Expect(std::abs(reopened.resampleAdjustmentPpm)<1e-9,"Stall-reset did not reset clockServo");
+                Expect(reopened.clockDiscontinuities==expectedDiscontinuities,"Stall-reset triggered spurious discontinuity on reopen");
+                curRate=96000.0;curBuf=256;
+                const double newStep=48000.0/curRate;
+                const unsigned healthyTicks=static_cast<unsigned>(std::lround(5.0*curRate/double(curBuf)));
+                const std::uint64_t rampFrames=static_cast<std::uint64_t>(std::lround(curRate*0.003));
+                std::uint64_t recoveredOutFrames=0;
+                bool verifiedWave=false;
+                double maxAbsPpm=0.0;
+                for(unsigned i=0;i<healthyTicks;++i){
+                    appendTo(driver.RequiredWriteFrame()+1024);
+                    driver.Service(pcm,true,0);
+                    tick();
+                    driver.DiscardConsumed(pcm);
+                    const auto st=driver.Stats()[0];
+                    if(i==0)Expect(std::abs(st.resampleAdjustmentPpm)<=50.0,"First post-reset callback rate correction exceeded 50 ppm");
+                    maxAbsPpm=std::max(maxAbsPpm,std::abs(st.resampleAdjustmentPpm));
+                    Expect(st.starvationFrames==starvedBeforePendingReset,"Starvation continued after stall-reset recovery");
+                    Expect(st.clockDiscontinuities==expectedDiscontinuities,"Spurious discontinuity after stall-reset reopen");
+                    if(!verifiedWave&&recoveredOutFrames>=rampFrames){
+                        for(long f=0;f<curBuf;++f){
+                            const double expectedPos=sourceAtReset+double(recoveredOutFrames+static_cast<std::uint64_t>(f))*newStep;
+                            const double expectedVal=sampleValue(expectedPos);
+                            const double actualL=current->memory[0][static_cast<std::size_t>(f)];
+                            const double actualR=current->memory[2][static_cast<std::size_t>(f)];
+                            Expect(std::abs(actualL-expectedVal)<0.02&&std::abs(actualR+expectedVal)<0.02,"Stall-reset recovered waveform skipped or shifted source frames");
+                        }
+                        verifiedWave=true;
+                    }
+                    recoveredOutFrames+=static_cast<std::uint64_t>(curBuf);
+                }
+                Expect(verifiedWave,"Did not verify post-stall-reset waveform");
+                const auto endStats=driver.Stats()[0];
+                Expect(maxAbsPpm<=50.0,"Stall-reset recovery max(|ppm|) exceeded 50 ppm");
+                Expect(std::abs(endStats.resampleAdjustmentPpm)<=10.0,"Stall-reset recovery |end_ppm| exceeded 10 ppm");
+                Expect(std::abs(endStats.phaseErrorMilliseconds)<=1.0,"Stall-reset recovery |end_phase_ms| exceeded 1.0 ms");
+                driver.Pause();
+                testClockNs=0;
+            };
+            runStallReset(true);
+            runStallReset(false);
+            preferred=128;driverRate=48000;testClockNs=0;
+            Expect(opens==releases,"Stall-reset recovery leaked driver");
+            std::cout<<"ASIO stall-during-reset recovery (serviced + unserviced, 48k/128 -> 96k/256) passed\n";
+        }
         std::cout<<"ASIO 16-channel callback mapping, silence, underrun, reset, stop and failure cleanup passed\n";
         return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n';return 1; }

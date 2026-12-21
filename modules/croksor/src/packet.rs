@@ -772,8 +772,15 @@ impl Engine {
         }
         if let Some(bed) = upmixed_bed {
             // The native joint output is already planar in BED_TYPES order.
+            // Validate all samples before mutating the ROAR bed buffer so
+            // non-finite values from an external upmix DLL never propagate.
+            for channel in bed.chunks_exact(self.n).take(BED_TYPES.len()) {
+                if channel.iter().any(|value| !value.is_finite()) {
+                    return err("Nonfinite upmixed PCM");
+                }
+            }
             // Sum it directly into the ROAR bed buffer, without making a packet.
-            for (index, channel) in bed.chunks_exact(self.n).enumerate().take(8) {
+            for (index, channel) in bed.chunks_exact(self.n).enumerate().take(BED_TYPES.len()) {
                 let bed = if let Some((storage, _, _)) = &mut self.compact {
                     storage.bed_mix_mut()
                 } else {
@@ -3430,5 +3437,58 @@ mod source_lease_tests {
         assert!(output[960..].iter().all(|&s| s == 0.0));
         assert_eq!(engine.source_leases[lane_8], 1);
         assert_eq!(engine.source_leases[lane_15], 1);
+    }
+
+    #[test]
+    fn upmixed_bed_sums_all_twelve_channels_including_heights() {
+        let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
+        engine.enable_unified();
+        let mut upmixed = vec![0.0_f32; 480 * BED_TYPES.len()];
+        for ch in 0..BED_TYPES.len() {
+            let value = (ch as f32 + 1.0) * 0.05;
+            upmixed[ch * 480..(ch + 1) * 480].fill(value);
+        }
+        let output = engine
+            .process_sources(0, &[], None, true, Some(&upmixed))
+            .unwrap();
+        assert_eq!(output.len(), 480 * BED_TYPES.len());
+        assert!(output.iter().all(|s| s.is_finite()));
+        for ch in 0..BED_TYPES.len() {
+            let expected = (ch as f32 + 1.0) * 0.05;
+            assert!(
+                output[ch * 480..(ch + 1) * 480]
+                    .iter()
+                    .all(|&s| (s - expected).abs() < 1e-6),
+                "channel {ch} did not match expected upmixed level {expected}"
+            );
+        }
+        for ch in 0..BED_TYPES.len() {
+            let expected = (ch as f32 + 1.0) * 0.05;
+            assert!(
+                engine.bed[ch * 480..(ch + 1) * 480]
+                    .iter()
+                    .all(|&s| (s - expected).abs() < 1e-6),
+                "bed channel {ch} was not populated"
+            );
+        }
+    }
+
+    #[test]
+    fn upmixed_bed_rejects_non_finite_samples_without_mutating_bed() {
+        for bad_sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
+            engine.enable_unified();
+            let mut upmixed = vec![0.1_f32; 480 * BED_TYPES.len()];
+            upmixed[11 * 480 + 17] = bad_sample;
+            let result = engine.process_sources(0, &[], None, true, Some(&upmixed));
+            assert!(
+                result.is_err(),
+                "expected non-finite sample {bad_sample:?} to be rejected"
+            );
+            assert!(
+                engine.bed.iter().all(|&s| s == 0.0),
+                "bed buffer must not be mutated when upmixed_bed contains {bad_sample:?}"
+            );
+        }
     }
 }
