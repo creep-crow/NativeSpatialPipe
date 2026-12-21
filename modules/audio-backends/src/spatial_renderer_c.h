@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <stdint.h>
+#if defined(_WIN32)
 #if defined(NSP_SPATIAL_BUILD)
 #define NSP_SPATIAL_API __declspec(dllexport)
 #else
 #define NSP_SPATIAL_API __declspec(dllimport)
+#endif
+#elif defined(NSP_SPATIAL_BUILD)
+#define NSP_SPATIAL_API __attribute__((visibility("default")))
+#else
+#define NSP_SPATIAL_API
 #endif
 #ifdef __cplusplus
 extern "C" {
