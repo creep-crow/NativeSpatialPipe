@@ -43,6 +43,30 @@ int main() {
         }
         Expect(opens==releases,"Device instance leaked");
         {
+            driverRate=48000;
+            earlyResetOnCreate=true;
+            earlyResetRate=96000;
+            auto earlyConfig=config;
+            earlyConfig.reopenOnReset=true;
+            earlyConfig.asioSampleRate=48000;
+            const int opensBefore=opens;
+            AsioRenderer device(earlyConfig);
+            Expect(opens==opensBefore+1,"Early reset test did not open driver");
+            device.Start();
+            InterleavedPcmQueue pcm(2);
+            pcm.AppendFloat(std::vector<float>(1024*2,0.125f));
+            device.Prime(pcm);
+            device.Service(pcm,false,0);
+            Expect(opens==opensBefore+2,"Service lost early reset notification raised during createBuffers");
+            const auto stats=device.Stats()[0];
+            Expect(stats.sampleRate==96000.0,"Early rate change was not adopted on reopen");
+            Expect(stats.resets>=1 && stats.rateChanges>=1,"Early reset/rate counters missing");
+            current->Tick();
+            device.Stop();
+            driverRate=48000;
+        }
+        Expect(opens==releases,"Early reset test leaked driver");
+        {
             AsioRenderer device(config);
             device.Start();
             Expect(device.IsStarted(),"Device did not start before stop fault");
@@ -56,7 +80,7 @@ int main() {
             Expect(stops==stopsAfterFault,"Second AsioRenderer::Stop was not idempotent");
         }
         Expect(opens==releases,"Device instance leaked after stop fault");
-        std::cout<<"PCM-only ASIO device: validation, mapping, silent start, queue contract and cleanup passed\n";
+        std::cout<<"PCM-only ASIO device: validation, mapping, silent start, early reset, stop fault, queue contract and cleanup passed\n";
         return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n';return 1; }
 }

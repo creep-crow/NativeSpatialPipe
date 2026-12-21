@@ -26,7 +26,7 @@ class AbiExportsContractTests(unittest.TestCase):
         self.assertEqual(result["problems"], [])
         self.assertEqual(result["crateVersion"], "0.2.0")
         self.assertEqual(result["abiVersion"], 2)
-        self.assertEqual(result["coreExports"], 32)
+        self.assertEqual(result["coreExports"], 33)
         self.assertEqual(result["featureExports"].get("aoip-output"), 10)
         self.assertEqual(result["removedExports"], 12)
         manifest = MOD.load_manifest(MODULE_DIR)
