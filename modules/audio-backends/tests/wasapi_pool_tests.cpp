@@ -270,11 +270,28 @@ void testUnderrunSmoothing(uint32_t endpointRate) {
   cfg.sampleRate = endpointRate;
   cfg.periodFrames = 128;
   cfg.bufferFrames = 256;
-  cfg.fastSimMode = false;
+  cfg.fastSimMode = true;
   cfg.capturePcm = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
 
   void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 128);
   expect(ctx != nullptr, "open_v2 failed for underrun test");
+
+  auto formatProgressStats = [&](const std::string& s) {
+    return "receivedFrames=" + std::to_string(parseJsonUint64(s, "receivedFrames")) +
+           " writtenFrames=" + std::to_string(parseJsonUint64(s, "writtenFrames")) +
+           " silenceFrames=" + std::to_string(parseJsonUint64(s, "silenceFrames"));
+  };
+
+  auto stepOnePeriod = [&](std::chrono::steady_clock::time_point deadline) -> bool {
+    const uint64_t prevRelease = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    cfg.grantSimPeriods(1);
+    while (cfg.releaseBufferCalls.load(std::memory_order_acquire) <= prevRelease &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    return cfg.releaseBufferCalls.load(std::memory_order_acquire) > prevRelease;
+  };
 
   TokenCounter tokens;
   std::vector<float> block;
@@ -287,19 +304,59 @@ void testUnderrunSmoothing(uint32_t endpointRate) {
     frame += 128;
   }
 
-  // Wait until render starts and drains the buffer + experiences at least 10 ms of real underrun.
-  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  // Wait with a bounded deadline for preroll to start the device.
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire),
+         "Timed out waiting for device start (rate=" + std::to_string(endpointRate) + "): " +
+             formatProgressStats(getStatsJson(ctx)));
 
-  // Resume publishing for another ~40 ms so AudioGapRamp fades back in cleanly.
+  // Advance simulated render periods until the initial buffer drains and at least 10 ms (>= 480 frames)
+  // of real underrun silence has been rendered.
+  constexpr uint64_t kMinUnderrunSilenceFrames = 480;
+  const auto underrunDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  std::string stats = getStatsJson(ctx);
+  while (parseJsonUint64(stats, "silenceFrames") < kMinUnderrunSilenceFrames &&
+         std::chrono::steady_clock::now() < underrunDeadline) {
+    if (!stepOnePeriod(underrunDeadline)) break;
+    stats = getStatsJson(ctx);
+  }
+  const uint64_t underrunSilence = parseJsonUint64(stats, "silenceFrames");
+  expect(underrunSilence >= kMinUnderrunSilenceFrames,
+         "Timed out waiting for real underrun silenceFrames >= " + std::to_string(kMinUnderrunSilenceFrames) +
+             " (rate=" + std::to_string(endpointRate) + "): " + formatProgressStats(stats));
+
+  const uint64_t writtenBeforeResume = parseJsonUint64(stats, "writtenFrames");
+  const uint64_t idleBeforeResume = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+
+  // Resume publishing for another ~40 ms (15 * 128 = 1920 frames) so AudioGapRamp fades back in cleanly.
   for (int i = 0; i < 15; ++i) {
     fillSineBlock(block, frame, 128);
     expect(nsp_wasapi_publish(ctx, frame, block.data(), 128, 2, 0, &tokens, releaseCallback) == 0, "resume publish failed");
     frame += 128;
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
-  const std::string stats = getStatsJson(ctx);
+  // Wait for the resampler worker to ingest the resumed blocks, then advance simulated render periods
+  // until resumed frames have faded in and been rendered.
+  const auto resumeDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) == idleBeforeResume &&
+         std::chrono::steady_clock::now() < resumeDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  constexpr uint64_t kMinResumedWrittenFrames = 1024;
+  stats = getStatsJson(ctx);
+  while (parseJsonUint64(stats, "writtenFrames") < writtenBeforeResume + kMinResumedWrittenFrames &&
+         std::chrono::steady_clock::now() < resumeDeadline) {
+    if (!stepOnePeriod(resumeDeadline)) break;
+    stats = getStatsJson(ctx);
+  }
+  expect(parseJsonUint64(stats, "writtenFrames") >= writtenBeforeResume + kMinResumedWrittenFrames,
+         "Timed out waiting for resumed playback after underrun (rate=" + std::to_string(endpointRate) + "): " +
+             formatProgressStats(stats));
+
   const uint64_t silenceFrames = parseJsonUint64(stats, "silenceFrames");
 
   std::vector<float> captured;
@@ -399,9 +456,15 @@ void testDeviceInvalidationRecovery(FaultPoint point, const char* label) {
     }
   });
 
-  // Let steady playback run first.
-  std::this_thread::sleep_for(std::chrono::milliseconds(40));
-  expect(nsp_wasapi_state(ctx) == 1, "Expected running state before fault injection");
+  // Wait with a bounded deadline for steady playback to start before fault injection.
+  const auto steadyDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+  while ((nsp_wasapi_state(ctx) != 1 || !cfg.deviceStarted.load(std::memory_order_acquire) ||
+          cfg.releaseBufferCalls.load(std::memory_order_acquire) < 3) &&
+         std::chrono::steady_clock::now() < steadyDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(nsp_wasapi_state(ctx) == 1 && cfg.deviceStarted.load(std::memory_order_acquire),
+         "Expected running state before fault injection");
 
   const uint64_t opensBefore = cfg.openCount.load(std::memory_order_acquire);
   const auto injectTime = std::chrono::steady_clock::now();
@@ -433,8 +496,14 @@ void testDeviceInvalidationRecovery(FaultPoint point, const char* label) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
-  // Let resumed playback run briefly to capture fade-in frames.
-  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  // Wait with a bounded deadline for resumed playback to render fade-in periods.
+  const uint64_t releaseCallsAfterRecovery = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+  const auto fadeInDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+  while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+          cfg.releaseBufferCalls.load(std::memory_order_acquire) < releaseCallsAfterRecovery + 3) &&
+         std::chrono::steady_clock::now() < fadeInDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
   stopPub.store(true, std::memory_order_release);
   publisher.join();
 

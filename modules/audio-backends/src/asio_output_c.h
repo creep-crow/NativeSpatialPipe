@@ -16,6 +16,7 @@ extern "C" {
 
 #define NSP_ASIO_ABI_VERSION 1u
 #define NSP_ASIO_CLOCK_SYNC 1u
+#define NSP_ASIO_REOPEN_ON_RESET 2u
 enum {
     NSP_ASIO_OK=0, NSP_ASIO_INVALID=-22, NSP_ASIO_STATE=-16,
     NSP_ASIO_DEVICE_ERROR=-5, NSP_ASIO_NO_MEMORY=-12
@@ -29,7 +30,7 @@ typedef struct nsp_asio_config {
     const int32_t* physical_channels; /* NULL selects 0..output_channels-1. */
     int32_t device_buffer_frames; /* 0 follows the driver's preference. */
     double device_sample_rate; /* 0 follows the existing device rate policy. */
-    uint32_t flags; /* NSP_ASIO_CLOCK_SYNC, or 0 for fixed-rate/offline use. */
+    uint32_t flags; /* Bitmask of NSP_ASIO_CLOCK_SYNC and/or NSP_ASIO_REOPEN_ON_RESET, or 0. */
 } nsp_asio_config;
 typedef struct nsp_asio_stats {
     uint32_t struct_size, abi_version;
