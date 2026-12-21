@@ -453,16 +453,17 @@ struct SpatialMixer {
   }
   bool render(const NspFrame &f, uint64_t start, uint32_t &event,
               uint32_t sourceOffset, uint32_t count, uint32_t destination,
-              uint64_t &nonzero) {
+              uint64_t &nonzero, const NspFrameLoudness *loudness = nullptr) {
     if (drcEnabled && drcAppliedStart != start) {
       double current = drcGainAt(int64_t(start));
-      double target =
-          (f.drc_gain > 0.f && std::isfinite(f.drc_gain)) ? double(f.drc_gain)
-                                                          : 1.;
+      double target = (loudness && loudness->drc_gain > 0.f &&
+                       std::isfinite(loudness->drc_gain))
+                          ? double(loudness->drc_gain)
+                          : 1.;
       drcFromGain = current;
       drcGain = target;
       drcAt = int64_t(start);
-      drcRamp = f.drc_ramp_duration;
+      drcRamp = loudness ? loudness->drc_ramp_duration : 0u;
       drcAppliedStart = start;
     }
     uint32_t done = 0;

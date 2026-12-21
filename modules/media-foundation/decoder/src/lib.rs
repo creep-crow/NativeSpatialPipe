@@ -43,9 +43,14 @@ pub struct View {
     pub object_count: u32,
     pub event_count: u32,
     pub reserved: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameLoudness {
     pub drc_gain: f32,
     pub drc_ramp_duration: u32,
     pub dialogue_level: i32,
+    pub reserved: u32,
 }
 pub struct Frame {
     data: RDecodedFrame,
@@ -68,12 +73,17 @@ impl Frame {
             object_count: self.objects.len() as u32,
             event_count: self.events.len() as u32,
             reserved: 0,
+        }
+    }
+    fn loudness(&self) -> FrameLoudness {
+        FrameLoudness {
             drc_gain: self.data.drc_gain,
             drc_ramp_duration: self.data.drc_ramp_duration,
             dialogue_level: match self.data.dialogue_level {
                 ROption::RSome(level) => i32::from(level),
                 ROption::RNone => DIALOGUE_LEVEL_NONE,
             },
+            reserved: 0,
         }
     }
 }
@@ -300,6 +310,26 @@ pub unsafe extern "C" fn nsp_decoder_front(p: *mut Decoder, v: *mut View) -> i32
     .unwrap_or(-1)
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_decoder_front_loudness(
+    p: *const Decoder,
+    out: *mut FrameLoudness,
+) -> i32 {
+    if p.is_null() || out.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let d = unsafe { &*p };
+        let Some(f) = d.queue.front() else {
+            return 0;
+        };
+        unsafe {
+            out.write(f.loudness());
+        }
+        1
+    }))
+    .unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_decoder_pop(p: *mut Decoder) -> i32 {
     if p.is_null() {
         return -1;
@@ -340,6 +370,20 @@ pub unsafe extern "C" fn nsp_frame_view(p: *const Frame, v: *mut View) -> i32 {
         v.write(f.view());
     }
     1
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_frame_loudness(p: *const Frame, out: *mut FrameLoudness) -> i32 {
+    if p.is_null() || out.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let f = unsafe { &*p };
+        unsafe {
+            out.write(f.loudness());
+        }
+        1
+    }))
+    .unwrap_or(-1)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_frame_start(p: *const Frame) -> u64 {
@@ -415,6 +459,11 @@ mod tests {
             assert_eq!(nsp_decoder_reset(p), 0);
             let mut v = std::mem::zeroed();
             assert_eq!(nsp_decoder_front(p, &mut v), 0);
+            let mut l = std::mem::zeroed();
+            assert_eq!(nsp_decoder_front_loudness(p, &mut l), 0);
+            assert_eq!(nsp_decoder_front_loudness(ptr::null(), &mut l), -1);
+            assert_eq!(nsp_decoder_front_loudness(p, ptr::null_mut()), -1);
+            assert_eq!(nsp_frame_loudness(ptr::null(), &mut l), -1);
             nsp_decoder_destroy(p);
         }
     }
@@ -461,12 +510,16 @@ mod tests {
         assert_eq!(d.ingest_frames([frame]), 0);
 
         let mut view = unsafe { std::mem::zeroed::<View>() };
-        assert_eq!(std::mem::size_of::<View>(), 80);
+        let mut loudness = unsafe { std::mem::zeroed::<FrameLoudness>() };
+        assert_eq!(std::mem::size_of::<View>(), 64);
+        assert_eq!(std::mem::size_of::<FrameLoudness>(), 16);
         assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(unsafe { nsp_decoder_front_loudness(p, &mut loudness) }, 1);
         assert_eq!(view.event_count, 3);
-        assert_eq!(view.drc_gain, 0.75);
-        assert_eq!(view.drc_ramp_duration, 40);
-        assert_eq!(view.dialogue_level, -27);
+        assert_eq!(loudness.drc_gain, 0.75);
+        assert_eq!(loudness.drc_ramp_duration, 40);
+        assert_eq!(loudness.dialogue_level, -27);
+        assert_eq!(loudness.reserved, 0);
 
         let evs = unsafe { std::slice::from_raw_parts(view.events, view.event_count as usize) };
         // Bed gain events at sample_pos=8 precede object event at sample_pos=16.
@@ -488,20 +541,24 @@ mod tests {
         assert_eq!(evs[2].gain_db, -3.0);
         assert_eq!(evs[2].ramp, 32);
 
-        // Also verify nsp_frame_view matches nsp_decoder_front and RNone dialogue_level.
+        // Also verify nsp_frame_loudness matches nsp_decoder_front_loudness and RNone dialogue_level.
         let owned = unsafe { nsp_decoder_take(p) };
         assert!(!owned.is_null());
         let mut owned_view = unsafe { std::mem::zeroed::<View>() };
+        let mut owned_loudness = unsafe { std::mem::zeroed::<FrameLoudness>() };
         assert_eq!(unsafe { nsp_frame_view(owned, &mut owned_view) }, 1);
-        assert_eq!(owned_view.drc_gain, 0.75);
-        assert_eq!(owned_view.drc_ramp_duration, 40);
-        assert_eq!(owned_view.dialogue_level, -27);
+        assert_eq!(unsafe { nsp_frame_loudness(owned, &mut owned_loudness) }, 1);
+        assert_eq!(owned_loudness, loudness);
+        assert_eq!(unsafe { nsp_frame_loudness(owned, ptr::null_mut()) }, -1);
         unsafe { nsp_frame_release(owned) };
 
         let no_dialnorm = synthetic_frame(2, 40, RVec::new(), 1.0, 0, ROption::RNone);
         assert_eq!(d.ingest_frames([no_dialnorm]), 0);
         assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
-        assert_eq!(view.dialogue_level, DIALOGUE_LEVEL_NONE);
+        assert_eq!(unsafe { nsp_decoder_front_loudness(p, &mut loudness) }, 1);
+        assert_eq!(loudness.dialogue_level, DIALOGUE_LEVEL_NONE);
+        assert_eq!(loudness.drc_gain, 1.0);
+        assert_eq!(loudness.drc_ramp_duration, 0);
 
         unsafe { nsp_decoder_destroy(p) };
     }

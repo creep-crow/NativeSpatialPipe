@@ -20,7 +20,9 @@
 #include <new>
 #include <thread>
 #include <vector>
-static_assert(sizeof(NspFrame) == 80, "NspFrame ABI size mismatch");
+static_assert(sizeof(NspFrame) == 64, "NspFrame ABI size mismatch");
+static_assert(sizeof(NspFrameLoudness) == 16,
+              "NspFrameLoudness ABI size mismatch");
 static std::atomic<uint64_t> allocations{0};
 void *operator new(size_t n) {
   allocations++;
@@ -32,6 +34,7 @@ void operator delete(void *p) noexcept { free(p); }
 void operator delete(void *p, size_t) noexcept { free(p); }
 struct Frame {
   NspFrame view{};
+  NspFrameLoudness loudness{1.f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
   uint64_t start = 0;
   NspOwnedFrame *owner = nullptr;
 };
@@ -152,13 +155,14 @@ struct Reference {
       assert(channels == f.channels);
       if (drcEnabled && drcAppliedStart != frame.start) {
         double current = drcGainAt(int64_t(frame.start));
-        double target = (f.drc_gain > 0.f && std::isfinite(f.drc_gain))
-                            ? double(f.drc_gain)
+        double target = (frame.loudness.drc_gain > 0.f &&
+                         std::isfinite(frame.loudness.drc_gain))
+                            ? double(frame.loudness.drc_gain)
                             : 1.;
         drcFromGain = current;
         drcGain = target;
         drcAt = int64_t(frame.start);
-        drcRamp = f.drc_ramp_duration;
+        drcRamp = frame.loudness.drc_ramp_duration;
         drcAppliedStart = frame.start;
       }
       bool hasLfe = false, hasLfe2 = false;
@@ -249,8 +253,8 @@ static void optimizedCycle(SpatialMixer &mix, Buffers &buffers,
     assert(mix.prepare(f, frame.start, future, resolve, fixed));
     uint32_t offset = uint32_t(sample - frame.start),
              count = std::min(n - k, f.samples - offset);
-    assert(
-        mix.render(f, frame.start, events[index], offset, count, k, nonzero));
+    assert(mix.render(f, frame.start, events[index], offset, count, k, nonzero,
+                      &frame.loudness));
     k += count;
   }
   mix.finishCycle();
@@ -365,10 +369,7 @@ struct Synthetic {
                     channels,
                     uint32_t(objects[f].size()),
                     uint32_t(events[f].size()),
-                    0,
-                    1.f,
-                    0,
-                    NSP_DIALOGUE_LEVEL_NONE};
+                    0};
       at += frameSamples;
     }
   }
@@ -420,6 +421,8 @@ static void fixture(const wchar_t *dll, const wchar_t *path, uint32_t codec) {
       (decltype(&nsp_frame_release))GetProcAddress(module, "nsp_frame_release");
   auto start =
       (decltype(&nsp_frame_start))GetProcAddress(module, "nsp_frame_start");
+  auto loudness = (decltype(&nsp_frame_loudness))GetProcAddress(
+      module, "nsp_frame_loudness");
   assert(create && destroy && push && front && take && release && start);
   auto *decoder = create(codec);
   assert(decoder);
@@ -443,6 +446,8 @@ static void fixture(const wchar_t *dll, const wchar_t *path, uint32_t codec) {
       frame.owner = take(decoder);
       assert(frame.owner);
       frame.start = start(frame.owner);
+      if (loudness)
+        assert(loudness(frame.owner, &frame.loudness) == 1);
       frames.push_back(frame);
     }
   }
@@ -503,9 +508,8 @@ static void primaryBedFallbackCoordinatesTest() {
   }
   Frame frame{};
   frame.start = 0;
-  frame.view = {pcm.data(), labels.data(), nullptr, evs.data(), 0,       48000,
-                samples,    chCount,       0,       chCount,    0,       1.f,
-                0,          NSP_DIALOGUE_LEVEL_NONE};
+  frame.view = {pcm.data(), labels.data(), nullptr, evs.data(), 0, 48000,
+                samples,    chCount,       0,       chCount,    0};
   std::vector<Frame> frames{frame};
 
   fallbackBeds = true;
@@ -576,7 +580,7 @@ static void bedGainAndMuteSentinelTest() {
   Frame frame{};
   frame.start = 0;
   frame.view = {pcm.data(), &label, nullptr, &mute, 0, 48000, samples, 1,
-                0,          1,      0,       1.f,   0, NSP_DIALOGUE_LEVEL_NONE};
+                0,          1,      0};
   std::vector<Frame> single{frame};
   auto mix = std::make_unique<SpatialMixer>();
   Buffers buffers;
@@ -604,7 +608,7 @@ static void dualLfeHeadroomTest() {
   Frame frame{};
   frame.start = 0;
   frame.view = {pcm.data(), labels, nullptr, nullptr, 0, 48000, samples, 2,
-                0,          0,      0,       1.f,     0, NSP_DIALOGUE_LEVEL_NONE};
+                0,          0,      0};
   std::vector<Frame> frames{frame};
   auto mix = std::make_unique<SpatialMixer>();
   Buffers buffers;
@@ -625,9 +629,9 @@ static void dualLfeHeadroomTest() {
 static void drcGainRampingTest() {
   Synthetic data(6, 40, false, false);
   for (size_t f = 0; f < data.frames.size(); f++) {
-    data.frames[f].view.drc_gain = (f % 2 == 0) ? 0.5f : 0.85f;
-    data.frames[f].view.drc_ramp_duration = 20;
-    data.frames[f].view.dialogue_level = -27;
+    data.frames[f].loudness.drc_gain = (f % 2 == 0) ? 0.5f : 0.85f;
+    data.frames[f].loudness.drc_ramp_duration = 20;
+    data.frames[f].loudness.dialogue_level = -27;
   }
   differential(data.frames, 64, "drc-disabled", false);
   differential(data.frames, 64, "drc-enabled", true);
@@ -694,8 +698,7 @@ static void churnTest() {
     ev.pos[2] = 0.25;
     ev.gain_db = 0.f;
     ev.ramp = 0;
-    NspFrame f{pcm.data(), &label, &obj, &ev, 0, 48000, period, 1,
-               1,          1,      0,    1.f, 0, NSP_DIALOGUE_LEVEL_NONE};
+    NspFrame f{pcm.data(), &label, &obj, &ev, 0, 48000, period, 1, 1, 1, 0};
     mix->beginCycle();
     for (uint32_t i = 0; i < mix->slotCount; i++)
       if (mix->slots[i].inUse)
@@ -737,10 +740,10 @@ static void churnTest() {
     return s;
   };
   NspObject objA{2001, 0}, objB{2002, 0};
-  NspFrame frameA{pcm.data(), &label, &objA, nullptr, 0, 48000, 240, 1,
-                  1,          0,      0,     1.f,     0, NSP_DIALOGUE_LEVEL_NONE};
-  NspFrame frameB{pcm.data(), &label, &objB, nullptr, 0, 48000, 240, 1,
-                  1,          0,      0,     1.f,     0, NSP_DIALOGUE_LEVEL_NONE};
+  NspFrame frameA{pcm.data(), &label, &objA, nullptr, 0, 48000,
+                  240,        1,      1,     0,       0};
+  NspFrame frameB{pcm.data(), &label, &objB, nullptr, 0, 48000,
+                  240,        1,      1,     0,       0};
   before = allocations.load();
   multiMix->beginCycle();
   assert(multiMix->prepare(frameA, 0, noFuture, multiResolve, fixed));
@@ -782,8 +785,7 @@ static void prepareAtomicityTest() {
   NspObject baseObj[1]{{42, 1}};
   std::vector<int32_t> pcm(480 * 3, 0);
   NspFrame baseFrame{pcm.data(), baseLabels, baseObj, nullptr, 0, 48000,
-                     480,        2,          1,       0,       0, 1.f,
-                     0,          NSP_DIALOGUE_LEVEL_NONE};
+                     480,        2,          1,       0,       0};
   mix->beginCycle();
   auto baseResolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
     auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
@@ -805,8 +807,7 @@ static void prepareAtomicityTest() {
   NspObject missingIdObjs[1]{{77, 1}};
   NspFrame missingIdFrame{pcm.data(), missingIdLabels, missingIdObjs, nullptr,
                           0,          48000,           480,           3,
-                          1,          0,               0,             1.f,
-                          0,          NSP_DIALOGUE_LEVEL_NONE};
+                          1,          0,               0};
   uint32_t cleaned = 0;
   uint64_t before = allocations.load();
   assert(!mix->prepare(missingIdFrame, 200, noFuture, baseResolve, fixed,
@@ -830,8 +831,7 @@ static void prepareAtomicityTest() {
   NspFrame failResolveFrame{pcm.data(), failResolveLabels, failResolveObjs,
                             nullptr,    0,                 48000,
                             480,        3,                 2,
-                            0,          0,                 1.f,
-                            0,          NSP_DIALOGUE_LEVEL_NONE};
+                            0,          0};
   cleaned = 0;
   auto failingResolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
     if (id == 99)
@@ -901,8 +901,8 @@ static void bedLabelTest() {
         s->buffer = buffers.data.data();
       return s;
     };
-    NspFrame f{pcm.data(), &invalid, nullptr, nullptr, 0, 48000, 480, 1,
-               0,          0,        0,       1.f,     0, NSP_DIALOGUE_LEVEL_NONE};
+    NspFrame f{pcm.data(), &invalid, nullptr, nullptr, 0, 48000,
+               480,        1,        0,       0,       0};
     uint64_t before = allocations.load();
     assert(!mix->prepare(f, invalid, noFuture, resolve,
                          SpatialMixer::fixedPosition));
