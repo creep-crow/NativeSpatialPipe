@@ -166,9 +166,16 @@ impl Backend {
         match self {
             Self::Roar(RoarMode::Olr(mut e)) => {
                 e.mapping.retires += e.states.iter().filter(|s| s.present).count() as u64;
+                e.mapping.discontinuities =
+                    e.discontinuities.load(std::sync::atomic::Ordering::Relaxed);
+                e.mapping.resync_count = e.resync_count.load(std::sync::atomic::Ordering::Relaxed);
                 e.mapping
             }
-            Self::Lira(_, m) => m,
+            Self::Lira(e, mut m) => {
+                m.discontinuities = e.discontinuities();
+                m.resync_count = e.resync_count();
+                m
+            }
             Self::Lsac(core, ..) => core.mapping(),
         }
     }

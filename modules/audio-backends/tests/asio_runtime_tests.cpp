@@ -8,11 +8,13 @@
 #include "sinc_resampler.h"
 #include "iasiodrv.h"
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <fstream>
+#include <thread>
 
 namespace {
 void Expect(bool value, const char* text) { if (!value) throw std::runtime_error(text); }
@@ -75,17 +77,20 @@ int main() {
     try {
         for(double rate:{44100.,48000.,96000.,192000.}) {
             AudioGapRamp ramp;ramp.Reset(rate);
+            std::array<float,3> preAudio{.25f,-.125f,0.f};
+            Expect(!ramp.Process(preAudio,false)&&preAudio[0]==0&&preAudio[1]==0&&preAudio[2]==0,"Pre-audio silence reported active or non-zero");
             std::array<float,3> frame{.25f,-.125f,0.f};
-            for(unsigned n=0;n<400;++n){ramp.Process(frame,true);Expect(frame[0]==.25f&&frame[1]==-.125f&&frame[2]==0,"Healthy PCM changed by the gap ramp");}
+            for(unsigned n=0;n<400;++n){Expect(ramp.Process(frame,true),"Healthy PCM reported inactive");Expect(frame[0]==.25f&&frame[1]==-.125f&&frame[2]==0,"Healthy PCM changed by the gap ramp");}
             const auto length=unsigned(std::lround(rate*.002));float previous=.25f;
             for(unsigned n=0;n<length+5;++n){
-                ramp.Process(frame,false);
+                const bool active=ramp.Process(frame,false);
+                Expect(active==(n+1<length),"Gap fade-out active state mismatch");
                 Expect(frame[0]>=0&&frame[0]<=previous&&previous-frame[0]<.4f/length,"Gap fade-out has a hard edge");
                 Expect(frame[1]==-frame[0]/2&&frame[2]==0,"Gap fade-out changed relative channel gain");previous=frame[0];
             }
             Expect(frame[0]==0,"Gap ramp repeated a held sample indefinitely");
             for(unsigned n=0;n<length+5;++n){
-                frame={.25f,-.125f,0.f};ramp.Process(frame,true);
+                frame={.25f,-.125f,0.f};Expect(ramp.Process(frame,true),"Gap fade-in reported inactive");
                 Expect(frame[0]>=previous&&frame[0]<=.25f&&frame[0]-previous<.4f/length,"Gap fade-in has a hard edge");
                 Expect(frame[1]==-frame[0]/2&&frame[2]==0,"Gap fade-in split channels");previous=frame[0];
             }
@@ -254,6 +259,283 @@ int main() {
             driver.Stop();
         }
         Expect(opens==releases,"Legacy calibration leaked driver");
+        {
+            constexpr double kTwoPi = 6.283185307179586476925286766559;
+            auto sineAt48k = [](std::uint64_t f) -> float {
+                return static_cast<float>(std::sin(kTwoPi * 1000.0 * static_cast<double>(f) / 48000.0));
+            };
+            auto expectedSine = [&](std::uint64_t outFrame, double rate) -> float {
+                if (std::abs(rate - 48000.0) <= 0.1) return sineAt48k(outFrame);
+                const double step = 48000.0 / rate;
+                const double pos = static_cast<double>(outFrame) * step;
+                float out[1]{};
+                float frame[1]{};
+                HighQualitySinc::Sample(pos, step, 1, [&](std::int64_t f) -> const float* {
+                    if (f < 0) return nullptr;
+                    frame[0] = sineAt48k(static_cast<std::uint64_t>(f));
+                    return frame;
+                }, out);
+                return std::clamp(out[0], -1.0f, 1.0f);
+            };
+            auto makeSinePcm = [&](std::uint64_t sourceFrames) {
+                InterleavedPcmQueue pcm(2);
+                std::vector<float> block(static_cast<std::size_t>(sourceFrames) * 2);
+                for (std::uint64_t f = 0; f < sourceFrames; ++f) {
+                    const float s = sineAt48k(f);
+                    block[f * 2] = s;
+                    block[f * 2 + 1] = -s;
+                }
+                pcm.AppendFloat(std::move(block));
+                return pcm;
+            };
+            for (double rate : {48000., 96000.}) {
+                const unsigned rampFrames = static_cast<unsigned>(std::lround(rate * 0.002));
+                Expect(rampFrames == (rate == 48000. ? 96U : 192U), "Unexpected 2ms ramp length");
+                for (long bufFrames : {64L, 128L, 256L}) {
+                    preferred = bufFrames;
+                    driverRate = rate;
+                    AsioDeviceConfig cfg;
+                    cfg.name = L"PrimeHoldTest";
+                    cfg.endpointFilter = L"asio:test";
+                    cfg.sourceChannels = 2;
+                    cfg.sourceChannelIndices = {0, 1};
+                    cfg.physicalChannels = {0, 1};
+                    cfg.asioSampleRate = rate;
+                    cfg.asioBufferFrames = bufFrames;
+                    // 1. Prime-then-start with 1 kHz full-scale sine.
+                    {
+                        AsioRenderer dev(cfg);
+                        auto pcm = makeSinePcm(8192);
+                        dev.Prime(pcm);
+                        dev.Start();
+                        for (unsigned tick = 0; tick < 4; ++tick) {
+                            dev.Service(pcm, true, 0);
+                            current->Tick(tick & 1);
+                            const auto& ch0 = current->memory[tick & 1];
+                            const auto& ch1 = current->memory[2 + (tick & 1)];
+                            for (long f = 0; f < bufFrames; ++f) {
+                                const auto outIdx = static_cast<std::uint64_t>(tick) * bufFrames + f;
+                                const float exp = expectedSine(outIdx, rate);
+                                Expect(std::abs(ch0[f] - exp) < 1e-5f && std::abs(ch1[f] + exp) < 1e-5f,
+                                       "Prime-then-start sine mismatch");
+                            }
+                        }
+                        Expect(dev.Stats()[0].starvationFrames == 0, "Prime-then-start starved");
+                        dev.Pause();
+                    }
+                    // 2. Start-then-prime with concurrent BufferSwitch during Prime.
+                    {
+                        AsioRenderer dev(cfg);
+                        auto pcm = makeSinePcm(8192);
+                        dev.Start();
+                        dev.Service(pcm, true, 0);
+                        std::atomic<bool> cbStarted{false};
+                        std::atomic<bool> handedOff{false};
+                        std::thread cbThread([&] {
+                            while (!handedOff.load(std::memory_order_acquire)) {
+                                current->Tick(0);
+                                cbStarted.store(true, std::memory_order_release);
+                                bool anyNonZero = false;
+                                for (long f = 0; f < bufFrames; ++f) {
+                                    if (current->memory[0][f] != 0.f) { anyNonZero = true; break; }
+                                }
+                                if (anyNonZero) {
+                                    handedOff.store(true, std::memory_order_release);
+                                    break;
+                                }
+                            }
+                        });
+                        while (!cbStarted.load(std::memory_order_acquire)) std::this_thread::yield();
+                        dev.Prime(pcm);
+                        cbThread.join();
+                        Expect(dev.Stats()[0].starvationFrames == 0, "Concurrent BufferSwitch during Prime caused starvation");
+                        for (long f = 0; f < bufFrames; ++f) {
+                            const float exp = expectedSine(static_cast<std::uint64_t>(f), rate);
+                            Expect(std::abs(current->memory[0][f] - exp) < 1e-5f &&
+                                   std::abs(current->memory[2][f] + exp) < 1e-5f,
+                                   "Start-then-prime handoff produced partial or shifted buffer");
+                        }
+                        dev.Service(pcm, true, 0);
+                        current->Tick(1);
+                        for (long f = 0; f < bufFrames; ++f) {
+                            const float exp = expectedSine(static_cast<std::uint64_t>(bufFrames + f), rate);
+                            Expect(std::abs(current->memory[1][f] - exp) < 1e-5f &&
+                                   std::abs(current->memory[3][f] + exp) < 1e-5f,
+                                   "Post-handoff sine continuity mismatch");
+                        }
+                        Expect(dev.Stats()[0].starvationFrames == 0, "Start-then-prime starved after handoff");
+                        dev.Pause();
+                    }
+                    // 3. Mid-sine Hold(true) / Hold(false) ramp continuity and zero-drift resume.
+                    {
+                        AsioRenderer dev(cfg);
+                        auto pcm = makeSinePcm(16384);
+                        dev.Prime(pcm);
+                        dev.Start();
+                        const std::uint64_t preHoldFrames = static_cast<std::uint64_t>(bufFrames) * 2;
+                        float prev = 0.f;
+                        for (unsigned tick = 0; tick < 2; ++tick) {
+                            dev.Service(pcm, true, 0);
+                            current->Tick(tick & 1);
+                            const auto& ch0 = current->memory[tick & 1];
+                            for (long f = 0; f < bufFrames; ++f) {
+                                const auto outIdx = static_cast<std::uint64_t>(tick) * bufFrames + f;
+                                const float exp = expectedSine(outIdx, rate);
+                                Expect(std::abs(ch0[f] - exp) < 1e-5f, "Pre-hold sine mismatch");
+                                prev = ch0[f];
+                            }
+                        }
+                        Expect(std::abs(prev) > 0.5f, "Hold entry did not land mid-sine");
+                        const auto heldBuffered = dev.BufferedFrames(pcm);
+                        dev.Hold(true);
+                        const unsigned holdTicks = (rampFrames + static_cast<unsigned>(bufFrames) - 1) / static_cast<unsigned>(bufFrames) + 2;
+                        for (unsigned tick = 0; tick < holdTicks; ++tick) {
+                            dev.Service(pcm, true, 0);
+                            current->Tick(tick & 1);
+                            const auto& ch0 = current->memory[tick & 1];
+                            const auto& ch1 = current->memory[2 + (tick & 1)];
+                            for (long f = 0; f < bufFrames; ++f) {
+                                const unsigned holdIdx = tick * static_cast<unsigned>(bufFrames) + static_cast<unsigned>(f);
+                                const float v = ch0[f];
+                                Expect(std::abs(v - prev) <= 0.15f, "Hold entry/mute step exceeded 15% FS");
+                                Expect(std::abs(ch1[f] + v) < 1e-6f, "Hold ramp split channel phase");
+                                if (holdIdx >= rampFrames) {
+                                    Expect(v == 0.f && ch1[f] == 0.f, "Held callback did not reach exact zero after 2 ms");
+                                }
+                                prev = v;
+                            }
+                        }
+                        Expect(dev.Stats()[0].starvationFrames == 0, "Hold counted starvation");
+                        Expect(dev.BufferedFrames(pcm) == heldBuffered, "Hold advanced consumed source");
+                        dev.Hold(false);
+                        const unsigned resumeTicks = (rampFrames + static_cast<unsigned>(bufFrames) - 1) / static_cast<unsigned>(bufFrames) + 2;
+                        for (unsigned tick = 0; tick < resumeTicks; ++tick) {
+                            dev.Service(pcm, true, 0);
+                            current->Tick(tick & 1);
+                            const auto& ch0 = current->memory[tick & 1];
+                            const auto& ch1 = current->memory[2 + (tick & 1)];
+                            for (long f = 0; f < bufFrames; ++f) {
+                                const unsigned resIdx = tick * static_cast<unsigned>(bufFrames) + static_cast<unsigned>(f);
+                                const float v = ch0[f];
+                                Expect(std::abs(v - prev) <= 0.15f, "Hold resume step exceeded 15% FS");
+                                Expect(std::abs(ch1[f] + v) < 1e-6f, "Hold resume split channel phase");
+                                if (resIdx >= rampFrames) {
+                                    const float exp = expectedSine(preHoldFrames + resIdx, rate);
+                                    Expect(std::abs(v - exp) < 1e-5f, "Post-resume steady sine drifted from source");
+                                }
+                                prev = v;
+                            }
+                        }
+                        Expect(dev.Stats()[0].starvationFrames == 0, "Resume counted starvation");
+                        const auto totalOut = preHoldFrames + static_cast<std::uint64_t>(resumeTicks) * bufFrames;
+                        const auto expectedConsumed = static_cast<std::uint64_t>(std::floor(static_cast<double>(totalOut) * (48000.0 / rate)));
+                        Expect(dev.BufferedFrames(pcm) == pcm.EndFrame() - expectedConsumed, "Post-resume source drift detected");
+                        dev.Pause();
+                    }
+                }
+            }
+            // 4. Reset during priming must not advance source frames before first audio
+            //    and must only restart the device if it was previously started.
+            {
+                const long bufFrames = 128;
+                const double rate = 48000.;
+                preferred = bufFrames;
+                driverRate = rate;
+                AsioDeviceConfig cfg;
+                cfg.name = L"ResetDuringPrimeTest";
+                cfg.endpointFilter = L"asio:test";
+                cfg.sourceChannels = 2;
+                cfg.sourceChannelIndices = {0, 1};
+                cfg.physicalChannels = {0, 1};
+                cfg.asioSampleRate = rate;
+                cfg.asioBufferFrames = bufFrames;
+                cfg.reopenOnReset = true;
+                cfg.advanceOnStarvation = true;
+                // 4a. Started device with clockSync + advanceOnStarvation: reset raised during Prime.
+                {
+                    AsioRenderer dev(cfg);
+                    dev.EnableClockSync(true);
+                    auto pcm = makeSinePcm(8192);
+                    dev.Start();
+                    dev.Service(pcm, true, 0);
+                    std::atomic<bool> resetSent{false};
+                    std::atomic<bool> primeDone{false};
+                    std::atomic<bool> nonZeroDuringReset{false};
+                    std::thread cbThread([&] {
+                        current->callbacks.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+                        resetSent.store(true, std::memory_order_release);
+                        while (!primeDone.load(std::memory_order_acquire)) {
+                            current->Tick(0);
+                            for (long f = 0; f < bufFrames; ++f) {
+                                if (current->memory[0][f] != 0.f || current->memory[2][f] != 0.f) {
+                                    nonZeroDuringReset.store(true, std::memory_order_relaxed);
+                                }
+                            }
+                        }
+                    });
+                    while (!resetSent.load(std::memory_order_acquire)) std::this_thread::yield();
+                    dev.Prime(pcm);
+                    primeDone.store(true, std::memory_order_release);
+                    cbThread.join();
+                    Expect(!nonZeroDuringReset.load(std::memory_order_relaxed),
+                           "Reset during prime emitted non-zero audio before recovery");
+                    // Additional callbacks while primed && resetPending before Service handles reset.
+                    for (unsigned tick = 0; tick < 3; ++tick) {
+                        current->Tick(tick & 1);
+                        for (long f = 0; f < bufFrames; ++f) {
+                            Expect(current->memory[tick & 1][f] == 0.f && current->memory[2 + (tick & 1)][f] == 0.f,
+                                   "Pending reset callback emitted non-zero audio");
+                        }
+                    }
+                    Expect(dev.BufferedFrames(pcm) == pcm.EndFrame(),
+                           "Source frame advanced before first audio during prime reset");
+                    Expect(dev.Stats()[0].starvationFrames == 0,
+                           "Reset during prime counted starvation before recovery");
+                    dev.Service(pcm, true, 0);
+                    Expect(dev.IsStarted(), "Reset recovery did not restart previously started device");
+                    Expect(dev.Stats()[0].resets >= 1, "Reset counter did not increment");
+                    Expect(dev.BufferedFrames(pcm) == pcm.EndFrame(),
+                           "Source frame advanced during reset recovery before first audio");
+                    current->Tick(0);
+                    bool anyAudio = false;
+                    for (long f = 0; f < bufFrames; ++f) {
+                        if (std::abs(current->memory[0][f]) > 1e-3f) { anyAudio = true; break; }
+                    }
+                    Expect(anyAudio, "First callback after reset recovery did not emit audio");
+                    Expect(dev.BufferedFrames(pcm) == pcm.EndFrame() - static_cast<std::uint64_t>(bufFrames),
+                           "First audio after prime reset did not start from frame 0");
+                    Expect(dev.Stats()[0].starvationFrames == 0,
+                           "Starvation counted on first audio after prime reset");
+                    dev.Pause();
+                }
+                // 4b. Unstarted pre-primed device: reset recovery must not auto-start device.
+                {
+                    AsioRenderer dev(cfg);
+                    auto pcm = makeSinePcm(8192);
+                    dev.Prime(pcm);
+                    current->callbacks.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+                    dev.Service(pcm, true, 0);
+                    Expect(!dev.IsStarted(), "Reset recovery auto-started an unstarted device");
+                    Expect(dev.Stats()[0].resets >= 1, "Pre-start reset counter did not increment");
+                    Expect(dev.BufferedFrames(pcm) == pcm.EndFrame(),
+                           "Pre-start reset recovery advanced source frame before start");
+                    dev.Start();
+                    current->Tick(0);
+                    for (long f = 0; f < bufFrames; ++f) {
+                        const float exp = expectedSine(static_cast<std::uint64_t>(f), rate);
+                        Expect(std::abs(current->memory[0][f] - exp) < 1e-5f &&
+                               std::abs(current->memory[2][f] + exp) < 1e-5f,
+                               "Pre-start reset recovery did not begin cleanly at frame 0");
+                    }
+                    Expect(dev.BufferedFrames(pcm) == pcm.EndFrame() - static_cast<std::uint64_t>(bufFrames),
+                           "Pre-start reset recovery drifted source frame");
+                    dev.Pause();
+                }
+            }
+            preferred = 128;
+            driverRate = 48000;
+            Expect(opens == releases, "Prime/hold signal tests leaked driver");
+        }
         {
             // Verify HighQualitySinc is used for non-48 kHz rates and fractional
             // delays even with clockSync disabled, while integer-aligned 48 kHz
