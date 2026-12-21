@@ -101,19 +101,28 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 $isElevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
-$testSandbox = Join-Path ([IO.Path]::GetTempPath()) ('nsp-stage-test-' + [Guid]::NewGuid().ToString('N'))
+$testSandbox = Join-Path ([IO.Path]::GetTempPath()) ('nsp-t-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 
 try {
-    $fakeRepo = Join-Path $testSandbox 'repo'
+    $fakeRepo = Join-Path $testSandbox 'r'
     $fakeBuild = Join-Path $fakeRepo 'build'
     $fakeRuntime = Join-Path $fakeBuild 'nsp-product/runtime/release'
     $fakeDll = Join-Path $fakeRuntime 'nsp_croksor.dll'
+    $fakePdb = Join-Path $fakeRuntime 'nsp_croksor.pdb'
+    $fakeFingerprintDir = Join-Path $fakeRuntime '.fingerprint/nsp-native-receiver-44f7c5178dc0bb1a'
+    $fakeFingerprintFile = Join-Path $fakeFingerprintDir 'dep-lib-nsp_native_receiver'
+    $fakeDepsDir = Join-Path $fakeRuntime 'deps'
     $fakeBuildMarker = Join-Path $fakeBuild 'existing-marker.txt'
-    $stageParent = Join-Path $testSandbox 'stage-parent'
+    $stageParent = Join-Path $testSandbox 'p'
 
     New-Item -ItemType Directory -Path $fakeRuntime -Force | Out-Null
+    New-Item -ItemType Directory -Path $fakeFingerprintDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $fakeDepsDir -Force | Out-Null
     New-Item -ItemType Directory -Path $stageParent -Force | Out-Null
     Set-Content -LiteralPath $fakeDll -Value 'fixture-dll-payload' -NoNewline
+    Set-Content -LiteralPath $fakePdb -Value 'fixture-pdb-intermediate' -NoNewline
+    Set-Content -LiteralPath $fakeFingerprintFile -Value 'fixture-cargo-fingerprint' -NoNewline
+    Set-Content -LiteralPath (Join-Path $fakeDepsDir 'fixture.rlib') -Value 'fixture-rlib' -NoNewline
     Set-Content -LiteralPath $fakeBuildMarker -Value 'existing-build-artifact' -NoNewline
 
     if ($isElevated) {
@@ -167,6 +176,16 @@ try {
         $payload = Get-Content -LiteralPath $stagedDll -Raw
         if ($payload -ne 'fixture-dll-payload') {
             throw "Unexpected staged DLL content: $payload"
+        }
+        foreach ($forbiddenRel in @(
+            'build/nsp-product/runtime/release/.fingerprint',
+            'build/nsp-product/runtime/release/deps',
+            'build/nsp-product/runtime/release/nsp_croksor.pdb'
+        )) {
+            $forbiddenPath = Join-Path $stageRoot $forbiddenRel
+            if (Test-Path -LiteralPath $forbiddenPath) {
+                throw "Build intermediate '$forbiddenRel' must not be copied into disposable stage."
+            }
         }
         if ($isElevated) {
             Assert-StageInstallAcl -StageRoot $stageRoot -StagedFile $stagedDll
@@ -254,6 +273,15 @@ except ValueError as exc:
         $stagedStandalone = Join-Path $stageRoot 'modules/telemetry/standalone.py'
         if (-not (Test-Path -LiteralPath $stagedStandalone -PathType Leaf)) {
             throw "Expected staged telemetry entrypoint '$stagedStandalone' to exist."
+        }
+        $forbiddenStageDirs = Get-ChildItem -LiteralPath $stageRoot -Directory -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { @('.fingerprint', 'deps', 'incremental', '__pycache__') -contains $_.Name.ToLowerInvariant() }
+        if ($forbiddenStageDirs) {
+            $found = ($forbiddenStageDirs | ForEach-Object { $_.FullName }) -join ', '
+            throw "Default manifest stage must not contain build/cache intermediate directories: $found"
+        }
+        if ($isElevated) {
+            Assert-StageInstallAcl -StageRoot $stageRoot -StagedFile $stagedStandalone
         }
         $prevErrorAction = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'

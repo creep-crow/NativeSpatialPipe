@@ -7,12 +7,16 @@ param(
     [Parameter(Mandatory = $true)][string]$RepoRoot,
     [Parameter(Mandatory = $true)][scriptblock]$Action,
     [string[]]$RelativePaths = @(
-        'build/nsp-product/runtime/release',
-        'build/nsp-product/receiver/release',
-        'build/native-hook-managed-v2',
-        'build/native-send',
-        'build/capture-scheduler-mmcss',
-        'build/capture-fixture',
+        'build/nsp-product/runtime/release/nsp_croksor.dll',
+        'build/nsp-product/runtime/release/libunwind.dll',
+        'build/nsp-product/receiver/release/nsp_native_receiver.dll',
+        'build/nsp-product/receiver/release/libunwind.dll',
+        'build/native-hook-managed-v2/nsp_managed_hook_v2.dll',
+        'build/native-hook-managed-v2/nsp_hook_control.exe',
+        'build/native-hook-managed-v2/nsp_fixture_host.exe',
+        'build/native-send/nsp_native_send.dll',
+        'build/capture-scheduler-mmcss/nsp_native_capture.dll',
+        'build/capture-fixture/nsp_fixture.dll',
         'modules/telemetry',
         'modules/visualization-contract/contract.py',
         'contracts/output-layouts.json',
@@ -22,6 +26,61 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+$excludedStageDirNames = @(
+    '.fingerprint',
+    'deps',
+    'incremental',
+    'build',
+    'examples',
+    '__pycache__',
+    '.zig-cache'
+)
+$allowedBuildFileExtensions = @(
+    '.dll',
+    '.exe',
+    '.json',
+    '.onnx',
+    '.ps1',
+    '.py',
+    '.mjs',
+    '.js',
+    '.html',
+    '.css',
+    '.svg',
+    '.png',
+    '.wasm'
+)
+$excludedNonBuildFileExtensions = @(
+    '.pyc',
+    '.pyo',
+    '.obj',
+    '.o',
+    '.pdb',
+    '.rlib'
+)
+
+function Copy-StagedDirectory([string]$SourceDir, [string]$DestinationDir, [bool]$BuildSubtree) {
+    New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
+    foreach ($child in (Get-ChildItem -LiteralPath $SourceDir -Force)) {
+        if ($child.PSIsContainer) {
+            if ($excludedStageDirNames -contains $child.Name.ToLowerInvariant()) {
+                continue
+            }
+            Copy-StagedDirectory -SourceDir $child.FullName -DestinationDir (Join-Path $DestinationDir $child.Name) -BuildSubtree $BuildSubtree
+        } else {
+            $ext = $child.Extension.ToLowerInvariant()
+            if ($BuildSubtree) {
+                if ($allowedBuildFileExtensions -notcontains $ext) {
+                    continue
+                }
+            } elseif ($excludedNonBuildFileExtensions -contains $ext) {
+                continue
+            }
+            Copy-Item -LiteralPath $child.FullName -Destination (Join-Path $DestinationDir $child.Name) -Force
+        }
+    }
+}
 
 $resolvedRepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path.TrimEnd('\', '/')
 if (-not (Test-Path -LiteralPath $StageParent -PathType Container)) {
@@ -37,7 +96,7 @@ if ($resolvedStageParent.Equals($resolvedRepoRoot, [StringComparison]::OrdinalIg
     throw "Disposable stage parent '$resolvedStageParent' must be outside repository root '$resolvedRepoRoot'."
 }
 
-$stageRoot = Join-Path $resolvedStageParent ('nsp-install-stage-' + [Guid]::NewGuid().ToString('N'))
+$stageRoot = Join-Path $resolvedStageParent ('nsp-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 $isElevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -69,6 +128,7 @@ try {
 
     foreach ($relPath in $RelativePaths) {
         if ([string]::IsNullOrWhiteSpace($relPath)) { continue }
+        $normalizedRel = $relPath.Replace('\', '/').TrimStart('/')
         $source = Join-Path $resolvedRepoRoot $relPath
         if (-not (Test-Path -LiteralPath $source)) { continue }
 
@@ -79,11 +139,9 @@ try {
         }
 
         if (Test-Path -LiteralPath $source -PathType Container) {
-            New-Item -ItemType Directory -Path $destination -Force | Out-Null
-            $children = Get-ChildItem -LiteralPath $source -Force
-            foreach ($child in $children) {
-                Copy-Item -LiteralPath $child.FullName -Destination $destination -Recurse -Force
-            }
+            $isBuildSubtree = $normalizedRel.Equals('build', [StringComparison]::OrdinalIgnoreCase) -or
+                $normalizedRel.StartsWith('build/', [StringComparison]::OrdinalIgnoreCase)
+            Copy-StagedDirectory -SourceDir $source -DestinationDir $destination -BuildSubtree $isBuildSubtree
         } else {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }

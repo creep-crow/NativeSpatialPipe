@@ -5602,7 +5602,7 @@
       "path": "tools/ci/Invoke-InstallLayoutStage.ps1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "36fd501594b646a98a8c7c3b8271797a7692050f7907824543a3ffde159923a2",
+      "sha256": "089afb7e64917723e476a4ccfc95f476b4e5c4cbdb6b14613d4fbeb93dcb2f46",
       "bytes": 5148
     },
     {
@@ -5635,7 +5635,7 @@
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "2b7be0a3452ef5ff5f961c0dfee0ea959a439b62f8a0a8ddbede2112b45227ea",
+      "sha256": "94c44f403b295a349604b518bd9290a641a14c41a48ad94b172c12f8ba39f641",
       "bytes": 13021
     },
     {
