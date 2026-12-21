@@ -1,4 +1,4 @@
-param([string]$TargetDirectory='', [switch]$Cpu, [switch]$DirectML, [switch]$OrtCpu, [switch]$Gpu, [switch]$PortableNpu, [string]$OpenVino='', [string]$OrtInclude='work/joint-cpu-deps/dml-sdk', [string]$OrtRuntime='work/joint-cpu-deps/dml/onnxruntime/capi', [string]$LlvmBin='')
+param([string]$TargetDirectory='', [switch]$Cpu, [switch]$DirectML, [switch]$OrtCpu, [switch]$Gpu, [switch]$PortableNpu, [switch]$ExperimentalDirect48, [string]$OpenVino='', [string]$OrtInclude='work/joint-cpu-deps/dml-sdk', [string]$OrtRuntime='work/joint-cpu-deps/dml/onnxruntime/capi', [string]$LlvmBin='')
 $ErrorActionPreference='Stop'
 if((@($Cpu,$DirectML,$OrtCpu,$Gpu,$PortableNpu) | Where-Object {$_}).Count -gt 1){throw 'Choose one Joint inference backend'}
 if(!$TargetDirectory){$TargetDirectory=if($DirectML){'build/semantic-joint480-directml'}elseif($OrtCpu){'build/semantic-joint480-ort-cpu'}elseif($Gpu){'build/semantic-joint480-gpu'}elseif($PortableNpu){'build/semantic-joint480-npu'}elseif($Cpu){'build/semantic-joint480-cpu'}else{'build/semantic-joint480-live'}}
@@ -10,10 +10,11 @@ $llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'c
 $ortHeaders=if([IO.Path]::IsPathRooted($OrtInclude)){$OrtInclude}else{Join-Path $root $OrtInclude}
 $ortDlls=if([IO.Path]::IsPathRooted($OrtRuntime)){$OrtRuntime}else{Join-Path $root $OrtRuntime}
 New-Item -ItemType Directory -Force $out|Out-Null
+$flags=@();if($ExperimentalDirect48){$flags+='-DNSP_EXPERIMENTAL_DIRECT48'}
 $backend=if($DirectML -or $OrtCpu){@($(if($OrtCpu){'-DNSP_JOINT_ORT_CPU'}else{'-DNSP_JOINT_DIRECTML'}),'-I',$ortHeaders,'-ldxgi')}else{
  @('-DNSP_VOCAL_OPENVINO','-I',"$ov/include","$ov/libs/openvino_c.lib") + $(if($Cpu){@('-DNSP_JOINT_CPU')}elseif($Gpu){@('-DNSP_JOINT_GPU')}elseif($PortableNpu){@()}else{@('-DNSP_VOCAL_SHARED_OUTPUT')})
 }
-& "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -DNSP_JOINT_LIVE -DNSP_JOINT_BLOCK=480 -DNSP_EXPERIMENTAL_DIRECT48 -DNSP_JOINT_MATURE_FS -DNSP_JOINT_DUAL_WORKER -I "$PSScriptRoot/vendor" -shared "$PSScriptRoot/joint_live.cpp" "$PSScriptRoot/vendor/StemgenRT/StreamingSampleRateAdapter.cpp" @backend -lavrt -static-libstdc++ -static-libgcc -o "$out/NSP.Joint480.dll"
+& "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -DNSP_JOINT_LIVE -DNSP_JOINT_BLOCK=480 -DNSP_JOINT_MATURE_FS -DNSP_JOINT_DUAL_WORKER @flags -I "$PSScriptRoot/vendor" -shared "$PSScriptRoot/joint_live.cpp" "$PSScriptRoot/vendor/StemgenRT/StreamingSampleRateAdapter.cpp" @backend -lavrt -static-libstdc++ -static-libgcc -o "$out/NSP.Joint480.dll"
 if($LASTEXITCODE){throw 'Live joint build failed'}
 if($DirectML -or $OrtCpu){
  foreach($name in @('onnxruntime.dll','DirectML.dll','onnxruntime_providers_shared.dll')){
