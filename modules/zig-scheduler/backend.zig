@@ -39,8 +39,73 @@ test "hot output control writes only route intent and preserves capture session"
     controller.session.?.playback.?.sourcePolicy = "unified";
     try std.testing.expectError(error.OutputRouteUnavailable, controller.command("select-output", testRequest.value));
 }
+
+test "reload-dsp writes monotonic request, tracks activeConfigurationRevision, and rejects structural edits" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "dsp-test" });
+    defer a.free(output);
+    const initial_playback = Playback{ .bridgeDll = "C:\\fixture\\bridge.dll", .asioDll = "C:\\fixture\\asio.dll", .driver = "asio:{00000000-0000-0000-0000-000000000000}", .master = 1.0 };
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0, .state = "running", .session = .{ .id = "dsp-test", .outputDirectory = output, .config = .{}, .ownerPid = 123, .endpoint = "fixture", .orchestratorPid = 456, .playback = initial_playback, .activeConfigurationRevision = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" } };
+
+    const valid_rev = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    var live_req = try u.parse("{\"revision\":\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:{00000000-0000-0000-0000-000000000000}\",\"master\":0.75,\"outputProcessing\":{\"bypass\":false,\"limiter\":{\"enabled\":true,\"ceiling\":0.9,\"releaseMs\":40,\"lookaheadFrames\":120}}}}");
+    defer live_req.deinit();
+    const response = try controller.command("reload-dsp", live_req.value);
+    defer a.free(response);
+    try std.testing.expectEqualStrings(valid_rev, controller.session.?.activeConfigurationRevision.?);
+    const req_path = try u.join(&.{ output, "observed", "dsp-reload-request.json" });
+    defer a.free(req_path);
+    var saved_req = try u.load(req_path);
+    defer saved_req.deinit();
+    try std.testing.expectEqualStrings(valid_rev, try u.string(u.field(saved_req.value, "configRevision")));
+
+    var structural_req = try u.parse("{\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:{11111111-1111-1111-1111-111111111111}\",\"master\":0.75}}");
+    defer structural_req.deinit();
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, controller.command("reload-dsp", structural_req.value));
+    try std.testing.expectEqualStrings(valid_rev, controller.session.?.activeConfigurationRevision.?);
+}
+
 const Playback = @import("desktop_playback.zig").Config;
-const Session = struct { playback: ?Playback = null, id: []const u8, outputDirectory: []const u8, config: Config, ownerPid: u32, endpoint: []const u8, orchestratorPid: u32 = 0, state: []const u8 = "starting", @"error": ?[]const u8 = null };
+
+pub fn sha256Hex(bytes: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn validRevisionHex(rev: []const u8) bool {
+    if (rev.len != 64) return false;
+    for (rev) |ch| {
+        if (!std.ascii.isHex(ch)) return false;
+    }
+    return true;
+}
+
+fn stripLiveDsp(cfg: Playback) Playback {
+    var copy = cfg;
+    copy.master = 1;
+    if (copy.outputProcessing) |op| {
+        copy.outputProcessing = if (op.loudness != null) .{ .loudness = op.loudness } else null;
+    }
+    if (copy.lsac) |*lsac| {
+        lsac.gain = null;
+        lsac.limiter = null;
+    }
+    return copy;
+}
+
+pub fn onlyLiveDspChanged(a_cfg: Playback, b_cfg: Playback) !bool {
+    const norm_a = try u.json(stripLiveDsp(a_cfg));
+    defer a.free(norm_a);
+    const norm_b = try u.json(stripLiveDsp(b_cfg));
+    defer a.free(norm_b);
+    return std.mem.eql(u8, norm_a, norm_b);
+}
+
+const Session = struct { playback: ?Playback = null, activeConfigurationRevision: ?[]const u8 = null, id: []const u8, outputDirectory: []const u8, config: Config, ownerPid: u32, endpoint: []const u8, orchestratorPid: u32 = 0, state: []const u8 = "starting", @"error": ?[]const u8 = null };
 pub const Controller = struct {
     root: []const u8,
     home: []const u8,
@@ -89,7 +154,7 @@ pub const Controller = struct {
             defer parsed.deinit();
             const v = parsed.value;
             const prior = try u.string(u.field(v, "state"));
-            self.session = .{ .id = try a.dupe(u8, try u.string(u.field(v, "id"))), .outputDirectory = try a.dupe(u8, try u.string(u.field(v, "outputDirectory"))), .config = self.config, .ownerPid = @intCast(u.number(u.field(v, "ownerPid")) catch 0), .endpoint = try a.dupe(u8, u.string(u.field(v, "endpoint")) catch "") };
+            self.session = .{ .id = try a.dupe(u8, try u.string(u.field(v, "id"))), .outputDirectory = try a.dupe(u8, try u.string(u.field(v, "outputDirectory"))), .config = self.config, .ownerPid = @intCast(u.number(u.field(v, "ownerPid")) catch 0), .endpoint = try a.dupe(u8, u.string(u.field(v, "endpoint")) catch ""), .activeConfigurationRevision = if (u.string(u.field(v, "activeConfigurationRevision"))) |rev| try a.dupe(u8, rev) else |_| null };
             self.session.?.orchestratorPid = std.math.cast(u32, u.number(u.field(v, "orchestratorPid")) catch 0) orelse 0;
             if (!std.mem.eql(u8, prior, "stopped") and !std.mem.eql(u8, prior, "idle")) {
                 self.state = "recovery-required";
@@ -184,7 +249,7 @@ pub const Controller = struct {
     }
     pub fn status(self: *Controller) ![]u8 {
         try self.tick();
-        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true }, .pid = c.GetCurrentProcessId(), .sessionState = self.state, .dataState = if (std.mem.eql(u8, self.state, "running")) (if (telemetryLive(self.telemetryPort)) "live" else "waiting-or-stale") else "disconnected", .@"error" = self.err, .session = self.session, .config = self.config });
+        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .sessionState = self.state, .dataState = if (std.mem.eql(u8, self.state, "running")) (if (telemetryLive(self.telemetryPort)) "live" else "waiting-or-stale") else "disconnected", .@"error" = self.err, .session = self.session, .config = self.config });
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         try self.tick();
@@ -195,7 +260,7 @@ pub const Controller = struct {
             if (owner == 0) return error.OwnerRequired;
             var fields = value.object.iterator();
             while (fields.next()) |entry| {
-                if (!std.mem.eql(u8, entry.key_ptr.*, "ownerPid") and !std.mem.eql(u8, entry.key_ptr.*, "endpoint") and !std.mem.eql(u8, entry.key_ptr.*, "spatialFormat") and !std.mem.eql(u8, entry.key_ptr.*, "playback")) return error.UnsupportedSessionField;
+                if (!std.mem.eql(u8, entry.key_ptr.*, "ownerPid") and !std.mem.eql(u8, entry.key_ptr.*, "endpoint") and !std.mem.eql(u8, entry.key_ptr.*, "spatialFormat") and !std.mem.eql(u8, entry.key_ptr.*, "playback") and !std.mem.eql(u8, entry.key_ptr.*, "playbackRevision")) return error.UnsupportedSessionField;
             }
             var playback: ?Playback = null;
             var playback_owner: ?std.json.Parsed(Playback) = null;
@@ -204,6 +269,18 @@ pub const Controller = struct {
                 playback_owner = try std.json.parseFromValue(Playback, a, u.field(value, "playback"), .{ .allocate = .alloc_always });
                 playback = playback_owner.?.value;
             }
+            var active_revision: ?[]const u8 = null;
+            if (u.field(value, "playbackRevision") != .null) {
+                const supplied = try u.string(u.field(value, "playbackRevision"));
+                if (!validRevisionHex(supplied)) return error.InvalidConfigurationRevision;
+                active_revision = try a.dupe(u8, supplied);
+            } else if (playback) |profile| {
+                const encoded = try u.json(profile);
+                defer a.free(encoded);
+                const digest = sha256Hex(encoded);
+                active_revision = try a.dupe(u8, &digest);
+            }
+            errdefer if (active_revision) |rev| a.free(rev);
             const endpoint = try u.string(u.field(value, "endpoint"));
             if (endpoint.len == 0) return error.EndpointRequired;
             if (playback) |*profile| {
@@ -228,7 +305,8 @@ pub const Controller = struct {
             const output = try u.join(&.{ self.home, "sessions", ident });
             self.state = "starting";
             self.err = null;
-            self.session = .{ .playback = playback, .id = ident, .outputDirectory = output, .config = self.config, .ownerPid = owner, .endpoint = try a.dupe(u8, endpoint) };
+            self.session = .{ .playback = playback, .activeConfigurationRevision = active_revision, .id = ident, .outputDirectory = output, .config = self.config, .ownerPid = owner, .endpoint = try a.dupe(u8, endpoint) };
+            active_revision = null;
             if (self.playback_owner) |*prior| prior.deinit();
             self.playback_owner = playback_owner;
             playback_owner = null;
@@ -300,6 +378,62 @@ pub const Controller = struct {
                 revision = @max(revision, (try u.number(u.field(previous.value, "revision"))) + 1);
             }
             try u.writeJson(path, .{ .revision = revision, .sourcePolicy = policy, .sourceStream = source });
+        } else if (std.mem.eql(u8, action, "reload-dsp")) {
+            const session = self.session orelse return error.NoOwnedSession;
+            if (!std.mem.eql(u8, self.state, "running")) return error.SessionNotRunning;
+            if (u.field(value, "ownerPid") != .null or u.field(value, "sessionId") != .null) {
+                if ((try u.number(u.field(value, "ownerPid"))) != session.ownerPid or
+                    !std.mem.eql(u8, try u.string(u.field(value, "sessionId")), session.id)) return error.OwnerConflict;
+            }
+            const active_playback = session.playback orelse return error.DspReloadUnavailable;
+            if (u.field(value, "playback") == .null) return error.PlaybackRequired;
+            var next_owner: ?std.json.Parsed(Playback) = try std.json.parseFromValue(Playback, a, u.field(value, "playback"), .{ .allocate = .alloc_always });
+            defer if (next_owner) |*parsed| parsed.deinit();
+            try next_owner.?.value.validate();
+            if (!try onlyLiveDspChanged(active_playback, next_owner.?.value)) return error.RestartRequiredForStructuralChange;
+            const dsp = next_owner.?.value.processingConfig();
+            try dsp.validate();
+            const config_revision = if (u.field(value, "revision") != .null) blk: {
+                const supplied = try u.string(u.field(value, "revision"));
+                if (!validRevisionHex(supplied)) return error.InvalidConfigurationRevision;
+                break :blk try a.dupe(u8, supplied);
+            } else blk: {
+                const encoded = try u.json(next_owner.?.value);
+                defer a.free(encoded);
+                const digest = sha256Hex(encoded);
+                break :blk try a.dupe(u8, &digest);
+            };
+            errdefer a.free(config_revision);
+            const path = try u.join(&.{ session.outputDirectory, "observed", "dsp-reload-request.json" });
+            defer a.free(path);
+            var revision = c.GetTickCount64();
+            if (u.exists(path)) {
+                var previous = try u.load(path);
+                defer previous.deinit();
+                revision = @max(revision, (try u.number(u.field(previous.value, "revision"))) + 1);
+            }
+            try u.writeJson(path, .{
+                .revision = revision,
+                .configRevision = config_revision,
+                .processing = .{
+                    .channels = dsp.channels,
+                    .sampleRate = dsp.sample_rate,
+                    .bypass = dsp.bypass,
+                    .master = dsp.master,
+                    .limiter = dsp.limiter,
+                    .ceiling = dsp.ceiling,
+                    .releaseMs = dsp.release_ms,
+                    .lookaheadFrames = dsp.lookahead_frames,
+                    .trim = dsp.trim[0..dsp.channels],
+                    .delayFrames = dsp.delay_frames[0..dsp.channels],
+                },
+            });
+            if (self.playback_owner) |*prior| prior.deinit();
+            self.playback_owner = next_owner;
+            next_owner = null;
+            self.session.?.playback = self.playback_owner.?.value;
+            self.session.?.activeConfigurationRevision = config_revision;
+            try self.save();
         } else if (std.mem.eql(u8, action, "stop-session")) {
             // Additive guarded stop for clients. Existing FSA requests retain
             // their original contract; clients must provide both owner and id.
@@ -442,13 +576,18 @@ fn handle(controller: *Controller, stream: std.net.Stream, token: []const u8) !b
         try sendResponse(stream, 403, "application/json", "{\"error\":\"unauthorized\"}");
         return false;
     }
-    if (!std.mem.startsWith(u8, path, "/api/backend/") or size == 0 or size > 4096) return error.BadRequest;
-    while (used < end + size) {
-        const count = try io.read(buffer[used .. end + size]);
+    if (!std.mem.startsWith(u8, path, "/api/backend/") or size == 0 or size > 65536) return error.BadRequest;
+    const body = try a.alloc(u8, size);
+    defer a.free(body);
+    const have = @min(used - end, size);
+    @memcpy(body[0..have], buffer[end .. end + have]);
+    var received: usize = have;
+    while (received < size) {
+        const count = try io.read(body[received..size]);
         if (count == 0) return error.TruncatedRequest;
-        used += count;
+        received += count;
     }
-    var parsed = try u.parse(buffer[end .. end + size]);
+    var parsed = try u.parse(body);
     defer parsed.deinit();
     const action = path[13..];
     const exiting = std.mem.eql(u8, action, "exit");

@@ -394,6 +394,109 @@ mod tests {
         assert_eq!(load(&meter.max_reduction).to_bits(), win2_max.to_bits());
         assert_eq!(meter.frames.load(Relaxed), 19200);
     }
+
+    #[test]
+    fn live_gain_and_trim_updates_ramp_smoothly_without_clicks() {
+        let cfg = Config {
+            channels: 2,
+            master: 1.0,
+            limiter: 0,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut warmup = vec![0.5_f32; 480 * 2];
+        p.process(&mut warmup).unwrap();
+        assert!(warmup.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+        let mut next = cfg;
+        next.master = 0.25;
+        next.trim[0] = 1.0;
+        next.trim[1] = 0.5;
+        live.publish(next).unwrap();
+
+        let mut ramp = vec![0.5_f32; 4800 * 2];
+        p.process(&mut ramp).unwrap();
+
+        // Check max frame-to-frame step is smooth (no instantaneous click).
+        let mut max_step_ch0 = 0.0_f32;
+        let mut max_step_ch1 = 0.0_f32;
+        for f in 1..4800 {
+            max_step_ch0 = max_step_ch0.max((ramp[f * 2] - ramp[(f - 1) * 2]).abs());
+            max_step_ch1 = max_step_ch1.max((ramp[f * 2 + 1] - ramp[(f - 1) * 2 + 1]).abs());
+        }
+        assert!(max_step_ch0 < 0.002, "ch0 click step: {max_step_ch0}");
+        assert!(max_step_ch1 < 0.002, "ch1 click step: {max_step_ch1}");
+
+        // Settled values at the end of 100 ms match target master * trim.
+        assert!((ramp[4799 * 2] - 0.125).abs() < 1e-5, "{}", ramp[4799 * 2]);
+        assert!(
+            (ramp[4799 * 2 + 1] - 0.0625).abs() < 1e-5,
+            "{}",
+            ramp[4799 * 2 + 1]
+        );
+    }
+
+    #[test]
+    fn live_delay_and_limiter_transitions_are_valid_and_bounded() {
+        let cfg = Config {
+            channels: 2,
+            master: 1.0,
+            limiter: 0,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut block = vec![0.4_f32; 480 * 2];
+        p.process(&mut block).unwrap();
+
+        // Enable per-channel delay and lookahead limiter live.
+        let mut next = cfg;
+        next.delay_frames[0] = 48;
+        next.delay_frames[1] = 120;
+        next.limiter = 1;
+        next.ceiling = 0.3;
+        next.release_ms = 25.0;
+        next.lookahead_frames = 96;
+        live.publish(next).unwrap();
+
+        let mut active = vec![0.4_f32; 2400 * 2];
+        p.process(&mut active).unwrap();
+        assert!(active.iter().all(|s| s.is_finite()));
+        // After crossfade settles, limiter enforces ceiling <= 0.3.
+        assert!(
+            active[1000 * 2..].iter().all(|s| s.abs() <= 0.3005),
+            "limiter ceiling exceeded after live transition"
+        );
+
+        // Change delay and disable limiter live, then toggle bypass on and off.
+        next.delay_frames[0] = 12;
+        next.delay_frames[1] = 0;
+        next.limiter = 0;
+        next.lookahead_frames = 0;
+        live.publish(next).unwrap();
+
+        let mut after_limiter_off = vec![0.4_f32; 2400 * 2];
+        p.process(&mut after_limiter_off).unwrap();
+        assert!(after_limiter_off.iter().all(|s| s.is_finite()));
+        assert!((after_limiter_off[2399 * 2] - 0.4).abs() < 1e-4);
+
+        // Toggle bypass on live and verify smooth transition to dry signal.
+        next.master = 0.2;
+        next.bypass = 1;
+        live.publish(next).unwrap();
+        let mut bypassed = vec![0.4_f32; 1024 * 2];
+        p.process(&mut bypassed).unwrap();
+        assert!(bypassed.iter().all(|s| s.is_finite()));
+        assert!((bypassed[1023 * 2] - 0.4).abs() < 1e-6);
+
+        // Channel mismatch on live publish must be rejected.
+        let mut bad = next;
+        bad.channels = 4;
+        assert!(live.publish(bad).is_err());
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -455,10 +558,94 @@ struct Peak {
     index: u64,
     value: f64,
 }
+
+const LIVE_MAX_DELAY_FRAMES: usize = 48_000;
+const LIVE_MAX_LOOKAHEAD_FRAMES: usize = 4_800;
+const GAIN_RAMP_FRAMES: f64 = 2_400.0;
+const XFADE_FRAMES: u32 = 256;
+const LIVE_DIRTY_BIT: u8 = 0x80;
+const LIVE_INDEX_MASK: u8 = 0x03;
+
+/// Wait-free triple-buffered parameter handoff from control thread to audio thread.
+/// Audio thread never locks, allocates, or deallocates.
+pub struct LiveControl {
+    channels: u32,
+    slots: [std::cell::UnsafeCell<Config>; 3],
+    middle: std::sync::atomic::AtomicU8,
+    back: std::sync::Mutex<u8>,
+}
+
+// SAFETY: Access to the three slot indices is strictly partitioned at all times:
+// `back` is owned exclusively by the control thread (serialized by `back` mutex),
+// `front` is owned exclusively by the audio thread (`Processor`), and `middle`
+// is transferred atomically via `middle.swap()`. `Config` is `Copy + Send`.
+unsafe impl Sync for LiveControl {}
+unsafe impl Send for LiveControl {}
+
+impl LiveControl {
+    fn new(initial: Config) -> Self {
+        Self {
+            channels: initial.channels,
+            slots: [
+                std::cell::UnsafeCell::new(initial),
+                std::cell::UnsafeCell::new(initial),
+                std::cell::UnsafeCell::new(initial),
+            ],
+            middle: std::sync::atomic::AtomicU8::new(1),
+            back: std::sync::Mutex::new(2),
+        }
+    }
+
+    pub fn publish(&self, config: Config) -> Result<(), String> {
+        config.validate()?;
+        if config.channels != self.channels {
+            return Err("Live DSP channel mismatch".into());
+        }
+        let mut back = self.back.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = *back as usize;
+        // SAFETY: `idx` is exclusively owned by the control thread while holding `back`.
+        unsafe {
+            *self.slots[idx].get() = config;
+        }
+        let prev = self
+            .middle
+            .swap(LIVE_DIRTY_BIT | *back, std::sync::atomic::Ordering::AcqRel);
+        *back = prev & LIVE_INDEX_MASK;
+        Ok(())
+    }
+
+    #[inline]
+    fn poll(&self, front: &mut u8) -> Option<Config> {
+        if (self.middle.load(std::sync::atomic::Ordering::Acquire) & LIVE_DIRTY_BIT) == 0 {
+            return None;
+        }
+        let prev = self
+            .middle
+            .swap(*front, std::sync::atomic::Ordering::AcqRel);
+        *front = prev & LIVE_INDEX_MASK;
+        // SAFETY: `*front` is now exclusively owned by the audio thread.
+        Some(unsafe { *self.slots[*front as usize].get() })
+    }
+}
+
 pub struct Processor {
     meter: Option<std::sync::Arc<crate::limiter_control::Meter>>,
+    live: Option<std::sync::Arc<LiveControl>>,
+    live_front: u8,
     boost_db: f64,
     boost_linear: f64,
+    current_master: f64,
+    master_step: f64,
+    current_trim: [f64; 32],
+    trim_step: [f64; 32],
+    bypass_mix: f64,
+    target_bypass_mix: f64,
+    prev_delay_frames: [u32; 32],
+    delay_xfade_left: u32,
+    delay_valid_frames: u64,
+    prev_lookahead: u32,
+    lookahead_xfade_left: u32,
+    pending_valid_frames: u64,
     attack: f64,
     limit_threshold: f64,
     pre_peak: f64,
@@ -498,10 +685,25 @@ impl Processor {
         } else {
             0
         };
+        let bypass_mix = if config.bypass != 0 { 1.0 } else { 0.0 };
         Ok(Self {
             meter: None,
+            live: None,
+            live_front: 0,
             boost_db: 0.,
             boost_linear: 1.,
+            current_master: config.master,
+            master_step: 0.,
+            current_trim: config.trim,
+            trim_step: [0.; 32],
+            bypass_mix,
+            target_bypass_mix: bypass_mix,
+            prev_delay_frames: config.delay_frames,
+            delay_xfade_left: 0,
+            delay_valid_frames: 0,
+            prev_lookahead: lookahead,
+            lookahead_xfade_left: 0,
+            pending_valid_frames: 0,
             attack: (-1f64 / (0.001 * 48000.)).exp(),
             limit_threshold: 10f64.powf(-0.1 / 20.),
             pre_peak: 0.,
@@ -553,6 +755,141 @@ impl Processor {
             master_is_ceiling: false,
         })
     }
+
+    /// Pre-allocates full live ring capacity on the control thread and returns
+    /// the wait-free `LiveControl` handle used to push DSP updates while running.
+    pub fn attach_live_control(&mut self) -> std::sync::Arc<LiveControl> {
+        let channels = self.channels();
+        let delay_needed = (LIVE_MAX_DELAY_FRAMES + 1) * channels;
+        if self.delay.len() < delay_needed {
+            self.delay.resize(delay_needed, 0.);
+        }
+        let pending_needed = (LIVE_MAX_LOOKAHEAD_FRAMES + 1) * channels;
+        if self.pending.len() < pending_needed {
+            self.pending.resize(pending_needed, 0.);
+        }
+        let peaks_needed = LIVE_MAX_LOOKAHEAD_FRAMES + 1;
+        if self.peaks.len() < peaks_needed {
+            self.peaks.resize(peaks_needed, Peak::default());
+        }
+        let control = std::sync::Arc::new(LiveControl::new(self.config));
+        self.live = Some(std::sync::Arc::clone(&control));
+        self.live_front = 0;
+        control
+    }
+
+    fn is_settled(&self) -> bool {
+        if self.current_master != self.config.master
+            || self.bypass_mix != self.target_bypass_mix
+            || self.delay_xfade_left != 0
+            || self.lookahead_xfade_left != 0
+        {
+            return false;
+        }
+        let channels = self.channels();
+        for ch in 0..channels {
+            if self.current_trim[ch] != self.config.trim[ch] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn poll_live_config(&mut self) {
+        let Some(live) = self.live.as_ref() else {
+            return;
+        };
+        let Some(next) = live.poll(&mut self.live_front) else {
+            return;
+        };
+        self.apply_live_config(next);
+    }
+
+    fn apply_live_config(&mut self, mut next: Config) {
+        let channels = self.channels();
+        let delay_cap = if self.delay.is_empty() {
+            0
+        } else {
+            (self.delay.len() / channels).saturating_sub(1) as u32
+        };
+        let lookahead_cap = if self.pending.is_empty() {
+            0
+        } else {
+            (self.pending.len() / channels).saturating_sub(1) as u32
+        };
+        for delay in next.delay_frames.iter_mut().take(channels) {
+            *delay = (*delay).min(delay_cap);
+        }
+        next.lookahead_frames = next.lookahead_frames.min(lookahead_cap);
+
+        let was_bypassed = self.config.bypass != 0;
+        let now_bypassed = next.bypass != 0;
+        if was_bypassed != now_bypassed {
+            self.target_bypass_mix = if now_bypassed { 1.0 } else { 0.0 };
+            if was_bypassed && !now_bypassed {
+                // Entering active DSP from full bypass: zero-bound delay/lookahead history.
+                self.delay_valid_frames = 0;
+                self.pending_valid_frames = 0;
+                self.peak_head = 0;
+                self.peak_count = 0;
+                self.envelope = 1.0;
+            }
+        }
+
+        if next.master != self.current_master {
+            self.master_step = ((next.master - self.current_master).abs() / GAIN_RAMP_FRAMES)
+                .max(1.0 / GAIN_RAMP_FRAMES);
+        }
+        for ch in 0..channels {
+            if next.trim[ch] != self.current_trim[ch] {
+                self.trim_step[ch] = ((next.trim[ch] - self.current_trim[ch]).abs()
+                    / GAIN_RAMP_FRAMES)
+                    .max(1.0 / GAIN_RAMP_FRAMES);
+            }
+        }
+
+        let mut delay_changed = false;
+        for ch in 0..channels {
+            if next.delay_frames[ch] != self.config.delay_frames[ch] {
+                delay_changed = true;
+                break;
+            }
+        }
+        if delay_changed && !now_bypassed {
+            self.prev_delay_frames = self.config.delay_frames;
+            self.delay_xfade_left = XFADE_FRAMES;
+        }
+
+        let new_max_delay = if now_bypassed {
+            0
+        } else {
+            *next.delay_frames[..channels].iter().max().unwrap_or(&0)
+        };
+        let new_lookahead = if next.limiter != 0 && !now_bypassed {
+            next.lookahead_frames
+        } else {
+            0
+        };
+        if new_lookahead != self.lookahead || next.limiter != self.config.limiter {
+            self.prev_lookahead = self.lookahead;
+            self.lookahead_xfade_left = XFADE_FRAMES;
+            self.peak_head = 0;
+            self.peak_count = 0;
+            if next.limiter == 0 {
+                self.envelope = 1.0;
+            }
+        }
+
+        self.max_delay = new_max_delay;
+        self.lookahead = new_lookahead;
+        self.release = if next.release_ms == 0. {
+            0.
+        } else {
+            (-1.0 / (next.release_ms * 0.001 * 48000.)).exp()
+        };
+        self.config = next;
+    }
+
     pub fn enable_live_control(&mut self, master_is_ceiling: bool) {
         self.master_is_ceiling = master_is_ceiling;
         if self.config.limiter == 0 || self.config.bypass != 0 {
@@ -578,6 +915,7 @@ impl Processor {
         if self.finishing {
             return Err("Input finished".into());
         }
+        self.poll_live_config();
         let channels = self.channels();
         if !samples.len().is_multiple_of(channels) {
             return Err("Invalid output block".into());
@@ -586,13 +924,19 @@ impl Processor {
         if self.frame.checked_add(frames as u64).is_none() {
             return Err("Frame overflow".into());
         }
-        if self.config.bypass != 0 || self.config.neutral() {
+        let settled = self.is_settled();
+        if (self.config.bypass != 0 && self.bypass_mix == 1.0)
+            || (self.config.neutral() && settled && self.live.is_none())
+        {
             self.frame += frames as u64;
             self.has_input |= frames > 0;
             return Ok(());
         }
+        let max_master = self.current_master.max(self.config.master);
         for (i, &s) in samples.iter().enumerate() {
-            let value = (s as f64) * self.config.master * self.config.trim[i % channels];
+            let ch = i % channels;
+            let max_trim = self.current_trim[ch].max(self.config.trim[ch]);
+            let value = (s as f64) * max_master * max_trim;
             if !s.is_finite() || !value.is_finite() || value.abs() > f32::MAX as f64 {
                 return Err("Invalid output sample".into());
             }
@@ -620,23 +964,58 @@ impl Processor {
         } else {
             requested
         };
-        let delay_len = self.max_delay as usize + 1;
-        let mut delay_write = if self.max_delay == 0 {
+        let use_delay_ring = !self.delay.is_empty();
+        let delay_len = if use_delay_ring {
+            self.delay.len() / channels
+        } else {
+            1
+        };
+        let mut delay_write = if !use_delay_ring {
             0
         } else {
             (self.frame % delay_len as u64) as usize
         };
+        let use_pending_ring = !self.pending.is_empty();
+        let pending_len = if use_pending_ring {
+            self.pending.len() / channels
+        } else {
+            1
+        };
+        let bypass_step = 1.0 / XFADE_FRAMES as f64;
         for output in samples.chunks_exact_mut(channels) {
+            let mut dry = [0f32; 32];
+            let crossfading_bypass =
+                self.bypass_mix != self.target_bypass_mix || self.bypass_mix > 0.0;
+            if crossfading_bypass {
+                dry[..channels].copy_from_slice(output);
+            }
             if self.boost_db != target_boost {
                 self.boost_db += (target_boost - self.boost_db).clamp(-12. / 2400., 12. / 2400.);
                 self.boost_linear = 10f64.powf(self.boost_db / 20.);
             }
+            if self.current_master != self.config.master {
+                let delta = self.config.master - self.current_master;
+                if delta.abs() <= self.master_step {
+                    self.current_master = self.config.master;
+                } else {
+                    self.current_master += delta.clamp(-self.master_step, self.master_step);
+                }
+            }
             let boost = self.boost_linear;
             let mut aligned = [0f32; 32];
             let mut peak = 0f64;
-            if self.max_delay == 0 {
+            if !use_delay_ring {
                 for ch in 0..channels {
-                    let gain = self.config.master * self.config.trim[ch] * boost;
+                    if self.current_trim[ch] != self.config.trim[ch] {
+                        let delta = self.config.trim[ch] - self.current_trim[ch];
+                        if delta.abs() <= self.trim_step[ch] {
+                            self.current_trim[ch] = self.config.trim[ch];
+                        } else {
+                            self.current_trim[ch] +=
+                                delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
+                        }
+                    }
+                    let gain = self.current_master * self.current_trim[ch] * boost;
                     let value = if gain == 1. {
                         output[ch]
                     } else {
@@ -647,8 +1026,23 @@ impl Processor {
                 }
             } else {
                 let write_base = delay_write * channels;
+                let xfade_active = self.delay_xfade_left > 0;
+                let xfade_t = if xfade_active {
+                    (XFADE_FRAMES - self.delay_xfade_left + 1) as f64 / XFADE_FRAMES as f64
+                } else {
+                    1.0
+                };
                 for ch in 0..channels {
-                    let gain = self.config.master * self.config.trim[ch] * boost;
+                    if self.current_trim[ch] != self.config.trim[ch] {
+                        let delta = self.config.trim[ch] - self.current_trim[ch];
+                        if delta.abs() <= self.trim_step[ch] {
+                            self.current_trim[ch] = self.config.trim[ch];
+                        } else {
+                            self.current_trim[ch] +=
+                                delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
+                        }
+                    }
+                    let gain = self.current_master * self.current_trim[ch] * boost;
                     let value = if gain == 1. {
                         output[ch]
                     } else {
@@ -656,22 +1050,78 @@ impl Processor {
                     };
                     self.delay[write_base + ch] = value;
                     let delay = self.config.delay_frames[ch] as usize;
-                    let read = if delay_write >= delay {
-                        delay_write - delay
+                    let new_sample = if delay as u64 > self.delay_valid_frames {
+                        0.0
                     } else {
-                        delay_write + delay_len - delay
+                        let read = if delay_write >= delay {
+                            delay_write - delay
+                        } else {
+                            delay_write + delay_len - delay
+                        };
+                        self.delay[read * channels + ch]
                     };
-                    let delayed = self.delay[read * channels + ch];
+                    let delayed = if xfade_active
+                        && self.prev_delay_frames[ch] != self.config.delay_frames[ch]
+                    {
+                        let old_delay = self.prev_delay_frames[ch] as usize;
+                        let old_sample = if old_delay as u64 > self.delay_valid_frames {
+                            0.0
+                        } else {
+                            let read = if delay_write >= old_delay {
+                                delay_write - old_delay
+                            } else {
+                                delay_write + delay_len - old_delay
+                            };
+                            self.delay[read * channels + ch]
+                        };
+                        ((old_sample as f64) * (1.0 - xfade_t) + (new_sample as f64) * xfade_t)
+                            as f32
+                    } else {
+                        new_sample
+                    };
                     aligned[ch] = delayed;
                     peak = peak.max((delayed as f64).abs());
                 }
+                if xfade_active {
+                    self.delay_xfade_left -= 1;
+                }
+                self.delay_valid_frames = self.delay_valid_frames.saturating_add(1);
                 delay_write += 1;
                 if delay_write == delay_len {
                     delay_write = 0;
                 }
             }
+            if use_pending_ring
+                && (self.lookahead > 0 || self.lookahead_xfade_left > 0 || self.live.is_some())
+            {
+                let write = (self.frame % pending_len as u64) as usize * channels;
+                self.pending[write..write + channels].copy_from_slice(&aligned[..channels]);
+            }
+            let la_xfade_active = self.lookahead_xfade_left > 0;
+            let la_t = if la_xfade_active {
+                (XFADE_FRAMES - self.lookahead_xfade_left + 1) as f64 / XFADE_FRAMES as f64
+            } else {
+                1.0
+            };
             if self.config.limiter == 0 {
-                output.copy_from_slice(&aligned[..channels]);
+                if la_xfade_active && use_pending_ring && self.prev_lookahead > 0 {
+                    let prev_la = self.prev_lookahead as u64;
+                    if self.pending_valid_frames >= prev_la {
+                        let old_read =
+                            ((self.frame - prev_la) % pending_len as u64) as usize * channels;
+                        for ch in 0..channels {
+                            let old_s = self.pending[old_read + ch] as f64;
+                            let new_s = aligned[ch] as f64;
+                            output[ch] = (old_s * (1.0 - la_t) + new_s * la_t) as f32;
+                        }
+                    } else {
+                        for ch in 0..channels {
+                            output[ch] = (aligned[ch] as f64 * la_t) as f32;
+                        }
+                    }
+                } else {
+                    output.copy_from_slice(&aligned[..channels]);
+                }
             } else {
                 let oldest = self.frame.saturating_sub(self.lookahead as u64);
                 while self.peak_count > 0 && self.peaks[self.peak_head].index < oldest {
@@ -703,14 +1153,12 @@ impl Processor {
                     target.min(self.release * self.envelope + (1. - self.release))
                 };
                 if self.lookahead > 0 {
-                    let length = self.lookahead as u64 + 1;
-                    let write = (self.frame % length) as usize * channels;
-                    self.pending[write..write + channels].copy_from_slice(&aligned[..channels]);
-                    if self.frame < self.lookahead as u64 {
+                    if self.pending_valid_frames < self.lookahead as u64 {
                         output.fill(0.);
                     } else {
-                        let read =
-                            ((self.frame - self.lookahead as u64) % length) as usize * channels;
+                        let read = ((self.frame - self.lookahead as u64) % pending_len as u64)
+                            as usize
+                            * channels;
                         let delayed_peak = self.pending[read..read + channels]
                             .iter()
                             .map(|x| (*x as f64).abs())
@@ -718,16 +1166,67 @@ impl Processor {
                         self.envelope = self
                             .envelope
                             .min(self.config.ceiling / delayed_peak.max(self.config.ceiling));
-                        for (out, &pending_sample) in
-                            output.iter_mut().zip(&self.pending[read..read + channels])
+                        for (ch, (out, &pending_sample)) in output
+                            .iter_mut()
+                            .zip(&self.pending[read..read + channels])
+                            .enumerate()
                         {
-                            *out = (pending_sample as f64 * self.envelope) as f32;
+                            let new_s = pending_sample as f64 * self.envelope;
+                            if la_xfade_active {
+                                let old_s = if self.prev_lookahead == 0 {
+                                    aligned[ch] as f64 * self.envelope
+                                } else if self.pending_valid_frames >= self.prev_lookahead as u64 {
+                                    let old_read = ((self.frame - self.prev_lookahead as u64)
+                                        % pending_len as u64)
+                                        as usize
+                                        * channels;
+                                    self.pending[old_read + ch] as f64 * self.envelope
+                                } else {
+                                    0.0
+                                };
+                                *out = (old_s * (1.0 - la_t) + new_s * la_t) as f32;
+                            } else {
+                                *out = new_s as f32;
+                            }
                         }
                     }
                 } else {
                     for ch in 0..channels {
-                        output[ch] = (aligned[ch] as f64 * self.envelope) as f32;
+                        let new_s = aligned[ch] as f64 * self.envelope;
+                        if la_xfade_active && use_pending_ring && self.prev_lookahead > 0 {
+                            let old_s = if self.pending_valid_frames >= self.prev_lookahead as u64 {
+                                let old_read = ((self.frame - self.prev_lookahead as u64)
+                                    % pending_len as u64)
+                                    as usize
+                                    * channels;
+                                self.pending[old_read + ch] as f64 * self.envelope
+                            } else {
+                                0.0
+                            };
+                            output[ch] = (old_s * (1.0 - la_t) + new_s * la_t) as f32;
+                        } else {
+                            output[ch] = new_s as f32;
+                        }
                     }
+                }
+            }
+            if la_xfade_active {
+                self.lookahead_xfade_left -= 1;
+            }
+            if use_pending_ring {
+                self.pending_valid_frames = self.pending_valid_frames.saturating_add(1);
+            }
+            if crossfading_bypass {
+                let delta = self.target_bypass_mix - self.bypass_mix;
+                if delta.abs() <= bypass_step {
+                    self.bypass_mix = self.target_bypass_mix;
+                } else {
+                    self.bypass_mix += delta.clamp(-bypass_step, bypass_step);
+                }
+                let mix = self.bypass_mix;
+                for ch in 0..channels {
+                    output[ch] =
+                        ((output[ch] as f64) * (1.0 - mix) + (dry[ch] as f64) * mix) as f32;
                 }
             }
             if let Some(m) = self.meter.as_ref() {

@@ -3,11 +3,13 @@
 import argparse
 import hashlib
 import http.client
+import http.server
 import json
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -411,6 +413,230 @@ def main():
                 assert broken["raw"] == "{broken" and broken["config"] is None
                 assert saved_path.read_text() == "{broken"
                 checks.append("invalid-existing-json-is-readable-for-repair")
+
+                # Live DSP apply endpoint: auth, revision conflict, offline fallback,
+                # structural-change rejection, and activeConfigurationRevision reporting.
+                saved_path.write_text(json.dumps(config), encoding="utf-8")
+                current = get("/api/web/config/playback")
+                dsp_payload = json.dumps(
+                    {
+                        "revision": current["revision"],
+                        "config": {**config, "master": 0.8},
+                    }
+                )
+                assert (
+                    request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        dsp_payload,
+                        {"Content-Type": "application/json"},
+                    )[0]
+                    == 403
+                )
+                assert (
+                    request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        dsp_payload,
+                        {**headers, "Origin": "https://evil.example"},
+                    )[0]
+                    == 403
+                )
+                assert (
+                    request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": "0" * 64,
+                                "config": {**config, "master": 0.8},
+                            }
+                        ),
+                        headers,
+                    )[0]
+                    == 409
+                )
+                code, body, _ = request(
+                    "POST", "/api/web/dsp/apply", dsp_payload, headers
+                )
+                assert code == 200, (code, body)
+                offline_apply = json.loads(body)
+                assert (
+                    offline_apply["appliedLive"] is False
+                    and offline_apply["activeConfigurationRevision"] is None
+                    and offline_apply["config"]["master"] == 0.8
+                )
+                assert not (home / "runtime.json").exists()
+                checks.append("dsp-apply-auth-conflict-and-offline-fallback")
+
+                # Mock running backend to verify live reload and activeConfigurationRevision.
+                mock_state = {
+                    "active_rev": offline_apply["revision"],
+                    "playback": offline_apply["config"],
+                    "reloads": [],
+                }
+                mock_token = "mock-backend-token"
+
+                class MockBackendHandler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, format, *args):
+                        return
+
+                    def do_POST(self):
+                        auth = self.headers.get("Authorization")
+                        if auth != f"Bearer {mock_token}":
+                            self.send_response(403)
+                            self.end_headers()
+                            return
+                        length = int(self.headers.get("Content-Length", "0"))
+                        raw = self.rfile.read(length) if length else b"{}"
+                        payload_obj = json.loads(raw.decode("utf-8"))
+                        if self.path == "/api/backend/status":
+                            reply = {
+                                "backend": "ready",
+                                "scheduler": "zig",
+                                "sessionState": "running",
+                                "session": {
+                                    "id": "mock-session",
+                                    "playback": mock_state["playback"],
+                                    "activeConfigurationRevision": mock_state[
+                                        "active_rev"
+                                    ],
+                                },
+                            }
+                        elif self.path == "/api/backend/reload-dsp":
+                            mock_state["reloads"].append(payload_obj)
+                            mock_state["playback"] = payload_obj["playback"]
+                            mock_state["active_rev"] = payload_obj["revision"]
+                            reply = {
+                                "backend": "ready",
+                                "scheduler": "zig",
+                                "sessionState": "running",
+                                "session": {
+                                    "id": "mock-session",
+                                    "playback": mock_state["playback"],
+                                    "activeConfigurationRevision": mock_state[
+                                        "active_rev"
+                                    ],
+                                },
+                            }
+                        else:
+                            self.send_response(404)
+                            self.end_headers()
+                            return
+                        encoded_reply = json.dumps(reply).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(encoded_reply)))
+                        self.end_headers()
+                        self.wfile.write(encoded_reply)
+
+                mock_server = http.server.HTTPServer(
+                    ("127.0.0.1", 0), MockBackendHandler
+                )
+                mock_thread = threading.Thread(
+                    target=mock_server.serve_forever, daemon=True
+                )
+                mock_thread.start()
+                try:
+                    (home / "runtime.json").write_text(
+                        json.dumps(
+                            {
+                                "pid": 1,
+                                "scheduler": "zig",
+                                "port": mock_server.server_address[1],
+                                "token": mock_token,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    live_status = get("/api/web/status")
+                    assert (
+                        live_status["activeConfigurationRevision"]
+                        == offline_apply["revision"]
+                    )
+
+                    # Structural edit must be rejected by live apply with 409.
+                    structural_cfg = {
+                        **offline_apply["config"],
+                        "driver": "asio:{11111111-1111-1111-1111-111111111111}",
+                    }
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": offline_apply["revision"],
+                                "config": structural_cfg,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 409, (code, body)
+                    assert json.loads(body)["error"] == (
+                        "RestartRequiredForStructuralChange"
+                    )
+                    assert len(mock_state["reloads"]) == 0
+
+                    # Live-safe DSP edit applies live and updates activeConfigurationRevision.
+                    live_cfg = {
+                        **offline_apply["config"],
+                        "master": 0.65,
+                        "outputProcessing": {
+                            "bypass": False,
+                            "limiter": {
+                                "enabled": True,
+                                "ceiling": 0.9,
+                                "releaseMs": 40,
+                                "lookaheadFrames": 120,
+                            },
+                        },
+                    }
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": offline_apply["revision"],
+                                "config": live_cfg,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    applied = json.loads(body)
+                    assert applied["appliedLive"] is True
+                    assert applied["activeConfigurationRevision"] == applied["revision"]
+                    assert len(mock_state["reloads"]) == 1
+                    assert (
+                        get("/api/web/status")["activeConfigurationRevision"]
+                        == applied["revision"]
+                    )
+
+                    # Save-only structural edit keeps activeConfigurationRevision on prior rev.
+                    code, body, _ = request(
+                        "PUT",
+                        "/api/web/config/playback",
+                        json.dumps(
+                            {
+                                "revision": applied["revision"],
+                                "config": structural_cfg,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    drifted = json.loads(body)
+                    assert drifted["revision"] != applied["revision"]
+                    assert (
+                        get("/api/web/status")["activeConfigurationRevision"]
+                        == applied["revision"]
+                    )
+                    checks.append("live-dsp-apply-and-active-revision-tracking")
+                finally:
+                    mock_server.shutdown()
+                    mock_server.server_close()
+                    mock_thread.join(timeout=2)
+                    (home / "runtime.json").unlink(missing_ok=True)
             finally:
                 host.terminate()
                 host.wait(timeout=5)

@@ -18,7 +18,7 @@ globalThis.document={getElementById:element,createElement:tag=>new Element(tag),
 // Mirror the real form hierarchy used by configuration.js.
 element('configForm').append(element('fields'));
 globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;globalThis.setTimeout=()=>0;
-let saves=0;
+let saves=0,liveApplies=0,sessionState=null,activeConfigurationRevision=null,currentRevision='fixture-revision';
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
 const formDefaults={pcmCapture:{captureDll:'D:/capture.dll',ingressDll:'D:/ingress.dll',inputEndpointId:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}'},
  wasapiUpmix:{dllPath:'D:/joint.dll',modelPath:'D:/vocals.onnx',freeSurroundDll:'D:/fs.dll',cpuFallbackDll:'D:/cpu.dll'}};
@@ -26,8 +26,18 @@ globalThis.fetch=async(url,options={})=>{
  let body;
  if(url.endsWith('/bootstrap'))body={token:'fixture'};
  else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
- else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:null};
- else if(url.endsWith('/config/playback')){if(options.method==='PUT'){saves++;const request=JSON.parse(options.body);assert.equal(request.revision,'fixture-revision');playback=request.config;}body={id:'playback',exists:true,path:'D:/fixture.json',revision:'fixture-revision',config:structuredClone(playback),formDefaults};}
+ else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState}:null,activeConfigurationRevision};
+ else if(url.endsWith('/dsp/apply')){
+  liveApplies++;
+  const request=JSON.parse(options.body);
+  assert.equal(request.revision,currentRevision);
+  playback=request.config;
+  currentRevision='fixture-revision-live-'+liveApplies;
+  const appliedLive=sessionState==='running';
+  if(appliedLive)activeConfigurationRevision=currentRevision;
+  body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,appliedLive,activeConfigurationRevision};
+ }
+ else if(url.endsWith('/config/playback')){if(options.method==='PUT'){saves++;const request=JSON.parse(options.body);assert.equal(request.revision,currentRevision);playback=request.config;}body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults};}
  else if(url.endsWith('/config/backend'))body={id:'backend',exists:true,path:'D:/backend.json',revision:'fixture-revision',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}};
  else throw Error('Unexpected API '+url);
  return {ok:true,json:async()=>body};
@@ -162,8 +172,29 @@ try{
  input('lsac.virtualBass.enabled').checked=true;input('lsac.virtualBass.amount').value='0.2';
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.lsac.virtualBass.enabled,true);assert.equal(playback.lsac.virtualBass.amount,0.2);assert.equal(playback.lsac.virtualBass.highpassHz,130);
+ // Offline Save & Apply Live falls back to saving playback.json cleanly.
+ assert.equal(element('saveApply').hidden,false);
+ input('master').value='0.82';input('master').listeners.input();
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,1);assert.equal(playback.master,0.82);
+ assert.equal(element('dirtyState').textContent,'Saved; applies on next session start');
+ // Switch to backend tab: Save & Apply Live must be hidden.
  await element('backendTab').onclick();assert.ok(input('fullTiming'));assert.equal(input('master'),undefined);
+ assert.equal(element('saveApply').hidden,true);
  assert.equal(element('playbackTab').attrs['aria-pressed'],'false');
  assert.equal(element('backendTab').attrs['aria-pressed'],'true');
- console.log('PASS configuration page renders fields, submits shared JSON, switches renderer/routing, guards unsynced raw JSON and loads backend tab');
+ // Switch back to playback tab with a running session and apply live.
+ sessionState='running';activeConfigurationRevision=currentRevision;
+ await element('playbackTab').onclick();
+ assert.equal(element('saveApply').hidden,false);
+ assert.equal(element('saveApply').disabled,false);
+ input('master').value='0.91';input('master').listeners.input();
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,2);assert.equal(playback.master,0.91);
+ assert.equal(element('dirtyState').textContent,'Applied live to active session (0 dropouts)');
+ assert.equal(element('sessionRevision').dataset.state,'synced');
+ // Structural edit while running disables Save & Apply Live.
+ input('outputBackend').value='aoip';input('outputBackend').listeners.change();
+ assert.equal(element('saveApply').disabled,true);
+ console.log('PASS configuration page renders fields, submits shared JSON, applies live DSP, gates structural edits, guards unsynced raw JSON and loads backend tab');
 }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}

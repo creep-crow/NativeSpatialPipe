@@ -1,4 +1,4 @@
-//! HTTP configuration/status only. Never invokes backend ensure or controls.
+//! HTTP configuration, status, and live DSP reload. Never starts/stops sessions.
 const std = @import("std");
 const u = @import("common.zig");
 const backend = @import("backend.zig");
@@ -187,6 +187,61 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     // access to the installation INI. Explicit custom paths are already set.
     try getConfig(ctx, id, stream);
 }
+fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
+    const Request = struct { revision: []const u8, config: u.Value };
+    var parsed = try std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    const encoded = try u.json(parsed.value.config);
+    defer a.free(encoded);
+    var next_playback = try playback.parse(a, encoded);
+    defer next_playback.deinit();
+    const path = try configPath(ctx, "playback");
+    defer a.free(path);
+    try std.fs.cwd().makePath(std.fs.path.dirname(path) orelse return error.InvalidConfigPath);
+    const lockpath = try u.fmt("{s}.web.lock", .{path});
+    defer a.free(lockpath);
+    const lockw = try u.wide(lockpath);
+    defer a.free(lockw);
+    const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+    if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
+    defer _ = c.CloseHandle(lock);
+    const prior = u.read(path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (prior) |value| a.free(value);
+    if (!std.mem.eql(u8, parsed.value.revision, &revision(prior))) return send(stream, 409, .{ .@"error" = "RevisionConflict" });
+    const status_reply = backend.request(ctx.home, "status", .{}) catch null;
+    defer if (status_reply) |reply| a.free(reply);
+    var observed: ?std.json.Parsed(u.Value) = if (status_reply) |reply| u.parse(reply) catch null else null;
+    defer if (observed) |*value| value.deinit();
+    const running = if (observed) |value| std.mem.eql(u8, u.string(u.field(value.value, "sessionState")) catch "", "running") else false;
+    var active_matches_live = false;
+    if (running) {
+        const session_val = u.field(observed.?.value, "session");
+        const active_val = u.field(session_val, "playback");
+        if (active_val == .null) return send(stream, 409, .{ .@"error" = "DspReloadUnavailable" });
+        var active_parsed = std.json.parseFromValue(playback.Config, a, active_val, .{ .allocate = .alloc_always }) catch return send(stream, 409, .{ .@"error" = "DspReloadUnavailable" });
+        defer active_parsed.deinit();
+        if (!try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value)) {
+            return send(stream, 409, .{ .@"error" = "RestartRequiredForStructuralChange" });
+        }
+        active_matches_live = true;
+    }
+    try u.write(path, encoded);
+    const new_rev = revision(encoded);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const suggestions = try formDefaults(ctx, arena.allocator());
+    if (active_matches_live) {
+        const reloaded = backend.request(ctx.home, "reload-dsp", .{ .playback = next_playback.value, .revision = &new_rev }) catch {
+            return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+        };
+        a.free(reloaded);
+        return send(stream, 200, .{ .id = "playback", .path = path, .exists = true, .revision = &new_rev, .config = parsed.value.config, .validationError = @as(?[]const u8, null), .formDefaults = suggestions, .apply = "live-applied", .appliedLive = true, .activeConfigurationRevision = &new_rev });
+    }
+    try send(stream, 200, .{ .id = "playback", .path = path, .exists = true, .revision = &new_rev, .config = parsed.value.config, .validationError = @as(?[]const u8, null), .formDefaults = suggestions, .apply = "next-session", .appliedLive = false, .activeConfigurationRevision = @as(?[]const u8, null) });
+}
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     if (ctx.isolated_preview) return null;
     const mapping = c.OpenFileMappingW(c.FILE_MAP_READ, 0, std.unicode.utf8ToUtf16LeStringLiteral("Local\\NSP-FSA-Web-v1"));
@@ -220,7 +275,12 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
     defer if (reply) |bytes| a.free(bytes);
     var observed: ?std.json.Parsed(u.Value) = if (reply) |bytes| u.parse(bytes) catch null else null;
     defer if (observed) |*value| value.deinit();
-    try send(stream, 200, .{ .control = false, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = @as(?[]const u8, null) });
+    const active_revision: ?[]const u8 = if (observed) |value| blk: {
+        const state = u.string(u.field(value.value, "sessionState")) catch "";
+        if (!std.mem.eql(u8, state, "running") and !std.mem.eql(u8, state, "starting")) break :blk null;
+        break :blk u.string(u.field(u.field(value.value, "session"), "activeConfigurationRevision")) catch null;
+    } else null;
+    try send(stream, 200, .{ .control = false, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = active_revision });
 }
 fn drivers(stream: std.net.Stream) !void {
     var result = std.ArrayList(struct { name: []const u8, driver: []const u8 }).init(a);
@@ -324,7 +384,9 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         defer a.free(file.body);
         return backend.sendResponse(stream, 200, file.mime, file.body);
     }
-    if (!std.mem.eql(u8, method, "PUT") or !std.mem.startsWith(u8, path, "/api/web/config/")) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
+    const is_put_config = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/api/web/config/");
+    const is_apply_dsp = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/dsp/apply");
+    if (!is_put_config and !is_apply_dsp) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
     if (size == 0 or size > 65536) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
     while (used < end + size) {
@@ -332,7 +394,11 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         if (count == 0) return error.TruncatedRequest;
         used += count;
     }
-    try putConfig(ctx, path[16..], buffer[end .. end + size], stream);
+    if (is_apply_dsp) {
+        try applyDsp(ctx, buffer[end .. end + size], stream);
+    } else {
+        try putConfig(ctx, path[16..], buffer[end .. end + size], stream);
+    }
 }
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
     var process_token: c.HANDLE = null;
