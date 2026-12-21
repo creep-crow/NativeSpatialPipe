@@ -13,18 +13,18 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 1561,
-      "sha256": "6a7cc9269d9957b5f1b88284929ebbb72459a3943dedff5edc6039e1a9015d98"
+      "bytes": 2167,
+      "sha256": "204c8681eb567a51c162ae1b2d46fea09838b0b5731716322c0ab764038c7b85"
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "ad7390dd2fa522a88cab9deed5b891726f12aa138e39906e3cf33cf76f89e4d8",
+      "sha256": "0b742337352eef0f3d9fe9ec5d8514b5545eb001fd6d6394212ef1a49bd8e814",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "8f9c85b2417792c4474ac90e90fe9dcd9665219f176567a090e7c48c22d20a44",
+      "sha256": "a703c9291fc9254ebd8100b058425367f7c9d47d367b43ccb130d471d52d529d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5666,7 +5666,7 @@
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
-      "sha256": "2d008492078cb4dd781887a2cdebe7744b171755e949d0d215272c03bf5e4fd7",
+      "sha256": "4e94ba702eaef801267b1f38a31720d87106c00d3c7defd43c8e16d80f6ff516",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

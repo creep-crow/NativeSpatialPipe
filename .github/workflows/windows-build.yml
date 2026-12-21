@@ -46,6 +46,35 @@ jobs:
           if ($LASTEXITCODE) { throw 'Public boundary/manifest check failed' }
           python tools/Check-MarkdownEncoding.py .
           if ($LASTEXITCODE) { throw 'Markdown encoding check failed' }
+      - name: Cache pinned Windows toolchains
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64
+            work/zig-bootstrap/zig-windows-x86_64-0.13.0
+            work/rust/rustup
+            work/rust/cargo/bin
+          key: windows-toolchains-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}
+      - name: Cache Cargo registry and git databases
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            work/rust/cargo/registry/index
+            work/rust/cargo/registry/cache
+            work/rust/cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+      - name: Cache incremental Rust lint and build outputs
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            build/ci-lint
+            build/nsp-product/receiver
+            build/nsp-product/runtime
+          key: rust-target-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          restore-keys: |
+            rust-target-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
       - name: Prepare pinned build tools and public dependencies
         run: ./tools/ci/Prepare-Windows.ps1 -Stage All
       - name: Lint native Rust, Zig, and PowerShell
