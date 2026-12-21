@@ -88,9 +88,9 @@ fn configPath(ctx: Context, id: []const u8) ![]u8 {
     if (std.mem.eql(u8, id, "backend")) return u.join(&.{ ctx.home, "config.json" });
     return error.UnknownConfiguration;
 }
-fn validate(id: []const u8, bytes: []const u8) !void {
+fn validate(ctx: Context, id: []const u8, bytes: []const u8) !void {
     if (std.mem.eql(u8, id, "playback")) {
-        var parsed = try playback.parse(a, bytes);
+        var parsed = try playback.parseConfined(a, bytes, ctx.root);
         parsed.deinit();
     } else if (std.mem.eql(u8, id, "backend")) {
         var parsed = try std.json.parseFromSlice(backend.Config, a, bytes, .{ .allocate = .alloc_always });
@@ -159,7 +159,7 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     };
     defer parsed.deinit();
     var validation_error: ?[]const u8 = null;
-    validate(id, bytes) catch |err| {
+    validate(ctx, id, bytes) catch |err| {
         validation_error = @errorName(err);
     };
     try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value, .validationError = validation_error, .formDefaults = suggestions, .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
@@ -170,7 +170,7 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     defer parsed.deinit();
     const encoded = try u.json(parsed.value.config);
     defer a.free(encoded);
-    try validate(id, encoded);
+    try validate(ctx, id, encoded);
     const path = try configPath(ctx, id);
     defer a.free(path);
     // Serialize Web saves and require external editors to respect revisions.

@@ -5091,13 +5091,13 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "62230b5af30af73104d5ecf43441708de7863bc3d412e8839bad4c163303049f"
+      "sha256": "777477085d5e42354accc00e8386b0149fdc19861f3e28be9be2014fa48c7251"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "8313ca625975d4e414eb56fb178626dc94aa2c166cd5cc3a18f275a1db8d45c0"
+      "sha256": "832768ae189fc23b713c6e9426f24f09d7dc630a9b2130da9053c57904d9b363"
     },
     {
       "path": "modules/zig-scheduler/aoip_config.zig",
@@ -5193,7 +5193,7 @@
       "path": "modules/zig-scheduler/main.zig",
       "sourcePath": "modules/zig-scheduler/main.zig",
       "sourceSha256": "2b356507c88bb5442c3cc9679768a70fcca4842071c227229f7b9f76abc435c6",
-      "sha256": "cda3bd5c4069a52aa84f2c91dfcf164b0a9059b2d990aa3a3617ab105f8d63a3"
+      "sha256": "f7304a83092337fa5f3bd8dbd8606d127ab0cad6e3b0eee14da273e1feb93f3f"
     },
     {
       "path": "modules/zig-scheduler/media_foundation.zig",
@@ -5322,7 +5322,7 @@
       "path": "modules/zig-scheduler/playback.schema.json",
       "sourcePath": "modules/zig-scheduler/playback.schema.json",
       "sourceSha256": "12cea5d50d230e7567cfa1b60ebc8909a57bb280a090b0534204f9d7c40ee3fd",
-      "sha256": "12cea5d50d230e7567cfa1b60ebc8909a57bb280a090b0534204f9d7c40ee3fd"
+      "sha256": "c4a2e9ad5d2f40738ec2aadac05d82d14b1f30bd136520e6ca5a1ce0f62cab2f"
     },
     {
       "path": "modules/zig-scheduler/playback.wasapi.example.json",
@@ -5406,7 +5406,7 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "92c38c91bf49f35e24bb01db0b110a1f17ff184b61b2ac13bf70840c84b2bbf1"
+      "sha256": "3548a3efb573e09f184f1ad97ae2028e4c4b8c716ffacdaf6320ab4588717ca1"
     },
     {
       "path": "ruff.toml",

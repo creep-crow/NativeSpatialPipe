@@ -1580,6 +1580,70 @@ if(Test-Path -LiteralPath $fault){exit 2}
                 source.stdout.close()
                 source.stderr.close()
 
+    def test_validate_playback_resolves_minimal_asio_defaults_and_rejects_untrusted_paths(
+        self,
+    ):
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "build", prefix="validate-playback-"
+        ) as temp:
+            base = Path(temp)
+            home = base / "home"
+            minimal = base / "minimal-asio.json"
+            minimal.write_text(
+                json.dumps(dict(outputBackend="asio", driver="asio:test", master=0.5)),
+                encoding="utf-8",
+            )
+            expected_bridge = ROOT / "build/nsp-product/runtime/release/nsp_croksor.dll"
+            expected_asio = (
+                ROOT / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
+            )
+            for cmd in (
+                [
+                    str(EXE),
+                    "validate-playback",
+                    "--root",
+                    str(ROOT),
+                    "--playback-config",
+                    str(minimal),
+                ],
+                [
+                    str(EXE),
+                    "validate-playback",
+                    "--playback-config",
+                    str(minimal),
+                ],
+            ):
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=15, **FLAGS
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                payload = json.loads(result.stdout)
+                self.assertTrue(payload["valid"])
+                self.assertEqual(
+                    Path(payload["playback"]["bridgeDll"]).resolve(),
+                    expected_bridge.resolve(),
+                )
+                self.assertEqual(
+                    Path(payload["playback"]["asioDll"]).resolve(),
+                    expected_asio.resolve(),
+                )
+            untrusted = base / "untrusted.json"
+            untrusted.write_text(
+                json.dumps(
+                    dict(
+                        outputBackend="asio",
+                        bridgeDll="C:/fixture/evil.dll",
+                        driver="asio:test",
+                    )
+                ),
+                encoding="utf-8",
+            )
+            rejected = cli(
+                home, "validate-playback", "--playback-config", str(untrusted)
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("UntrustedModulePath", rejected.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

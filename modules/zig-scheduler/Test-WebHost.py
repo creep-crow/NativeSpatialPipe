@@ -311,8 +311,8 @@ def main():
                     **unified,
                     "pcmCapture": {
                         "enabled": True,
-                        "captureDll": "C:/fixture/capture.dll",
-                        "ingressDll": "C:/fixture/ingress.dll",
+                        "captureDll": str(pcm / "NSP.PcmCapture.dll"),
+                        "ingressDll": str(pcm / "NSP.PcmIngress.dll"),
                     },
                 }
                 code, body, _ = request(
@@ -406,6 +406,58 @@ def main():
                 listing = get("/api/web/drivers")
                 assert isinstance(listing["drivers"], list)
                 checks.append("registry-only-driver-enumeration")
+                minimal_asio = {
+                    "outputBackend": "asio",
+                    "driver": "asio:test",
+                    "master": 0.5,
+                }
+                saved_path.write_text(json.dumps(minimal_asio), encoding="utf-8")
+                minimal_read = get("/api/web/config/playback")
+                assert minimal_read["validationError"] is None, minimal_read
+                assert minimal_read["config"] == minimal_asio
+                updated_minimal = {**minimal_asio, "master": 0.75}
+                code, body, _ = request(
+                    "PUT",
+                    "/api/web/config/playback",
+                    json.dumps(
+                        {
+                            "revision": minimal_read["revision"],
+                            "config": updated_minimal,
+                        }
+                    ),
+                    headers,
+                )
+                assert code == 200, (code, body)
+                saved_minimal = json.loads(body)
+                assert saved_minimal["validationError"] is None, saved_minimal
+                assert saved_minimal["config"] == updated_minimal
+                reread_minimal = get("/api/web/config/playback")
+                assert reread_minimal["validationError"] is None, reread_minimal
+                assert reread_minimal["config"] == updated_minimal
+                assert "bridgeDll" not in reread_minimal["config"]
+                assert "asioDll" not in reread_minimal["config"]
+                before_untrusted = saved_path.read_bytes()
+                assert (
+                    request(
+                        "PUT",
+                        "/api/web/config/playback",
+                        json.dumps(
+                            {
+                                "revision": reread_minimal["revision"],
+                                "config": {
+                                    **updated_minimal,
+                                    "bridgeDll": "C:/fixture/evil.dll",
+                                },
+                            }
+                        ),
+                        headers,
+                    )[0]
+                    == 400
+                )
+                assert saved_path.read_bytes() == before_untrusted
+                checks.append(
+                    "minimal-asio-read-save-reread-and-untrusted-path-rejection"
+                )
                 saved_path.write_text("{broken", encoding="utf-8")
                 broken = get("/api/web/config/playback")
                 assert broken["raw"] == "{broken" and broken["config"] is None

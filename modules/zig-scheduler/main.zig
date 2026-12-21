@@ -24,7 +24,7 @@ fn execute() !void {
         const path = u.option(args, "--playback-config") orelse return error.PlaybackConfigRequired;
         const bytes = try u.read(path);
         defer u.a.free(bytes);
-        var parsed = try profile.parse(u.a, bytes);
+        var parsed = try profile.parseConfined(u.a, bytes, root);
         defer parsed.deinit();
         const processing = parsed.value.processingConfig();
         const channels = parsed.value.channelCount();
