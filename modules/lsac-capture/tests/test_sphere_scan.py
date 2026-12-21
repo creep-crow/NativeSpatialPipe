@@ -1,4 +1,5 @@
 """File-backed integration checks; no recorder, tracker, or playback is opened."""
+
 import copy
 import io
 import json
@@ -28,34 +29,58 @@ def append_events(folder, *events):
 
 class SphereScanTests(unittest.TestCase):
     def test_pause_publishes_final_navigation_count_without_late_increment(self):
-        controller = SphereScan(self.root / 'pause-cache', demo=True)
-        controller.action(dict(action='demo_calibration'))
-        controller.action(dict(action='start'))
-        before = controller.snapshot()['navigation']['recording_bin_count']
-        controller._record_point([0., controller.plan['radii_m'][0], 0.])
-        self.assertEqual(controller.snapshot()['navigation']['recording_bin_count'], before)
-        controller.action(dict(action='pause'))
-        stopped = controller.snapshot()['navigation']['recording_bin_count']
+        controller = SphereScan(self.root / "pause-cache", demo=True)
+        controller.action(dict(action="demo_calibration"))
+        controller.action(dict(action="start"))
+        before = controller.snapshot()["navigation"]["recording_bin_count"]
+        controller._record_point([0.0, controller.plan["radii_m"][0], 0.0])
+        self.assertEqual(
+            controller.snapshot()["navigation"]["recording_bin_count"], before
+        )
+        controller.action(dict(action="pause"))
+        stopped = controller.snapshot()["navigation"]["recording_bin_count"]
         self.assertGreater(stopped, before)
         controller.poll()
-        self.assertEqual(controller.snapshot()['navigation']['recording_bin_count'], stopped)
+        self.assertEqual(
+            controller.snapshot()["navigation"]["recording_bin_count"], stopped
+        )
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="lsac-sphere-tests-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.counter = 0
-        self.mark = self.enterContext(patch("lsac_capture.sphere_scan.mark", return_value={"status": "queued"}))
-        self.launch = self.enterContext(patch("lsac_capture.sphere_scan.subprocess.Popen",
-            side_effect=AssertionError("Tests must never launch a hardware process")))
+        self.mark = self.enterContext(
+            patch("lsac_capture.sphere_scan.mark", return_value={"status": "queued"})
+        )
+        self.launch = self.enterContext(
+            patch(
+                "lsac_capture.sphere_scan.subprocess.Popen",
+                side_effect=AssertionError(
+                    "Tests must never launch a hardware process"
+                ),
+            )
+        )
 
     def make_capture(self, folder):
         folder.mkdir(parents=True, exist_ok=True)
-        config = dict(world_id=WORLD, synthetic=False,
-            audio=dict(channels=4, rate=48000, container_bits=24, valid_bits=24, format="PCM"),
-            playback=dict(reference=dict(kind="music_noise_bandlimited", seconds=600,
-                rate=48000, channels=2, sha256="test-reference"),
-                trigger_operator_marker="test-playback-trigger"))
+        config = dict(
+            world_id=WORLD,
+            synthetic=False,
+            audio=dict(
+                channels=4, rate=48000, container_bits=24, valid_bits=24, format="PCM"
+            ),
+            playback=dict(
+                reference=dict(
+                    kind="music_noise_bandlimited",
+                    seconds=600,
+                    rate=48000,
+                    channels=2,
+                    sha256="test-reference",
+                ),
+                trigger_operator_marker="test-playback-trigger",
+            ),
+        )
         write_json(folder / "session.json", dict(schema=1, config=config))
         write_json(folder / "live-status.json", dict(phase="ready", failures=[]))
         (folder / "events.jsonl").write_text("", encoding="utf-8")
@@ -70,25 +95,48 @@ class SphereScanTests(unittest.TestCase):
         write_json(rig / "rig.json", dict(world_id=WORLD))
         (rig / "events.jsonl").write_text("", encoding="utf-8")
         capture_folder = self.make_capture(location / "capture") if capture else None
-        controller = SphereScan(location / "work", rig=rig, capture=capture_folder,
-            contact_transform=dict(position_m=[0., 0., .02], quaternion_wxyz=[1., 0., 0., 0.]))
+        controller = SphereScan(
+            location / "work",
+            rig=rig,
+            capture=capture_folder,
+            contact_transform=dict(
+                position_m=[0.0, 0.0, 0.02], quaternion_wxyz=[1.0, 0.0, 0.0, 0.0]
+            ),
+        )
         if calibrated:
-            controller.faces = {name: dict(world_id=WORLD,
-                point_m=[.15 * v for v in FACE_NORMALS[name]],
-                normal_world=list(FACE_NORMALS[name])) for name in FACES}
+            controller.faces = {
+                name: dict(
+                    world_id=WORLD,
+                    point_m=[0.15 * v for v in FACE_NORMALS[name]],
+                    normal_world=list(FACE_NORMALS[name]),
+                )
+                for name in FACES
+            }
             controller._finish_calibration()
         self.refresh_rig(controller)
         return controller
 
     def refresh_rig(self, controller, stamp=101.02):
         radius = controller.plan["radii_m"][0]
-        pose = dict(kind="pose", serial=B_SERIAL, epoch=0, valid=True,
-            source_world_id=WORLD, arrival_lsl=stamp - .005, optical_age_seconds=.005,
-            position_m=[0., radius, -controller.probe_offset_m[2]],
-            quaternion_wxyz=[1., 0., 0., 0.])
-        state = dict(world_id=WORLD, phase="both_pose_streaming_unvalidated",
-            updated_unix=time.time(), updated_lsl=stamp,
-            trackers={B_SERIAL: dict(last_pose=pose)}, errors=[])
+        pose = dict(
+            kind="pose",
+            serial=B_SERIAL,
+            epoch=0,
+            valid=True,
+            source_world_id=WORLD,
+            arrival_lsl=stamp - 0.005,
+            optical_age_seconds=0.005,
+            position_m=[0.0, radius, -controller.probe_offset_m[2]],
+            quaternion_wxyz=[1.0, 0.0, 0.0, 0.0],
+        )
+        state = dict(
+            world_id=WORLD,
+            phase="both_pose_streaming_unvalidated",
+            updated_unix=time.time(),
+            updated_lsl=stamp,
+            trackers={B_SERIAL: dict(last_pose=pose)},
+            errors=[],
+        )
         write_json(controller.rig / "status.json", state)
         controller.rig_status = state
         controller.last_probe = pose
@@ -100,13 +148,30 @@ class SphereScanTests(unittest.TestCase):
         controller.capture_ready = True
         controller.last_audio_unix = time.time()
         controller._start_segment()
-        append_events(controller.capture_folder,
+        append_events(
+            controller.capture_folder,
             dict(kind="playback_started", arrival_lsl=100.9),
-            dict(kind="operator_marker", source_world_id=WORLD, world_id=WORLD,
-                 label="sphere-start:" + controller.segments[-1]["id"], arrival_lsl=101.))
+            dict(
+                kind="operator_marker",
+                source_world_id=WORLD,
+                world_id=WORLD,
+                label="sphere-start:" + controller.segments[-1]["id"],
+                arrival_lsl=101.0,
+            ),
+        )
 
-    def audio(self, controller, *, logical=0, stamp=101.02, point_x=0.,
-              event_changes=None, pose_changes=None, clipped=False, truncate=False):
+    def audio(
+        self,
+        controller,
+        *,
+        logical=0,
+        stamp=101.02,
+        point_x=0.0,
+        event_changes=None,
+        pose_changes=None,
+        clipped=False,
+        truncate=False,
+    ):
         pose = self.refresh_rig(controller, stamp)
         pose = copy.deepcopy(pose)
         pose["position_m"][0] = point_x
@@ -116,13 +181,28 @@ class SphereScanTests(unittest.TestCase):
         frames = 480
         raw = (b"\xff\xff\x7f" if clipped else b"\x64\x00\x00") * (frames * 4)
         with (controller.capture_folder / "audio.pcm").open("ab") as output:
-            output.write(raw[:len(raw) // 2] if truncate else raw)
-        event = dict(kind="audio_block", sample_start_i64=logical, frames=frames,
-            pcm_byte_offset=offset, device_position_u64=logical, device_qpc_100ns_u64=1000000000,
-            arrival_lsl=stamp, lsl_first_frame=stamp - frames / 48000,
+            output.write(raw[: len(raw) // 2] if truncate else raw)
+        event = dict(
+            kind="audio_block",
+            sample_start_i64=logical,
+            frames=frames,
+            pcm_byte_offset=offset,
+            device_position_u64=logical,
+            device_qpc_100ns_u64=1000000000,
+            arrival_lsl=stamp,
+            lsl_first_frame=stamp - frames / 48000,
             timestamp_basis="wasapi_first_frame_qpc_mapped_to_lsl",
-            flags=0, discontinuity=False, silent=False, timestamp_error=False,
-            device_gap_frames=0, epoch=0, rate=48000, channels=4, container_bits=24, valid_bits=24)
+            flags=0,
+            discontinuity=False,
+            silent=False,
+            timestamp_error=False,
+            device_gap_frames=0,
+            epoch=0,
+            rate=48000,
+            channels=4,
+            container_bits=24,
+            valid_bits=24,
+        )
         if event_changes:
             event.update(event_changes)
         append_events(controller.capture_folder, pose, event)
@@ -137,17 +217,31 @@ class SphereScanTests(unittest.TestCase):
         event, _ = self.audio(controller, logical=960)
         controller._poll_capture()
         self.assertEqual(self.count(controller), 1)
-        points = [json.loads(line) for line in (controller.workspace / "scan-points.jsonl").read_text().splitlines()]
+        points = [
+            json.loads(line)
+            for line in (controller.workspace / "scan-points.jsonl")
+            .read_text()
+            .splitlines()
+        ]
         self.assertEqual(points[0]["audio_sample_start_i64"], event["sample_start_i64"])
         self.assertFalse(points[0]["synthetic"])
         self.assertEqual(points[0]["basis"], "geometry_only")
         self.launch.assert_not_called()
 
     def test_invalid_audio_flags_format_and_gap_never_count(self):
-        variants = ({"silent": True}, {"discontinuity": True}, {"timestamp_error": True},
-            {"device_gap_frames": 7}, {"flags": 4}, {"valid_bits": 16},
-            {"rate": 44100}, {"channels": None}, {"container_bits": 16},
-            {"sample_start_i64": None}, {"frames": 0})
+        variants = (
+            {"silent": True},
+            {"discontinuity": True},
+            {"timestamp_error": True},
+            {"device_gap_frames": 7},
+            {"flags": 4},
+            {"valid_bits": 16},
+            {"rate": 44100},
+            {"channels": None},
+            {"container_bits": 16},
+            {"sample_start_i64": None},
+            {"frames": 0},
+        )
         for changes in variants:
             with self.subTest(changes=changes):
                 controller = self.make_live()
@@ -172,7 +266,7 @@ class SphereScanTests(unittest.TestCase):
         self.assertEqual(self.count(controller), 0)
         self.assertTrue(controller.capture_pending)
         with (controller.capture_folder / "audio.pcm").open("ab") as output:
-            output.write(raw[len(raw) // 2:])
+            output.write(raw[len(raw) // 2 :])
         controller._poll_capture()
         self.assertEqual(self.count(controller), 1)
         self.assertEqual(controller.capture_counts["audio_blocks"], 1)
@@ -184,9 +278,9 @@ class SphereScanTests(unittest.TestCase):
         self.begin(controller)
         self.audio(controller)
         controller._poll_capture()
-        self.audio(controller, logical=0, stamp=101.03, point_x=.04)
+        self.audio(controller, logical=0, stamp=101.03, point_x=0.04)
         controller._poll_capture()
-        self.audio(controller, logical=960, stamp=101.04, point_x=.08)
+        self.audio(controller, logical=960, stamp=101.04, point_x=0.08)
         controller._poll_capture()
         self.assertEqual(self.count(controller), 1)
         self.assertGreaterEqual(controller.capture_counts["rejected_blocks"], 2)
@@ -199,7 +293,10 @@ class SphereScanTests(unittest.TestCase):
                 if paused:
                     controller.action({"action": "pause"})
                 else:
-                    append_events(controller.capture_folder, dict(kind="playback_finished", arrival_lsl=101.))
+                    append_events(
+                        controller.capture_folder,
+                        dict(kind="playback_finished", arrival_lsl=101.0),
+                    )
                 self.audio(controller)
                 controller._poll_capture()
                 self.assertEqual(self.count(controller), 0)
@@ -207,7 +304,9 @@ class SphereScanTests(unittest.TestCase):
     def test_preparing_without_audio_cannot_become_scanning(self):
         controller = self.make_live()
         controller.action({"action": "start"})
-        append_events(controller.capture_folder, dict(kind="playback_started", arrival_lsl=101.))
+        append_events(
+            controller.capture_folder, dict(kind="playback_started", arrival_lsl=101.0)
+        )
         controller._poll_capture()
         self.assertEqual(controller.phase, "preparing")
         self.assertEqual(self.count(controller), 0)
@@ -218,15 +317,19 @@ class SphereScanTests(unittest.TestCase):
         self.begin(controller)
         self.audio(controller)
         controller._poll_capture()
-        controller.last_audio_unix = time.time() - 3.
+        controller.last_audio_unix = time.time() - 3.0
         self.refresh_rig(controller)
         controller._poll_capture()
         self.assertEqual(controller.phase, "paused")
         self.assertEqual(self.count(controller), 1)
 
     def test_bad_capture_pose_world_and_stale_optical_evidence_reject_audio(self):
-        variants = ({"source_world_id": "other-world"}, {"optical_age_seconds": .3},
-                    {"arrival_lsl": 100.5}, {"valid": False})
+        variants = (
+            {"source_world_id": "other-world"},
+            {"optical_age_seconds": 0.3},
+            {"arrival_lsl": 100.5},
+            {"valid": False},
+        )
         for changes in variants:
             with self.subTest(changes=changes):
                 controller = self.make_live()
@@ -249,18 +352,28 @@ class SphereScanTests(unittest.TestCase):
 
     def test_stale_rig_cannot_start(self):
         controller = self.make_live()
-        controller.rig_status["updated_unix"] = time.time() - 5.
+        controller.rig_status["updated_unix"] = time.time() - 5.0
         with self.assertRaises(ValueError):
             controller.action({"action": "start"})
         self.assertEqual(controller.phase, "ready")
         self.launch.assert_not_called()
 
     def static_contacts(self, controller, *, unstable=False):
-        events = [dict(kind="pose", serial=A_SERIAL, arrival_lsl=100. + i * .01,
-            epoch=0, valid=True, optical_age_seconds=.005, position_m=[1., 2., 3.],
-            quaternion_wxyz=[1., 0., 0., 0.]) for i in range(151)]
+        events = [
+            dict(
+                kind="pose",
+                serial=A_SERIAL,
+                arrival_lsl=100.0 + i * 0.01,
+                epoch=0,
+                valid=True,
+                optical_age_seconds=0.005,
+                position_m=[1.0, 2.0, 3.0],
+                quaternion_wxyz=[1.0, 0.0, 0.0, 0.0],
+            )
+            for i in range(151)
+        ]
         if unstable:
-            events[75]["position_m"][0] += .03
+            events[75]["position_m"][0] += 0.03
         controller.recent_a.extend(events)
         controller.rig_status.update(updated_lsl=101.51, updated_unix=time.time())
 
@@ -286,7 +399,9 @@ class SphereScanTests(unittest.TestCase):
             controller.action(dict(action="capture_face", face="top"))
         self.assertEqual(controller.faces, {})
 
-    def test_restart_restores_active_capture_and_points_without_new_hardware_owner(self):
+    def test_restart_restores_active_capture_and_points_without_new_hardware_owner(
+        self,
+    ):
         controller = self.make_live()
         self.begin(controller)
         self.audio(controller)
@@ -322,11 +437,13 @@ class SphereScanTests(unittest.TestCase):
         self.assertTrue(list(controller.workspace.glob("scan-points.partial-*.bin")))
         self.refresh_rig(restored)
         restored._start_segment()
-        restored._record_point([.05, restored.plan["radii_m"][0], 0.], stamp=102.)
+        restored._record_point([0.05, restored.plan["radii_m"][0], 0.0], stamp=102.0)
         restored._save()
         again = SphereScan(controller.workspace, rig=controller.rig)
         self.assertEqual(self.count(again), 2)
-        self.assertEqual(len([json.loads(line) for line in path.read_text().splitlines()]), 2)
+        self.assertEqual(
+            len([json.loads(line) for line in path.read_text().splitlines()]), 2
+        )
 
     def test_restart_rejects_corrupt_complete_journal_line(self):
         controller = self.make_live()
@@ -374,9 +491,12 @@ class SphereScanTests(unittest.TestCase):
         controller = SphereScan(self.root / "http-demo", demo=True)
         # Exercise the actual HTTP handler/parser using an in-memory transport;
         # this also works where sandbox policy disallows loopback sockets.
-        with patch("lsac_capture.sphere_scan.ThreadingHTTPServer",
-                   side_effect=lambda address, handler: SimpleNamespace(
-                       server_port=8769, RequestHandlerClass=handler)):
+        with patch(
+            "lsac_capture.sphere_scan.ThreadingHTTPServer",
+            side_effect=lambda address, handler: SimpleNamespace(
+                server_port=8769, RequestHandlerClass=handler
+            ),
+        ):
             server = make_server(controller, port=8769)
 
         class Transport:
@@ -394,16 +514,22 @@ class SphereScanTests(unittest.TestCase):
             headers = [f"{method} {path} HTTP/1.0", f"Host: {host}"]
             if origin is not None:
                 headers.append("Origin: " + origin)
-            headers.extend(["Content-Type: application/json", f"Content-Length: {len(body)}"])
+            headers.extend(
+                ["Content-Type: application/json", f"Content-Length: {len(body)}"]
+            )
             transport = Transport(("\r\n".join(headers) + "\r\n\r\n" + body).encode())
             server.RequestHandlerClass(transport, ("127.0.0.1", 12345), server)
             return int(bytes(transport.output).split(b" ", 2)[1])
 
         host = "127.0.0.1:8769"
         body = json.dumps(dict(action="demo_calibration"))
-        self.assertEqual(request("POST", "/api/action", host, "https://remote.invalid", body), 403)
+        self.assertEqual(
+            request("POST", "/api/action", host, "https://remote.invalid", body), 403
+        )
         self.assertIsNone(controller.model)
-        self.assertEqual(request("POST", "/api/action", host, "http://" + host, body), 200)
+        self.assertEqual(
+            request("POST", "/api/action", host, "http://" + host, body), 200
+        )
         self.assertEqual(request("GET", "/api/state", "remote.invalid"), 403)
         self.assertIsNotNone(controller.model)
         self.launch.assert_not_called()

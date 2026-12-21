@@ -1,4 +1,5 @@
 """Compare actual old/new ObjectRenderer with queued metadata and 1/2-object focus."""
+
 import argparse
 import hashlib
 import json
@@ -6,14 +7,22 @@ import os
 from pathlib import Path
 import subprocess
 
-ROOT=Path(__file__).resolve().parents[2];OUT=ROOT/'build/roar-direct-output-20261022/object-tests';OUT.mkdir(parents=True,exist_ok=True)
-parser=argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--reference-deps',type=Path,default=ROOT/'build/roar-direct-output-20261022/reference-target/release/deps')
-parser.add_argument('--candidate-deps',type=Path,default=ROOT/'build/roar-native/release/deps')
-args=parser.parse_args()
-llvm=ROOT/'work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin'
-env=dict(os.environ,PATH=str(llvm)+os.pathsep+os.environ['PATH'])
-source=r'''
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / "build/roar-direct-output-20261022/object-tests"
+OUT.mkdir(parents=True, exist_ok=True)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument(
+    "--reference-deps",
+    type=Path,
+    default=ROOT / "build/roar-direct-output-20261022/reference-target/release/deps",
+)
+parser.add_argument(
+    "--candidate-deps", type=Path, default=ROOT / "build/roar-native/release/deps"
+)
+args = parser.parse_args()
+llvm = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
+env = dict(os.environ, PATH=str(llvm) + os.pathsep + os.environ["PATH"])
+source = r"""
 use aom_roar::*;
 use std::io::Write;
 fn main(){
@@ -50,21 +59,64 @@ fn main(){
   }
  }}
 }
-'''
-(OUT/'object-probe.rs').write_text(source,encoding='utf-8')
-rust=ROOT/'work/rust/rustup/toolchains/1.97.1-x86_64-pc-windows-gnullvm/bin/rustc.exe'
-records={};hashes={};library_hashes={}
-for name,target in [('reference',args.reference_deps),('candidate',args.candidate_deps)]:
-    lib=max(target.glob('libaom_roar-*.rlib'),key=lambda p:p.stat().st_mtime_ns)
-    library_hashes[name]=hashlib.sha256(lib.read_bytes()).hexdigest()
-    exe=OUT/(name+'.exe');pcm=OUT/(name+'.f32')
-    subprocess.run([str(rust),'--edition=2024','-O',str(OUT/'object-probe.rs'),'--extern','aom_roar='+str(lib),'-L','dependency='+str(target),'-o',str(exe)],env=env,cwd=ROOT,check=True)
-    p=subprocess.run([str(exe),str(pcm)],env=env,cwd=ROOT,capture_output=True,text=True,check=True)
-    records[name]=[json.loads(line) for line in p.stdout.splitlines()]
-    assert len(records[name])==15
-    hashes[name]=hashlib.sha256(pcm.read_bytes()).hexdigest()
-assert hashes['reference']==hashes['candidate']
-result=dict(passed=True,librarySha256=library_hashes,harnessSha256=hashlib.sha256(source.encode('utf-8')).hexdigest(),cases=15,blocksPerCase=12,pcmSha256=hashes,records=records,
-            scope='Actual old/new public ROAR pipeline including ObjectRenderer, 1/2 focus plus 3/128 fallback; one element and two separate elements, disjoint outputs, 3 queued metadata intervals per block, silence and recovery. Unpressured diagnostic timings, not a performance benchmark.')
-(OUT/'verification.json').write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')
-print('15 actual ROAR object pipeline cases /180 blocks passed; one/two objects, queue overlap, disjoint output, larger fallback all bit-identical')
+"""
+(OUT / "object-probe.rs").write_text(source, encoding="utf-8")
+rust = (
+    ROOT / "work/rust/rustup/toolchains/1.97.1-x86_64-pc-windows-gnullvm/bin/rustc.exe"
+)
+records = {}
+hashes = {}
+library_hashes = {}
+for name, target in [
+    ("reference", args.reference_deps),
+    ("candidate", args.candidate_deps),
+]:
+    lib = max(target.glob("libaom_roar-*.rlib"), key=lambda p: p.stat().st_mtime_ns)
+    library_hashes[name] = hashlib.sha256(lib.read_bytes()).hexdigest()
+    exe = OUT / (name + ".exe")
+    pcm = OUT / (name + ".f32")
+    subprocess.run(
+        [
+            str(rust),
+            "--edition=2024",
+            "-O",
+            str(OUT / "object-probe.rs"),
+            "--extern",
+            "aom_roar=" + str(lib),
+            "-L",
+            "dependency=" + str(target),
+            "-o",
+            str(exe),
+        ],
+        env=env,
+        cwd=ROOT,
+        check=True,
+    )
+    p = subprocess.run(
+        [str(exe), str(pcm)],
+        env=env,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    records[name] = [json.loads(line) for line in p.stdout.splitlines()]
+    assert len(records[name]) == 15
+    hashes[name] = hashlib.sha256(pcm.read_bytes()).hexdigest()
+assert hashes["reference"] == hashes["candidate"]
+result = dict(
+    passed=True,
+    librarySha256=library_hashes,
+    harnessSha256=hashlib.sha256(source.encode("utf-8")).hexdigest(),
+    cases=15,
+    blocksPerCase=12,
+    pcmSha256=hashes,
+    records=records,
+    scope="Actual old/new public ROAR pipeline including ObjectRenderer, 1/2 focus plus 3/128 fallback; one element and two separate elements, disjoint outputs, 3 queued metadata intervals per block, silence and recovery. Unpressured diagnostic timings, not a performance benchmark.",
+)
+(OUT / "verification.json").write_text(
+    json.dumps(result, indent=2) + "\n", encoding="utf-8"
+)
+print(
+    "15 actual ROAR object pipeline cases /180 blocks passed; one/two objects, queue overlap, disjoint output, larger fallback all bit-identical"
+)

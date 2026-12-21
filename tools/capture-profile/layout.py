@@ -6,6 +6,7 @@ A `complete` profile needs the matching image anyway (the prologue bytes and the
 descriptor offsets cannot come from a PDB), so the segment-to-RVA mapping is
 taken from the image's own section table. Nothing here guesses.
 """
+
 import struct
 
 SECTION_HEADER = 40
@@ -26,9 +27,13 @@ def sections_from_pdb(stream):
     dbi = stream(3)
     if len(dbi) < DBI_FIXED:
         raise LayoutError("DBI stream too small")
-    mod_info, sect_contrib, sect_map, source_info, type_server, _mfc, opt_dbg = struct.unpack_from("<7i", dbi, 24)
+    mod_info, sect_contrib, sect_map, source_info, type_server, _mfc, opt_dbg = (
+        struct.unpack_from("<7i", dbi, 24)
+    )
     ec = struct.unpack_from("<i", dbi, 52)[0]
-    base = DBI_FIXED + mod_info + sect_contrib + sect_map + source_info + type_server + ec
+    base = (
+        DBI_FIXED + mod_info + sect_contrib + sect_map + source_info + type_server + ec
+    )
     if opt_dbg < (OPTIONAL_DBG_SECTION_HDR + 1) * 2 or base + opt_dbg > len(dbi):
         raise LayoutError("optional debug header absent")
     index = struct.unpack_from("<H", dbi, base + OPTIONAL_DBG_SECTION_HDR * 2)[0]
@@ -47,7 +52,7 @@ def image_sections(pe):
     if len(pe) < 0x40 or pe[:2] != b"MZ":
         raise LayoutError("not a PE image")
     e = struct.unpack_from("<I", pe, 0x3C)[0]
-    if pe[e:e + 4] != b"PE\0\0":
+    if pe[e : e + 4] != b"PE\0\0":
         raise LayoutError("missing PE signature")
     nsec = struct.unpack_from("<H", pe, e + 6)[0]
     opt_size = struct.unpack_from("<H", pe, e + 20)[0]

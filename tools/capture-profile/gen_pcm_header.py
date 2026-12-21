@@ -12,6 +12,7 @@ row only at level `anchor` with all anchors and the 32-byte entry prologue
 present. `address` (no prologue) and `unavailable` rows stay in the header as
 disabled entries so the C side can report the identity it saw.
 """
+
 import argparse
 import json
 import os
@@ -28,8 +29,11 @@ LEVEL_NAMES = {0: "unavailable", 1: "address", 2: "anchor"}
 def load_table(path):
     with open(path, encoding="utf-8") as fh:
         table = json.load(fh)
-    if not isinstance(table, dict) or not isinstance(table.get("layouts"), dict) \
-            or not isinstance(table.get("members"), dict):
+    if (
+        not isinstance(table, dict)
+        or not isinstance(table.get("layouts"), dict)
+        or not isinstance(table.get("members"), dict)
+    ):
         raise layout.LayoutError("table needs layouts and members")
     return table
 
@@ -52,7 +56,8 @@ def anchor_row(layout_id, pcm):
     if len(prologue_hex) != PROLOGUE_BYTES * 2:
         raise layout.LayoutError(
             "%s: anchor needs %d prologue bytes, have %d hex chars"
-            % (layout_id, PROLOGUE_BYTES, len(prologue_hex)))
+            % (layout_id, PROLOGUE_BYTES, len(prologue_hex))
+        )
     try:
         prologue = bytes.fromhex(prologue_hex)
     except ValueError:
@@ -66,15 +71,25 @@ def rows(table):
         layout_id = table["members"][key]
         layout_entry = table["layouts"].get(layout_id)
         if not isinstance(layout_entry, dict):
-            raise layout.LayoutError("%s points at unknown layout %s" % (key, layout_id))
+            raise layout.LayoutError(
+                "%s points at unknown layout %s" % (key, layout_id)
+            )
         pcm = layout_entry.get("pcm")
         if not isinstance(pcm, dict):
             level, get_input, vtable, base, prologue = 0, 0, 0, 0, bytes(PROLOGUE_BYTES)
         else:
             level, get_input, vtable, base, prologue = anchor_row(layout_id, pcm)
-        out.append({"key": key, "layout": layout_id, "level": level,
-                    "getInputRva": get_input, "inputVtableRva": vtable,
-                    "baseOffset": base, "prologue": prologue})
+        out.append(
+            {
+                "key": key,
+                "layout": layout_id,
+                "level": level,
+                "getInputRva": get_input,
+                "inputVtableRva": vtable,
+                "baseOffset": base,
+                "prologue": prologue,
+            }
+        )
     return out
 
 
@@ -104,10 +119,19 @@ def render(table_path, entries):
     ]
     for entry in entries:
         prologue = ", ".join("0x%02x" % byte for byte in entry["prologue"])
-        lines.append('    {"%s", "%s", %d, %du, %du, %d, {%s}}, /* %s */' % (
-            entry["key"], entry["layout"], entry["level"], entry["getInputRva"],
-            entry["inputVtableRva"], entry["baseOffset"], prologue,
-            LEVEL_NAMES[entry["level"]]))
+        lines.append(
+            '    {"%s", "%s", %d, %du, %du, %d, {%s}}, /* %s */'
+            % (
+                entry["key"],
+                entry["layout"],
+                entry["level"],
+                entry["getInputRva"],
+                entry["inputVtableRva"],
+                entry["baseOffset"],
+                prologue,
+                LEVEL_NAMES[entry["level"]],
+            )
+        )
     lines.append("};")
     lines.append("")
     return "\n".join(lines)
@@ -115,7 +139,9 @@ def render(table_path, entries):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--table", default="modules/native-capture/profiles/capture-profiles.json")
+    parser.add_argument(
+        "--table", default="modules/native-capture/profiles/capture-profiles.json"
+    )
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
     table = load_table(args.table)
@@ -130,8 +156,10 @@ def main(argv=None):
     with open(args.out, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
     usable = sum(1 for entry in entries if entry["level"] == LEVELS["anchor"])
-    print("wrote %s (%d members, %d anchor, %d disabled)" % (
-        args.out, len(entries), usable, len(entries) - usable))
+    print(
+        "wrote %s (%d members, %d anchor, %d disabled)"
+        % (args.out, len(entries), usable, len(entries) - usable)
+    )
     return 0
 
 

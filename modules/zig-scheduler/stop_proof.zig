@@ -10,7 +10,10 @@ fn baseline(root: []const u8, home: []const u8) !?Baseline {
     const created = try u.checkTarget(pid);
     _ = try u.checkModules(pid);
     var hook = try n.Hook.init(root, home, pid, 0, created, false);
-    defer { u.remove(hook.path); u.a.free(hook.path); }
+    defer {
+        u.remove(hook.path);
+        u.a.free(hook.path);
+    }
     var actual = try hook.call("baseline");
     defer actual.deinit();
     if (!u.yes(u.field(actual.value, "baselineVerified"))) return null;
@@ -26,7 +29,7 @@ pub fn printBaseline(root: []const u8, home: []const u8) !void {
 pub fn unmarked(root: []const u8, home: []const u8, session: u.Value, output: []const u8) !bool {
     return check(root, home, session, output, baseline);
 }
-fn check(root: []const u8, home: []const u8, session: u.Value, output: []const u8, verify: *const fn([]const u8, []const u8) anyerror!?Baseline) !bool {
+fn check(root: []const u8, home: []const u8, session: u.Value, output: []const u8, verify: *const fn ([]const u8, []const u8) anyerror!?Baseline) !bool {
     const marker = try u.join(&.{ output, "observed/hook-session.json" });
     defer u.a.free(marker);
     if (u.exists(marker)) return false; // Marked sessions retain the original path.
@@ -50,16 +53,19 @@ fn check(root: []const u8, home: []const u8, session: u.Value, output: []const u
     const current = (try verify(root, home)) orelse return false;
     const proof = try u.join(&.{ output, "startup-recovery.json" });
     defer u.a.free(proof);
-    try u.writeJson(proof, .{ .checkedAt = std.time.timestamp(), .sessionId = try u.string(u.field(session, "id")),
-        .oldHostPid = host, .oldOrchestratorPid = manager, .oldProcessesExited = true, .endpointRestored = true,
-        .currentTargetPid = current.pid, .currentTargetCreated = current.created, .baselineVerified = true,
-        .reason = "Unmarked startup failure retired after fresh live baseline; original failure retained" });
+    try u.writeJson(proof, .{ .checkedAt = std.time.timestamp(), .sessionId = try u.string(u.field(session, "id")), .oldHostPid = host, .oldOrchestratorPid = manager, .oldProcessesExited = true, .endpointRestored = true, .currentTargetPid = current.pid, .currentTargetCreated = current.created, .baselineVerified = true, .reason = "Unmarked startup failure retired after fresh live baseline; original failure retained" });
     return true;
 }
 
 var calls: u32 = 0;
-fn accept(_: []const u8, _: []const u8) !?Baseline { calls += 1; return .{ .pid = 42, .created = 77 }; }
-fn reject(_: []const u8, _: []const u8) !?Baseline { calls += 1; return null; }
+fn accept(_: []const u8, _: []const u8) !?Baseline {
+    calls += 1;
+    return .{ .pid = 42, .created = 77 };
+}
+fn reject(_: []const u8, _: []const u8) !?Baseline {
+    calls += 1;
+    return null;
+}
 test "unmarked failure requires dead manager and host, restored endpoint and fresh baseline" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

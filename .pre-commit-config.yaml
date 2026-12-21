@@ -1,0 +1,66 @@
+exclude: >
+  (?x)^(
+    modules/inferno-windows/|
+    modules/media-foundation/decoder/vendor/|
+    modules/audio-backends/third_party/|
+    modules/freesurround/vendor/
+  )
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: \.patch$
+      - id: end-of-file-fixer
+        exclude: (\.patch$|^PATENTS$|^licenses/)
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # v0.17.6
+    hooks:
+      - id: ruff-check
+        files: ^(tools|modules)/.*\.py$
+      - id: ruff-format
+        files: ^(tools|modules)/.*\.py$
+        args: [--check]
+
+  - repo: local
+    hooks:
+      - id: check-markdown-encoding
+        name: Check Markdown UTF-8 encoding
+        entry: python tools/Check-MarkdownEncoding.py .
+        language: system
+        files: \.md$
+        pass_filenames: false
+      - id: verify-candidate
+        name: Verify core source manifest and public boundary
+        entry: python tools/ci/Verify-Candidate.py
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: cargo-fmt-check
+        name: Check first-party Rust formatting (manual)
+        entry: >-
+          python -c "import subprocess, sys;
+          manifests = [
+            'modules/native-receiver/Cargo.toml',
+            'modules/croksor/Cargo.toml',
+            'modules/media-foundation/decoder/Cargo.toml',
+          ];
+          rc = 0;
+          [rc := rc or subprocess.call(['cargo', 'fmt', '--manifest-path', m, '--', '--check']) for m in manifests];
+          sys.exit(rc)"
+        language: system
+        files: ^modules/(native-receiver|croksor|media-foundation/decoder/src)/.*\.rs$
+        pass_filenames: false
+        stages: [manual]
+      - id: zig-fmt-check
+        name: Check Zig scheduler formatting (manual)
+        entry: zig fmt --check modules/zig-scheduler
+        language: system
+        files: ^modules/zig-scheduler/.*\.zig$
+        pass_filenames: false
+        stages: [manual]
