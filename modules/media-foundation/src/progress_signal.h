@@ -15,7 +15,7 @@ struct ProgressSignal {
       SetEvent(event);
   }
   void notifyCapacity() {
-    if (armed.exchange(false, std::memory_order_acq_rel))
+    if (armed.exchange(false, std::memory_order_seq_cst))
       signal();
   }
 };

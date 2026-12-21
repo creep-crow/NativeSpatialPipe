@@ -6,6 +6,7 @@
 #include "output_deadline.h"
 #include "audio_gap_ramp.h"
 #include "clock_sync.h"
+#include "sinc_resampler.h"
 #include "iasiodrv.h"
 #include <array>
 #include <cmath>
@@ -18,6 +19,7 @@ namespace {
 void Expect(bool value, const char* text) { if (!value) throw std::runtime_error(text); }
 long preferred=128, failCreate=0;
 double driverRate=48000;
+bool allow48k=true;
 std::uint64_t testClockNs=0;
 bool slowStart=false;
 int opens=0, releases=0, disposes=0, stops=0;
@@ -44,7 +46,7 @@ public:
     ASIOError getChannels(long* i,long* o) override { *i=0;*o=32;return ASE_OK; }
     ASIOError getLatencies(long* i,long* o) override { *i=*o=0;return ASE_OK; }
     ASIOError getBufferSize(long* a,long* b,long* p,long* g) override { *a=64;*b=256;*p=preferred;*g=64;return ASE_OK; }
-    ASIOError canSampleRate(double r) override { return r==44100||r==48000||r==96000||r==192000?ASE_OK:ASE_NoClock; }
+    ASIOError canSampleRate(double r) override { return (r==44100||(r==48000&&allow48k)||r==96000||r==192000)?ASE_OK:ASE_NoClock; }
     ASIOError getSampleRate(double* r) override { *r=driverRate;return ASE_OK; }
     ASIOError setSampleRate(double r) override {if(canSampleRate(r)!=ASE_OK)return ASE_NoClock;driverRate=r;return ASE_OK;}
     ASIOError getClockSources(ASIOClockSource*,long* n) override { *n=0;return ASE_OK; }
@@ -581,6 +583,245 @@ int main() {
             Expect(opens==releases,"Stall-reset recovery leaked driver");
             std::cout<<"ASIO stall-during-reset recovery (serviced + unserviced, 48k/128 -> 96k/256) passed\n";
         }
+        {
+            // Verify HighQualitySinc is used for non-48 kHz rates and fractional
+            // delays even with clockSync disabled, while integer-aligned 48 kHz
+            // remains zero-lookahead.
+            constexpr double kTwoPi = 6.283185307179586476925286766559;
+            auto toneAmplitude = [&](const std::vector<float>& samples, double rate, double freq, std::size_t margin) {
+                Expect(samples.size() > margin * 2 + 512, "Insufficient samples for spectral check");
+                const std::size_t n = samples.size() - margin * 2;
+                double re = 0, im = 0, wsum = 0;
+                for (std::size_t k = 0; k < n; ++k) {
+                    const double phase = kTwoPi * double(k) / double(n - 1);
+                    const double w = 0.35875 - 0.48829 * std::cos(phase)
+                        + 0.14128 * std::cos(2.0 * phase) - 0.01168 * std::cos(3.0 * phase);
+                    const double angle = kTwoPi * freq * double(k) / rate;
+                    const double s = samples[margin + k] * w;
+                    re += s * std::cos(angle);
+                    im -= s * std::sin(angle);
+                    wsum += w;
+                }
+                return 2.0 * std::hypot(re, im) / wsum;
+            };
+            auto db = [](double value) { return 20.0 * std::log10(std::max(value, 1e-12)); };
+
+            // Integer-aligned 48 kHz with clockSync disabled stays zero-lookahead.
+            {
+                preferred = 128; driverRate = 48000;
+                SpeakerLayout aligned = clockLayout;
+                aligned.outputs[0].asioSampleRate = 48000;
+                aligned.outputs[0].delayMilliseconds = 0;
+                AsioRenderer driver(aligned, 1, RendererLatencyMode::Balanced);
+                Expect(driver.MaximumBufferFrames() == 256, "48 kHz integer-aligned MaximumBufferFrames changed");
+                Expect(driver.Stats()[0].resamplerLookaheadMilliseconds == 0, "48 kHz integer-aligned reported sinc lookahead");
+            }
+
+            // 48 kHz -> 44.1 kHz without clockSync: passband flatness, alias rejection,
+            // MaximumBufferFrames lookahead, DiscardConsumed retention, and EOF drain.
+            {
+                preferred = 128; driverRate = 48000;
+                SpeakerLayout layout441 = clockLayout;
+                layout441.outputs[0].asioSampleRate = 44100;
+                layout441.outputs[0].delayMilliseconds = 0;
+                AsioRenderer driver(layout441, 1, RendererLatencyMode::Balanced);
+                const double step = 48000.0 / 44100.0;
+                const auto expectedMax = static_cast<std::uint32_t>(std::ceil(128.0 * 2.0 * step))
+                    + HighQualitySinc::Radius(step) + 2;
+                Expect(driver.MaximumBufferFrames() == expectedMax, "44.1 kHz MaximumBufferFrames missing sinc lookahead");
+                const auto initStats = driver.Stats()[0];
+                Expect(std::abs(initStats.resamplerLookaheadMilliseconds - HighQualitySinc::Radius(step) / 48.0) < 1e-9,
+                    "44.1 kHz resamplerLookaheadMilliseconds mismatch");
+                Expect(initStats.resampleAdjustmentPpm == 0 && initStats.clockDiscontinuities == 0,
+                    "44.1 kHz without clockSync reported clock servo metrics");
+
+                constexpr std::size_t totalIn = 8192;
+                InterleavedPcmQueue pcm(2);
+                std::vector<float> input(totalIn * 2);
+                for (std::size_t f = 0; f < totalIn; ++f) {
+                    input[f * 2] = static_cast<float>(0.5 * std::cos(kTwoPi * 19000.0 * double(f) / 48000.0));
+                    input[f * 2 + 1] = static_cast<float>(0.5 * std::cos(kTwoPi * 23000.0 * double(f) / 48000.0));
+                }
+                pcm.AppendFloat(std::move(input));
+                driver.Prime(pcm);
+                driver.Start();
+                driver.SetInputComplete();
+
+                std::vector<float> outCh0, outCh1;
+                bool drained = false;
+                for (unsigned tick = 0; tick < 120; ++tick) {
+                    driver.Service(pcm, false, 0);
+                    current->Tick();
+                    outCh0.insert(outCh0.end(), current->memory[0].begin(), current->memory[0].end());
+                    outCh1.insert(outCh1.end(), current->memory[2].begin(), current->memory[2].end());
+                    driver.DiscardConsumed(pcm);
+                    if (driver.IsDrained(pcm)) { drained = true; break; }
+                }
+                Expect(drained && driver.MinimumFramesAvailable(pcm) == 0, "44.1 kHz without clockSync failed to drain at EOF");
+                Expect(driver.Stats()[0].starvationFrames == 0, "44.1 kHz without clockSync starved");
+                const std::size_t validOut = static_cast<std::size_t>(std::floor(totalIn * 44100.0 / 48000.0));
+                outCh0.resize(std::min(outCh0.size(), validOut));
+                outCh1.resize(std::min(outCh1.size(), validOut));
+                const double passbandDb = db(toneAmplitude(outCh0, 44100.0, 19000.0, 400) / 0.5);
+                const double aliasRejectionDb = -db(toneAmplitude(outCh1, 44100.0, 21100.0, 400) / 0.5);
+                Expect(std::abs(passbandDb) < 0.1, "44.1 kHz without clockSync had passband droop");
+                Expect(aliasRejectionDb > 80.0, "44.1 kHz without clockSync had poor alias rejection");
+                driver.Pause();
+                std::cout << "ASIO 44.1 kHz (clockSync=false): 19 kHz error=" << passbandDb
+                    << " dB, alias rejection=" << aliasRejectionDb << " dB\n";
+            }
+
+            // 48 kHz -> 96 kHz without clockSync: passband flatness, image rejection,
+            // MaximumBufferFrames lookahead, and EOF drain.
+            {
+                preferred = 128; driverRate = 48000;
+                SpeakerLayout layout96 = clockLayout;
+                layout96.outputs[0].asioSampleRate = 96000;
+                layout96.outputs[0].delayMilliseconds = 0;
+                AsioRenderer driver(layout96, 1, RendererLatencyMode::Balanced);
+                const double step = 48000.0 / 96000.0;
+                const auto expectedMax = static_cast<std::uint32_t>(std::ceil(128.0 * 2.0 * step))
+                    + HighQualitySinc::Radius(step) + 2;
+                Expect(driver.MaximumBufferFrames() == expectedMax, "96 kHz MaximumBufferFrames missing sinc lookahead");
+                Expect(std::abs(driver.Stats()[0].resamplerLookaheadMilliseconds - HighQualitySinc::Radius(step) / 48.0) < 1e-9,
+                    "96 kHz resamplerLookaheadMilliseconds mismatch");
+
+                constexpr std::size_t totalIn = 6144;
+                InterleavedPcmQueue pcm(2);
+                std::vector<float> input(totalIn * 2);
+                for (std::size_t f = 0; f < totalIn; ++f) {
+                    const float s = static_cast<float>(0.5 * std::cos(kTwoPi * 19000.0 * double(f) / 48000.0));
+                    input[f * 2] = s;
+                    input[f * 2 + 1] = -s;
+                }
+                pcm.AppendFloat(std::move(input));
+                driver.Prime(pcm);
+                driver.Start();
+                driver.SetInputComplete();
+
+                std::vector<float> outCh0;
+                bool drained = false;
+                for (unsigned tick = 0; tick < 160; ++tick) {
+                    driver.Service(pcm, false, 0);
+                    current->Tick();
+                    outCh0.insert(outCh0.end(), current->memory[0].begin(), current->memory[0].end());
+                    driver.DiscardConsumed(pcm);
+                    if (driver.IsDrained(pcm)) { drained = true; break; }
+                }
+                Expect(drained && driver.MinimumFramesAvailable(pcm) == 0, "96 kHz without clockSync failed to drain at EOF");
+                Expect(driver.Stats()[0].starvationFrames == 0, "96 kHz without clockSync starved");
+                const std::size_t validOut = totalIn * 2;
+                outCh0.resize(std::min(outCh0.size(), validOut));
+                const double passbandAmp = toneAmplitude(outCh0, 96000.0, 19000.0, 600);
+                const double imageAmp = toneAmplitude(outCh0, 96000.0, 29000.0, 600);
+                const double passbandDb = db(passbandAmp / 0.5);
+                const double imageRejectionDb = db(passbandAmp / std::max(imageAmp, 1e-12));
+                Expect(std::abs(passbandDb) < 0.1, "96 kHz without clockSync had passband droop");
+                Expect(imageRejectionDb > 80.0, "96 kHz without clockSync had poor image rejection");
+                driver.Pause();
+                std::cout << "ASIO 96 kHz (clockSync=false): 19 kHz error=" << passbandDb
+                    << " dB, image rejection=" << imageRejectionDb << " dB\n";
+            }
+
+            // 48 kHz half-sample fractional delay without clockSync: passband flatness,
+            // MaximumBufferFrames lookahead, and EOF drain.
+            {
+                preferred = 128; driverRate = 48000;
+                SpeakerLayout fracLayout = clockLayout;
+                fracLayout.outputs[0].asioSampleRate = 48000;
+                fracLayout.outputs[0].delayMilliseconds = 0.5 / 48.0; // -0.5 source frame
+                AsioRenderer driver(fracLayout, 1, RendererLatencyMode::Balanced);
+                const auto expectedMax = static_cast<std::uint32_t>(256 + HighQualitySinc::Radius(1.0) + 2);
+                Expect(driver.MaximumBufferFrames() == expectedMax, "Fractional 48 kHz MaximumBufferFrames missing sinc lookahead");
+                Expect(std::abs(driver.Stats()[0].resamplerLookaheadMilliseconds - HighQualitySinc::Radius(1.0) / 48.0) < 1e-9,
+                    "Fractional 48 kHz resamplerLookaheadMilliseconds mismatch");
+
+                constexpr std::size_t totalIn = 6144;
+                InterleavedPcmQueue pcm(2);
+                std::vector<float> input(totalIn * 2);
+                for (std::size_t f = 0; f < totalIn; ++f) {
+                    const float s = static_cast<float>(0.5 * std::cos(kTwoPi * 19000.0 * double(f) / 48000.0));
+                    input[f * 2] = s;
+                    input[f * 2 + 1] = -s;
+                }
+                pcm.AppendFloat(std::move(input));
+                driver.Prime(pcm);
+                driver.Start();
+                driver.SetInputComplete();
+
+                std::vector<float> outCh0;
+                bool drained = false;
+                for (unsigned tick = 0; tick < 80; ++tick) {
+                    driver.Service(pcm, false, 0);
+                    current->Tick();
+                    outCh0.insert(outCh0.end(), current->memory[0].begin(), current->memory[0].end());
+                    driver.DiscardConsumed(pcm);
+                    if (driver.IsDrained(pcm)) { drained = true; break; }
+                }
+                Expect(drained && driver.MinimumFramesAvailable(pcm) == 0, "Fractional 48 kHz without clockSync failed to drain at EOF");
+                Expect(driver.Stats()[0].starvationFrames == 0, "Fractional 48 kHz without clockSync starved");
+                outCh0.resize(std::min(outCh0.size(), totalIn));
+                const double passbandDb = db(toneAmplitude(outCh0, 48000.0, 19000.0, 400) / 0.5);
+                Expect(std::abs(passbandDb) < 0.1, "Fractional 48 kHz without clockSync had passband droop");
+                driver.Pause();
+                std::cout << "ASIO 48 kHz half-sample delay (clockSync=false): 19 kHz error=" << passbandDb << " dB\n";
+            }
+
+            // Mid-stream rate change from 44.1 kHz back to 48 kHz without clockSync
+            // preserves fractional source position on HighQualitySinc.
+            {
+                preferred = 128; driverRate = 44100; allow48k = false;
+                SpeakerLayout resetLayout = clockLayout;
+                resetLayout.outputs[0].asioSampleRate = 0; // follow driver rate on open/reset
+                resetLayout.outputs[0].delayMilliseconds = 0;
+                AsioRenderer driver(resetLayout, 1, RendererLatencyMode::Balanced);
+                Expect(std::abs(driver.Stats()[0].sampleRate - 44100.0) < 0.1, "Rate-change test did not open at 44.1 kHz");
+                constexpr std::size_t totalIn = 8192;
+                InterleavedPcmQueue pcm(2);
+                std::vector<float> input(totalIn * 2);
+                for (std::size_t f = 0; f < totalIn; ++f) {
+                    const float s = static_cast<float>(0.5 * std::cos(kTwoPi * 19000.0 * double(f) / 48000.0));
+                    input[f * 2] = s;
+                    input[f * 2 + 1] = -s;
+                }
+                pcm.AppendFloat(std::move(input));
+                driver.Prime(pcm);
+                driver.Start();
+                driver.SetInputComplete();
+                driver.Service(pcm, false, 0);
+                current->Tick();
+                const double posAfter441 = driver.Stats()[0].sourceFrame;
+                Expect(std::floor(posAfter441) != posAfter441, "Expected fractional source position after 44.1 kHz tick");
+
+                // Switch driver to 48 kHz mid-stream and trigger ASIO rate change reset.
+                allow48k = true; driverRate = 48000;
+                current->callbacks.sampleRateDidChange(48000);
+                driver.Service(pcm, false, 0);
+                const auto resetStats = driver.Stats()[0];
+                Expect(std::abs(resetStats.sampleRate - 48000.0) < 0.1, "Rate-change reset did not switch to 48 kHz");
+                Expect(std::floor(resetStats.sourceFrame) != resetStats.sourceFrame, "Rate-change reset lost fractional source position");
+                Expect(driver.MaximumBufferFrames() == static_cast<std::uint32_t>(256 + HighQualitySinc::Radius(1.0) + 2),
+                    "Fractional 48 kHz after rate-change reset lost sinc MaximumBufferFrames");
+                Expect(std::abs(resetStats.resamplerLookaheadMilliseconds - HighQualitySinc::Radius(1.0) / 48.0) < 1e-9,
+                    "Fractional 48 kHz after rate-change reset lost sinc lookahead stat");
+
+                std::vector<float> out48k;
+                bool drained = false;
+                for (unsigned tick = 0; tick < 80; ++tick) {
+                    driver.Service(pcm, false, 0);
+                    current->Tick();
+                    out48k.insert(out48k.end(), current->memory[0].begin(), current->memory[0].end());
+                    driver.DiscardConsumed(pcm);
+                    if (driver.IsDrained(pcm)) { drained = true; break; }
+                }
+                Expect(drained && driver.MinimumFramesAvailable(pcm) == 0, "Post-reset fractional 48 kHz failed to drain");
+                const double passbandDb = db(toneAmplitude(out48k, 48000.0, 19000.0, 400) / 0.5);
+                Expect(std::abs(passbandDb) < 0.1, "Post-reset fractional 48 kHz fell back to linear interpolation");
+                driver.Pause();
+                std::cout << "ASIO 44.1->48 kHz reset (clockSync=false): 19 kHz error=" << passbandDb << " dB\n";
+            }
+        }
+        Expect(opens==releases,"Non-48 kHz / fractional delay tests leaked driver");
         std::cout<<"ASIO 16-channel callback mapping, silence, underrun, reset, stop and failure cleanup passed\n";
         return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n';return 1; }

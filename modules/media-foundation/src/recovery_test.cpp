@@ -1,0 +1,1184 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Automated synthetic tests for async preview drain, +/-100 ppm bounded
+// micro-slip, underrun late-frame hold, and AUDCLNT_E_DEVICE_INVALIDATED
+// worker recovery.
+#include "transform.h"
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace {
+
+constexpr UINT32 kRate = 48000;
+constexpr UINT32 kFrameSamples = 480;
+constexpr UINT32 kChannels = 4; // L, R, LFE bed + 1 dynamic object
+
+struct SyntheticFrameData {
+  std::vector<int32_t> pcm;
+  std::vector<uint8_t> labels;
+  std::vector<NspObject> objects;
+  std::vector<NspEvent> events;
+  UINT64 start = 0;
+  INT64 pts = 0;
+  NspFrame view{};
+};
+
+static std::unique_ptr<SyntheticFrameData>
+makeSyntheticFrame(UINT64 frameIndex, INT64 pts100ns,
+                   UINT32 dynamicObjectId = 100u) {
+  auto data = std::make_unique<SyntheticFrameData>();
+  data->start = frameIndex * kFrameSamples;
+  data->pts = pts100ns;
+  data->pcm.resize(size_t(kFrameSamples) * kChannels);
+  data->labels = {0, 1, 3, 24}; // FL, FR, LFE, Dynamic Object
+  data->objects = {{dynamicObjectId, 3u}};
+  NspEvent ev{};
+  ev.id = dynamicObjectId;
+  ev.flags = 1u;
+  ev.sample_pos = data->start;
+  ev.pos[0] = 0.25 * std::sin(double(frameIndex) * 0.1);
+  ev.pos[1] = 0.75;
+  ev.pos[2] = 0.1;
+  ev.gain_db = 0.f;
+  ev.ramp = kFrameSamples;
+  data->events = {ev};
+
+  constexpr double twoPi = 6.28318530717958647692;
+  for (UINT32 n = 0; n < kFrameSamples; n++) {
+    UINT64 s = data->start + n;
+    double sineL = std::sin(twoPi * 440.0 * double(s) / double(kRate));
+    double sineR = std::sin(twoPi * 880.0 * double(s) / double(kRate));
+    double impulse = (n == 0) ? 0.5 : 0.0;
+    double obj = std::sin(twoPi * 1000.0 * double(s) / double(kRate));
+    data->pcm[size_t(n) * kChannels + 0] = int32_t(sineL * 2000000.0);
+    data->pcm[size_t(n) * kChannels + 1] = int32_t(sineR * 2000000.0);
+    data->pcm[size_t(n) * kChannels + 2] = int32_t(impulse * 2000000.0);
+    data->pcm[size_t(n) * kChannels + 3] = int32_t(obj * 2000000.0);
+  }
+  data->view = {data->pcm.data(),
+                data->labels.data(),
+                data->objects.data(),
+                data->events.data(),
+                pts100ns,
+                kRate,
+                kFrameSamples,
+                kChannels,
+                UINT32(data->objects.size()),
+                UINT32(data->events.size()),
+                0u};
+  return data;
+}
+
+struct MockDecoderContext {
+  std::deque<std::unique_ptr<SyntheticFrameData>> frames;
+  UINT64 nextIndex = 0;
+  UINT32 nextObjectId = 100u;
+  std::atomic<UINT64> released{0};
+};
+
+static NspDecoder *mockCreate(uint32_t) {
+  return reinterpret_cast<NspDecoder *>(new MockDecoderContext());
+}
+static void mockDestroy(NspDecoder *dec) {
+  delete reinterpret_cast<MockDecoderContext *>(dec);
+}
+static int32_t mockReset(NspDecoder *dec) {
+  auto *ctx = reinterpret_cast<MockDecoderContext *>(dec);
+  ctx->frames.clear();
+  ctx->nextIndex = 0;
+  return 0;
+}
+static int32_t mockPush(NspDecoder *dec, const uint8_t *, size_t, int64_t pts) {
+  auto *ctx = reinterpret_cast<MockDecoderContext *>(dec);
+  ctx->frames.push_back(
+      makeSyntheticFrame(ctx->nextIndex++, pts, ctx->nextObjectId));
+  return 0;
+}
+static int32_t mockFront(NspDecoder *dec, NspFrame *out) {
+  auto *ctx = reinterpret_cast<MockDecoderContext *>(dec);
+  if (ctx->frames.empty())
+    return 0;
+  *out = ctx->frames.front()->view;
+  return 1;
+}
+static int32_t mockPop(NspDecoder *dec) {
+  auto *ctx = reinterpret_cast<MockDecoderContext *>(dec);
+  if (ctx->frames.empty())
+    return -1;
+  ctx->frames.pop_front();
+  return 0;
+}
+static NspOwnedFrame *mockTake(NspDecoder *dec) {
+  auto *ctx = reinterpret_cast<MockDecoderContext *>(dec);
+  if (ctx->frames.empty())
+    return nullptr;
+  auto *raw = ctx->frames.front().release();
+  ctx->frames.pop_front();
+  return reinterpret_cast<NspOwnedFrame *>(raw);
+}
+static void mockReleaseFrame(NspOwnedFrame *owned) {
+  delete reinterpret_cast<SyntheticFrameData *>(owned);
+}
+static int32_t mockViewFrame(const NspOwnedFrame *owned, NspFrame *out) {
+  if (!owned || !out)
+    return -1;
+  *out = reinterpret_cast<const SyntheticFrameData *>(owned)->view;
+  return 0;
+}
+static uint64_t mockFrameStart(const NspOwnedFrame *owned) {
+  return reinterpret_cast<const SyntheticFrameData *>(owned)->start;
+}
+
+static void wireMockDecoder(Decoder &d, MockDecoderContext *ctx) {
+  d.context = reinterpret_cast<NspDecoder *>(ctx);
+  d.create = mockCreate;
+  d.destroy = mockDestroy;
+  d.reset = mockReset;
+  d.push = mockPush;
+  d.front = mockFront;
+  d.pop = mockPop;
+  d.take = mockTake;
+  d.releaseFrame = mockReleaseFrame;
+  d.viewFrame = mockViewFrame;
+  d.frameStart = mockFrameStart;
+}
+
+// --- Mock COM Objects for SpatialSubmitter::run() ---
+
+struct MockClock final : IMFPresentationClock {
+  std::atomic<LONG> refs{1};
+  std::atomic<MFCLOCK_STATE> state{MFCLOCK_STATE_RUNNING};
+  std::atomic<LONGLONG> time100ns{0};
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    if (iid == IID_IUnknown || iid == __uuidof(IMFClock) ||
+        iid == __uuidof(IMFPresentationClock)) {
+      *out = static_cast<IMFPresentationClock *>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    LONG n = --refs;
+    if (!n)
+      delete this;
+    return n;
+  }
+  HRESULT STDMETHODCALLTYPE GetClockCharacteristics(DWORD *c) override {
+    *c = 0;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetCorrelatedTime(DWORD, LONGLONG *t,
+                                              MFTIME *s) override {
+    *t = time100ns.load();
+    *s = *t;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetContinuityKey(DWORD *k) override {
+    *k = 0;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetState(DWORD, MFCLOCK_STATE *s) override {
+    *s = state.load();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetProperties(MFCLOCK_PROPERTIES *p) override {
+    memset(p, 0, sizeof(*p));
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetTimeSource(IMFPresentationTimeSource *) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetTimeSource(IMFPresentationTimeSource **) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetTime(MFTIME *t) override {
+    *t = time100ns.load();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE AddClockStateSink(IMFClockStateSink *) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE RemoveClockStateSink(IMFClockStateSink *) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE Start(LONGLONG t) override {
+    time100ns.store(t);
+    state.store(MFCLOCK_STATE_RUNNING);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE Stop() override {
+    state.store(MFCLOCK_STATE_STOPPED);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE Pause() override {
+    state.store(MFCLOCK_STATE_PAUSED);
+    return S_OK;
+  }
+};
+
+struct MockAudioObject;
+struct MockRenderStream;
+
+struct MockAudioHarness {
+  std::atomic<UINT32> activations{0};
+  std::atomic<UINT32> defaultEndpointCalls{0};
+  std::atomic<UINT32> cyclesCompleted{0};
+  std::atomic<int32_t> liveObjects{0};
+  std::atomic<UINT32> objectsCreated{0};
+  std::atomic<UINT32> objectsReleased{0};
+  std::atomic<UINT32> endOfStreamCalls{0};
+  std::atomic<UINT64> nonzeroBuffersAtEnd{0};
+  std::atomic<UINT64> nonzeroBuffersAtInvalidatedEnd{0};
+  std::atomic<bool> failGetDeviceOnce{false};
+  std::atomic<bool> injectInvalidateOnBegin{false};
+  std::atomic<bool> injectInvalidateOnEnd{false};
+  std::atomic<bool> injectInvalidateOnSetPosition{false};
+  std::atomic<bool> injectInvalidateOnReset{false};
+  std::atomic<UINT32> periodFrames{kFrameSamples};
+  std::function<void()> onSetPosition;
+  std::mutex eventLock;
+  std::mutex objectLock;
+  std::vector<MockAudioObject *> liveObjectList;
+  HANDLE audioEvent = nullptr;
+  HANDLE cycleDoneEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+  ~MockAudioHarness() {
+    if (cycleDoneEvent)
+      CloseHandle(cycleDoneEvent);
+  }
+  void setAudioEvent(HANDLE ev) {
+    std::lock_guard g(eventLock);
+    audioEvent = ev;
+  }
+  void triggerCycle() {
+    HANDLE ev = nullptr;
+    {
+      std::lock_guard g(eventLock);
+      ev = audioEvent;
+    }
+    if (ev)
+      SetEvent(ev);
+  }
+  void registerObject(MockAudioObject *obj) {
+    std::lock_guard g(objectLock);
+    liveObjectList.push_back(obj);
+    liveObjects.fetch_add(1);
+    objectsCreated.fetch_add(1);
+  }
+  void unregisterObject(MockAudioObject *obj) {
+    std::lock_guard g(objectLock);
+    auto it = std::find(liveObjectList.begin(), liveObjectList.end(), obj);
+    assert(it != liveObjectList.end());
+    liveObjectList.erase(it);
+    liveObjects.fetch_sub(1);
+    objectsReleased.fetch_add(1);
+  }
+};
+
+struct MockAudioObject final : ISpatialAudioObject {
+  std::atomic<LONG> refs{1};
+  AudioObjectType type = AudioObjectType_None;
+  MockAudioHarness *harness = nullptr;
+  MockRenderStream *ownerStream = nullptr;
+  std::vector<float> buf;
+  MockAudioObject(AudioObjectType t, MockAudioHarness *h, MockRenderStream *s)
+      : type(t), harness(h), ownerStream(s), buf(4096, 0.f) {
+    if (harness)
+      harness->registerObject(this);
+  }
+  ~MockAudioObject() {
+    if (harness)
+      harness->unregisterObject(this);
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    if (iid == IID_IUnknown || iid == __uuidof(ISpatialAudioObjectBase) ||
+        iid == __uuidof(ISpatialAudioObject)) {
+      *out = static_cast<ISpatialAudioObject *>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    LONG n = --refs;
+    assert(n >= 0);
+    if (!n)
+      delete this;
+    return n;
+  }
+  HRESULT STDMETHODCALLTYPE GetBuffer(BYTE **b, UINT32 *len) override {
+    *b = reinterpret_cast<BYTE *>(buf.data());
+    *len = UINT32(buf.size() * sizeof(float));
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetEndOfStream(UINT32) override {
+    if (harness)
+      harness->endOfStreamCalls.fetch_add(1);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE IsActive(BOOL *a) override {
+    *a = TRUE;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetAudioObjectType(AudioObjectType *t) override {
+    *t = type;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetPosition(float, float, float) override {
+    if (harness && harness->onSetPosition)
+      harness->onSetPosition();
+    if (harness && harness->injectInvalidateOnSetPosition.exchange(false))
+      return AUDCLNT_E_DEVICE_INVALIDATED;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetVolume(float) override { return S_OK; }
+};
+
+struct MockRenderStream final : ISpatialAudioObjectRenderStream {
+  std::atomic<LONG> refs{1};
+  MockAudioHarness *harness = nullptr;
+  explicit MockRenderStream(MockAudioHarness *h) : harness(h) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    if (iid == IID_IUnknown ||
+        iid == __uuidof(ISpatialAudioObjectRenderStreamBase) ||
+        iid == __uuidof(ISpatialAudioObjectRenderStream)) {
+      *out = static_cast<ISpatialAudioObjectRenderStream *>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    LONG n = --refs;
+    if (!n)
+      delete this;
+    return n;
+  }
+  HRESULT STDMETHODCALLTYPE GetAvailableDynamicObjectCount(UINT32 *c) override {
+    *c = 128;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetService(REFIID, void **) override {
+    return E_NOINTERFACE;
+  }
+  HRESULT STDMETHODCALLTYPE Start() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE Stop() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE Reset() override {
+    if (harness->injectInvalidateOnReset.exchange(false))
+      return AUDCLNT_E_DEVICE_INVALIDATED;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE BeginUpdatingAudioObjects(UINT32 *avail,
+                                                      UINT32 *frames) override {
+    if (harness->injectInvalidateOnBegin.exchange(false))
+      return AUDCLNT_E_DEVICE_INVALIDATED;
+    *avail = 128;
+    *frames = harness->periodFrames.load();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE EndUpdatingAudioObjects() override {
+    UINT64 nonzeroBuffers = 0;
+    {
+      std::lock_guard g(harness->objectLock);
+      UINT32 frames = harness->periodFrames.load();
+      for (auto *obj : harness->liveObjectList) {
+        if (obj->ownerStream != this)
+          continue;
+        bool hasNonzero = false;
+        for (UINT32 i = 0; i < frames && i < obj->buf.size(); i++) {
+          if (obj->buf[i] != 0.f) {
+            hasNonzero = true;
+            break;
+          }
+        }
+        if (hasNonzero)
+          nonzeroBuffers++;
+      }
+    }
+    if (harness->injectInvalidateOnEnd.exchange(false)) {
+      harness->nonzeroBuffersAtInvalidatedEnd.fetch_add(nonzeroBuffers);
+      return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
+    harness->nonzeroBuffersAtEnd.fetch_add(nonzeroBuffers);
+    harness->cyclesCompleted.fetch_add(1);
+    SetEvent(harness->cycleDoneEvent);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE ActivateSpatialAudioObject(
+      AudioObjectType type, ISpatialAudioObject **out) override {
+    *out = new MockAudioObject(type, harness, this);
+    return S_OK;
+  }
+};
+
+struct MockSpatialClient final : ISpatialAudioClient {
+  std::atomic<LONG> refs{1};
+  MockAudioHarness *harness = nullptr;
+  explicit MockSpatialClient(MockAudioHarness *h) : harness(h) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    if (iid == IID_IUnknown || iid == __uuidof(ISpatialAudioClient)) {
+      *out = static_cast<ISpatialAudioClient *>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    LONG n = --refs;
+    if (!n)
+      delete this;
+    return n;
+  }
+  HRESULT STDMETHODCALLTYPE GetStaticObjectPosition(AudioObjectType, float *x,
+                                                    float *y,
+                                                    float *z) override {
+    *x = *y = *z = 0;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE
+  GetNativeStaticObjectTypeMask(AudioObjectType *m) override {
+    *m = AudioObjectType(AudioObjectType_FrontLeft |
+                         AudioObjectType_FrontRight |
+                         AudioObjectType_LowFrequency);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetMaxDynamicObjectCount(UINT32 *v) override {
+    *v = 128;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE
+  GetSupportedAudioObjectFormatEnumerator(IAudioFormatEnumerator **) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetMaxFrameCount(const WAVEFORMATEX *,
+                                             UINT32 *c) override {
+    *c = 4096;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE
+  IsAudioObjectFormatSupported(const WAVEFORMATEX *) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE
+  IsSpatialAudioStreamAvailable(REFIID, const PROPVARIANT *) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE ActivateSpatialAudioStream(
+      const PROPVARIANT *params, REFIID, void **out) override {
+    auto *p = reinterpret_cast<const SpatialAudioObjectRenderStreamActivationParams *>(
+        params->blob.pBlobData);
+    harness->setAudioEvent(p->EventHandle);
+    harness->activations.fetch_add(1);
+    *out = new MockRenderStream(harness);
+    return S_OK;
+  }
+};
+
+struct MockMMDevice final : IMMDevice {
+  std::atomic<LONG> refs{1};
+  MockAudioHarness *harness = nullptr;
+  explicit MockMMDevice(MockAudioHarness *h) : harness(h) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    if (iid == IID_IUnknown || iid == __uuidof(IMMDevice)) {
+      *out = static_cast<IMMDevice *>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    LONG n = --refs;
+    if (!n)
+      delete this;
+    return n;
+  }
+  HRESULT STDMETHODCALLTYPE Activate(REFIID, DWORD, PROPVARIANT *,
+                                     void **out) override {
+    *out = new MockSpatialClient(harness);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OpenPropertyStore(DWORD, IPropertyStore **) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetId(LPWSTR *) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetState(DWORD *s) override {
+    *s = 1;
+    return S_OK;
+  }
+};
+
+struct MockDeviceEnumerator final : IMMDeviceEnumerator {
+  std::atomic<LONG> refs{1};
+  MockAudioHarness *harness = nullptr;
+  explicit MockDeviceEnumerator(MockAudioHarness *h) : harness(h) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+    if (!out)
+      return E_POINTER;
+    *out = nullptr;
+    if (iid == IID_IUnknown || iid == __uuidof(IMMDeviceEnumerator)) {
+      *out = static_cast<IMMDeviceEnumerator *>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    LONG n = --refs;
+    if (!n)
+      delete this;
+    return n;
+  }
+  HRESULT STDMETHODCALLTYPE EnumAudioEndpoints(EDataFlow, DWORD,
+                                               IMMDeviceCollection **) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetDefaultAudioEndpoint(EDataFlow flow, ERole role,
+                                                    IMMDevice **out) override {
+    assert(flow == eRender && role == eConsole);
+    harness->defaultEndpointCalls.fetch_add(1);
+    *out = new MockMMDevice(harness);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetDevice(LPCWSTR, IMMDevice **out) override {
+    if (harness->failGetDeviceOnce.exchange(false))
+      return E_FAIL;
+    *out = new MockMMDevice(harness);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE
+  RegisterEndpointNotificationCallback(IMMNotificationClient *) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE
+  UnregisterEndpointNotificationCallback(IMMNotificationClient *) override {
+    return S_OK;
+  }
+};
+
+// --- Test 1: Async preview (spatial == nullptr) drain test ---
+static void testAsyncPreviewDrain() {
+  TransformBase mft;
+  mft.preview = true;
+  mft.spatialEnabled = false;
+  mft.asynchronous = true;
+  mft.bits = 32;
+  mft.async = std::make_unique<AsyncMftState>();
+  assert(SUCCEEDED(mft.async->init([&] {
+    std::lock_guard guard(mft.mutex);
+    mft.pumpLocked();
+  })));
+  assert(SUCCEEDED(MFCreateMediaType(&mft.input)));
+  assert(SUCCEEDED(MFCreateMediaType(&mft.output)));
+  auto *decCtx = new MockDecoderContext();
+  wireMockDecoder(mft.decoder, decCtx);
+
+  assert(SUCCEEDED(mft.handleMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)));
+
+  constexpr UINT32 totalBuffers = 100;
+  UINT32 needInputEvents = 0;
+  UINT32 haveOutputEvents = 0;
+  UINT64 decodedSamples = 0;
+  bool drainComplete = false;
+
+  auto nextEvent = [&](DWORD timeoutMs, MediaEventType &kind,
+                       HRESULT &status) -> bool {
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+      IMFMediaEvent *ev = nullptr;
+      HRESULT hr = mft.async->events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+      if (SUCCEEDED(hr)) {
+        ev->GetType(&kind);
+        ev->GetStatus(&status);
+        ev->Release();
+        return true;
+      }
+      if (std::chrono::steady_clock::now() >= deadline)
+        return false;
+      Sleep(1);
+    }
+  };
+
+  for (UINT32 i = 0; i < totalBuffers; i++) {
+    MediaEventType kind = MEUnknown;
+    HRESULT status = S_OK;
+    assert(nextEvent(200, kind, status));
+    assert(SUCCEEDED(status) && kind == METransformNeedInput);
+    needInputEvents++;
+
+    IMFSample *inSample = nullptr;
+    IMFMediaBuffer *inBuf = nullptr;
+    assert(SUCCEEDED(MFCreateSample(&inSample)));
+    assert(SUCCEEDED(MFCreateMemoryBuffer(16, &inBuf)));
+    BYTE *p = nullptr;
+    assert(SUCCEEDED(inBuf->Lock(&p, nullptr, nullptr)));
+    memset(p, 0x11, 16);
+    inBuf->Unlock();
+    inBuf->SetCurrentLength(16);
+    inSample->AddBuffer(inBuf);
+    inBuf->Release();
+    inSample->SetSampleTime(LONGLONG(i) * kFrameSamples * 10000000LL / kRate);
+    assert(SUCCEEDED(mft.consume(0, inSample, 0)));
+    inSample->Release();
+
+    assert(nextEvent(200, kind, status));
+    assert(SUCCEEDED(status) && kind == METransformHaveOutput);
+    haveOutputEvents++;
+
+    MFT_OUTPUT_DATA_BUFFER out{};
+    DWORD outStatus = 0;
+    assert(SUCCEEDED(mft.produce(0, 1, &out, &outStatus)));
+    assert(out.pSample != nullptr);
+    IMFMediaBuffer *outBuf = nullptr;
+    assert(SUCCEEDED(out.pSample->ConvertToContiguousBuffer(&outBuf)));
+    DWORD len = 0;
+    BYTE *outBytes = nullptr;
+    assert(SUCCEEDED(outBuf->Lock(&outBytes, nullptr, &len)));
+    assert(len == kFrameSamples * 2 * 4);
+    outBuf->Unlock();
+    outBuf->Release();
+    out.pSample->Release();
+    decodedSamples += len / 8;
+  }
+
+  // Consume the trailing METransformNeedInput emitted after the 100th output.
+  {
+    MediaEventType kind = MEUnknown;
+    HRESULT status = S_OK;
+    assert(nextEvent(200, kind, status));
+    assert(SUCCEEDED(status) && kind == METransformNeedInput);
+  }
+
+  auto drainStart = std::chrono::steady_clock::now();
+  assert(SUCCEEDED(mft.handleMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)));
+  assert(SUCCEEDED(mft.handleMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)));
+  {
+    MediaEventType kind = MEUnknown;
+    HRESULT status = S_OK;
+    assert(nextEvent(200, kind, status));
+    assert(SUCCEEDED(status) && kind == METransformDrainComplete);
+    drainComplete = true;
+  }
+  auto drainMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - drainStart)
+                     .count();
+  assert(drainComplete && drainMs <= 200);
+  assert(needInputEvents == totalBuffers);
+  assert(haveOutputEvents == totalBuffers);
+  assert(decodedSamples == UINT64(totalBuffers) * kFrameSamples);
+  assert(SUCCEEDED(mft.shutdownMft()));
+  printf("{\"test\":\"asyncPreviewDrain\",\"passed\":true,\"inputs\":%u,"
+         "\"outputs\":%u,\"decodedSamples\":%llu,\"drainMs\":%lld}\n",
+         needInputEvents, haveOutputEvents, (unsigned long long)decodedSamples,
+         (long long)drainMs);
+}
+
+// --- Test 2: +/-100 ppm Clock Drift over 300s (30,000 cycles) ---
+static void testClockDrift(double ppm) {
+  Decoder decoder;
+  auto *decCtx = new MockDecoderContext();
+  wireMockDecoder(decoder, decCtx);
+
+  MockAudioHarness harness;
+  auto signal = std::make_shared<ProgressSignal>();
+  auto submit = std::make_unique<SpatialSubmitter>(decoder, signal);
+  submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+    *out = new MockDeviceEnumerator(&harness);
+    return S_OK;
+  };
+
+  auto *clock = new MockClock();
+  assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+  assert(harness.activations.load() == 1);
+
+  constexpr UINT32 totalCycles = 30000; // 300 seconds at 10 ms/cycle
+  UINT64 enqueuedFrames = 0;
+
+  auto pushOneFrame = [&]() {
+    LONGLONG pts = LONGLONG(enqueuedFrames * kFrameSamples) * 10000000LL / kRate;
+    assert(mockPush(decoder.context, nullptr, 0, pts) == 0);
+    NspFrame view{};
+    assert(mockFront(decoder.context, &view) == 1);
+    while (!submit->capacity(kFrameSamples)) {
+      signal->armed.store(true, std::memory_order_seq_cst);
+      if (submit->capacity(kFrameSamples)) {
+        signal->armed.store(false, std::memory_order_relaxed);
+        break;
+      }
+      assert(WaitForSingleObject(signal->event, 500) == WAIT_OBJECT_0);
+    }
+    assert(submit->enqueue(view) == S_OK);
+    enqueuedFrames++;
+  };
+
+  // Pre-fill a small buffer of frames so the worker never underruns.
+  for (int i = 0; i < 8; i++)
+    pushOneFrame();
+
+  double rateScale = 1.0 + ppm * 1e-6;
+  for (UINT32 cycle = 0; cycle < totalCycles; cycle++) {
+    while (submit->queuedSamples.load(std::memory_order_acquire) <
+           kFrameSamples * 8)
+      pushOneFrame();
+    LONGLONG simTime100ns =
+        LONGLONG(std::llround(double(cycle) * 100000.0 * rateScale));
+    clock->time100ns.store(simTime100ns);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  }
+
+  submit->stop();
+  UINT64 hardResyncs = submit->hardResyncs.load();
+  UINT64 maxStep = submit->maxCycleCursorStep.load();
+  UINT64 minStep = submit->minCycleCursorStep.load();
+  UINT64 maxDrift = submit->maxAbsDrift.load();
+  UINT64 lateDrops = submit->lateFramesDropped.load();
+  UINT64 slips = submit->slipSteps.load();
+  UINT64 submittedSamples = submit->submitted.load();
+
+  clock->Release();
+  decoder.close();
+
+  assert(hardResyncs == 0);
+  assert(maxStep <= 481 && minStep >= 479);
+  assert(maxDrift <= 240);
+  assert(lateDrops == 0);
+  assert(slips > 0);
+  assert(submittedSamples == UINT64(totalCycles) * kFrameSamples);
+
+  printf("{\"test\":\"clockDrift\",\"ppm\":%.1f,\"passed\":true,"
+         "\"cycles\":%u,\"submittedSamples\":%llu,\"hardResyncs\":%llu,"
+         "\"minStep\":%llu,\"maxStep\":%llu,\"maxAbsDrift\":%llu,"
+         "\"slipSteps\":%llu,\"lateFramesDropped\":%llu}\n",
+         ppm, totalCycles, (unsigned long long)submittedSamples,
+         (unsigned long long)hardResyncs, (unsigned long long)minStep,
+         (unsigned long long)maxStep, (unsigned long long)maxDrift,
+         (unsigned long long)slips, (unsigned long long)lateDrops);
+}
+
+// --- Test 3: Underrun late-frame hold test (2 empty cycles = 960 samples) ---
+static void testUnderrunLateFrameHold() {
+  Decoder decoder;
+  auto *decCtx = new MockDecoderContext();
+  wireMockDecoder(decoder, decCtx);
+
+  MockAudioHarness harness;
+  auto submit = std::make_unique<SpatialSubmitter>(decoder);
+  submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+    *out = new MockDeviceEnumerator(&harness);
+    return S_OK;
+  };
+
+  auto *clock = new MockClock();
+  assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+
+  auto enqueueFrame = [&](UINT64 idx) {
+    LONGLONG pts = LONGLONG(idx * kFrameSamples) * 10000000LL / kRate;
+    assert(mockPush(decoder.context, nullptr, 0, pts) == 0);
+    NspFrame view{};
+    assert(mockFront(decoder.context, &view) == 1);
+    assert(submit->enqueue(view) == S_OK);
+  };
+
+  // Cycle 0: deliver Frame 0
+  enqueueFrame(0);
+  clock->time100ns.store(0);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+
+  // Cycle 1 & Cycle 2: 2 consecutive empty cycles (960 samples / 20 ms)
+  clock->time100ns.store(100000); // 10 ms
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+
+  clock->time100ns.store(200000); // 20 ms
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+
+  // Cycle 3: delayed Frame 1 arrives
+  enqueueFrame(1);
+  clock->time100ns.store(300000); // 30 ms
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+
+  // Cycle 4: deliver Frame 2 so Frame 1 retires cleanly
+  enqueueFrame(2);
+  clock->time100ns.store(400000); // 40 ms
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+
+  // Cycle 5: retire Frame 2
+  clock->time100ns.store(500000); // 50 ms
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+
+  submit->stop();
+  UINT64 consumed = submit->consumedSamples.load();
+  UINT64 lateDrops = submit->lateFramesDropped.load();
+  UINT64 nonzero = submit->nonzero.load();
+
+  clock->Release();
+  decoder.close();
+
+  // All 3 submitted frames (3 * 480 = 1440 samples) must be consumed with 0 late drops.
+  assert(consumed == 3 * kFrameSamples);
+  assert(lateDrops == 0);
+  assert(nonzero > 0);
+
+  printf("{\"test\":\"underrunLateFrameHold\",\"passed\":true,"
+         "\"consumedSamples\":%llu,\"lateFramesDropped\":%llu,"
+         "\"nonzeroValues\":%llu}\n",
+         (unsigned long long)consumed, (unsigned long long)lateDrops,
+         (unsigned long long)nonzero);
+}
+
+// --- Test 4: AUDCLNT_E_DEVICE_INVALIDATED recovery test ---
+static void testDeviceInvalidationRecovery() {
+  TransformBase mft;
+  mft.preview = false;
+  mft.spatialEnabled = true;
+  mft.asynchronous = true;
+  mft.async = std::make_unique<AsyncMftState>();
+  assert(SUCCEEDED(mft.async->init([&] {
+    std::lock_guard guard(mft.mutex);
+    mft.pumpLocked();
+  })));
+  assert(SUCCEEDED(MFCreateMediaType(&mft.input)));
+  assert(SUCCEEDED(MFCreateMediaType(&mft.output)));
+  auto *decCtx = new MockDecoderContext();
+  wireMockDecoder(mft.decoder, decCtx);
+
+  MockAudioHarness harness;
+  mft.spatial = std::make_unique<SpatialSubmitter>(mft.decoder, mft.async->progress);
+  mft.spatial->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+    *out = new MockDeviceEnumerator(&harness);
+    return S_OK;
+  };
+
+  auto *clock = new MockClock();
+  assert(SUCCEEDED(mft.spatial->bind(clock, L"mock-endpoint", 0)));
+  assert(SUCCEEDED(mft.handleMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)));
+
+  auto enqueueOne = [&](UINT64 idx) {
+    LONGLONG pts = LONGLONG(idx * kFrameSamples) * 10000000LL / kRate;
+    assert(mockPush(mft.decoder.context, nullptr, 0, pts) == 0);
+    NspFrame view{};
+    assert(mockFront(mft.decoder.context, &view) == 1);
+    assert(mft.spatial->enqueue(view) == S_OK);
+  };
+
+  for (UINT64 i = 0; i < 6; i++)
+    enqueueOne(i);
+
+  // Normal cycle 0
+  clock->time100ns.store(0);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  while (mft.spatial->submitted.load() < kFrameSamples)
+    Sleep(1);
+  UINT64 beforeBeginFault = mft.spatial->submitted.load();
+  assert(beforeBeginFault == kFrameSamples);
+
+  // Fault 1: AUDCLNT_E_DEVICE_INVALIDATED from BeginUpdatingAudioObjects()
+  // Also fail GetDevice() once to exercise fallback to default eRender console endpoint.
+  harness.failGetDeviceOnce.store(true);
+  harness.injectInvalidateOnBegin.store(true);
+  auto t0 = std::chrono::steady_clock::now();
+  clock->time100ns.store(100000);
+  harness.triggerCycle();
+
+  while (harness.activations.load() < 2) {
+    assert(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
+    Sleep(5);
+  }
+  auto beginRecoverMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+  assert(beginRecoverMs < 500);
+  assert(harness.defaultEndpointCalls.load() >= 1);
+  assert(mft.spatial->error.load() == S_OK);
+
+  // Resume playback after fault 1
+  clock->time100ns.store(200000);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  while (mft.spatial->submitted.load() <= beforeBeginFault)
+    Sleep(1);
+  UINT64 afterBeginFault = mft.spatial->submitted.load();
+  assert(afterBeginFault > beforeBeginFault);
+
+  // Fault 2: AUDCLNT_E_DEVICE_INVALIDATED from EndUpdatingAudioObjects()
+  harness.injectInvalidateOnEnd.store(true);
+  auto t1 = std::chrono::steady_clock::now();
+  clock->time100ns.store(300000);
+  harness.triggerCycle();
+
+  while (harness.activations.load() < 3) {
+    assert(std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(500));
+    Sleep(5);
+  }
+  auto endRecoverMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t1)
+                          .count();
+  assert(endRecoverMs < 500);
+  assert(mft.spatial->error.load() == S_OK);
+
+  // Resume playback after fault 2
+  clock->time100ns.store(400000);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  while (mft.spatial->submitted.load() <= afterBeginFault)
+    Sleep(1);
+  UINT64 afterEndFault = mft.spatial->submitted.load();
+  assert(afterEndFault > afterBeginFault);
+
+  // Verify MFT emitted 0 MEError events
+  UINT32 meErrors = 0;
+  for (;;) {
+    IMFMediaEvent *ev = nullptr;
+    if (FAILED(mft.async->events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev)))
+      break;
+    MediaEventType kind = MEUnknown;
+    ev->GetType(&kind);
+    if (kind == MEError)
+      meErrors++;
+    ev->Release();
+  }
+  assert(meErrors == 0);
+  assert(mft.spatial->deviceRecoveries.load() == 2);
+
+  assert(SUCCEEDED(mft.shutdownMft()));
+  clock->Release();
+
+  printf("{\"test\":\"deviceInvalidationRecovery\",\"passed\":true,"
+         "\"beginRecoverMs\":%lld,\"endRecoverMs\":%lld,"
+         "\"activations\":%u,\"defaultEndpointFallbacks\":%u,"
+         "\"submittedSamples\":%llu,\"meErrors\":%u}\n",
+         (long long)beginRecoverMs, (long long)endRecoverMs,
+         harness.activations.load(), harness.defaultEndpointCalls.load(),
+         (unsigned long long)afterEndFault, meErrors);
+}
+
+// --- Test 5: Retired dynamic slot is not released again on invalidation ---
+static void testRetiredSlotNotDoubleReleasedOnInvalidation() {
+  Decoder decoder;
+  auto *decCtx = new MockDecoderContext();
+  wireMockDecoder(decoder, decCtx);
+
+  MockAudioHarness harness;
+  auto submit = std::make_unique<SpatialSubmitter>(decoder);
+  submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+    *out = new MockDeviceEnumerator(&harness);
+    return S_OK;
+  };
+
+  auto *clock = new MockClock();
+  assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+  assert(harness.activations.load() == 1);
+
+  auto enqueueWithObject = [&](UINT64 idx, UINT32 objId) {
+    decCtx->nextObjectId = objId;
+    LONGLONG pts = LONGLONG(idx * kFrameSamples) * 10000000LL / kRate;
+    assert(mockPush(decoder.context, nullptr, 0, pts) == 0);
+    NspFrame view{};
+    assert(mockFront(decoder.context, &view) == 1);
+    assert(submit->enqueue(view) == S_OK);
+  };
+
+  // Cycle 0: dynamic object 1001 renders (3 static beds + 1 dynamic = 4 objs).
+  enqueueWithObject(0, 1001u);
+  clock->time100ns.store(0);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(harness.liveObjects.load() == 4);
+  assert(harness.endOfStreamCalls.load() == 0);
+
+  // Cycle 1: switch to dynamic object 1002 and invalidate on EndUpdating.
+  // Object 1001 is retired by mix.retireInactive(retireSlot) before EndUpdating,
+  // then recoverDevice() tears down remaining active objects without double-releasing 1001.
+  enqueueWithObject(1, 1002u);
+  harness.injectInvalidateOnEnd.store(true);
+  auto t0 = std::chrono::steady_clock::now();
+  clock->time100ns.store(100000);
+  harness.triggerCycle();
+
+  while (harness.activations.load() < 2) {
+    assert(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
+    Sleep(5);
+  }
+  assert(harness.endOfStreamCalls.load() == 1);
+  assert(harness.liveObjects.load() == 0);
+  assert(harness.objectsCreated.load() == 5);
+  assert(harness.objectsReleased.load() == 5);
+  assert(submit->error.load() == S_OK);
+  assert(submit->deviceRecoveries.load() == 1);
+
+  // Cycle 2: resume cleanly on the rebuilt stream.
+  enqueueWithObject(2, 1002u);
+  clock->time100ns.store(200000);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(harness.liveObjects.load() == 4);
+
+  submit->stop();
+  clock->Release();
+  decoder.close();
+
+  assert(harness.liveObjects.load() == 0);
+  assert(harness.objectsCreated.load() == harness.objectsReleased.load());
+  printf("{\"test\":\"retiredSlotNotDoubleReleasedOnInvalidation\","
+         "\"passed\":true,\"endOfStreamCalls\":%u,\"objectsCreated\":%u,"
+         "\"objectsReleased\":%u,\"recoveries\":%llu}\n",
+         harness.endOfStreamCalls.load(), harness.objectsCreated.load(),
+         harness.objectsReleased.load(),
+         (unsigned long long)submit->deviceRecoveries.load());
+}
+
+// --- Test 6: Cross-generation invalidation does not submit old buffers ---
+static void testCrossGenerationInvalidationNoOldBufferSubmit() {
+  Decoder decoder;
+  auto *decCtx = new MockDecoderContext();
+  wireMockDecoder(decoder, decCtx);
+
+  MockAudioHarness harness;
+  auto submit = std::make_unique<SpatialSubmitter>(decoder);
+  submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+    *out = new MockDeviceEnumerator(&harness);
+    return S_OK;
+  };
+
+  auto *clock = new MockClock();
+  assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+  assert(harness.activations.load() == 1);
+
+  auto enqueueWithObject = [&](UINT64 idx, UINT32 objId) {
+    decCtx->nextObjectId = objId;
+    LONGLONG pts = LONGLONG(idx * kFrameSamples) * 10000000LL / kRate;
+    assert(mockPush(decoder.context, nullptr, 0, pts) == 0);
+    NspFrame view{};
+    assert(mockFront(decoder.context, &view) == 1);
+    assert(submit->enqueue(view) == S_OK);
+  };
+
+  // Generation 0: enqueue 3 frames and complete cycle 0.
+  enqueueWithObject(0, 2001u);
+  enqueueWithObject(1, 2001u);
+  enqueueWithObject(2, 2001u);
+  clock->time100ns.store(0);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(harness.nonzeroBuffersAtEnd.load() > 0);
+
+  // Cycle 1: during SetPosition, trigger flush() (generation 0 -> 1) and
+  // return AUDCLNT_E_DEVICE_INVALIDATED. Both SetPosition and EndUpdating
+  // invalidate; EndUpdating must receive all-zero buffers (no stale gen-0 PCM).
+  std::atomic<bool> flushedOnce{false};
+  harness.onSetPosition = [&]() {
+    if (!flushedOnce.exchange(true))
+      submit->flush();
+  };
+  harness.injectInvalidateOnSetPosition.store(true);
+  harness.injectInvalidateOnEnd.store(true);
+  auto t0 = std::chrono::steady_clock::now();
+  clock->time100ns.store(100000);
+  harness.triggerCycle();
+
+  while (harness.activations.load() < 2) {
+    assert(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
+    Sleep(5);
+  }
+  harness.onSetPosition = nullptr;
+  assert(flushedOnce.load());
+  assert(harness.nonzeroBuffersAtInvalidatedEnd.load() == 0);
+  assert(submit->error.load() == S_OK);
+
+  // Generation 1: reset decoder timeline and enqueue gen-1 frame.
+  mockReset(decoder.context);
+  enqueueWithObject(0, 2002u);
+  UINT64 nonzeroBeforeGen1 = harness.nonzeroBuffersAtEnd.load();
+  clock->time100ns.store(0);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(harness.nonzeroBuffersAtEnd.load() > nonzeroBeforeGen1);
+
+  // Generation 1 -> 2 transition with AUDCLNT_E_DEVICE_INVALIDATED on Reset().
+  harness.injectInvalidateOnReset.store(true);
+  submit->flush();
+  mockReset(decoder.context);
+  enqueueWithObject(0, 2003u);
+  auto t1 = std::chrono::steady_clock::now();
+  while (harness.activations.load() < 3) {
+    assert(std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(500));
+    Sleep(5);
+  }
+  assert(submit->error.load() == S_OK);
+
+  // Verify generation 2 renders cleanly on the newly recovered stream.
+  UINT64 nonzeroBeforeGen2 = harness.nonzeroBuffersAtEnd.load();
+  clock->time100ns.store(0);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(harness.nonzeroBuffersAtEnd.load() > nonzeroBeforeGen2);
+  assert(harness.nonzeroBuffersAtInvalidatedEnd.load() == 0);
+
+  submit->stop();
+  clock->Release();
+  decoder.close();
+
+  assert(harness.liveObjects.load() == 0);
+  assert(harness.objectsCreated.load() == harness.objectsReleased.load());
+  printf("{\"test\":\"crossGenerationInvalidationNoOldBufferSubmit\","
+         "\"passed\":true,\"nonzeroBuffersAtInvalidatedEnd\":%llu,"
+         "\"activations\":%u,\"recoveries\":%llu}\n",
+         (unsigned long long)harness.nonzeroBuffersAtInvalidatedEnd.load(),
+         harness.activations.load(),
+         (unsigned long long)submit->deviceRecoveries.load());
+}
+
+} // namespace
+
+int main() {
+  assert(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
+  assert(SUCCEEDED(MFStartup(MF_VERSION)));
+  testAsyncPreviewDrain();
+  testClockDrift(+100.0);
+  testClockDrift(-100.0);
+  testUnderrunLateFrameHold();
+  testDeviceInvalidationRecovery();
+  testRetiredSlotNotDoubleReleasedOnInvalidation();
+  testCrossGenerationInvalidationNoOldBufferSubmit();
+  MFShutdown();
+  CoUninitialize();
+  puts("{\"allRecoveryTestsPassed\":true}");
+  return 0;
+}
