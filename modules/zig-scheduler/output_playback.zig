@@ -7,6 +7,7 @@ pub const Session = struct {
     stream: *Stream,
     worker: *asio.Worker,
     retired: bool = false,
+    worker_destroyed: bool = false,
     wait_ms: u64,
     detail: [256:0]u8 = std.mem.zeroes([256:0]u8),
     pub fn create(allocator: std.mem.Allocator, value: asio.Backend.Config) !*Session {
@@ -61,17 +62,28 @@ pub const Session = struct {
         self.detail = self.worker.snapshot().detail;
         self.retire();
     }
-    fn retire(self: *Session) void {
+    pub fn retire(self: *Session) void {
+        if (self.retired) return;
         self.worker.requestExit();
-        // Preserve the owner process/resources if native cleanup cannot finish.
-        // No repeated driver reset/reopen and no forced thread termination.
-        while (!self.worker.tryDestroy()) std.time.sleep(std.time.ns_per_ms * 10);
+        // Bound teardown wait so shutdown finishes within 500 ms without
+        // forced thread termination. If a native driver call is hung, keep
+        // worker/stream memory alive rather than freeing under an active thread.
+        var timer = std.time.Timer.start() catch unreachable;
+        const deadline_ns: u64 = 450 * std.time.ns_per_ms;
+        while (true) {
+            if (self.worker.tryDestroy()) {
+                self.worker_destroyed = true;
+                break;
+            }
+            if (timer.read() >= deadline_ns) break;
+            std.time.sleep(std.time.ns_per_ms * 5);
+        }
         self.retired = true;
     }
     pub fn destroy(self: *Session) void {
         std.debug.assert(self.retired);
         const allocator = self.allocator;
-        self.stream.destroy();
+        if (self.worker_destroyed) self.stream.destroy();
         allocator.destroy(self);
     }
 };

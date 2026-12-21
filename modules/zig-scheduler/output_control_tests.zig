@@ -1,6 +1,7 @@
 const std = @import("std");
 const ctl = @import("output_control.zig");
 const asio = @import("asio_control.zig");
+const playback = @import("output_playback.zig");
 const expect = std.testing.expect;
 const Context = struct {
     entered: std.Thread.ResetEvent = .{},
@@ -9,6 +10,7 @@ const Context = struct {
     opens: usize = 0,
     closes: usize = 0,
     fail_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    fail_close: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     fail_start: bool = false,
     fn check(self: *Context) !void {
         const id = std.Thread.getCurrentId();
@@ -40,6 +42,7 @@ const Fake = struct {
     pub fn close(self: *Fake) !void {
         try self.context.check();
         self.context.closes += 1;
+        if (self.context.fail_close.load(.acquire)) return error.DriverClose;
     }
 };
 const Worker = ctl.Worker(Fake);
@@ -111,25 +114,42 @@ test "bounded reservations include unread results; expired commands never execut
     for (0..7) |_| try expect((try result(worker)).outcome == .expired);
     try finish(worker);
 }
-test "exit cancels queued work; failed cleanup retains worker until explicit retry" {
+test "exit cancels queued work; fail_stop still closes and exits within 500ms" {
     var context = Context{};
     context.fail_stop.store(true, .release);
     const worker = try Worker.create(std.testing.allocator, .{ .context = &context });
     _ = try worker.submit(1, .open, .{ .block = true }, null);
     try context.entered.timedWait(std.time.ns_per_s);
     _ = try worker.submit(1, .start, null, null);
+    var timer = try std.time.Timer.start();
     worker.requestExit();
     try std.testing.expectError(error.Closing, worker.submit(1, .open, .{}, null));
     context.release.set();
     try expect((try result(worker)).outcome == .cancelled);
     try expect((try result(worker)).outcome == .cancelled);
-    var timer = try std.time.Timer.start();
-    while (worker.snapshot().phase != .cleanup_failed and timer.read() < std.time.ns_per_s) std.time.sleep(std.time.ns_per_ms);
-    try std.testing.expectEqual(@as(?anyerror, error.DriverStop), worker.snapshot().failure);
-    try expect(!worker.tryDestroy() and context.closes == 0);
-    context.fail_stop.store(false, .release);
-    try finish(worker);
+    while (worker.snapshot().phase != .exited and timer.read() < 500 * std.time.ns_per_ms) std.time.sleep(std.time.ns_per_ms);
+    const snap = worker.snapshot();
+    try expect(snap.phase == .exited);
+    try std.testing.expectEqual(@as(?anyerror, error.DriverStop), snap.failure);
     try expect(context.closes == 1);
+    try expect(worker.tryDestroy());
+    try expect(timer.read() < 500 * std.time.ns_per_ms);
+}
+test "fail_close bounds cleanup retries and exits within 500ms" {
+    var context = Context{};
+    context.fail_stop.store(true, .release);
+    context.fail_close.store(true, .release);
+    const worker = try Worker.create(std.testing.allocator, .{ .context = &context });
+    _ = try worker.submit(1, .open, .{}, null);
+    try expect((try result(worker)).outcome == .ok);
+    var timer = try std.time.Timer.start();
+    worker.requestExit();
+    while (!worker.tryDestroy()) {
+        try expect(timer.read() < 500 * std.time.ns_per_ms);
+        std.time.sleep(std.time.ns_per_ms);
+    }
+    try expect(timer.read() < 500 * std.time.ns_per_ms);
+    try expect(context.closes >= 1 and context.closes <= 3);
 }
 test "in-flight deadline returns expired and cleans acquired resources" {
     var context = Context{};
@@ -187,4 +207,18 @@ test "actual ASIO ABI lifecycle stays on owner worker (fake DLL only)" {
         if (timer.read() > 3 * std.time.ns_per_s) return error.AsioExitTimeout;
         std.time.sleep(std.time.ns_per_ms);
     }
+    // Verify Session.retire completes within 500 ms and allows a clean subsequent open.
+    var session_config = try asio.Backend.Config.init(path, "asio:test");
+    session_config.clock_sync = false;
+    const first = try playback.Session.create(std.testing.allocator, session_config);
+    var retire_timer = try std.time.Timer.start();
+    first.retire();
+    const retire_ns = retire_timer.read();
+    try expect(first.worker_destroyed);
+    try expect(retire_ns < 500 * std.time.ns_per_ms);
+    first.destroy();
+    const second = try playback.Session.create(std.testing.allocator, session_config);
+    second.retire();
+    try expect(second.worker_destroyed);
+    second.destroy();
 }
