@@ -51,12 +51,17 @@ def main():
         "modules/audio-backends/src/sinc_resampler.cpp",
     ]
     libraries = ["-lole32", "-ladvapi32", "-luser32", "-luuid", "-lavrt", "-lwinmm"]
-    for name, source, adapter in (
-        ("asio-device", "modules/audio-backends/tests/asio_device_tests.cpp", []),
+    # asio-legacy executes ~10.2M HighQualitySinc frames across its 24-cell
+    # starvation matrix, stall-reset, spectral, and clock-gating tests (~42s
+    # pure compute on fast x86_64, longer on 2-vCPU CI runners); its internal
+    # concurrency waits enforce 5s deadlines so deadlocks fail fast.
+    for name, source, adapter, run_timeout in (
+        ("asio-device", "modules/audio-backends/tests/asio_device_tests.cpp", [], 30),
         (
             "asio-legacy",
             "modules/audio-backends/tests/asio_runtime_tests.cpp",
             ["modules/audio-backends/src/asio_layout_adapter.cpp"],
+            180,
         ),
     ):
         executable = output / (name + ".exe")
@@ -75,7 +80,9 @@ def main():
             env=env,
             check=True,
         )
-        subprocess.run([str(executable)], cwd=ROOT, env=env, check=True, timeout=30)
+        subprocess.run(
+            [str(executable)], cwd=ROOT, env=env, check=True, timeout=run_timeout
+        )
     # Check extracted real-driver/ABI and legacy adapter compatibility without
     # linking or starting a capture host, renderer or device.
     production = [flag for flag in flags if flag != "-DSPATIAL_AUDIO_ASIO_TESTING"]
@@ -130,7 +137,11 @@ def main():
         env=env,
         check=True,
     )
-    subprocess.run([str(executable)], cwd=ROOT, env=env, check=True, timeout=30)
+    # asio-c-api executes ~9.6M HighQualitySinc frames across its 24-cell
+    # clock-sync starvation matrix and stall-during-reset recovery (~35s pure
+    # compute on x86_64, longer on 2-vCPU CI runners); its internal concurrent
+    # handoff waits enforce 5s deadlines so deadlocks fail fast.
+    subprocess.run([str(executable)], cwd=ROOT, env=env, check=True, timeout=180)
     dll = output / "NSP.AsioOutput.dll"
     subprocess.run(
         [

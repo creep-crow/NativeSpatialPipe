@@ -1,6 +1,8 @@
 /* Synthetic 48 kHz / 480-frame recovery tests for Native-Capture.c:
- * 1. 10-block burst of -2 ring-full returns into drain() keeps worker alive,
- *    increments backpressureDrops, and delivers all post-burst packets.
+ * 1. 10-block burst of -2 ring-full returns (keyed by packet ordinal) keeps
+ *    worker alive, increments backpressureDrops to 10, and delivers all 10
+ *    post-burst packets across both normal (full 3-retry) and early-deadline
+ *    (4 ms cutoff) retry paths.
  * 2. Two concurrent producer threads calling nsp_capture_packet() record zero
  *    silent concurrent drops while queue capacity remains available.
  * 3. Vtable layout shift triggers locate_block() re-probe and resumes capture.
@@ -59,60 +61,217 @@ static void populate_endpoint(SyntheticEndpoint *ep, void *image_base, int32_t b
     for (int i = 0; i < 480; i++) ep->pcm[i] = 0.25f;
 }
 
+#define MAX_TRACKED_DROPS 10u
+
+typedef enum {
+    STUB_MODE_NORMAL = 0,
+    STUB_MODE_BACKPRESSURE_BURST = 1,
+    STUB_MODE_FATAL_ON_SECOND_CALL = 2
+} StubMode;
+
 typedef struct {
     volatile LONG calls;
     volatile LONG delivered;
-    int mode; /* 0 = normal, 1 = 10-block -2 burst, 2 = fatal -1 on call 2 */
-    volatile LONG burst_remaining;
+    StubMode mode;
+    uint32_t drop_burst_count;
+    uint32_t delay_retry_ms;
+    HANDLE first_call_gate;
+    LARGE_INTEGER qpc_hz;
+    uint32_t tracked_drop_count;
+    uint64_t tracked_drop_ordinals[MAX_TRACKED_DROPS];
+    uint32_t tracked_drop_attempts[MAX_TRACKED_DROPS];
+    uint32_t drop_attempts_total;
 } StubLink;
 
+static int parse_header_ordinal(const char *header, uint32_t nh, uint64_t *ordinal_out) {
+    static const char key[] = "\"ordinal\":";
+    const uint32_t key_len = (uint32_t)(sizeof(key) - 1);
+    if (!header || !ordinal_out || nh <= key_len) return 0;
+    for (uint32_t i = 0; i + key_len < nh; i++) {
+        if (memcmp(header + i, key, key_len) == 0) {
+            uint32_t pos = i + key_len;
+            if (pos >= nh || header[pos] < '0' || header[pos] > '9') return 0;
+            uint64_t val = 0;
+            while (pos < nh && header[pos] >= '0' && header[pos] <= '9') {
+                val = val * 10ULL + (uint64_t)(header[pos] - '0');
+                pos++;
+            }
+            *ordinal_out = val;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void wait_at_least_ms(const LARGE_INTEGER *hz, uint32_t ms) {
+    LARGE_INTEGER start, now;
+    QueryPerformanceCounter(&start);
+    uint64_t target_ticks = ((uint64_t)hz->QuadPart * (uint64_t)ms + 999ULL) / 1000ULL;
+    Sleep(ms);
+    for (;;) {
+        QueryPerformanceCounter(&now);
+        if ((uint64_t)(now.QuadPart - start.QuadPart) >= target_ticks) break;
+        SwitchToThread();
+    }
+}
+
+static void enqueue_packet_wait_slot(Capture *c, void *storage) {
+    for (int i = 0; i < 5000; i++) {
+        uint32_t w = (uint32_t)acquire(&c->write_seq);
+        uint32_t r = (uint32_t)acquire(&c->read_seq);
+        if (w - r < CAP) break;
+        Sleep(1);
+    }
+    nsp_capture_packet(c, storage);
+}
+
+static void wait_for_drain(Capture *c, uint32_t expected_read_seq) {
+    for (int i = 0; i < 5000; i++) {
+        if ((uint32_t)acquire(&c->read_seq) >= expected_read_seq) return;
+        Sleep(1);
+    }
+}
+
 static int stub_send(void *ctx, const char *header, uint32_t nh, const void *data, uint32_t nd) {
-    (void)header;
-    (void)nh;
     (void)data;
     (void)nd;
     StubLink *link = (StubLink *)ctx;
     LONG n = InterlockedIncrement(&link->calls);
-    if (link->mode == 1) {
-        /* Return -2 for all retry attempts of the first 10 packets (10 * 4 = 40 calls). */
-        if (n <= 40) return -2;
-    } else if (link->mode == 2) {
+    if (link->first_call_gate != NULL && n == 1) {
+        WaitForSingleObject(link->first_call_gate, 5000);
+    }
+    if (link->mode == STUB_MODE_BACKPRESSURE_BURST) {
+        uint64_t ordinal = 0;
+        int parsed = parse_header_ordinal(header, nh, &ordinal);
+        assert(parsed == 1);
+
+        int should_drop = 0;
+        uint32_t attempt_num = 0;
+        for (uint32_t i = 0; i < link->tracked_drop_count; i++) {
+            if (link->tracked_drop_ordinals[i] == ordinal) {
+                attempt_num = ++link->tracked_drop_attempts[i];
+                should_drop = 1;
+                break;
+            }
+        }
+        if (!should_drop && link->tracked_drop_count < link->drop_burst_count &&
+            link->tracked_drop_count < MAX_TRACKED_DROPS) {
+            uint32_t idx = link->tracked_drop_count++;
+            link->tracked_drop_ordinals[idx] = ordinal;
+            link->tracked_drop_attempts[idx] = 1;
+            attempt_num = 1;
+            should_drop = 1;
+        }
+        if (should_drop) {
+            link->drop_attempts_total++;
+            if (link->delay_retry_ms > 0 && attempt_num == 2) {
+                wait_at_least_ms(&link->qpc_hz, link->delay_retry_ms);
+            }
+            return -2;
+        }
+    } else if (link->mode == STUB_MODE_FATAL_ON_SECOND_CALL) {
         if (n == 2) return -1;
     }
     InterlockedIncrement(&link->delivered);
     return 0;
 }
 
-static void test_backpressure_burst_recovery(void) {
+static void test_backpressure_burst_normal_retry_recovery(void) {
     NspCaptureLayout layout;
     init_layout(&layout);
     uint8_t image_base[16] = {0};
     SyntheticEndpoint ep;
     populate_endpoint(&ep, image_base, 0x20);
 
-    StubLink link = {0, 0, 1, 0};
+    HANDLE start_gate = CreateEventW(NULL, TRUE, FALSE, NULL);
+    assert(start_gate != NULL);
+
+    StubLink link;
+    memset(&link, 0, sizeof(link));
+    link.mode = STUB_MODE_BACKPRESSURE_BURST;
+    link.drop_burst_count = 10;
+    link.first_call_gate = start_gate;
+    QueryPerformanceFrequency(&link.qpc_hz);
+
     Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
     assert(c != NULL);
 
-    /* Send 10 packets that hit -2 backpressure, then 10 post-burst packets. */
-    for (int i = 0; i < 10; i++) {
+    /* Fill CAP slots while the worker is held on ordinal 0's initial send so
+     * cur_w - r >= CAP - 1 exercises the SwitchToThread() normal 3-retry path. */
+    for (int i = 0; i < CAP; i++) {
         nsp_capture_packet(c, ep.storage);
-        Sleep(5);
     }
-    for (int i = 0; i < 10; i++) {
-        nsp_capture_packet(c, ep.storage);
-        Sleep(2);
+    assert(SetEvent(start_gate) != 0);
+    for (int i = CAP; i < 20; i++) {
+        enqueue_packet_wait_slot(c, ep.storage);
     }
+    wait_for_drain(c, 20);
     assert(nsp_capture_stop(c) == 0);
+    CloseHandle(start_gate);
 
     char report[16384];
     int len = nsp_capture_report(c, report, sizeof(report));
     assert(len > 0);
+    assert(c->dropped == 0);
     assert(c->send_errors == 0);
     assert(c->backpressure_drops == 10);
     assert(c->sent == 10);
     assert(link.delivered == 10);
     assert(strstr(report, "\"backpressureDrops\":10") != NULL);
+    assert(link.tracked_drop_count == 10);
+
+    uint32_t max_attempts = 0;
+    for (uint32_t i = 0; i < link.tracked_drop_count; i++) {
+        assert(link.tracked_drop_ordinals[i] == (uint64_t)i);
+        assert(link.tracked_drop_attempts[i] >= 2 && link.tracked_drop_attempts[i] <= 4);
+        if (link.tracked_drop_attempts[i] > max_attempts) {
+            max_attempts = link.tracked_drop_attempts[i];
+        }
+    }
+    /* At least the queue-full burst packets must complete all 3 extra retries (4 total attempts). */
+    assert(max_attempts == 4);
+    nsp_capture_destroy(c);
+}
+
+static void test_backpressure_burst_early_deadline_recovery(void) {
+    NspCaptureLayout layout;
+    init_layout(&layout);
+    uint8_t image_base[16] = {0};
+    SyntheticEndpoint ep;
+    populate_endpoint(&ep, image_base, 0x20);
+
+    StubLink link;
+    memset(&link, 0, sizeof(link));
+    link.mode = STUB_MODE_BACKPRESSURE_BURST;
+    link.drop_burst_count = 10;
+    link.delay_retry_ms = 5; /* Exceeds the 4 ms retry deadline on the first retry. */
+    QueryPerformanceFrequency(&link.qpc_hz);
+
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
+    assert(c != NULL);
+
+    /* Send 10 packets that hit -2 backpressure and early 4 ms cutoff, then 10 post-burst packets. */
+    for (int i = 0; i < 20; i++) {
+        enqueue_packet_wait_slot(c, ep.storage);
+    }
+    wait_for_drain(c, 20);
+    assert(nsp_capture_stop(c) == 0);
+
+    char report[16384];
+    int len = nsp_capture_report(c, report, sizeof(report));
+    assert(len > 0);
+    assert(c->dropped == 0);
+    assert(c->send_errors == 0);
+    assert(c->backpressure_drops == 10);
+    assert(c->sent == 10);
+    assert(link.delivered == 10);
+    assert(strstr(report, "\"backpressureDrops\":10") != NULL);
+    assert(link.tracked_drop_count == 10);
+    assert(link.drop_attempts_total == 20);
+    for (uint32_t i = 0; i < link.tracked_drop_count; i++) {
+        assert(link.tracked_drop_ordinals[i] == (uint64_t)i);
+        assert(link.tracked_drop_attempts[i] == 2);
+    }
     nsp_capture_destroy(c);
 }
 
@@ -139,7 +298,9 @@ static void test_concurrent_callbacks_and_vtable_reprobe(void) {
     populate_endpoint(&ep1, image_base, 0x20);
     populate_endpoint(&ep2, image_base, 0x20);
 
-    StubLink link = {0, 0, 0, 0};
+    StubLink link;
+    memset(&link, 0, sizeof(link));
+    link.mode = STUB_MODE_NORMAL;
     Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
     assert(c != NULL);
 
@@ -179,7 +340,9 @@ static void test_fatal_send_error_terminates_drain(void) {
     SyntheticEndpoint ep;
     populate_endpoint(&ep, image_base, 0x20);
 
-    StubLink link = {0, 0, 2, 0};
+    StubLink link;
+    memset(&link, 0, sizeof(link));
+    link.mode = STUB_MODE_FATAL_ON_SECOND_CALL;
     Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
     assert(c != NULL);
 
@@ -194,7 +357,8 @@ static void test_fatal_send_error_terminates_drain(void) {
 }
 
 int main(void) {
-    test_backpressure_burst_recovery();
+    test_backpressure_burst_normal_retry_recovery();
+    test_backpressure_burst_early_deadline_recovery();
     test_concurrent_callbacks_and_vtable_reprobe();
     test_fatal_send_error_terminates_drain();
     printf("Native-Capture recovery tests passed.\n");

@@ -55,6 +55,7 @@ while IFS= read -r -d '' file; do
   node --check "$file"
 done < <(git ls-files -z '*.js' '*.mjs')
 python tools/Check-MarkdownEncoding.py .
+python -m unittest discover -s tools/ci -p 'test_*.py' -v
 pre-commit run --all-files
 python tools/ci/Verify-Candidate.py
 ```
@@ -110,7 +111,53 @@ Windows CI builds the product and runs isolated contracts with:
 ./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source
 ```
 
-Individual contract suites:
+`tools/ci/Test-Candidate.ps1` runs all suites by default (`-Suite All`) and keeps
+all compiled test artifacts under `build/ci-test/`. To run one or more suites
+locally, pass `-Suite` with any combination of `Core`, `Wasapi`, `NativeCapture`,
+`Asio`, `SpatialRenderer`, `FreeSurround`, `LsacAdapter`, or `PackageRelease`:
+
+```powershell
+./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source -Suite Wasapi
+./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source -Suite Asio,SpatialRenderer
+```
+
+Individual offline suites (exact CI commands):
+
+```powershell
+$llvm = ./tools/Resolve-LlvmBin.ps1 -Tool 'clang.exe','clang++.exe','libunwind.dll'
+$env:PATH = "$llvm;$env:PATH"
+
+# 1. Mock-WASAPI C++20 suite
+New-Item -ItemType Directory -Force build/ci-test/wasapi | Out-Null
+& "$llvm/clang++.exe" -std=c++20 -O2 -DNSP_WASAPI_MOCK_TEST -DNOMINMAX -Imodules/audio-backends/src -Imodules/audio-backends/tests modules/audio-backends/tests/wasapi_pool_tests.cpp modules/audio-backends/src/wasapi_pool.cpp modules/audio-backends/src/sinc_resampler.cpp -o build/ci-test/wasapi/wasapi_pool_tests.exe
+./build/ci-test/wasapi/wasapi_pool_tests.exe
+
+# 2. Native-capture synthetic 48 kHz recovery suite
+New-Item -ItemType Directory -Force build/ci-test/native-capture | Out-Null
+& "$llvm/clang.exe" -O2 -fms-extensions -Wall -Wextra -Imodules/native-capture modules/native-capture/test_capture_recovery.c -o build/ci-test/native-capture/test_capture_recovery.exe
+./build/ci-test/native-capture/test_capture_recovery.exe
+
+# 3. ASIO fake-driver & Zig host-ABI suite + spatial-renderer gain-ramp suite
+python tools/asio-output/Test-DeviceModule.py --compiler "$llvm/clang++.exe" --output build/ci-test/asio --host-abi
+New-Item -ItemType Directory -Force build/ci-test/spatial-renderer | Out-Null
+& "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -DNOMINMAX -Imodules/audio-backends/src modules/audio-backends/tests/native_scene_gain_ramp_tests.cpp modules/audio-backends/src/native_scene.cpp modules/audio-backends/src/metadata_renderer.cpp modules/audio-backends/src/point_geometry.cpp modules/audio-backends/src/speaker_identity.cpp -o build/ci-test/spatial-renderer/native_scene_gain_ramp_tests.exe
+./build/ci-test/spatial-renderer/native_scene_gain_ramp_tests.exe
+
+# 4. FreeSurround 480-sample half-hop fidelity suite
+New-Item -ItemType Directory -Force build/ci-test/freesurround | Out-Null
+& "$llvm/clang.exe" -O2 -c modules/freesurround/vendor/kissfft/kiss_fft.c -o build/ci-test/freesurround/fft.o
+& "$llvm/clang.exe" -O2 -c modules/freesurround/vendor/kissfft/kiss_fftr.c -o build/ci-test/freesurround/fftr.o
+& "$llvm/clang++.exe" -std=c++20 -O2 -DTARGET_WINDOWS -DNSP_FS_WINDOW=480 -DNSP_FS_HALF_HOP modules/freesurround/test_fidelity.cpp modules/freesurround/freesurround.cpp modules/freesurround/vendor/FreeSurroundDecoder.cpp modules/freesurround/vendor/ChannelMaps.cpp build/ci-test/freesurround/fft.o build/ci-test/freesurround/fftr.o -o build/ci-test/freesurround/test_fidelity.exe
+./build/ci-test/freesurround/test_fidelity.exe
+
+# 5. LSAC adapter Rust unit tests
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --lib --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml --target-dir build/ci-test/lsac-adapter
+
+# 6. Release packaging Python unit tests (also runs on Linux in lint.yml)
+python -m unittest discover -s tools/ci -p 'test_*.py' -v
+```
+
+Other individual contract suites:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1

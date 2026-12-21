@@ -13,8 +13,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 2427,
-      "sha256": "9c8ac499342bd2add0acd9cc12f77f357e1c2ffd1f389727f7386db952f73626"
+      "bytes": 2545,
+      "sha256": "bffd7cf74fe3501a9aa3cd263cc92e6bbcb703727585ce9cc922cb3dbd0878ef"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 6491,
-      "sha256": "fe30779c39238045e0047e6813bf4ef6c27a6f70470a39fea35c1e9a6e71538f"
+      "bytes": 9980,
+      "sha256": "0705df5271be5eace57fa27cf792b59b9aef1acc3fa3dc56ab176412477db4a0"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -712,7 +712,7 @@
       "path": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourceSha256": "579e849ba33a4864b206b1c2c21c68838a725e9579114cd3de90e4e629015696",
-      "sha256": "5a9f2e4e2fb8d9b12b935c34022677eb798a168728afe5b15b9575564f91683f"
+      "sha256": "b525dc81411efa6b5e1d2dbaf03d18d93f2c9a6a82b80b968b41053c17804914"
     },
     {
       "path": "modules/audio-backends/tests/asio_c_header_test.c",
@@ -742,7 +742,7 @@
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourceSha256": "55961a7d424aa69943ace8613d6b2466511590f3f3de02eca11036b6449340e0",
-      "sha256": "b4d60964fbb76248db08aa7c8185459dc933034ab5d70b2c4c5db561cea5aa20"
+      "sha256": "e8c43a6885023a89802e9f0a898ec63ef5808030b413f829225ae4167aa7ad5d"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
@@ -4155,7 +4155,7 @@
     },
     {
       "path": "modules/native-capture/test_capture_recovery.c",
-      "sha256": "07e768ff44f5fcfe74d4e92ddbb15c31b5ce90fef3fd5cf29a6af723f30738ee",
+      "sha256": "e68e4d6168fee181870defd81c2bd172f55c5a48e7b47890bc3c5bdd805710e8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5571,7 +5571,7 @@
       "path": "tools/asio-output/Test-DeviceModule.py",
       "sourcePath": "tools/asio-output/Test-DeviceModule.py",
       "sourceSha256": "13e1c58aac9e746fa0a88be261a9ce472e55e5fe60e44a7492c597e16f9c1d77",
-      "sha256": "b68cfec21109aa91ef4e365b68b3c496c607e1bc20d59b470377a8c5403a53d1"
+      "sha256": "f31641d88700a30bc28f62c4624ce2e8b03f7fa76bf8e2afea1b1e9cbf793269"
     },
     {
       "path": "tools/asio-output/Test-HostAbi.zig",
@@ -5684,7 +5684,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "81390a116ebf52707dabf39bb6da8392d002bcc1f3e3c15d6b28f1dabd1ef89f",
+      "sha256": "16e5126f0e0ba258826917238282c727a97a397b11ed775101a66b9d1f3848c9",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
