@@ -16,6 +16,12 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": ".github/workflows/windows-release.yml",
+      "sha256": "8f9c85b2417792c4474ac90e90fe9dcd9665219f176567a090e7c48c22d20a44",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": ".gitignore",
       "sha256": "cb1a129e9dae80c239d64db883ba55ea90e200bc5da40b5e8c703f2ad5a6f950",
       "origin": "public-maintained",
@@ -329,7 +335,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "b04ea1a430330e4077f0615bef63b27b1e1ed89f5704271af9bda744b12b8552",
+      "sha256": "12adbfd0e06de9e1de4e6639da631f1be0bee51385904851c999314c4f65c7df",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -353,7 +359,7 @@
     },
     {
       "path": "docs/release.md",
-      "sha256": "11ccf28d467730c2e75473c0fa09ff72d879934ee0494031024fcac731206c43",
+      "sha256": "8a6ccbcb536243bf4bfe21ff8085e674be7c1b81c760d533ed7621f402063d62",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5485,6 +5491,12 @@
       "sha256": "612be1c7201c3331baa36aab067a33a9d9d26cb50985a461c4d0d9ef775b453c"
     },
     {
+      "path": "tools/ci/Package-Release.py",
+      "sha256": "bf11de64a85983ba2e4d3db7e9058d22543878f6e1a96adc8d81fd615687d976",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "tools/ci/Prepare-Windows.ps1",
       "sha256": "9c7e161ac7d2cf7779e10cbf0129767f140f88055d18f5a80b9448e147cc4574",
       "origin": "public-maintained",
@@ -5505,6 +5517,12 @@
     {
       "path": "tools/ci/Verify-Candidate.py",
       "sha256": "43755eaf9611bbb02ce42a14c87ffc0691f11b654725b8c45f840e7791c639e5",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "tools/ci/test_package_release.py",
+      "sha256": "32386b4ba985bd94c79188871a23d222efcd2f63a60b66a96541e9259266a221",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
