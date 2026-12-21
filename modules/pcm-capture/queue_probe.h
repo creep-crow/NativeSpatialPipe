@@ -19,6 +19,9 @@
 using PcmStreamId = std::array<uint64_t, 2>;
 struct QueueInfo {uint64_t base=0,mapping=0,control=0,stat=0;uint32_t pid=0,start=0,capacity=0,align=0,channels=0,mask=0,sampleRate=0;uint16_t formatTag=0;PcmStreamId streamId{};};
 static inline bool pcm_rate_supported(uint32_t rate){return rate==44100||rate==48000||rate==96000;}
+static inline bool pcm_mask_supported(uint32_t mask,uint32_t channels){
+ return channels>=1&&channels<=16&&mask&&(mask&~0x3ffffu)==0&&__builtin_popcount(mask)==static_cast<int>(channels);
+}
 static inline void pcm_parse_waveformat(const BYTE fmt[40],uint16_t& tag,uint32_t& channels,uint32_t& rate,uint32_t& mask,uint16_t& bits,uint32_t& sub){
  WORD rawTag=0,rawChannels=0,rawBits=0;DWORD rawRate=0,rawSub=0,rawMask=0;
  memcpy(&rawTag,fmt,2);memcpy(&rawChannels,fmt+2,2);memcpy(&rawRate,fmt+4,4);memcpy(&rawBits,fmt+14,2);rawSub=rawTag;
@@ -91,7 +94,7 @@ struct QueueProbe {
   q.channels=channels;q.mask=mask;q.sampleRate=rate;q.formatTag=tag;
   // The two verified APPX producers use a larger V1 ring with the same PCM format.
   const bool capacityOk=q.capacity<=65536||(q.streamId!=PcmStreamId{}&&q.capacity==0x4b000);
-  bool ok=channels>=1&&channels<=16&&pcm_rate_supported(rate)&&bits==32&&sub==WAVE_FORMAT_IEEE_FLOAT&&q.align==channels*4&&q.capacity&&capacityOk&&q.capacity%q.align==0&&end>=q.start&&end-q.start==q.capacity&&end<=16*1024*1024&&q.mask&&__builtin_popcount(q.mask)==static_cast<int>(channels);
+  bool ok=pcm_mask_supported(q.mask,channels)&&pcm_rate_supported(rate)&&bits==32&&sub==WAVE_FORMAT_IEEE_FLOAT&&q.align==channels*4&&q.capacity&&capacityOk&&q.capacity%q.align==0&&end>=q.start&&end-q.start==q.capacity&&end<=16*1024*1024;
   if(!ok)formatRejected++;return ok;
  }
  std::set<DWORD> eligible(IMMDeviceEnumerator* enumerator){

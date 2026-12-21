@@ -441,7 +441,9 @@ int main() {
         assert(!capture.inspect(probeQueue.info.base, inspected, allowed));
         probeQueue.write_object_and_stat(48000, 2, 0x7u, WAVE_FORMAT_EXTENSIBLE);
         assert(!capture.inspect(probeQueue.info.base, inspected, allowed));
-        assert(capture.formatRejected.load() == rejBefore + 4);
+        probeQueue.write_object_and_stat(48000, 1, 0x40000u, WAVE_FORMAT_EXTENSIBLE);
+        assert(!capture.inspect(probeQueue.info.base, inspected, allowed));
+        assert(capture.formatRejected.load() == rejBefore + 5);
     }
 
     // Mid-stream format switch at fixed q.base for both non-APPX (streamId == 0) and APPX queues:

@@ -1,4 +1,5 @@
 #include "pcm_ingress.cpp"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <limits>
@@ -155,18 +156,34 @@ static double goertzel_power(const std::vector<float>& samples, double freqHz, d
 }
 
 static void test_layout_beacons() {
+ static constexpr std::array<uint32_t, 12> kCroksorBedTypes = {
+  2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096
+ };
+ auto is_croksor_bed = [&](uint32_t t) {
+  for (uint32_t b : kCroksorBedTypes) if (b == t) return true;
+  return false;
+ };
  struct LayoutCase {
   const char* name;
   uint32_t mask;
+  uint32_t inChannels;
   std::vector<uint32_t> expectedBeds;
+  bool folded;
+  // For each input channel c, expected output channel indices receiving beacon c.
+  std::vector<std::vector<uint32_t>> expectedTargets;
  };
+ const std::vector<uint32_t> kCore714Beds = {2, 4, 8, 16, 128, 256, 32, 64, 512, 1024, 2048, 4096};
  const std::vector<LayoutCase> layouts = {
-  {"mono", 0x4u, {8}},
-  {"stereo", 0x3u, {2, 4}},
-  {"5.1", 0x3fu, {2, 4, 8, 16, 128, 256}},
-  {"7.1.4", 0x2d63fu, {2, 4, 8, 16, 128, 256, 32, 64, 512, 1024, 2048, 4096}},
-  {"9.1.6-14ch", 0x2d6ffu, {2, 4, 8, 16, 128, 256, 262144, 524288, 32, 64, 512, 1024, 2048, 4096}},
-  {"9.1.6-16ch", 0x3f6ffu, {2, 4, 8, 16, 128, 256, 262144, 524288, 32, 64, 512, 16384, 1024, 2048, 32768, 4096}},
+  {"mono", 0x4u, 1, {8}, false, {{0}}},
+  {"stereo", 0x3u, 2, {2, 4}, false, {{0}, {1}}},
+  {"5.1", 0x3fu, 6, {2, 4, 8, 16, 128, 256}, false, {{0}, {1}, {2}, {3}, {4}, {5}}},
+  {"7.1.4", 0x2d63fu, 12, kCore714Beds, false, {{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {9}, {10}, {11}}},
+  // 9.1.6-14ch (0x2d6ff): FLC (in 6) -> FL (0) + C (2), FRC (in 7) -> FR (1) + C (2).
+  {"9.1.6-14ch", 0x2d6ffu, 14, kCore714Beds, true,
+   {{0}, {1}, {2}, {3}, {4}, {5}, {0, 2}, {1, 2}, {6}, {7}, {8}, {9}, {10}, {11}}},
+  // 9.1.6-16ch (0x3f6ff): FLC -> FL+C, FRC -> FR+C, TFC (in 11) -> TFL (8) + TFR (9), TBC (in 14) -> TBL (10) + TBR (11).
+  {"9.1.6-16ch", 0x3f6ffu, 16, kCore714Beds, true,
+   {{0}, {1}, {2}, {3}, {4}, {5}, {0, 2}, {1, 2}, {6}, {7}, {8}, {8, 9}, {9}, {10}, {10, 11}, {11}}},
  };
  static constexpr double kPrimes[16] = {
   311.0, 419.0, 521.0, 631.0, 733.0, 839.0, 941.0, 1049.0,
@@ -174,48 +191,88 @@ static void test_layout_beacons() {
  };
  constexpr double kTwoPi = 6.283185307179586476925286766559;
  for (const auto& layout : layouts) {
-  const uint32_t ch = static_cast<uint32_t>(layout.expectedBeds.size());
-  assert(static_cast<uint32_t>(__builtin_popcount(layout.mask)) == ch);
+  const uint32_t inCh = layout.inChannels;
+  const uint32_t outCh = static_cast<uint32_t>(layout.expectedBeds.size());
+  assert(static_cast<uint32_t>(__builtin_popcount(layout.mask)) == inCh);
+  assert(outCh <= PCM_BED_MAX_CHANNELS);
   PcmIngress ingress;
   CapturedPackets captured;
   ingress.pipeline = &captured;
   ingress.submitLeased = capture_packet;
   constexpr uint32_t totalBlocks = 10;
   constexpr uint32_t blockFrames = 480;
-  std::vector<float> interleaved(blockFrames * ch);
+  std::vector<float> interleaved(blockFrames * inCh);
   for (uint32_t b = 0; b < totalBlocks; ++b) {
    for (uint32_t f = 0; f < blockFrames; ++f) {
     const double t = static_cast<double>(b * blockFrames + f) / 48000.0;
-    for (uint32_t c = 0; c < ch; ++c) {
-     interleaved[f * ch + c] = static_cast<float>(0.5 * std::sin(kTwoPi * kPrimes[c] * t));
+    for (uint32_t c = 0; c < inCh; ++c) {
+     interleaved[f * inCh + c] = static_cast<float>(0.5 * std::sin(kTwoPi * kPrimes[c] * t));
     }
    }
-   PcmDescriptor d{sizeof(PcmDescriptor), 10, 20, 1, 48000, ch, layout.mask, blockFrames, 0x100, b * blockFrames};
+   PcmDescriptor d{sizeof(PcmDescriptor), 10, 20, 1, 48000, inCh, layout.mask, blockFrames, 0x100, b * blockFrames};
    assert(ingress.consume(d, interleaved.data()));
   }
   assert(captured.seqs.size() == totalBlocks);
-  assert(ingress.gaps.load() == 0 && ingress.unsupported.load() == 0);
+  assert(ingress.gaps.load() == 0 && ingress.unsupported.load() == 0 && ingress.error.load() == 0);
+  assert(ingress.downmixedBlocks.load() == (layout.folded ? totalBlocks : 0));
   for (uint32_t b = 0; b < totalBlocks; ++b) {
    assert(captured.seqs[b] == b);
-   assert(captured.channelCounts[b] == ch);
+   assert(captured.channelCounts[b] == outCh);
    assert(captured.bedTypes[b] == layout.expectedBeds);
+   for (uint32_t t : captured.bedTypes[b]) assert(is_croksor_bed(t));
   }
-  std::vector<std::vector<float>> concat(ch);
+  std::vector<std::vector<float>> concat(outCh);
   for (uint32_t b = 0; b < totalBlocks; ++b) {
-   for (uint32_t c = 0; c < ch; ++c) {
+   for (uint32_t c = 0; c < outCh; ++c) {
     concat[c].insert(concat[c].end(), captured.channels[b][c].begin(), captured.channels[b][c].end());
    }
   }
-  for (uint32_t c = 0; c < ch; ++c) {
-   const double targetPower = goertzel_power(concat[c], kPrimes[c], 48000.0);
-   assert(targetPower > 1.0);
-   for (uint32_t other = 0; other < ch; ++other) {
-    if (other == c) continue;
-    const double bleedPower = goertzel_power(concat[c], kPrimes[other], 48000.0);
-    const double sepDb = 10.0 * std::log10(targetPower / bleedPower);
-    assert(sepDb >= 60.0);
+  for (uint32_t inIdx = 0; inIdx < inCh; ++inIdx) {
+   const auto& targets = layout.expectedTargets[inIdx];
+   for (uint32_t outIdx = 0; outIdx < outCh; ++outIdx) {
+    const bool isTarget = std::find(targets.begin(), targets.end(), outIdx) != targets.end();
+    const double power = goertzel_power(concat[outIdx], kPrimes[inIdx], 48000.0);
+    if (isTarget) {
+     assert(power > 1.0);
+    } else {
+     // Compare bleed against the target channel's power for this beacon.
+     const double refPower = goertzel_power(concat[targets[0]], kPrimes[inIdx], 48000.0);
+     const double sepDb = 10.0 * std::log10(refPower / power);
+     assert(sepDb >= 60.0);
+    }
    }
   }
+ }
+
+ // Verify 14ch -> 16ch -> unknown mask (0x40000) -> 48kHz stereo -> 44.1kHz 16ch continuity.
+ {
+  PcmIngress ingress;
+  CapturedPackets captured;
+  ingress.pipeline = &captured;
+  ingress.submitLeased = capture_packet;
+  std::vector<float> buf14(480 * 14, 0.125f);
+  std::vector<float> buf16(480 * 16, 0.25f);
+  std::vector<float> bufUnknown(480, 0.5f);
+  std::vector<float> bufStereo(480 * 2, 0.5f);
+  PcmDescriptor d14{sizeof(PcmDescriptor), 1, 2, 1, 48000, 14, 0x2d6ffu, 480, 1, 0};
+  assert(ingress.consume(d14, buf14.data()));
+  PcmDescriptor d16{sizeof(PcmDescriptor), 1, 2, 2, 48000, 16, 0x3f6ffu, 480, 1, 0};
+  assert(ingress.consume(d16, buf16.data()));
+  PcmDescriptor dBad{sizeof(PcmDescriptor), 1, 2, 3, 48000, 1, 0x40000u, 480, 1, 0};
+  assert(ingress.consume(dBad, bufUnknown.data()));
+  assert(ingress.unsupported.load() == 1);
+  PcmDescriptor dStereo{sizeof(PcmDescriptor), 1, 2, 4, 48000, 2, 0x3u, 480, 1, 0};
+  assert(ingress.consume(dStereo, bufStereo.data()));
+  assert(ingress.error.load() == 0);
+  assert(captured.seqs.size() == 3);
+  assert(captured.channelCounts[0] == 12 && captured.channelCounts[1] == 12 && captured.channelCounts[2] == 2);
+  assert(captured.bedTypes[0] == kCore714Beds && captured.bedTypes[1] == kCore714Beds);
+  assert((captured.bedTypes[2] == std::vector<uint32_t>{2, 4}));
+  assert(ingress.downmixedBlocks.load() == 2);
+  char statsJson[1024]{};
+  nsp_pcm_ingress_stats(&ingress, statsJson, sizeof(statsJson));
+  assert(strstr(statsJson, "\"downmixedBlocks\":2") != nullptr);
+  assert(strstr(statsJson, "\"unsupported\":1") != nullptr);
  }
 }
 
