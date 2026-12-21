@@ -513,9 +513,10 @@ void AsioRenderer::Stop() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (p.ring->Available() && std::chrono::steady_clock::now() < deadline) WaitForSingleObject(p.wake.Get(), 10);
     Sleep(static_cast<DWORD>(std::clamp(p.outputLatency * 1000.0 / p.rate, 0.0, 1000.0)));
-    p.active.store(false);
-    Check(p.driver->api->stop(), "stop");
+    p.active.store(false, std::memory_order_release);
+    const auto result = p.driver->api->stop();
     p.started = false;
+    Check(result, "stop");
 }
 std::vector<EndpointRenderStats> AsioRenderer::Stats() const {
     const auto& p = *impl_;

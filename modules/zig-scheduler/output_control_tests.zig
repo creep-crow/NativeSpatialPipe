@@ -1,6 +1,7 @@
 const std = @import("std");
 const ctl = @import("output_control.zig");
 const asio = @import("asio_control.zig");
+const playback = @import("output_playback.zig");
 const expect = std.testing.expect;
 const Context = struct {
     entered: std.Thread.ResetEvent = .{},
@@ -9,6 +10,8 @@ const Context = struct {
     opens: usize = 0,
     closes: usize = 0,
     fail_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    fail_close: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    block_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     fail_start: bool = false,
     fn check(self: *Context) !void {
         const id = std.Thread.getCurrentId();
@@ -35,11 +38,23 @@ const Fake = struct {
     }
     pub fn stop(self: *Fake) !void {
         try self.context.check();
+        if (self.context.block_stop.load(.acquire)) {
+            self.context.entered.set();
+            self.context.release.wait();
+        }
         if (self.context.fail_stop.load(.acquire)) return error.DriverStop;
     }
     pub fn close(self: *Fake) !void {
         try self.context.check();
+        if (self.context.fail_close.load(.acquire)) return error.DriverClose;
         self.context.closes += 1;
+    }
+    pub fn errorDetail(_: *Fake, failure: anyerror) []const u8 {
+        return switch (failure) {
+            error.DriverStop => "ASIO stop failed (-999).",
+            error.DriverClose => "ASIO close failed (-998).",
+            else => @errorName(failure),
+        };
     }
 };
 const Worker = ctl.Worker(Fake);
@@ -113,7 +128,7 @@ test "bounded reservations include unread results; expired commands never execut
 }
 test "exit cancels queued work; failed cleanup retains worker until explicit retry" {
     var context = Context{};
-    context.fail_stop.store(true, .release);
+    context.fail_close.store(true, .release);
     const worker = try Worker.create(std.testing.allocator, .{ .context = &context });
     _ = try worker.submit(1, .open, .{ .block = true }, null);
     try context.entered.timedWait(std.time.ns_per_s);
@@ -125,11 +140,78 @@ test "exit cancels queued work; failed cleanup retains worker until explicit ret
     try expect((try result(worker)).outcome == .cancelled);
     var timer = try std.time.Timer.start();
     while (worker.snapshot().phase != .cleanup_failed and timer.read() < std.time.ns_per_s) std.time.sleep(std.time.ns_per_ms);
-    try std.testing.expectEqual(@as(?anyerror, error.DriverStop), worker.snapshot().failure);
+    try std.testing.expectEqual(@as(?anyerror, error.DriverClose), worker.snapshot().failure);
     try expect(!worker.tryDestroy() and context.closes == 0);
-    context.fail_stop.store(false, .release);
+    context.fail_close.store(false, .release);
     try finish(worker);
     try expect(context.closes == 1);
+}
+test "faulted stop closes backend, records error detail, and reaches exited" {
+    var context = Context{};
+    const worker = try Worker.create(std.testing.allocator, .{ .context = &context });
+    _ = try worker.submit(1, .open, .{}, null);
+    try expect((try result(worker)).outcome == .ok);
+    _ = try worker.submit(1, .start, null, null);
+    try expect((try result(worker)).outcome == .ok);
+    context.fail_stop.store(true, .release);
+    worker.requestExit();
+    var timer = try std.time.Timer.start();
+    while (worker.snapshot().phase != .exited and timer.read() < 3 * std.time.ns_per_s) std.time.sleep(std.time.ns_per_ms);
+    const snap = worker.snapshot();
+    try std.testing.expectEqual(ctl.Phase.exited, snap.phase);
+    try std.testing.expectEqual(@as(?anyerror, error.DriverStop), snap.failure);
+    try std.testing.expectEqualStrings("ASIO stop failed (-999).", std.mem.sliceTo(&snap.detail, 0));
+    try expect(context.closes == 1);
+    try expect(worker.tryDestroy());
+}
+test "session retire captures faulted stop detail and closes backend" {
+    const TestSession = playback.SessionFor(Worker);
+    var context = Context{};
+    const stream = try playback.Stream.create(std.testing.allocator);
+    const worker = try Worker.create(std.testing.allocator, .{ .context = &context });
+    const session = try std.testing.allocator.create(TestSession);
+    session.* = .{ .allocator = std.testing.allocator, .stream = stream, .worker = worker, .wait_ms = 50, .retire_timeout_ms = 500 };
+    _ = try worker.submit(1, .open, .{}, null);
+    try expect((try result(worker)).outcome == .ok);
+    _ = try worker.submit(1, .start, null, null);
+    try expect((try result(worker)).outcome == .ok);
+    context.fail_stop.store(true, .release);
+    session.retire();
+    try expect(session.retired and !session.retire_timed_out);
+    try expect(session.worker == null and context.closes == 1);
+    try std.testing.expectEqual(@as(?anyerror, error.DriverStop), session.stream.snapshot().failure);
+    try std.testing.expectEqualStrings("ASIO stop failed (-999).", std.mem.sliceTo(&session.detail, 0));
+    session.destroy();
+}
+test "stalled worker retirement exits within configured timeout" {
+    const TestSession = playback.SessionFor(Worker);
+    var context = Context{};
+    const stream = try playback.Stream.create(std.testing.allocator);
+    const worker = try Worker.create(std.testing.allocator, .{ .context = &context });
+    const session = try std.testing.allocator.create(TestSession);
+    session.* = .{ .allocator = std.testing.allocator, .stream = stream, .worker = worker, .wait_ms = 50, .retire_timeout_ms = 60 };
+    _ = try worker.submit(1, .open, .{}, null);
+    try expect((try result(worker)).outcome == .ok);
+    _ = try worker.submit(1, .start, null, null);
+    try expect((try result(worker)).outcome == .ok);
+    context.block_stop.store(true, .release);
+    var timer = try std.time.Timer.start();
+    session.retire();
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
+    try expect(elapsed_ms >= 50 and elapsed_ms < 1000);
+    try expect(session.retired and session.retire_timed_out);
+    try expect(session.worker != null);
+    try std.testing.expectEqual(@as(?anyerror, error.OutputRetireTimeout), session.stream.snapshot().failure);
+    try expect(std.mem.sliceTo(&session.detail, 0).len > 0);
+    // Unblock fake driver after timeout assertion so test allocator verifies zero leaks.
+    context.release.set();
+    var cleanup_timer = try std.time.Timer.start();
+    while (!worker.tryDestroy()) {
+        if (cleanup_timer.read() > 3 * std.time.ns_per_s) return error.ExitTimeout;
+        std.time.sleep(std.time.ns_per_ms);
+    }
+    session.worker = null;
+    session.destroy();
 }
 test "in-flight deadline returns expired and cleans acquired resources" {
     var context = Context{};
