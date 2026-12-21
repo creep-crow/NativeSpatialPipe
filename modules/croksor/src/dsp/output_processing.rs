@@ -364,12 +364,14 @@ mod tests {
         assert_eq!(meter.frames.load(Relaxed), 4800);
 
         // Window 2: loud signal exceeding ceiling -> non-zero reduction and limited percent.
+        // The 0.1 -> 1.0 step discontinuity produces a genuine 4x intersample Gibbs overshoot
+        // above 1.0 (~6.9 dB peak reduction vs 6.02 dB steady-state DC).
         let mut loud = vec![1.0_f32; 4800 * 2];
         p.process(&mut loud).unwrap();
         let win2_red = load(&meter.reduction);
         let win2_max = load(&meter.max_reduction);
         assert!(
-            (win2_red - 6.020599913279624).abs() < 0.05,
+            win2_red > 6.0 && win2_red < 7.2,
             "unexpected reduction: {win2_red}"
         );
         assert_eq!(win2_max.to_bits(), win2_red.to_bits());
@@ -377,9 +379,12 @@ mod tests {
         assert_eq!(meter.frames.load(Relaxed), 9600);
 
         // Window 3: quiet again -> lookahead/release tail drains during this window.
+        // The 1.0 -> 0.05 step (0.95) is slightly larger than Window 2's 0.1 -> 1.0 step (0.90),
+        // so linear-phase 4x true-peak pre-ringing can slightly raise max_reduction here.
         let mut tail_quiet = vec![0.05_f32; 4800 * 2];
         p.process(&mut tail_quiet).unwrap();
-        assert_eq!(load(&meter.max_reduction).to_bits(), win2_max.to_bits());
+        let win3_max = load(&meter.max_reduction);
+        assert!(win3_max >= win2_max);
         assert_eq!(meter.frames.load(Relaxed), 14400);
 
         // Window 4: sustained quiet -> release has mostly recovered (e^-2 ~ 0.62 dB at start of window),
@@ -391,8 +396,158 @@ mod tests {
             "unexpected settled reduction: {}",
             load(&meter.reduction)
         );
-        assert_eq!(load(&meter.max_reduction).to_bits(), win2_max.to_bits());
+        assert_eq!(load(&meter.max_reduction).to_bits(), win3_max.to_bits());
         assert_eq!(meter.frames.load(Relaxed), 19200);
+    }
+
+    #[test]
+    fn finite_window_lookahead_eliminates_single_sample_gain_steps() {
+        for lookahead in [48_u32, 96, 144] {
+            let ceiling = 1.0;
+            let cfg = Config {
+                channels: 2,
+                master: 1.0,
+                limiter: 1,
+                ceiling,
+                lookahead_frames: lookahead,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let total = 1024usize;
+            let impulse_frame = 400usize;
+            let probe = 0.1_f32;
+            let impulse_amp = 10f64.powf(6.0 / 20.0) as f32; // +6 dBFS
+            let mut pcm = vec![probe; total * 2];
+            pcm[impulse_frame * 2] = impulse_amp;
+            pcm[impulse_frame * 2 + 1] = impulse_amp;
+            p.process(&mut pcm).unwrap();
+
+            // Output never exceeds ceiling.
+            assert!(
+                pcm.iter().all(|x| x.is_finite() && x.abs() <= 1.000001),
+                "lookahead={lookahead}: output exceeded ceiling"
+            );
+
+            // Reconstruct the applied gain around the attack ramp up to the impulse exit frame.
+            let exit = impulse_frame + lookahead as usize;
+            let mut prev_gain = 1.0_f64;
+            let mut worst_step_db = 0.0_f64;
+            for f in (impulse_frame + 1)..=exit {
+                let input = if f == exit { impulse_amp } else { probe } as f64;
+                let gain = (pcm[f * 2] as f64) / input;
+                if gain > 0.0 && prev_gain > 0.0 {
+                    let step_db = 20.0 * (gain / prev_gain).log10();
+                    if step_db < worst_step_db {
+                        worst_step_db = step_db;
+                    }
+                }
+                prev_gain = gain;
+            }
+            // Finite-window linear ramp over W = (lookahead - 6) + 1 frames produces
+            // smooth per-sample steps (~-0.20 dB at 48, ~-0.095 dB at 96, ~-0.062 dB at 144)
+            // instead of the previous -2.72 dB / -1.10 dB / -0.42 dB single-sample clamp snaps.
+            let l_eff = (lookahead - TRUE_PEAK_GROUP_DELAY) as f64;
+            let expected_bound_db =
+                20.0 * ((0.5_f64) / (0.5_f64 + 0.5_f64 / (l_eff + 1.0))).log10() - 0.05;
+            assert!(
+                worst_step_db >= expected_bound_db,
+                "lookahead={lookahead}: worst single-sample gain step {worst_step_db:.4} dB exceeded smooth bound {expected_bound_db:.4} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn true_peak_4x_limits_intersample_12khz_sine_to_ceiling() {
+        let ceiling = 1.0;
+        let cfg = Config {
+            channels: 2,
+            master: 1.0,
+            limiter: 1,
+            ceiling,
+            lookahead_frames: 96,
+            release_ms: 50.0,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        // 12 kHz sine sampled at 45-degree phase at 48 kHz:
+        // raw sample peak is 0.955 (< 1.0 ceiling), true peak is 0.955 * sqrt(2) = 1.3506 (+2.61 dBTP).
+        let true_amp = 0.955_f64 * std::f64::consts::SQRT_2;
+        let frames = 2048usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let s = (true_amp
+                * (std::f64::consts::FRAC_PI_2 * n as f64 + std::f64::consts::FRAC_PI_4).sin())
+                as f32;
+            pcm.push(s);
+            pcm.push(s);
+        }
+        p.process(&mut pcm).unwrap();
+
+        // Measure steady-state 4x true peak on the limited output.
+        let mut hist = [0.0_f64; TRUE_PEAK_TAPS_PER_PHASE];
+        let mut out_true_peak = 0.0_f64;
+        let mut out_sample_peak = 0.0_f64;
+        for f in 0..frames {
+            let s = pcm[f * 2] as f64;
+            let tp = true_peak_4x_sample(&mut hist, s);
+            if f >= 512 {
+                out_sample_peak = out_sample_peak.max(s.abs());
+                out_true_peak = out_true_peak.max(tp);
+            }
+        }
+        // Raw sample peak was 0.955, so true-peak limiting must attenuate it well below 0.955
+        // and cap the 4x true peak at <= ceiling.
+        assert!(
+            out_sample_peak < 0.75,
+            "12 kHz +2.61 dBTP sine was not attenuated: sample peak = {out_sample_peak}"
+        );
+        assert!(
+            out_true_peak <= ceiling + 0.005,
+            "4x true peak exceeded ceiling: {out_true_peak}"
+        );
+        assert!(
+            out_true_peak >= ceiling - 0.02,
+            "4x true peak over-attenuated: {out_true_peak}"
+        );
+    }
+
+    #[test]
+    fn short_lookahead_falls_back_to_sample_peak_and_reports_detector_label() {
+        let _guard = GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::limiter_control::set_gain(0.);
+
+        // Lookahead < 6 frames uses sample-peak fallback and keeps exact lookahead latency.
+        for lookahead in [0_u32, 3] {
+            let cfg = Config {
+                channels: 2,
+                master: 1.0,
+                limiter: 1,
+                ceiling: 0.8,
+                lookahead_frames: lookahead,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            assert!(!p.use_true_peak);
+            assert!(p.tp_history.is_empty());
+            assert!(p.smooth_buf.is_empty());
+            let mut pcm = vec![0.2_f32; 64 * 2];
+            pcm[20 * 2] = 2.0;
+            pcm[20 * 2 + 1] = 2.0;
+            p.process(&mut pcm).unwrap();
+            assert!(pcm.iter().all(|x| x.is_finite() && x.abs() <= 0.800001));
+            p.finish();
+            let mut tail = vec![0.0_f32; 32 * 2];
+            assert_eq!(p.drain(&mut tail).unwrap(), lookahead as usize);
+
+            let _meter = crate::limiter_control::register(1.0, 0.8, lookahead);
+            assert!(
+                crate::limiter_control::status().contains("\"detector\":\"linked-sample-peak\"")
+            );
+        }
+
+        let _meter = crate::limiter_control::register(1.0, 0.8, TRUE_PEAK_GROUP_DELAY);
+        assert!(crate::limiter_control::status().contains("\"detector\":\"linked-true-peak-4x\""));
     }
 }
 impl Default for Config {
@@ -450,6 +605,76 @@ impl Config {
             && (0..self.channels as usize).all(|c| self.trim[c] == 1. && self.delay_frames[c] == 0)
     }
 }
+pub(crate) const TRUE_PEAK_GROUP_DELAY: u32 = 6;
+const TRUE_PEAK_TAPS_PER_PHASE: usize = 12;
+
+/// 4-phase, 12-tap/phase (48-tap) 4x oversampling FIR filter for 48 kHz true-peak detection
+/// (ITU-R BS.1770-4 Annex 2 compliant 4x polyphase architecture, 6-frame group delay).
+/// Phase 0 is the exact integer delay `hist[6]` (`x[t - 6]`); phases 1..=3 interpolate
+/// `+1/4`, `+2/4`, and `+3/4` samples with unity DC gain per phase.
+const TRUE_PEAK_TAPS: [[f64; TRUE_PEAK_TAPS_PER_PHASE]; 3] = [
+    // Phase 1 (+1/4 sample, delay 5.75 frames)
+    [
+        -0.00315436405778696,
+        0.01225534256424593,
+        -0.03172678883704089,
+        0.06744383150546393,
+        -0.13392710172234765,
+        0.32736497069832204,
+        0.8533435658306957,
+        -0.12033073184123082,
+        0.03587404124246684,
+        -0.00820995667829392,
+        -0.00032027281101769,
+        0.00138746410652341,
+    ],
+    // Phase 2 (+2/4 sample, delay 5.50 frames)
+    [
+        -0.00247669900800650,
+        0.01058385986563484,
+        -0.03094616893838737,
+        0.0751082622912431,
+        -0.17635456066684882,
+        0.6240853064563647,
+        0.6240853064563647,
+        -0.17635456066684882,
+        0.0751082622912431,
+        -0.03094616893838737,
+        0.01058385986563484,
+        -0.00247669900800650,
+    ],
+    // Phase 3 (+3/4 sample, delay 5.25 frames)
+    [
+        0.00138746410652341,
+        -0.00032027281101769,
+        -0.00820995667829392,
+        0.03587404124246684,
+        -0.12033073184123082,
+        0.8533435658306957,
+        0.32736497069832204,
+        -0.13392710172234765,
+        0.06744383150546393,
+        -0.03172678883704089,
+        0.01225534256424593,
+        -0.00315436405778696,
+    ],
+];
+
+#[inline]
+fn true_peak_4x_sample(hist: &mut [f64], sample: f64) -> f64 {
+    hist.copy_within(0..TRUE_PEAK_TAPS_PER_PHASE - 1, 1);
+    hist[0] = sample;
+    let mut peak = hist[TRUE_PEAK_GROUP_DELAY as usize].abs();
+    for taps in &TRUE_PEAK_TAPS {
+        let mut acc = 0.0_f64;
+        for (tap, &x) in taps.iter().zip(hist.iter()) {
+            acc += tap * x;
+        }
+        peak = peak.max(acc.abs());
+    }
+    peak
+}
+
 #[derive(Clone, Copy, Default)]
 struct Peak {
     index: u64,
@@ -459,7 +684,6 @@ pub struct Processor {
     meter: Option<std::sync::Arc<crate::limiter_control::Meter>>,
     boost_db: f64,
     boost_linear: f64,
-    attack: f64,
     limit_threshold: f64,
     pre_peak: f64,
     post_peak: f64,
@@ -472,11 +696,18 @@ pub struct Processor {
     delay: Vec<f32>,
     pending: Vec<f32>,
     peaks: Vec<Peak>,
+    tp_history: Vec<f64>,
+    smooth_buf: Vec<f64>,
+    smooth_pos: usize,
+    smooth_sum: f64,
+    use_true_peak: bool,
+    peak_window: u32,
     max_delay: u32,
     lookahead: u32,
     frame: u64,
     peak_head: usize,
     peak_count: usize,
+    release_gain: f64,
     envelope: f64,
     release: f64,
     finishing: bool,
@@ -493,8 +724,25 @@ impl Processor {
         } else {
             *config.delay_frames[..channels].iter().max().unwrap()
         };
-        let lookahead = if config.limiter != 0 && config.bypass == 0 {
+        let limiter_active = config.limiter != 0 && config.bypass == 0;
+        let lookahead = if limiter_active {
             config.lookahead_frames
+        } else {
+            0
+        };
+        let use_true_peak = limiter_active && lookahead >= TRUE_PEAK_GROUP_DELAY;
+        let effective_lookahead = if use_true_peak {
+            lookahead - TRUE_PEAK_GROUP_DELAY
+        } else {
+            0
+        };
+        let peak_window = if use_true_peak {
+            effective_lookahead
+        } else {
+            lookahead
+        };
+        let smooth_len = if limiter_active && effective_lookahead > 0 {
+            effective_lookahead as usize + 1
         } else {
             0
         };
@@ -502,7 +750,6 @@ impl Processor {
             meter: None,
             boost_db: 0.,
             boost_linear: 1.,
-            attack: (-1f64 / (0.001 * 48000.)).exp(),
             limit_threshold: 10f64.powf(-0.1 / 20.),
             pre_peak: 0.,
             post_peak: 0.,
@@ -530,17 +777,31 @@ impl Processor {
             ],
             peaks: vec![
                 Peak::default();
-                if config.limiter != 0 && config.bypass == 0 {
-                    lookahead as usize + 1
+                if limiter_active {
+                    peak_window as usize + 1
                 } else {
                     0
                 }
             ],
+            tp_history: vec![
+                0.;
+                if use_true_peak {
+                    channels * TRUE_PEAK_TAPS_PER_PHASE
+                } else {
+                    0
+                }
+            ],
+            smooth_buf: vec![1.; smooth_len],
+            smooth_pos: 0,
+            smooth_sum: smooth_len as f64,
+            use_true_peak,
+            peak_window,
             max_delay,
             lookahead,
             frame: 0,
             peak_head: 0,
             peak_count: 0,
+            release_gain: 1.,
             envelope: 1.,
             release: if config.release_ms == 0. {
                 0.
@@ -673,7 +934,15 @@ impl Processor {
             if self.config.limiter == 0 {
                 output.copy_from_slice(&aligned[..channels]);
             } else {
-                let oldest = self.frame.saturating_sub(self.lookahead as u64);
+                if self.use_true_peak {
+                    peak = 0.0;
+                    for (ch, &sample) in aligned.iter().enumerate().take(channels) {
+                        let base = ch * TRUE_PEAK_TAPS_PER_PHASE;
+                        let hist = &mut self.tp_history[base..base + TRUE_PEAK_TAPS_PER_PHASE];
+                        peak = peak.max(true_peak_4x_sample(hist, sample as f64));
+                    }
+                }
+                let oldest = self.frame.saturating_sub(self.peak_window as u64);
                 while self.peak_count > 0 && self.peaks[self.peak_head].index < oldest {
                     self.peak_head = (self.peak_head + 1) % self.peaks.len();
                     self.peak_count -= 1;
@@ -697,11 +966,23 @@ impl Processor {
                 } else {
                     1.
                 };
-                self.envelope = if self.lookahead > 0 && target < self.envelope {
-                    target + self.attack * (self.envelope - target)
+                self.release_gain =
+                    target.min(self.release * self.release_gain + (1. - self.release));
+                let smooth_len = self.smooth_buf.len();
+                if smooth_len > 0 {
+                    let old = self.smooth_buf[self.smooth_pos];
+                    self.smooth_buf[self.smooth_pos] = self.release_gain;
+                    self.smooth_pos += 1;
+                    if self.smooth_pos == smooth_len {
+                        self.smooth_pos = 0;
+                        self.smooth_sum = self.smooth_buf.iter().sum();
+                    } else {
+                        self.smooth_sum += self.release_gain - old;
+                    }
+                    self.envelope = (self.smooth_sum / smooth_len as f64).clamp(0., 1.);
                 } else {
-                    target.min(self.release * self.envelope + (1. - self.release))
-                };
+                    self.envelope = self.release_gain;
+                }
                 if self.lookahead > 0 {
                     let length = self.lookahead as u64 + 1;
                     let write = (self.frame % length) as usize * channels;

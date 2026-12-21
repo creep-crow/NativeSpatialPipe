@@ -670,6 +670,8 @@ class ServiceTests(unittest.TestCase):
                         break
                     time.sleep(0.01)
                 self.assertIsNotNone(snapshot, "Snapshot was not flushed")
+                # Flush pre-encodes the snapshot once outside the lock before publishing.
+                self.assertEqual(encoded_messages.count("snapshot"), 1)
 
                 encoded_messages.clear()
 
@@ -683,7 +685,7 @@ class ServiceTests(unittest.TestCase):
                 self.assertNotIn("snapshot", encoded_messages)
 
                 # Two consecutive GET /v1/routes/native-route/snapshot calls must return
-                # identical bytes and invoke encode() only once for the snapshot.
+                # identical pre-encoded bytes without calling encode() under the lock.
                 snap_url = info["url"] + "/v1/routes/native-route/snapshot"
                 with urlopen(
                     Request(snap_url, headers={"Origin": "http://127.0.0.1:8765"}),
@@ -702,7 +704,73 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual(second.headers.get("Cache-Control"), "no-store")
                 self.assertEqual(first_bytes, second_bytes)
                 contract.validate(json.loads(first_bytes))
-                self.assertEqual(encoded_messages.count("snapshot"), 1)
+                self.assertEqual(encoded_messages.count("snapshot"), 0)
+            finally:
+                udp.close()
+                try:
+                    parent.send("stop")
+                    if parent.poll(2):
+                        parent.recv()
+                except OSError:
+                    pass
+                parent.close()
+                child.close()
+                worker.join(timeout=5)
+
+    def test_flush_validates_and_encodes_snapshot_outside_global_lock(self):
+        parent, child = multiprocessing.Pipe()
+        secret = b"L" * 32
+        service_lock = threading.Lock()
+        validate_lock_states = []
+        encode_lock_states = []
+        real_validate = contract.validate
+        real_encode = telemetry_service.encode
+
+        def spy_validate(message):
+            if isinstance(message, dict) and message.get("messageType") == "snapshot":
+                validate_lock_states.append(service_lock.locked())
+            return real_validate(message)
+
+        def spy_encode(value):
+            if isinstance(value, dict) and value.get("messageType") == "snapshot":
+                encode_lock_states.append(service_lock.locked())
+            return real_encode(value)
+
+        with (
+            mock.patch.object(
+                telemetry_service, "_new_lock", return_value=service_lock
+            ) as lock_factory,
+            mock.patch.object(contract, "validate", side_effect=spy_validate),
+            mock.patch.object(telemetry_service, "encode", side_effect=spy_encode),
+        ):
+            worker = threading.Thread(
+                target=telemetry_service.run,
+                args=(child, secret, ("http://127.0.0.1:8765",), False, 0),
+                daemon=True,
+            )
+            worker.start()
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.assertTrue(parent.poll(5), "Telemetry thread startup timeout")
+                info = parent.recv()
+                self.assertNotIn("error", info)
+
+                udp.sendto(secret + block(seq=0), info["udp"])
+                for part in fragments(objects(count=128), 1):
+                    udp.sendto(secret + part, info["udp"])
+                deadline = time.monotonic() + 2.0
+                snapshot = None
+                while time.monotonic() < deadline:
+                    parent.send("snapshot")
+                    self.assertTrue(parent.poll(2))
+                    snapshot = parent.recv()
+                    if snapshot is not None:
+                        break
+                    time.sleep(0.01)
+                self.assertIsNotNone(snapshot, "Snapshot was not flushed")
+                lock_factory.assert_called_once_with()
+                self.assertEqual(validate_lock_states, [False])
+                self.assertEqual(encode_lock_states, [False])
             finally:
                 udp.close()
                 try:

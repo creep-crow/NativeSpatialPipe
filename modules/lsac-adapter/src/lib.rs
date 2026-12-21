@@ -4,7 +4,9 @@ use std::sync::Arc;
 /// Identical post-render stage shared by ROAR and LIRA virtual 7.1.4 output.
 pub struct Stage { filters:Filters, bass:Option<crate::virtual_bass::VirtualBass>, n:usize }
 impl Stage {
-    pub fn alignment_delay(&self) -> usize { self.filters.alignment_delay }
+    pub fn alignment_delay(&self) -> usize {
+        self.filters.alignment_delay + self.bass.as_ref().map_or(0, |b| b.latency_frames())
+    }
     pub fn new(path:&str,n:usize,bass:bool,amount:f64,highpass:f64)->Result<Self,String>{
         Ok(Self{filters:Filters::load(path,n)?,bass:if bass{Some(crate::virtual_bass::VirtualBass::new(n,amount,highpass)?)}else{None},n})
     }
@@ -12,11 +14,32 @@ impl Stage {
         if let Some(bass)=&mut self.bass{bass.process(input,self.n);}
         self.filters.process(input)
     }
-    pub fn tail_frames(&self)->usize{self.filters.taps-1+if self.bass.is_some(){10*self.n}else{0}}
-    pub fn tail(&mut self)->Vec<f32>{
-        let mut out=Vec::new();
-        if self.bass.is_some(){let mut zero=vec![0.;12*self.n];for _ in 0..10{zero.fill(0.);let n=self.n;let pcm=self.process(&mut zero);for i in 0..n{out.push(pcm[i]);out.push(pcm[n+i]);}}}
-        out.extend(self.filters.tail());out
+    pub fn tail_frames(&self) -> usize {
+        self.filters.taps - 1
+            + self
+                .bass
+                .as_ref()
+                .map_or(0, |b| 10 * self.n + b.latency_frames())
+    }
+    pub fn tail(&mut self) -> Vec<f32> {
+        if self.bass.is_none() {
+            return self.filters.tail();
+        }
+        let mut remain = self.tail_frames();
+        let mut out = Vec::with_capacity(remain * 2);
+        let mut zero = vec![0.; 12 * self.n];
+        while remain > 0 {
+            zero.fill(0.);
+            let n = self.n;
+            let pcm = self.process(&mut zero);
+            let take = remain.min(n);
+            for i in 0..take {
+                out.push(pcm[i]);
+                out.push(pcm[n + i]);
+            }
+            remain -= take;
+        }
+        out
     }
 }
 pub struct Filters {
@@ -74,3 +97,61 @@ impl Filters {
 
 mod virtual_bass;
 pub mod loudness;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_filter(taps: usize, peak_tap: usize) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "nsp_lsac_test_{}_{}_{}.nbf",
+            std::process::id(),
+            taps,
+            peak_tap
+        ));
+        let mut bytes = Vec::with_capacity(24 + 24 * taps * 4);
+        bytes.extend_from_slice(b"NSPNBF01");
+        bytes.extend_from_slice(&48000u32.to_le_bytes());
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+        bytes.extend_from_slice(&(taps as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for k in 0..24 {
+            for t in 0..taps {
+                let sample = if (k == 0 || k == 13) && t == peak_tap {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn stage_alignment_delay_and_tail_include_active_virtual_bass_latency() {
+        let path = write_test_filter(64, 17);
+        let path_str = path.to_str().unwrap();
+
+        let off = Stage::new(path_str, 480, false, 0.25, 130.0).unwrap();
+        assert_eq!(off.alignment_delay(), 17);
+        assert_eq!(off.tail_frames(), 63);
+
+        let bypassed = Stage::new(path_str, 480, true, 0.0, 0.0).unwrap();
+        assert_eq!(bypassed.alignment_delay(), 17);
+        assert_eq!(bypassed.tail_frames(), 63 + 10 * 480);
+
+        let mut active = Stage::new(path_str, 480, true, 0.25, 130.0).unwrap();
+        let vb_latency = crate::virtual_bass::VirtualBass::new(480, 0.25, 130.0)
+            .unwrap()
+            .latency_frames();
+        assert!(vb_latency > 0 && vb_latency < 336);
+        assert_eq!(active.alignment_delay(), 17 + vb_latency);
+        assert_eq!(active.tail_frames(), 63 + 10 * 480 + vb_latency);
+        let tail = active.tail();
+        assert_eq!(tail.len(), active.tail_frames() * 2);
+
+        let _ = std::fs::remove_file(path);
+    }
+}
