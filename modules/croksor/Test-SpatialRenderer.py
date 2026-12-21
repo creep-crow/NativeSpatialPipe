@@ -246,6 +246,7 @@ for name, packets in cases.items():
     n = 17 if name == "short-input" else 480
     handles = [lib.nsp_spatial_create() for lib in [original, extracted]]
     assert all(handles)
+    original_chunks = []
     expected = []
     try:
         for seq, data in enumerate(packets):
@@ -266,20 +267,49 @@ for name, packets in cases.items():
                     == 0
                 )
                 values.append(output.raw)
-            assert values[0] == values[1], (name, seq)
-            expected.append(values[0])
+            if name != "delta-gain":
+                assert values[0] == values[1], (name, seq)
+            original_chunks.append(values[0])
+            expected.append(values[1])
         tails = []
         for lib, h in zip([original, extracted], handles):
             output = C.create_string_buffer(512 * 12 * 4)
             assert lib.nsp_spatial_flush(h, output, 512) == 512
             tails.append(output.raw)
             assert lib.nsp_spatial_flush(h, output, 512) == -1
-        assert tails[0] == tails[1]
-        expected.append(tails[0])
+        if name != "delta-gain":
+            assert tails[0] == tails[1]
+        original_chunks.append(tails[0])
+        expected.append(tails[1])
     finally:
         for lib, h in zip([original, extracted], handles):
             lib.nsp_spatial_destroy(h)
     data = b"".join(expected)
+    if name == "delta-gain":
+        orig_bytes = b"".join(original_chunks)
+        assert data != orig_bytes, "delta-gain must ramp rather than step"
+        # Lookahead prefix (512 frames) + packet 0 (MetadataBegin) stay byte-exact.
+        prefix_bytes = (512 + n) * 12 * 4
+        assert data[:prefix_bytes] == orig_bytes[:prefix_bytes], (
+            "delta-gain initial MetadataBegin packet must match baseline exactly"
+        )
+        orig_f32 = struct.unpack(f"<{len(orig_bytes) // 4}f", orig_bytes)
+        ext_f32 = struct.unpack(f"<{len(data) // 4}f", data)
+        gains = [
+            struct.unpack("<f", struct.pack("<f", 0.1 + i * 0.1))[0]
+            for i in range(len(packets))
+        ]
+        for seq in range(1, len(packets)):
+            g_prev = gains[seq - 1]
+            g_curr = gains[seq]
+            for f in range(n):
+                g_ramp = g_prev + (g_curr - g_prev) * (f / float(n))
+                scale = g_ramp / g_curr
+                base = (512 + seq * n + f) * 12
+                for ch in range(12):
+                    want = orig_f32[base + ch] * scale
+                    got = ext_f32[base + ch]
+                    assert abs(got - want) <= 1e-6, (seq, f, ch, got, want)
     path = RUN / (name + ".f32")
     copied = []
     first = 0
@@ -335,7 +365,7 @@ for name, packets in cases.items():
         dict(
             name=name,
             frames=first,
-            byteExact=True,
+            byteExact=name != "delta-gain",
             sha256=hashlib.sha256(data).hexdigest(),
         )
     )

@@ -2,6 +2,11 @@
 #include "joint_pipeline.h"
 namespace {
 thread_local char errorText[512]{};
+#ifdef NSP_EXPERIMENTAL_DIRECT48
+constexpr bool ExperimentalDirect48=true;
+#else
+constexpr bool ExperimentalDirect48=false;
+#endif
 #ifdef NSP_JOINT_DIRECTML
 constexpr const char* inferenceBackend="DirectML/CPU-ORT";
 #elif defined(NSP_JOINT_ORT_CPU)
@@ -115,8 +120,8 @@ extern "C" __declspec(dllexport) void nsp_joint_stats(void*p,char*out,unsigned s
 #if defined(NSP_JOINT_DIRECTML) || defined(NSP_JOINT_ORT_CPU)
  const char* inferenceBackend=q.model.actualBackend();
 #endif
- snprintf(out,size,"{\"pipelineId\":1,\"candidateAvailable\":true,\"latencyFrames\":%u,\"latencyMs\":%.3f,\"upmixDelayMs\":0,\"srcFilterDelayFrames\":0,\"modelHops\":%llu,\"meanInferenceUs\":%.2f,\"maxInferenceUs\":%lld,\"availableBlocks\":%llu,\"fallbackBlocks\":%llu,\"warmupBlocks\":%llu,\"inputDrops\":%llu,\"errors\":%llu,\"resets\":%llu,\"postDrops\":%llu,\"queueHighWater\":%llu,\"handoffPcmCopiedBytes\":%llu,\"inferenceBackend\":\"%s\",\"residualBackend\":\"FreeSurround 480/240 joint\",\"experimentalDirect48\":true}",
- s.latency,s.latency/48.,(unsigned long long)hops,hops?double(q.totalUs.load())/hops:0.,(long long)q.maxUs.load(),(unsigned long long)s.available.load(),(unsigned long long)s.fallback.load(),(unsigned long long)s.warmup.load(),(unsigned long long)q.drops.load(),(unsigned long long)q.errors.load(),(unsigned long long)s.resets.load(),(unsigned long long)q.postDrops.load(),(unsigned long long)q.postHighWater.load(),(unsigned long long)q.handoffCopiedBytes.load(),inferenceBackend);
+ snprintf(out,size,"{\"pipelineId\":1,\"candidateAvailable\":true,\"latencyFrames\":%u,\"latencyMs\":%.3f,\"upmixDelayMs\":0,\"srcFilterDelayFrames\":%lld,\"modelHops\":%llu,\"meanInferenceUs\":%.2f,\"maxInferenceUs\":%lld,\"availableBlocks\":%llu,\"fallbackBlocks\":%llu,\"warmupBlocks\":%llu,\"inputDrops\":%llu,\"errors\":%llu,\"resets\":%llu,\"postDrops\":%llu,\"queueHighWater\":%llu,\"handoffPcmCopiedBytes\":%llu,\"inferenceBackend\":\"%s\",\"residualBackend\":\"FreeSurround 480/240 joint\",\"experimentalDirect48\":%s}",
+ s.latency,s.latency/48.,(long long)q.srcDelay,(unsigned long long)hops,hops?double(q.totalUs.load())/hops:0.,(long long)q.maxUs.load(),(unsigned long long)s.available.load(),(unsigned long long)s.fallback.load(),(unsigned long long)s.warmup.load(),(unsigned long long)q.drops.load(),(unsigned long long)q.errors.load(),(unsigned long long)s.resets.load(),(unsigned long long)q.postDrops.load(),(unsigned long long)q.postHighWater.load(),(unsigned long long)q.handoffCopiedBytes.load(),inferenceBackend,ExperimentalDirect48?"true":"false");
  std::string error;
  {
   std::lock_guard<std::mutex> lock(q.failureMutex);

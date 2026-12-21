@@ -23,7 +23,7 @@ inline void SpatialSubmitter::run() {
   auto &mix = *mixer;
   auto releaseSlots = [&] {
     for (UINT32 i = 0; i < mix.slotCount; i++)
-      if (mix.slots[i].native) {
+      if (mix.slots[i].inUse && mix.slots[i].native) {
         static_cast<ISpatialAudioObject *>(mix.slots[i].native)->Release();
         mix.slots[i].native = nullptr;
       }
@@ -339,8 +339,19 @@ inline void SpatialSubmitter::run() {
       memset(buffer, 0, n * 4);
       return true;
     };
+    auto retireSlot = [&](Slot &s) {
+      if (s.native) {
+        auto *object = static_cast<ISpatialAudioObject *>(s.native);
+        HRESULT eos = object->SetEndOfStream(0);
+        if (SUCCEEDED(hr) && FAILED(eos))
+          hr = eos;
+        object->Release();
+        s.native = nullptr;
+      }
+    };
     for (UINT32 i = 0; i < mix.slotCount && SUCCEEDED(hr); i++)
-      prepareBuffer(mix.slots[i]);
+      if (mix.slots[i].inUse)
+        prepareBuffer(mix.slots[i]);
     bool extraSampleMode = false;
     auto future = [&](size_t i, NspFrame &out) {
       Held next;
@@ -350,6 +361,8 @@ inline void SpatialSubmitter::run() {
       return true;
     };
     auto resolve = [&](UINT8 label, UINT32 objectId) -> Slot * {
+      if (label != 24 && !isKnownBedLabel(label))
+        return nullptr;
       UINT32 type = staticType(label);
       bool dynamic = label == 24 || !(type & mask);
       UINT32 id = label == 24 ? objectId : 0x80000000u + label;
@@ -412,7 +425,7 @@ inline void SpatialSubmitter::run() {
         continue;
       }
       if (!mix.prepare(f, active.start, future, resolve,
-                       SpatialSubmitter::fixedPosition)) {
+                       SpatialSubmitter::fixedPosition, retireSlot)) {
         if (generation.load(std::memory_order_acquire) == epoch &&
             SUCCEEDED(hr))
           hr = MF_E_INVALIDMEDIATYPE;
@@ -435,7 +448,7 @@ inline void SpatialSubmitter::run() {
         UINT32 ramp = std::min<UINT32>(kSlipCrossfadeSamples, n / 2);
         for (UINT32 i = 0; i < mix.slotCount; i++) {
           auto &s = mix.slots[i];
-          if (!s.buffer)
+          if (!s.inUse || !s.buffer)
             continue;
           for (UINT32 j = 0; j < ramp; j++)
             s.buffer[j] = s.lastSample * (1.f - float(j + 1) / float(ramp));
@@ -446,6 +459,8 @@ inline void SpatialSubmitter::run() {
         extraSampleMode = true;
         for (UINT32 i = 0; i < mix.slotCount; i++) {
           auto &s = mix.slots[i];
+          if (!s.inUse)
+            continue;
           s.savedBuffer = s.buffer;
           s.slipSample = 0.f;
           if (s.buffer)
@@ -495,7 +510,7 @@ inline void SpatialSubmitter::run() {
             break;
           }
           if (!mix.prepare(f, active.start, future, resolve,
-                           SpatialSubmitter::fixedPosition)) {
+                           SpatialSubmitter::fixedPosition, retireSlot)) {
             if (generation.load(std::memory_order_acquire) == epoch &&
                 SUCCEEDED(hr))
               hr = MF_E_INVALIDMEDIATYPE;
@@ -512,6 +527,8 @@ inline void SpatialSubmitter::run() {
         }
         for (UINT32 i = 0; i < mix.slotCount; i++) {
           auto &s = mix.slots[i];
+          if (!s.inUse)
+            continue;
           if (s.savedBuffer) {
             s.buffer = s.savedBuffer;
             s.savedBuffer = nullptr;
@@ -522,7 +539,7 @@ inline void SpatialSubmitter::run() {
           UINT32 fadeLen = std::min<UINT32>(kSlipCrossfadeSamples, n);
           for (UINT32 i = 0; i < mix.slotCount; i++) {
             auto &s = mix.slots[i];
-            if (!s.buffer)
+            if (!s.inUse || !s.buffer)
               continue;
             for (UINT32 j = 0; j < fadeLen; j++) {
               float w = float(j + 1) / float(fadeLen + 1);
@@ -538,7 +555,7 @@ inline void SpatialSubmitter::run() {
         UINT32 fadeLen = std::min<UINT32>(kSlipCrossfadeSamples, n - 1);
         for (UINT32 i = 0; i < mix.slotCount; i++) {
           auto &s = mix.slots[i];
-          if (!s.buffer)
+          if (!s.inUse || !s.buffer)
             continue;
           for (UINT32 j = fadeLen; j-- > 0;) {
             float w = float(j + 1) / float(fadeLen + 1);
@@ -552,24 +569,47 @@ inline void SpatialSubmitter::run() {
     }
     mix.finishCycle();
     bool superseded = generation.load(std::memory_order_acquire) != epoch;
-    for (UINT32 i = 0; i < mix.slotCount && SUCCEEDED(hr); i++) {
-      auto &s = mix.slots[i];
-      if (!s.buffer && !prepareBuffer(s))
-        break;
-      if (superseded) {
-        memset(s.buffer, 0, n * 4);
-        s.lastSample = 0.f;
-        continue;
+    if (SUCCEEDED(hr) && !superseded)
+      mix.retireInactive(retireSlot);
+    if (superseded || FAILED(hr)) {
+      for (UINT32 i = 0; i < mix.slotCount; i++) {
+        auto &s = mix.slots[i];
+        if (!s.inUse)
+          continue;
+        if (superseded && SUCCEEDED(hr) && !s.buffer)
+          prepareBuffer(s);
+        if (s.buffer) {
+          memset(s.buffer, 0, n * 4);
+          s.lastSample = 0.f;
+        }
       }
-      if (n > 0)
-        s.lastSample = s.buffer[n - 1];
-      auto *object = static_cast<ISpatialAudioObject *>(s.native);
-      if (s.positioned) {
-        hr = object->SetPosition(s.position[0], s.position[1], s.position[2]);
-        blockPositions++;
+    } else {
+      for (UINT32 i = 0; i < mix.slotCount && SUCCEEDED(hr); i++) {
+        auto &s = mix.slots[i];
+        if (!s.inUse)
+          continue;
+        if (!s.buffer && !prepareBuffer(s))
+          break;
+        if (n > 0)
+          s.lastSample = s.buffer[n - 1];
+        auto *object = static_cast<ISpatialAudioObject *>(s.native);
+        if (s.positioned) {
+          hr = object->SetPosition(s.position[0], s.position[1], s.position[2]);
+          blockPositions++;
+        }
+        if (SUCCEEDED(hr))
+          hr = object->SetVolume(1.f);
       }
-      if (SUCCEEDED(hr))
-        hr = object->SetVolume(1.f);
+      superseded = generation.load(std::memory_order_acquire) != epoch;
+      if (superseded || FAILED(hr)) {
+        for (UINT32 i = 0; i < mix.slotCount; i++) {
+          auto &s = mix.slots[i];
+          if (s.inUse && s.buffer) {
+            memset(s.buffer, 0, n * 4);
+            s.lastSample = 0.f;
+          }
+        }
+      }
     }
     HRESULT ended = stream->EndUpdatingAudioObjects();
     if (SUCCEEDED(hr))
