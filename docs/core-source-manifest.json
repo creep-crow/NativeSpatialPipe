@@ -508,7 +508,7 @@
       "path": "modules/audio-backends/src/asio_backend.cpp",
       "sourcePath": "modules/audio-backends/src/asio_backend.cpp",
       "sourceSha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76",
-      "sha256": "74d7af39d91aa5de8f01fd4afc74b2ff670b0c6aa5cad91ee2563d6be0f5e5f0"
+      "sha256": "8b7abad69b2701cf9b0df2ec362a2d56c681066d47e6b75cb57a38895ced03f5"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -544,13 +544,13 @@
       "path": "modules/audio-backends/src/asio_output_c.cpp",
       "sourcePath": "modules/audio-backends/src/asio_output_c.cpp",
       "sourceSha256": "ac7827a4bc4048042dce99f43c93becf35554a9becfe825861841857fd444052",
-      "sha256": "3bda25f2a88c728afc3e057e11039f825b0c4e5013974cb2b5a93d50d53544b2"
+      "sha256": "ff67e96f764a4500096cd836737d4bec6d3483d5305e048bf3317462edd75414"
     },
     {
       "path": "modules/audio-backends/src/asio_output_c.h",
       "sourcePath": "modules/audio-backends/src/asio_output_c.h",
       "sourceSha256": "8f50c0d8ff96e8b66537975bfda3c1bb25329678144e41f60babc5c68b080b73",
-      "sha256": "8f50c0d8ff96e8b66537975bfda3c1bb25329678144e41f60babc5c68b080b73"
+      "sha256": "01bcfd467ea4a00f88d1a3eef643fabeb5c3cb69ac1b9483f69e34ee5d6d1d65"
     },
     {
       "path": "modules/audio-backends/src/audio_gap_ramp.h",
@@ -712,7 +712,7 @@
       "path": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourceSha256": "579e849ba33a4864b206b1c2c21c68838a725e9579114cd3de90e4e629015696",
-      "sha256": "c13387e8c4bde32cd8664edff32273914f2c332ff00e4b15b6a7ac6a20d2324c"
+      "sha256": "0c2a7d0e4bcd7fa6aab94497c8305bb98d21023d02d4130ebcb2283c90309997"
     },
     {
       "path": "modules/audio-backends/tests/asio_c_header_test.c",
@@ -724,7 +724,7 @@
       "path": "modules/audio-backends/tests/asio_device_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_device_tests.cpp",
       "sourceSha256": "6481a8bd748a22e9ce29dc97f70d8f2e80ca764333d3789803e3994faf3b7434",
-      "sha256": "2a2d4653ebf253748616e761d2e12f798b7c6a3b9fff24924d45e9f7fd913fb2"
+      "sha256": "8c20971021a72f27156fb4dd3ea08d321e15706e445f859d86b23f972f482b51"
     },
     {
       "path": "modules/audio-backends/tests/asio_network_return.cpp",
@@ -748,7 +748,7 @@
       "path": "modules/audio-backends/tests/asio_test_driver.h",
       "sourcePath": "modules/audio-backends/tests/asio_test_driver.h",
       "sourceSha256": "91718ec70e046d80c509339fd259e6a19a30b1767bbb00003c671643c836c939",
-      "sha256": "47cfabe39275603bdec0dcf87cb76c0ebb3f9ee2f12a66ffd13d7312a0585cd3"
+      "sha256": "9390581d6f05f5b02d72cdc9f8a86f0e6b3bca1bfea1c59a1e7196c528209f05"
     },
     {
       "path": "modules/audio-backends/tests/native_scene_gain_ramp_tests.cpp",
@@ -5145,7 +5145,7 @@
       "path": "modules/zig-scheduler/asio_control.zig",
       "sourcePath": "modules/zig-scheduler/asio_control.zig",
       "sourceSha256": "e9a82b53d1c379e663725f0d30c0f103b8213afad2e9d9b209515d9f7a4640cd",
-      "sha256": "b50e58c6dfa4cc89f2b2f79aa0bb8f65ca47bd21046781a7b706e91c162b2483"
+      "sha256": "5c22f832667e505255998cd9075c070977a33a2e4abdbdb5a443c4cc63b9b3d6"
     },
     {
       "path": "modules/zig-scheduler/backend.zig",
@@ -5265,7 +5265,7 @@
       "path": "modules/zig-scheduler/output_control_tests.zig",
       "sourcePath": "modules/zig-scheduler/output_control_tests.zig",
       "sourceSha256": "c0feba96a9a40c2497a2731b891c0cdcef0d1fd923d68922951fdb65231681fa",
-      "sha256": "5dfb86c02a38e1009369d3613407daa6ac849de2440e74e9d6ea9757b1e9a4f1"
+      "sha256": "bf7933acae5271553d338f16fa0eabc76dd6848aa6ab487a052d5d7e3bbe352b"
     },
     {
       "path": "modules/zig-scheduler/output_layout.zig",
@@ -5358,7 +5358,7 @@
       "path": "modules/zig-scheduler/playback_probe.zig",
       "sourcePath": "modules/zig-scheduler/playback_probe.zig",
       "sourceSha256": "bb5cb8db1c611b41e5e87b1a78619a887c7850e4c7810657f1e98c5335a6750c",
-      "sha256": "e28bee1ac60d7cacab59268e5bcbbccecf3613a52c2304ba2f218b0ef74eb79d"
+      "sha256": "c67277ed3bd4846694973b4ee664ff4d886fc886cbc34675cd06f50c01fdcbe4"
     },
     {
       "path": "modules/zig-scheduler/primary_election.zig",

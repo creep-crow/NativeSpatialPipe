@@ -146,6 +146,35 @@ test "exit cancels queued work; failed cleanup retains worker until explicit ret
     try finish(worker);
     try expect(context.closes == 1);
 }
+test "session retire bounds failed close within timeout and retains worker" {
+    const TestSession = playback.SessionFor(Worker);
+    var context = Context{};
+    context.fail_stop.store(true, .release);
+    context.fail_close.store(true, .release);
+    const stream = try playback.Stream.create(std.testing.allocator);
+    const worker = try Worker.create(std.testing.allocator, .{ .context = &context });
+    const session = try std.testing.allocator.create(TestSession);
+    session.* = .{ .allocator = std.testing.allocator, .stream = stream, .worker = worker, .wait_ms = 50, .retire_timeout_ms = 60 };
+    _ = try worker.submit(1, .open, .{}, null);
+    try expect((try result(worker)).outcome == .ok);
+    var timer = try std.time.Timer.start();
+    session.retire();
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
+    try expect(elapsed_ms >= 50 and elapsed_ms < 500);
+    try expect(session.retired and session.retire_timed_out);
+    try expect(session.worker != null and context.closes == 0);
+    try std.testing.expectEqual(@as(?anyerror, error.DriverStop), session.stream.snapshot().failure);
+    try std.testing.expectEqualStrings("ASIO stop failed (-999).", std.mem.sliceTo(&session.detail, 0));
+    // Repeated retire must remain idempotent and keep protecting the live worker reference.
+    session.retire();
+    try expect(session.worker != null);
+    // Once close recovers, explicit retry frees the worker cleanly with zero leaks.
+    context.fail_close.store(false, .release);
+    try finish(worker);
+    try expect(context.closes == 1);
+    session.worker = null;
+    session.destroy();
+}
 test "faulted stop closes backend, records error detail, and reaches exited" {
     var context = Context{};
     const worker = try Worker.create(std.testing.allocator, .{ .context = &context });
@@ -269,4 +298,18 @@ test "actual ASIO ABI lifecycle stays on owner worker (fake DLL only)" {
         if (timer.read() > 3 * std.time.ns_per_s) return error.AsioExitTimeout;
         std.time.sleep(std.time.ns_per_ms);
     }
+    // Verify Session.retire completes within 500 ms and allows a clean subsequent open.
+    var session_config = try asio.Backend.Config.init(path, "asio:test");
+    session_config.clock_sync = false;
+    const first = try playback.Session.create(std.testing.allocator, session_config);
+    var retire_timer = try std.time.Timer.start();
+    first.retire();
+    const retire_ns = retire_timer.read();
+    try expect(first.worker == null);
+    try expect(retire_ns < 500 * std.time.ns_per_ms);
+    first.destroy();
+    const second = try playback.Session.create(std.testing.allocator, session_config);
+    second.retire();
+    try expect(second.worker == null);
+    second.destroy();
 }

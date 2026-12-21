@@ -27,6 +27,7 @@ pub fn main() !void {
     var pipeline = try n.Pipeline.initBackend(args[1], pcm_path, 64, false, 1.0, if (args.len == 6) args[5] else null);
     var config = try asio.Backend.Config.init(args[2], "asio:test");
     config.clock_sync = std.mem.endsWith(u8, scenario, "sync");
+    if (std.mem.eql(u8, scenario, "device-fault")) config.reopen_on_reset = false;
     config.processing.master = 0.5;
     // Legacy finite limits must no longer turn normal source absence into EOF.
     config.rebuffer_timeout_ms = 30;
