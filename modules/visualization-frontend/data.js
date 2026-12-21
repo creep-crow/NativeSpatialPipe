@@ -48,8 +48,194 @@ function shape(value,s,path='$'){
   }
   if(s.type==='array')value.forEach((v,i)=>shape(v,s.items,`${path}[${i}]`));
 }
+function compileSchema(root){
+  const cache=new Map();
+  const compiling=new Set();
+  const resolveRef=s=>{
+    let cur=s;
+    const seen=new Set();
+    while(cur&&cur.$ref&&!seen.has(cur)){
+      seen.add(cur);
+      cur=root.$defs?.[cur.$ref.split('/').pop()];
+    }
+    return cur;
+  };
+  const isNullOnly=s=>{
+    const r=resolveRef(s);
+    return Boolean(r&&!r.oneOf&&!r.anyOf&&!r.enum&&r.type==='null'&&r.minimum===undefined&&r.maximum===undefined&&r.minItems===undefined&&r.maxItems===undefined&&r.minLength===undefined&&r.maxLength===undefined);
+  };
+  const makeEnumCheck=values=>{
+    if(values.length===1){const expected=values[0];return v=>v===expected;}
+    const set=new Set();
+    for(let i=0;i<values.length;i++)if(!Number.isNaN(values[i]))set.add(values[i]);
+    return v=>set.has(v);
+  };
+  const buildDiscriminator=(rawBranches,compiledBranches)=>{
+    if(!rawBranches.length)return null;
+    const resolved=rawBranches.map(resolveRef);
+    for(let i=0;i<resolved.length;i++){
+      const b=resolved[i];
+      if(!b||b.oneOf||b.anyOf||b.type!=='object'||!Array.isArray(b.required)||!b.properties||typeof b.properties!=='object')return null;
+    }
+    const firstRequired=resolved[0].required;
+    for(let kIdx=0;kIdx<firstRequired.length;kIdx++){
+      const key=firstRequired[kIdx];
+      const dispatch=new Map();
+      let ok=true;
+      for(let i=0;i<resolved.length;i++){
+        const b=resolved[i];
+        if(!b.required.includes(key)||!Object.hasOwn(b.properties,key)){ok=false;break;}
+        const prop=resolveRef(b.properties[key]);
+        if(!prop||prop.oneOf||prop.anyOf||!Array.isArray(prop.enum)||!prop.enum.length){ok=false;break;}
+        for(let j=0;j<prop.enum.length;j++){
+          const val=prop.enum[j];
+          if(Number.isNaN(val)||dispatch.has(val)){ok=false;break;}
+          dispatch.set(val,compiledBranches[i]);
+        }
+        if(!ok)break;
+      }
+      if(ok)return {key,dispatch};
+    }
+    return null;
+  };
+  function compileNode(s){
+    if(cache.has(s))return cache.get(s);
+    if(compiling.has(s))return v=>cache.get(s)(v);
+    if(s.$ref){
+      const target=root.$defs?.[s.$ref.split('/').pop()];
+      if(!target)return ()=>false;
+      const compiled=compileNode(target);
+      cache.set(s,compiled);
+      return compiled;
+    }
+    compiling.add(s);
+    let fn;
+    if(s.oneOf){
+      const branches=s.oneOf.map(compileNode);
+      const disc=buildDiscriminator(s.oneOf,branches);
+      if(disc){
+        const {key,dispatch}=disc;
+        fn=v=>{
+          if(v===null||typeof v!=='object'||Array.isArray(v)||!Object.hasOwn(v,key))return false;
+          const branch=dispatch.get(v[key]);
+          return branch!==undefined&&branch(v);
+        };
+      }else{
+        const len=branches.length;
+        fn=v=>{
+          let count=0;
+          for(let i=0;i<len;i++){
+            if(branches[i](v)&&++count>1)return false;
+          }
+          return count===1;
+        };
+      }
+    }else if(s.anyOf){
+      const raw=s.anyOf;
+      const branches=raw.map(compileNode);
+      if(raw.length===2&&isNullOnly(raw[1])){
+        const nonNull=branches[0];
+        fn=v=>v===null||nonNull(v);
+      }else if(raw.length===2&&isNullOnly(raw[0])){
+        const nonNull=branches[1];
+        fn=v=>v===null||nonNull(v);
+      }else{
+        const len=branches.length;
+        fn=v=>{
+          for(let i=0;i<len;i++)if(branches[i](v))return true;
+          return false;
+        };
+      }
+    }else{
+      const checkEnum=s.enum?makeEnumCheck(s.enum):null;
+      const min=s.minimum,max=s.maximum;
+      const hasMin=min!==undefined,hasMax=max!==undefined;
+      const minLen=s.minItems!==undefined?(s.minLength!==undefined?Math.max(s.minItems,s.minLength):s.minItems):s.minLength;
+      const maxLen=s.maxItems!==undefined?(s.maxLength!==undefined?Math.min(s.maxItems,s.maxLength):s.maxItems):s.maxLength;
+      const hasMinLen=minLen!==undefined,hasMaxLen=maxLen!==undefined;
+      const type=s.type;
+      if(type==='object'){
+        const required=Array.isArray(s.required)?s.required.slice():[];
+        const reqLen=required.length;
+        const props=new Map();
+        if(s.properties){
+          for(const [k,propSchema]of Object.entries(s.properties))props.set(k,compileNode(propSchema));
+        }
+        fn=v=>{
+          if(v===null||typeof v!=='object'||Array.isArray(v))return false;
+          if(checkEnum&&!checkEnum(v))return false;
+          for(let i=0;i<reqLen;i++)if(!Object.hasOwn(v,required[i]))return false;
+          for(const k in v){
+            if(!Object.hasOwn(v,k))continue;
+            const checkProp=props.get(k);
+            if(checkProp===undefined||!checkProp(v[k]))return false;
+          }
+          return true;
+        };
+      }else if(type==='array'){
+        const checkItem=compileNode(s.items);
+        fn=v=>{
+          if(!Array.isArray(v))return false;
+          if(checkEnum&&!checkEnum(v))return false;
+          const len=v.length;
+          if(hasMinLen&&!(len>=minLen))return false;
+          if(hasMaxLen&&!(len<=maxLen))return false;
+          for(let i=0;i<len;i++)if(!checkItem(v[i]))return false;
+          return true;
+        };
+      }else if(type==='integer'){
+        fn=v=>{
+          if(!Number.isSafeInteger(v))return false;
+          if(checkEnum&&!checkEnum(v))return false;
+          if(hasMin&&!(v>=min))return false;
+          if(hasMax&&!(v<=max))return false;
+          return true;
+        };
+      }else if(type==='number'){
+        fn=v=>{
+          if(typeof v!=='number'||!Number.isFinite(v))return false;
+          if(checkEnum&&!checkEnum(v))return false;
+          if(hasMin&&!(v>=min))return false;
+          if(hasMax&&!(v<=max))return false;
+          return true;
+        };
+      }else if(type==='string'){
+        fn=v=>{
+          if(typeof v!=='string')return false;
+          if(checkEnum&&!checkEnum(v))return false;
+          if(hasMinLen&&!(v.length>=minLen))return false;
+          if(hasMaxLen&&!(v.length<=maxLen))return false;
+          return true;
+        };
+      }else if(type==='boolean'){
+        fn=checkEnum?(v=>typeof v==='boolean'&&checkEnum(v)):(v=>typeof v==='boolean');
+      }else if(type==='null'){
+        fn=checkEnum?(v=>v===null&&checkEnum(v)):(v=>v===null);
+      }else if(type!==undefined){
+        fn=()=>false;
+      }else{
+        fn=v=>{
+          if(checkEnum&&!checkEnum(v))return false;
+          if(hasMin&&!(v>=min))return false;
+          if(hasMax&&!(v<=max))return false;
+          if(hasMinLen||hasMaxLen){
+            if(v==null)return false;
+            if(hasMinLen&&!(v.length>=minLen))return false;
+            if(hasMaxLen&&!(v.length<=maxLen))return false;
+          }
+          return true;
+        };
+      }
+    }
+    compiling.delete(s);
+    cache.set(s,fn);
+    return fn;
+  }
+  return compileNode(root);
+}
+const compiledShape=compileSchema(schema);
 function validate(m){
-  shape(m,schema);
+  if(!compiledShape(m))shape(m,schema);
   if(m.messageType==='capabilities')for(const route of m.routes){
     assert(route.authority!=='native'||m.schemaVersion==='0.2.0','native authority requires 0.2.0');
     assert(!route.soundNavigation||route.decodedInput,'navigation requires decoded input');

@@ -18,6 +18,8 @@ if(-not $SkipTests){
  if($LASTEXITCODE){throw 'Zig telemetry lifecycle tests failed'}
  & $Zig test "$PSScriptRoot/routing.zig" -O ReleaseSafe
  if($LASTEXITCODE){throw 'Zig routing tests failed'}
+ & $Zig test "$PSScriptRoot/host_teardown.zig" -O ReleaseSafe
+ if($LASTEXITCODE){throw 'Zig host teardown tests failed'}
  & $Zig test "$PSScriptRoot/control.zig" @flags "-femit-bin=$out/control-tests.exe"
  if($LASTEXITCODE){throw 'Zig orphan recovery tests failed'}
  & $Zig test "$PSScriptRoot/backend.zig" @flags "-femit-bin=$out/backend-tests.exe"
