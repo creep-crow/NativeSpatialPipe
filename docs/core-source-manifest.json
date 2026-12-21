@@ -11,7 +11,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "da0416683f092335ede64030932147f9e140f567ee760ddc1e13a0ad66a11a68",
+      "sha256": "890c26d89bf24848ab7431592ba915433abf3ddc1e82ca1588c7efd561d3532b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -329,7 +329,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "1ff336090c5813aa84fcd2d2407bc400cba730ad15f79425edf2f487e3dd9720",
+      "sha256": "a8587e4a0fa153b980f7d66331b9510f094583265873ec7e3f88a438ab45a6e8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
