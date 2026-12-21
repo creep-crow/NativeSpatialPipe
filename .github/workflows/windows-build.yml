@@ -62,7 +62,7 @@ jobs:
             work/rust/cargo/registry/index
             work/rust/cargo/registry/cache
             work/rust/cargo/git/db
-          key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
           restore-keys: |
             cargo-registry-${{ runner.os }}-
       - name: Cache incremental Rust lint and build outputs
@@ -72,7 +72,7 @@ jobs:
             build/ci-lint
             build/nsp-product/receiver
             build/nsp-product/runtime
-          key: rust-target-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          key: rust-target-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
           restore-keys: |
             rust-target-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
       - name: Prepare pinned build tools and public dependencies
