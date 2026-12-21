@@ -4129,13 +4129,13 @@
       "path": "modules/native-receiver/src/lib.rs",
       "sourcePath": "modules/native-receiver/src/lib.rs",
       "sourceSha256": "83527180a8dce7d3ee1fe072a8e344324735e890d4caa4f61c888e0a9043b762",
-      "sha256": "0575c0dc75216d3577ea725e1bc7c1044aa707b653567d267f5ecf9fd42f094b"
+      "sha256": "0b93a49de5a6caa94e480129e48d513db6417bca3aee20d1d9125a54b904b14f"
     },
     {
       "path": "modules/pcm-capture/Build.ps1",
       "sourcePath": "modules/pcm-capture/Build.ps1",
       "sourceSha256": "505d419438e622a9977a6be776b88aedbc43cebc48758f740f1bde10e9f74aaf",
-      "sha256": "fd58f548469b09ec5fc717528b5036c572af98678ff48171b8aabd6f0fa281df"
+      "sha256": "73ca29b7959cc8a1af698afc2d32ab324073a6a3c59b64326c538d9e685c83f8"
     },
     {
       "path": "modules/pcm-capture/browser_identity_reader.h",
@@ -4153,20 +4153,20 @@
       "path": "modules/pcm-capture/ingress_test.cpp",
       "sourcePath": "modules/pcm-capture/ingress_test.cpp",
       "sourceSha256": "b2150cc6b7de72fa160ae0b70de84c4366d3507ba834f4509f746717194bf63e",
-      "sha256": "b2150cc6b7de72fa160ae0b70de84c4366d3507ba834f4509f746717194bf63e"
+      "sha256": "f7b9d0133557fd25a11658fc6e1f1e44a4cafbb16b48145bdbf5b2162940bd50"
     },
     {
       "path": "modules/pcm-capture/pcm_capture.cpp",
       "sourcePath": "modules/pcm-capture/pcm_capture.cpp",
       "sourceSha256": "d14c81c5df4b07c492b33248c33ecba3106b10181692948f54699702e5368354",
-      "sha256": "2bf6661247f004caa9f4b1203e74979ca4dd19c080428c02de0ebab577945b0e",
+      "sha256": "f6ba27b6c0f7526e7b7c15651af3e9fa07e919577d67f3f0d91d44767b91aeac",
       "bytes": 33849
     },
     {
       "path": "modules/pcm-capture/pcm_ingress.cpp",
       "sourcePath": "modules/pcm-capture/pcm_ingress.cpp",
       "sourceSha256": "fc6387fcc57ecfcaffe6b4fee4b1b18ab2fdacefe6ee3f8dca4a34a9c8ccc2ec",
-      "sha256": "fc6387fcc57ecfcaffe6b4fee4b1b18ab2fdacefe6ee3f8dca4a34a9c8ccc2ec"
+      "sha256": "5bbb57a2f71a82e80897733c45aac1fa2579fc09a37d7cc815f00201b993a786"
     },
     {
       "path": "modules/pcm-capture/pcm_profile.h",
@@ -4178,7 +4178,7 @@
       "path": "modules/pcm-capture/pcm_ring.h",
       "sourcePath": "modules/pcm-capture/pcm_ring.h",
       "sourceSha256": "ce55c711f5cb1f87b28aa0b77c642660997b7d234f51379055c8136ccb0de6f7",
-      "sha256": "ce55c711f5cb1f87b28aa0b77c642660997b7d234f51379055c8136ccb0de6f7"
+      "sha256": "277aa48f46983ebb48e85696159824d8859ac2b66cd8016dfa824c701b289620"
     },
     {
       "path": "modules/pcm-capture/pcm_scan_gate.h",
@@ -4191,7 +4191,7 @@
       "path": "modules/pcm-capture/pcm_source_pool.h",
       "sourcePath": "modules/pcm-capture/pcm_source_pool.h",
       "sourceSha256": "321db4b4ce9d4dd3fd62d11ffb26505d9491e72d1936b06589a767d55169232b",
-      "sha256": "321db4b4ce9d4dd3fd62d11ffb26505d9491e72d1936b06589a767d55169232b"
+      "sha256": "6c9c32bb3e954c5ceb195fbd8d6038d9f257a08d744478e1b3954447fae93031"
     },
     {
       "path": "modules/pcm-capture/profile.json",
@@ -4209,7 +4209,7 @@
       "path": "modules/pcm-capture/queue_probe.h",
       "sourcePath": "modules/pcm-capture/queue_probe.h",
       "sourceSha256": "d738382c8c2281724b76a51d4517575dc9a7e8b511a05a60ff3443f62d3e90f4",
-      "sha256": "d738382c8c2281724b76a51d4517575dc9a7e8b511a05a60ff3443f62d3e90f4"
+      "sha256": "727961418c272e4b3eaeede71bc8c4dd81554a2dd2b061c6e3cef11f09252180"
     },
     {
       "path": "modules/pcm-capture/scan_gate_test.cpp",
@@ -4222,7 +4222,7 @@
       "path": "modules/pcm-capture/test_multi_capture.cpp",
       "sourcePath": "modules/pcm-capture/test_multi_capture.cpp",
       "sourceSha256": "99c9e734c3b7a2a66349e291c6b245c608d7dd1598d31f142ea3df2be8048773",
-      "sha256": "eb283d709a955d1afda445183540a019ed7afa35c4165d95cdd697db9dddadc9",
+      "sha256": "64c0dcafd27d548d9f96b3e433116168c090f071fecddf53f5e09c4dcf0d7e36",
       "bytes": 17125
     },
     {

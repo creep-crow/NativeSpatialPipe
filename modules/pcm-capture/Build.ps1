@@ -10,7 +10,7 @@ if($LASTEXITCODE){throw 'PCM profile generation failed'}
 New-Item -ItemType Directory -Force $out|Out-Null
 & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -shared "$PSScriptRoot/pcm_capture.cpp" -lole32 -luuid -lavrt -static-libstdc++ -static-libgcc -o "$out/NSP.PcmCapture.dll"
 if($LASTEXITCODE){throw 'PCM capture build failed'}
-& "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -shared "$PSScriptRoot/pcm_ingress.cpp" -lavrt -static-libstdc++ -static-libgcc -o "$out/NSP.PcmIngress.dll"
+& "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -shared "$PSScriptRoot/pcm_ingress.cpp" "$root/modules/audio-backends/src/sinc_resampler.cpp" -lavrt -static-libstdc++ -static-libgcc -o "$out/NSP.PcmIngress.dll"
 if($LASTEXITCODE){throw 'PCM ingress build failed'}
 Copy-Item -LiteralPath "$llvm/libunwind.dll" -Destination $out -Force
 if($Test){
@@ -18,6 +18,10 @@ if($Test){
  if($LASTEXITCODE){throw 'PCM multi capture test build failed'}
  & "$out/test_multi_capture.exe"
  if($LASTEXITCODE){throw 'PCM multi capture test failed'}
+ & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE "$PSScriptRoot/ingress_test.cpp" "$root/modules/audio-backends/src/sinc_resampler.cpp" -lavrt -static-libstdc++ -static-libgcc -o "$out/ingress-test.exe"
+ if($LASTEXITCODE){throw 'PCM ingress test build failed'}
+ & "$out/ingress-test.exe"
+ if($LASTEXITCODE){throw 'PCM ingress test failed'}
  & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE "$PSScriptRoot/profile_select_test.cpp" -static-libstdc++ -static-libgcc -o "$out/profile-select-test.exe"
  if($LASTEXITCODE){throw 'PCM profile test build failed'}
  & "$out/profile-select-test.exe"

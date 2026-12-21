@@ -4,25 +4,90 @@
 
 struct OwnedQueue {
     std::array<unsigned char, 0x200> object{};
+    std::array<unsigned char, 0x40> owner{};
+    std::array<unsigned char, 0x100> stat{};
     std::array<uint64_t, 4> control{};
-    std::array<float, 8192> samples{};
+    std::array<float, 15360> samples{}; // 61440 bytes: divisible by 4, 8, 24, 32, 48, 64
     QueueInfo info;
+    uintptr_t vtableValue = 0;
 
-    explicit OwnedQueue(uintptr_t vtable) {
-        memcpy(object.data() + 0x1e0, &vtable, sizeof(vtable));
+    explicit OwnedQueue(uintptr_t vtable) : vtableValue(vtable) {
         info.base = reinterpret_cast<uintptr_t>(object.data());
         info.mapping = reinterpret_cast<uintptr_t>(samples.data());
         info.control = reinterpret_cast<uintptr_t>(control.data());
+        info.stat = reinterpret_cast<uintptr_t>(stat.data());
         info.pid = GetCurrentProcessId();
         info.capacity = sizeof(samples);
-        info.channels = 2;
-        info.mask = 3;
-        info.align = 8;
+        configure_format(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT);
+    }
+
+    void write_object_and_stat(uint32_t sampleRate, uint32_t channels, uint32_t mask,
+                               uint16_t formatTag, uint16_t bits = 32,
+                               uint32_t sub = WAVE_FORMAT_IEEE_FLOAT,
+                               uint32_t customCapacity = 0, uint64_t customMapping = 0,
+                               PcmStreamId streamId = {}) {
+        const uint32_t cap = customCapacity ? customCapacity : static_cast<uint32_t>(sizeof(samples));
+        const uint64_t mapAddr = customMapping ? customMapping : reinterpret_cast<uintptr_t>(samples.data());
+        const uint32_t align = channels * 4;
+        const bool isAppx = (streamId != PcmStreamId{});
+        const DWORD pidField = isAppx ? 0u : static_cast<DWORD>(GetCurrentProcessId());
+        const uintptr_t ownerAddr = isAppx ? 0u : reinterpret_cast<uintptr_t>(owner.data());
+        const uintptr_t assoc = reinterpret_cast<uintptr_t>(object.data()) + 0x1c0;
+        memset(owner.data(), 0, owner.size());
+        if (!isAppx) {
+            memcpy(owner.data() + 0x10, &pidField, sizeof(pidField));
+            memcpy(owner.data() + 0x20, &assoc, sizeof(assoc));
+        }
+        memset(object.data(), 0, object.size());
+        memcpy(object.data() + 0x40, &ownerAddr, sizeof(ownerAddr));
+        memcpy(object.data() + 0x50, &mapAddr, sizeof(mapAddr));
+        memcpy(object.data() + 0x58, &info.control, sizeof(info.control));
+        memcpy(object.data() + 0x60, &info.stat, sizeof(info.stat));
+        memcpy(object.data() + 0x68, &align, sizeof(align));
+        memcpy(object.data() + 0xa8, &cap, sizeof(cap));
+        memcpy(object.data() + 0xe0, &streamId, sizeof(streamId));
+        memcpy(object.data() + 0x1cc, &pidField, sizeof(pidField));
+        memcpy(object.data() + 0x1e0, &vtableValue, sizeof(vtableValue));
+
+        memset(stat.data(), 0, stat.size());
+        uint32_t start = 0, end = cap;
+        memcpy(stat.data() + 0xa0, &start, sizeof(start));
+        memcpy(stat.data() + 0xa4, &end, sizeof(end));
+        BYTE fmt[40]{};
+        WORD tagW = formatTag, chW = static_cast<WORD>(channels), bitsW = bits;
+        DWORD rateD = sampleRate, subD = sub, maskD = mask;
+        memcpy(fmt + 0, &tagW, 2);
+        memcpy(fmt + 2, &chW, 2);
+        memcpy(fmt + 4, &rateD, 4);
+        memcpy(fmt + 14, &bitsW, 2);
+        if (formatTag == WAVE_FORMAT_EXTENSIBLE) {
+            memcpy(fmt + 20, &maskD, 4);
+            memcpy(fmt + 24, &subD, 4);
+        }
+        memcpy(stat.data() + 0xb4, fmt, sizeof(fmt));
+    }
+
+    void configure_format(uint32_t sampleRate, uint32_t channels, uint32_t mask,
+                          uint16_t formatTag, uint16_t bits = 32,
+                          uint32_t sub = WAVE_FORMAT_IEEE_FLOAT,
+                          uint32_t customCapacity = 0, uint64_t customMapping = 0,
+                          PcmStreamId streamId = {}) {
+        write_object_and_stat(sampleRate, channels, mask, formatTag, bits, sub, customCapacity, customMapping, streamId);
+        info.mapping = customMapping ? customMapping : reinterpret_cast<uintptr_t>(samples.data());
+        info.capacity = customCapacity ? customCapacity : static_cast<uint32_t>(sizeof(samples));
+        info.channels = channels;
+        info.mask = mask;
+        info.align = channels * 4;
+        info.sampleRate = sampleRate;
+        info.formatTag = formatTag;
+        info.streamId = streamId;
+        info.pid = (streamId != PcmStreamId{}) ? 0u : static_cast<uint32_t>(GetCurrentProcessId());
     }
 
     void append(float value, uint32_t frames = 480) {
-        for (uint32_t sample = 0; sample < frames * 2; ++sample)
-            samples[(control[2] / 4 + sample) % samples.size()] = value;
+        const uint32_t capFloats = info.capacity / sizeof(float);
+        for (uint32_t sample = 0; sample < frames * info.channels; ++sample)
+            samples[(control[2] / 4 + sample) % capFloats] = value;
         control[2] += frames * info.align;
     }
 };
@@ -295,8 +360,8 @@ int main() {
 
     // A verified queue format replacement retires the old binding immediately.
     const auto previousLease = capture.pool.slots[1].lease;
+    sources[1].configure_format(48000, 2, 12, WAVE_FORMAT_EXTENSIBLE);
     auto changed = sources[1].info;
-    changed.mask = 12;
     auto found = std::find_if(candidates.begin(), candidates.end(), [&](const auto& q) { return q.base == changed.base; });
     assert(found != candidates.end());
     *found = changed;
@@ -306,10 +371,8 @@ int main() {
 
     // An APPX replay can reuse its queue address, mapping and control block.
     auto& reused = sources[1];
-    changed.streamId = {1, 2};
-    memcpy(reused.object.data() + 0x50, &changed.mapping, sizeof(changed.mapping));
-    memcpy(reused.object.data() + 0x58, &changed.control, sizeof(changed.control));
-    memcpy(reused.object.data() + 0xe0, &changed.streamId, sizeof(changed.streamId));
+    reused.configure_format(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, {1, 2});
+    changed = reused.info;
     *found = changed;
     capture.select_sources(candidates);
     const auto firstStreamLease = capture.pool.slots[1].lease;
@@ -317,8 +380,8 @@ int main() {
     reused.append(3);
     poll(1);
     const auto packetsBeforeReplay = capture.transports[1].packets.load();
-    changed.streamId = {3, 4};
-    memcpy(reused.object.data() + 0xe0, &changed.streamId, sizeof(changed.streamId));
+    reused.configure_format(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, {3, 4});
+    changed = reused.info;
     reused.append(4);
     poll(1);
     assert(capture.transports[1].packets == packetsBeforeReplay);
@@ -333,14 +396,9 @@ int main() {
 
     // The verified 8-channel APPX producer can commit more than 64 KiB at once.
     std::vector<float> largeRing(0x4b000 / sizeof(float), 6);
-    changed.mapping = reinterpret_cast<uintptr_t>(largeRing.data());
-    changed.capacity = 0x4b000;
-    changed.align = 32;
-    changed.channels = 8;
-    changed.mask = 0x63f;
-    changed.streamId = {5, 6};
-    memcpy(reused.object.data() + 0x50, &changed.mapping, sizeof(changed.mapping));
-    memcpy(reused.object.data() + 0xe0, &changed.streamId, sizeof(changed.streamId));
+    reused.configure_format(48000, 8, 0x63f, WAVE_FORMAT_EXTENSIBLE, 32, WAVE_FORMAT_IEEE_FLOAT,
+                            0x4b000, reinterpret_cast<uintptr_t>(largeRing.data()), {5, 6});
+    changed = reused.info;
     reused.control[2] = 0;
     *found = changed;
     capture.select_sources(candidates);
@@ -354,6 +412,102 @@ int main() {
     assert(blocks[firstBlock % PCM_SLOTS].descriptor.frames == 2048);
     assert(blocks[(firstBlock + 2) % PCM_SLOTS].descriptor.frames == 1184);
     assert(blocks[(firstBlock + 2) % PCM_SLOTS].pcm[0] == 6);
+
+    // Verify QueueProbe::inspect() accepts mono IEEE float, 44.1/48/96 kHz, 1..16ch, and rejects invalid headers.
+    {
+        OwnedQueue probeQueue(capture.inputVtable);
+        const std::set<DWORD> allowed{GetCurrentProcessId()};
+        QueueInfo inspected{};
+
+        probeQueue.write_object_and_stat(44100, 1, 0, WAVE_FORMAT_IEEE_FLOAT);
+        assert(capture.inspect(probeQueue.info.base, inspected, allowed));
+        assert(inspected.mask == 0x4u && inspected.sampleRate == 44100u && inspected.channels == 1u &&
+               inspected.formatTag == WAVE_FORMAT_IEEE_FLOAT);
+
+        probeQueue.write_object_and_stat(96000, 12, 0x2d63fu, WAVE_FORMAT_EXTENSIBLE);
+        assert(capture.inspect(probeQueue.info.base, inspected, allowed));
+        assert(inspected.mask == 0x2d63fu && inspected.sampleRate == 96000u && inspected.channels == 12u);
+
+        probeQueue.write_object_and_stat(48000, 16, 0x3f6ffu, WAVE_FORMAT_EXTENSIBLE);
+        assert(capture.inspect(probeQueue.info.base, inspected, allowed));
+        assert(inspected.mask == 0x3f6ffu && inspected.sampleRate == 48000u && inspected.channels == 16u);
+
+        const uint64_t rejBefore = capture.formatRejected.load();
+        probeQueue.write_object_and_stat(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 16, WAVE_FORMAT_IEEE_FLOAT);
+        assert(!capture.inspect(probeQueue.info.base, inspected, allowed));
+        probeQueue.write_object_and_stat(48000, 2, 3, WAVE_FORMAT_PCM, 32, WAVE_FORMAT_PCM);
+        assert(!capture.inspect(probeQueue.info.base, inspected, allowed));
+        probeQueue.write_object_and_stat(22050, 2, 3, WAVE_FORMAT_IEEE_FLOAT);
+        assert(!capture.inspect(probeQueue.info.base, inspected, allowed));
+        probeQueue.write_object_and_stat(48000, 2, 0x7u, WAVE_FORMAT_EXTENSIBLE);
+        assert(!capture.inspect(probeQueue.info.base, inspected, allowed));
+        assert(capture.formatRejected.load() == rejBefore + 4);
+    }
+
+    // Mid-stream format switch at fixed q.base for both non-APPX (streamId == 0) and APPX queues:
+    // 44.1 kHz stereo -> 48 kHz 5.1 -> 44.1 kHz mono.
+    for (bool isAppx : {false, true}) {
+        const PcmStreamId sid = isAppx ? PcmStreamId{0xabc, 0xdef} : PcmStreamId{};
+        const std::set<DWORD> allowed{GetCurrentProcessId()};
+        auto& q = sources[1];
+        q.control = {};
+        q.configure_format(44100, 2, 0x3u, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, sid);
+        QueueInfo inspected{};
+        assert(capture.inspect(q.info.base, inspected, allowed, isAppx));
+        *found = inspected;
+        capture.select_sources(candidates);
+        assert(capture.pool.slots[1].active);
+        const uint64_t lease1 = capture.pool.slots[1].lease;
+        poll(1);
+        q.append(0.25f, 441);
+        poll(1);
+        const uint32_t idx1 = (cursors[1].index - 1) % PCM_SLOTS;
+        assert(capture.transports[1].ring->blocks[idx1].descriptor.sampleRate == 44100u);
+        assert(capture.transports[1].ring->blocks[idx1].descriptor.channels == 2u);
+        assert(capture.transports[1].ring->blocks[idx1].descriptor.channelMask == 0x3u);
+        InterlockedExchange(&capture.transports[1].ring->blocks[idx1].ready, 0);
+
+        // Switch in-place to 48 kHz 5.1 at the exact same q.base address.
+        const uint64_t packetsBeforeSwitch1 = capture.transports[1].packets.load();
+        q.write_object_and_stat(48000, 6, 0x3fu, WAVE_FORMAT_EXTENSIBLE, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, sid);
+        assert(!capture.same_queue(capture.queues[1]));
+        poll(1);
+        assert(!capture.pool.slots[1].active);
+        assert(capture.transports[1].packets.load() == packetsBeforeSwitch1);
+
+        assert(capture.inspect(q.info.base, inspected, allowed, isAppx));
+        assert(inspected.sampleRate == 48000u && inspected.channels == 6u && inspected.mask == 0x3fu);
+        q.info = inspected;
+        *found = inspected;
+        capture.select_sources(candidates);
+        assert(capture.pool.slots[1].active && capture.pool.slots[1].lease == lease1 + 1);
+        poll(1);
+        q.control[2] = 0;
+        poll(1);
+        q.append(0.5f, 480);
+        poll(1);
+        const uint32_t idx2 = (cursors[1].index - 1) % PCM_SLOTS;
+        assert(capture.transports[1].ring->blocks[idx2].descriptor.sampleRate == 48000u);
+        assert(capture.transports[1].ring->blocks[idx2].descriptor.channels == 6u);
+        assert(capture.transports[1].ring->blocks[idx2].descriptor.channelMask == 0x3fu);
+        InterlockedExchange(&capture.transports[1].ring->blocks[idx2].ready, 0);
+
+        // Switch in-place back to 44.1 kHz mono (plain IEEE float -> mask 0x4).
+        const uint64_t lease2 = capture.pool.slots[1].lease;
+        const uint64_t packetsBeforeSwitch2 = capture.transports[1].packets.load();
+        q.write_object_and_stat(44100, 1, 0, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, sid);
+        assert(!capture.same_queue(capture.queues[1]));
+        poll(1);
+        assert(!capture.pool.slots[1].active);
+        assert(capture.transports[1].packets.load() == packetsBeforeSwitch2);
+
+        assert(capture.inspect(q.info.base, inspected, allowed, isAppx));
+        assert(inspected.sampleRate == 44100u && inspected.channels == 1u && inspected.mask == 0x4u);
+        q.info = inspected;
+        *found = inspected;
+        capture.select_sources(candidates);
+        assert(capture.pool.slots[1].active && capture.pool.slots[1].lease == lease2 + 1);
+    }
 
     char stats[8192]{};
     capture.stats(stats, sizeof(stats));

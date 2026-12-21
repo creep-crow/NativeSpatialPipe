@@ -129,6 +129,10 @@ impl LiveRouteStatus {
         status
     }
 }
+fn is_supported_object_type(typ: u32) -> bool {
+    typ == 1 || (typ.is_power_of_two() && (2..=524_288).contains(&typ))
+}
+
 struct PriorityRoutes {
     pipelines: [usize; 16],
     count: usize,
@@ -143,6 +147,9 @@ struct PriorityRoutes {
     latest_capture_ns: u64,
     retired: [Option<(u64, u64)>; 32],
     next_retired: usize,
+    filtered_payload: Vec<u8>,
+    filtered_count: u32,
+    use_filtered: bool,
 }
 impl PriorityRoutes {
     fn new(pipelines: [usize; 16], count: usize, timeout_ns: u64) -> Self {
@@ -160,6 +167,16 @@ impl PriorityRoutes {
             latest_capture_ns: 0,
             retired: [None; 32],
             next_retired: 0,
+            filtered_payload: Vec::with_capacity(PAYLOAD),
+            filtered_count: 0,
+            use_filtered: false,
+        }
+    }
+    fn submitted_payload<'a>(&'a self, d: &Descriptor, payload: &'a [u8]) -> (u32, &'a [u8]) {
+        if self.use_filtered {
+            (self.filtered_count, &self.filtered_payload)
+        } else {
+            (d.count, payload)
         }
     }
     // Slot zero is reserved for the first dynamic stream (the primary telemetry
@@ -170,17 +187,25 @@ impl PriorityRoutes {
         payload: &[u8],
         frames: u32,
     ) -> Result<Option<(usize, bool)>, String> {
+        self.use_filtered = false;
+        self.filtered_count = 0;
         let block = validate(d, payload.len(), frames, None, None)?;
         let mut dynamic_objects = 0;
-        let mut supported = true;
+        let mut supported_objects = 0u32;
+        let mut unsupported_objects = 0u32;
         for property in payload[..d.count as usize * 32].as_chunks::<32>().0 {
             if u32::from_le_bytes(property[4..8].try_into().unwrap()) != frames {
                 return Err("Property frame mismatch".into());
             }
             let typ = u32::from_le_bytes(property[8..12].try_into().unwrap());
             dynamic_objects += u32::from(typ == 1);
-            supported &= typ == 1 || (typ.is_power_of_two() && (2..=4096).contains(&typ));
+            if is_supported_object_type(typ) {
+                supported_objects += 1;
+            } else {
+                unsupported_objects += 1;
+            }
         }
+        let has_supported = supported_objects != 0;
         let dynamic = dynamic_objects != 0;
         let existing = self.routes[..self.count]
             .iter()
@@ -218,7 +243,7 @@ impl PriorityRoutes {
                 .min_by_key(|&i| self.routes[i].last_ns)
         };
         let slot = existing.or_else(vacant).or_else(|| {
-            if self.allow_recycling && supported {
+            if self.allow_recycling && has_supported {
                 expired()
             } else {
                 None
@@ -301,11 +326,34 @@ impl PriorityRoutes {
             route.filtered += 1;
             return Ok(Some((slot, false)));
         }
-        // Do not feed unsupported static layouts into the fixed 7.1.4 renderer,
-        // even before a dynamic companion is discovered. Report separately.
-        if !supported {
+        // Strip unsupported object types while preserving all supported
+        // dynamic objects and static beds up to 524288.
+        if unsupported_objects != 0 {
             route.unsupported += 1;
-            return Ok(Some((slot, false)));
+            if !has_supported {
+                return Ok(Some((slot, false)));
+            }
+            self.filtered_payload.clear();
+            let prop_bytes = d.count as usize * 32;
+            let props = payload[..prop_bytes].as_chunks::<32>().0;
+            let pcm = &payload[prop_bytes..];
+            let frame_bytes = frames as usize * 4;
+            for property in props {
+                let typ = u32::from_le_bytes(property[8..12].try_into().unwrap());
+                if is_supported_object_type(typ) {
+                    self.filtered_payload.extend_from_slice(property);
+                }
+            }
+            for (i, property) in props.iter().enumerate() {
+                let typ = u32::from_le_bytes(property[8..12].try_into().unwrap());
+                if is_supported_object_type(typ) {
+                    let start = i * frame_bytes;
+                    self.filtered_payload
+                        .extend_from_slice(&pcm[start..start + frame_bytes]);
+                }
+            }
+            self.filtered_count = supported_objects;
+            self.use_filtered = true;
         }
         Ok(Some((slot, true)))
     }
@@ -627,33 +675,49 @@ fn run(
                 let header = unsafe { std::slice::from_raw_parts(ptr.add(12), nh) };
                 let d: Descriptor = serde_json::from_slice(header).map_err(|e| e.to_string())?;
                 let payload = unsafe { std::slice::from_raw_parts(ptr.add(12 + HEADER), nd) };
-                let (block, target, submit_sequence, should_submit, route_slot, lease) =
-                    if let Some(routes) = stats.routes.as_mut() {
-                        let Some((slot, keep)) = routes.select(&d, payload, frames)? else {
-                            ready.store(0, Ordering::Release);
-                            next = (next + 1) % CAP;
-                            received.fetch_add(1, Ordering::Release);
-                            continue;
-                        };
-                        let route = &routes.routes[slot];
-                        (
-                            route.block.unwrap(),
-                            routes.pipelines[slot],
-                            route.submitted,
-                            keep,
-                            Some(slot),
-                            route.lease,
-                        )
-                    } else {
-                        (
-                            validate(&d, nd, frames, stats.block, stats.last)?,
-                            pipeline,
-                            d.sequence,
-                            true,
-                            None,
-                            0,
-                        )
+                let (
+                    block,
+                    target,
+                    submit_sequence,
+                    should_submit,
+                    route_slot,
+                    lease,
+                    submit_count,
+                    submit_ptr,
+                    submit_len,
+                ) = if let Some(routes) = stats.routes.as_mut() {
+                    let Some((slot, keep)) = routes.select(&d, payload, frames)? else {
+                        ready.store(0, Ordering::Release);
+                        next = (next + 1) % CAP;
+                        received.fetch_add(1, Ordering::Release);
+                        continue;
                     };
+                    let route = &routes.routes[slot];
+                    let (count, bytes) = routes.submitted_payload(&d, payload);
+                    (
+                        route.block.unwrap(),
+                        routes.pipelines[slot],
+                        route.submitted,
+                        keep,
+                        Some(slot),
+                        route.lease,
+                        count,
+                        bytes.as_ptr(),
+                        bytes.len(),
+                    )
+                } else {
+                    (
+                        validate(&d, nd, frames, stats.block, stats.last)?,
+                        pipeline,
+                        d.sequence,
+                        true,
+                        None,
+                        0,
+                        d.count,
+                        unsafe { ptr.add(12 + HEADER) },
+                        nd,
+                    )
+                };
                 let parsed = if timing { now(hz) } else { 0 };
                 if timing && d.send_qpc_ns > acquired {
                     return Err("QPC clocks not aligned".into());
@@ -666,24 +730,24 @@ fn run(
                             Submission::Plain(f) => f(
                                 target as *mut _,
                                 submit_sequence,
-                                d.count,
-                                ptr.add(12 + HEADER),
-                                nd,
+                                submit_count,
+                                submit_ptr,
+                                submit_len,
                             ),
                             Submission::Timed(f) => f(
                                 target as *mut _,
                                 submit_sequence,
-                                d.count,
-                                ptr.add(12 + HEADER),
-                                nd,
+                                submit_count,
+                                submit_ptr,
+                                submit_len,
                                 d.capture_qpc_ns,
                             ),
                             Submission::Leased(f) => f(
                                 target as *mut _,
                                 submit_sequence,
-                                d.count,
-                                ptr.add(12 + HEADER),
-                                nd,
+                                submit_count,
+                                submit_ptr,
+                                submit_len,
                                 d.capture_qpc_ns,
                                 lease,
                             ),
@@ -700,7 +764,7 @@ fn run(
                     routes.routes[slot].submitted += 1;
                     if let Some(shapes) = &routes.live.packet_shapes {
                         let dynamic = u64::from(routes.routes[slot].dynamic_objects);
-                        let bed = u64::from(d.count) - dynamic;
+                        let bed = u64::from(submit_count) - dynamic;
                         let capture_us = d.capture_qpc_ns / 1000;
                         shapes[slot]
                             .store((capture_us << 16) | (dynamic << 8) | bed, Ordering::Release);
@@ -1349,8 +1413,8 @@ mod tests {
         assert_eq!(SLOT % 4, 0);
     }
     #[test]
-    fn priority_route_accepts_714_and_rejects_whole_mixed_packet() {
-        fn select(types: &[u32]) -> (bool, u64) {
+    fn priority_route_accepts_extended_beds_and_strips_only_unsupported_objects() {
+        fn select(types: &[u32]) -> (bool, u64, u32) {
             let text = format!(
                 r#"{{"block":"0x123","sequence":0,"count":{},"captureQpcNs":1,"copyDoneQpcNs":2,"sendQpcNs":3,"framesUniform":480}}"#,
                 types.len()
@@ -1363,15 +1427,72 @@ mod tests {
             }
             let mut routes = PriorityRoutes::new([1; 16], 4, 1_000_000);
             let (slot, accepted) = routes.select(&d, &payload, 480).unwrap().unwrap();
-            (accepted, routes.routes[slot].unsupported)
+            let (submitted_count, _) = routes.submitted_payload(&d, &payload);
+            (accepted, routes.routes[slot].unsupported, submitted_count)
         }
-        let standard = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
-        assert_eq!(select(&standard), (true, 0));
-        for typ in standard {
-            assert_eq!(select(&[typ]), (true, 0));
+        let all_known = [
+            1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+            131072, 262144, 524288,
+        ];
+        assert_eq!(select(&all_known), (true, 0, all_known.len() as u32));
+        for typ in all_known {
+            assert_eq!(select(&[typ]), (true, 0, 1));
         }
-        for typ in [0, 3, 8192, 16384, 32768, 65536, 131072, 262144, 524288] {
-            assert_eq!(select(&[1, 2, typ]), (false, 1));
+        for unknown in [0, 3, 0x10_0000] {
+            assert_eq!(select(&[unknown]), (false, 1, 1));
+            assert_eq!(select(&[1, 2, unknown]), (true, 1, 2));
+        }
+    }
+
+    #[test]
+    fn mixed_packet_forwards_valid_extended_beds_and_strips_unknown_type() {
+        let types: Vec<u32> = vec![
+            1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+            131072, 262144, 524288, 0x10_0000,
+        ];
+        let frames = 480usize;
+        let text = format!(
+            r#"{{"block":"0x123","sequence":0,"count":{},"captureQpcNs":1,"copyDoneQpcNs":2,"sendQpcNs":3,"framesUniform":480}}"#,
+            types.len()
+        );
+        let d: Descriptor = serde_json::from_str(&text).unwrap();
+        let prop_bytes = types.len() * 32;
+        let frame_bytes = frames * 4;
+        let mut payload = vec![0u8; prop_bytes + types.len() * frame_bytes];
+        for (i, &typ) in types.iter().enumerate() {
+            let prop = &mut payload[i * 32..(i + 1) * 32];
+            prop[0..4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            prop[4..8].copy_from_slice(&(frames as u32).to_le_bytes());
+            prop[8..12].copy_from_slice(&typ.to_le_bytes());
+            let marker = (i as f32 + 1.0) * 0.01;
+            let pcm =
+                &mut payload[prop_bytes + i * frame_bytes..prop_bytes + (i + 1) * frame_bytes];
+            for sample in pcm.chunks_exact_mut(4) {
+                sample.copy_from_slice(&marker.to_le_bytes());
+            }
+        }
+        let mut routes = PriorityRoutes::new([1; 16], 4, 1_000_000);
+        let (slot, accepted) = routes.select(&d, &payload, frames as u32).unwrap().unwrap();
+        assert!(accepted);
+        assert_eq!(routes.routes[slot].unsupported, 1);
+        assert_eq!(routes.routes[slot].dynamic_objects, 1);
+        let (submitted_count, submitted) = routes.submitted_payload(&d, &payload);
+        assert_eq!(submitted_count, 20);
+        assert_eq!(submitted.len(), 20 * (32 + frame_bytes));
+        let out_props = &submitted[..20 * 32];
+        let out_pcm = &submitted[20 * 32..];
+        for (i, &expected_typ) in types[..20].iter().enumerate() {
+            let prop = &out_props[i * 32..(i + 1) * 32];
+            let id = u32::from_le_bytes(prop[0..4].try_into().unwrap());
+            let typ = u32::from_le_bytes(prop[8..12].try_into().unwrap());
+            assert_eq!(id, i as u32 + 1);
+            assert_eq!(typ, expected_typ);
+            let sample = f32::from_le_bytes(
+                out_pcm[i * frame_bytes..i * frame_bytes + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(sample, (i as f32 + 1.0) * 0.01);
         }
     }
 }

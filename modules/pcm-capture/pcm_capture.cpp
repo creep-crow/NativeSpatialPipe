@@ -103,7 +103,7 @@ struct PcmSourceTransport {
         if (!newRing) { CloseHandle(newEvent); CloseHandle(newMapping); return false; }
         memset(newRing, 0, sizeof(PcmRing));
         newRing->magic = PCM_MAGIC;
-        newRing->version = 2;
+        newRing->version = PCM_RING_VERSION;
         newRing->slots = PCM_SLOTS;
         newRing->slotBytes = sizeof(PcmSlot);
         mapping = newMapping;
@@ -142,7 +142,7 @@ struct PcmCapture : QueueProbe {
     }
 
     static PcmSourceKey key(const QueueInfo& q, uint64_t started) {
-        return {q.base, q.mapping, q.control, started, q.pid, q.start, q.capacity, q.align, q.channels, q.mask, q.streamId};
+        return {q.base, q.mapping, q.control, started, q.pid, q.start, q.capacity, q.align, q.channels, q.mask, q.sampleRate, q.streamId};
     }
 
     bool prepare(uint32_t slot) {
@@ -436,19 +436,43 @@ struct PcmCapture : QueueProbe {
     }
 
     bool same_queue(const QueueInfo& q) {
-        if (q.streamId == PcmStreamId{}) {
-            uintptr_t vtable = 0;
-            return value(q.base + 0x1e0, vtable) && vtable == inputVtable;
-        }
+        if (!q.base || !q.stat) return false;
         constexpr size_t first = 0x40;
         std::array<BYTE, 0x1e0 + sizeof(uintptr_t) - first> object{};
         if (!read(q.base + first, object.data(), object.size())) return false;
         const auto matches = [&](size_t offset, const auto& expected) {
             return memcmp(object.data() + offset - first, &expected, sizeof(expected)) == 0;
         };
-        return matches(0x1e0, inputVtable) && matches(0x1cc, DWORD{0}) &&
-            matches(0x40, uintptr_t{0}) && matches(0x50, q.mapping) && matches(0x58, q.control) &&
-            matches(0x60, q.stat) && matches(0xe0, q.streamId);
+        if (!matches(0x1e0, inputVtable) || !matches(0x50, q.mapping) || !matches(0x58, q.control) ||
+            !matches(0x60, q.stat) || !matches(0x68, q.align) || !matches(0xa8, q.capacity)) {
+            return false;
+        }
+        if (q.streamId == PcmStreamId{}) {
+            uintptr_t owner = 0;
+            memcpy(&owner, object.data(), sizeof(owner));
+            DWORD ownerPid = 0;
+            uintptr_t association = 0;
+            if (!matches(0x1cc, static_cast<DWORD>(q.pid)) || !owner ||
+                !value(owner + 0x10, ownerPid) || ownerPid != q.pid ||
+                !value(owner + 0x20, association) || association != q.base + 0x1c0) {
+                return false;
+            }
+        } else {
+            if (!matches(0x1cc, DWORD{0}) || !matches(0x40, uintptr_t{0}) || !matches(0xe0, q.streamId)) {
+                return false;
+            }
+        }
+        std::array<BYTE, 0x14 + 40> statHeader{};
+        if (!read(q.stat + 0xa0, statHeader.data(), statHeader.size())) return false;
+        uint32_t start = 0, end = 0;
+        memcpy(&start, statHeader.data(), sizeof(start));
+        memcpy(&end, statHeader.data() + 4, sizeof(end));
+        if (start != q.start || end < start || end - start != q.capacity) return false;
+        uint16_t tag = 0, bits = 0;
+        uint32_t channels = 0, rate = 0, mask = 0, sub = 0;
+        pcm_parse_waveformat(statHeader.data() + 0x14, tag, channels, rate, mask, bits, sub);
+        return bits == 32 && sub == WAVE_FORMAT_IEEE_FLOAT && channels == q.channels &&
+               rate == q.sampleRate && mask == q.mask && (!q.formatTag || tag == q.formatTag);
     }
 
     void capture_one(uint32_t lane, const PcmSourceBinding& binding, const QueueInfo& q,
@@ -498,9 +522,12 @@ struct PcmCapture : QueueProbe {
             ++errors; active.ready = false; retire(lane, binding.lease); return;
         }
         uint64_t after[2]{};
-        if (!read(q.control + 0x10, after, sizeof(after)) || !same_queue(q) ||
+        const bool sameAfter = same_queue(q);
+        if (!read(q.control + 0x10, after, sizeof(after)) || !sameAfter ||
             after[0] < producerWrite || after[0] - active.local > q.capacity) {
-            ++dropped; active.ready = false; return;
+            ++dropped; active.ready = false;
+            if (!sameAfter) retire(lane, binding.lease);
+            return;
         }
         if (transport.activeLease.load(std::memory_order_acquire) != binding.lease) {
             active.ready = false;
@@ -512,7 +539,7 @@ struct PcmCapture : QueueProbe {
         }
         const bool unread = after[1] <= active.local;
         const uint32_t n = static_cast<uint32_t>(count / q.align);
-        slot.descriptor = {sizeof(PcmDescriptor), q.pid, host, active.generation, 48000, q.channels, q.mask, n,
+        slot.descriptor = {sizeof(PcmDescriptor), q.pid, host, active.generation, q.sampleRate, q.channels, q.mask, n,
             q.base, active.local / q.align, observed, pcm_qpc_ns(), after[1] / q.align, unread ? 1u : 0u, 0};
         slot.descriptor.browser = tag;
         if (tag.tabId) slot.descriptor.flags |= 2;
