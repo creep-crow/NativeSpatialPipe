@@ -54,6 +54,11 @@ pub struct Metrics {
     pub mmcss_registered: AtomicBool,
     pub mmcss_reverted: AtomicBool,
 }
+pub const STANDBY_STATUS_V1_LEN: usize = 8;
+pub const STANDBY_STATUS_V2_LEN: usize = 12;
+pub const CLOCK_MATCHING_NONE: u64 = 0;
+pub const CLOCK_MATCHING_ASRC_PI: u64 = 1;
+
 // Output fault codes: 1=handoff unavailable, 2=pool contract,
 // 4=invalid anchor range, 5=unsupported format. Recoverable source gaps and
 // ordinary clock discontinuities have separate counters and do not fail capture.
@@ -63,6 +68,73 @@ impl Metrics {
             .fault
             .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
     }
+
+    pub fn standby_status_v1(&self, active: bool) -> [u64; STANDBY_STATUS_V1_LEN] {
+        [
+            self.fault.load(Ordering::Acquire) as u64,
+            self.sent.load(Ordering::Relaxed),
+            self.accepted.load(Ordering::Relaxed),
+            self.recycled.load(Ordering::Relaxed),
+            self.silence_packets.load(Ordering::Relaxed),
+            self.underflows.load(Ordering::Relaxed),
+            self.clock_jumps.load(Ordering::Relaxed),
+            u64::from(active),
+        ]
+    }
+
+    pub fn standby_status_v2(&self, active: bool) -> [u64; STANDBY_STATUS_V2_LEN] {
+        let base = self.standby_status_v1(active);
+        [
+            base[0],
+            base[1],
+            base[2],
+            base[3],
+            base[4],
+            base[5],
+            base[6],
+            base[7],
+            self.overflows.load(Ordering::Relaxed),
+            u64::from(self.mmcss_registered.load(Ordering::Acquire)),
+            u64::from(self.mmcss_reverted.load(Ordering::Acquire)),
+            CLOCK_MATCHING_ASRC_PI,
+        ]
+    }
+}
+
+pub unsafe fn write_standby_status_v1(metrics: &Metrics, active: bool, out: *mut u64) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    let values = metrics.standby_status_v1(active);
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
+    }
+    0
+}
+
+pub unsafe fn write_standby_status_v2(
+    metrics: &Metrics,
+    active: bool,
+    out: *mut u64,
+    capacity: usize,
+    written: *mut usize,
+) -> i32 {
+    if capacity > 0 && out.is_null() {
+        return -1;
+    }
+    let values = metrics.standby_status_v2(active);
+    let count = values.len().min(capacity);
+    if count > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(values.as_ptr(), out, count);
+        }
+    }
+    if !written.is_null() {
+        unsafe {
+            *written = count;
+        }
+    }
+    0
 }
 pub struct Publisher {
     pub tx: SyncSender<Message>,
@@ -1057,5 +1129,128 @@ mod tests {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE, "leaked recycled blocks");
+    }
+
+    #[test]
+    fn standby_status_v1_preserves_8_u64_layout_for_legacy_callers() {
+        let metrics = Metrics::default();
+        metrics.fault.store(2, Ordering::Release);
+        metrics.sent.store(101, Ordering::Relaxed);
+        metrics.accepted.store(202, Ordering::Relaxed);
+        metrics.recycled.store(199, Ordering::Relaxed);
+        metrics.silence_packets.store(3, Ordering::Relaxed);
+        metrics.underflows.store(4, Ordering::Relaxed);
+        metrics.clock_jumps.store(5, Ordering::Relaxed);
+        metrics.overflows.store(6, Ordering::Relaxed);
+        metrics.mmcss_registered.store(true, Ordering::Release);
+        metrics.mmcss_reverted.store(true, Ordering::Release);
+
+        const CANARY: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        let mut buf = [CANARY; 12];
+        let rc = unsafe { write_standby_status_v1(&metrics, true, buf.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            &buf[..STANDBY_STATUS_V1_LEN],
+            &[2, 101, 202, 199, 3, 4, 5, 1]
+        );
+        assert_eq!(
+            &buf[STANDBY_STATUS_V1_LEN..],
+            &[CANARY, CANARY, CANARY, CANARY],
+            "v1 export must not write past the 8-element legacy buffer"
+        );
+        assert_eq!(
+            unsafe { write_standby_status_v1(&metrics, true, std::ptr::null_mut()) },
+            -1
+        );
+    }
+
+    #[test]
+    fn standby_status_v2_respects_capacity_and_reports_written_len() {
+        let metrics = Metrics::default();
+        metrics.fault.store(0, Ordering::Release);
+        metrics.sent.store(50, Ordering::Relaxed);
+        metrics.accepted.store(40, Ordering::Relaxed);
+        metrics.recycled.store(38, Ordering::Relaxed);
+        metrics.silence_packets.store(1, Ordering::Relaxed);
+        metrics.underflows.store(2, Ordering::Relaxed);
+        metrics.clock_jumps.store(3, Ordering::Relaxed);
+        metrics.overflows.store(7, Ordering::Relaxed);
+        metrics.mmcss_registered.store(true, Ordering::Release);
+        metrics.mmcss_reverted.store(false, Ordering::Release);
+
+        // Full 12-element new caller.
+        let mut full = [0u64; STANDBY_STATUS_V2_LEN];
+        let mut written = 0usize;
+        let rc = unsafe {
+            write_standby_status_v2(&metrics, true, full.as_mut_ptr(), full.len(), &mut written)
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(written, STANDBY_STATUS_V2_LEN);
+        assert_eq!(
+            full,
+            [0, 50, 40, 38, 1, 2, 3, 1, 7, 1, 0, CLOCK_MATCHING_ASRC_PI]
+        );
+
+        // Smaller capacity caller (e.g. 9 slots) must not overwrite trailing canaries.
+        const CANARY: u64 = 0x55AA_55AA_55AA_55AA;
+        let mut small = [CANARY; 12];
+        written = 99;
+        let rc = unsafe {
+            write_standby_status_v2(&metrics, false, small.as_mut_ptr(), 9, &mut written)
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(written, 9);
+        assert_eq!(&small[..9], &[0, 50, 40, 38, 1, 2, 3, 0, 7]);
+        assert_eq!(&small[9..], &[CANARY, CANARY, CANARY]);
+
+        // Larger future caller (16 slots) sees written == 12 and trailing slots untouched.
+        let mut large = [CANARY; 16];
+        written = 0;
+        let rc = unsafe {
+            write_standby_status_v2(
+                &metrics,
+                true,
+                large.as_mut_ptr(),
+                large.len(),
+                &mut written,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(written, STANDBY_STATUS_V2_LEN);
+        assert_eq!(&large[..12], &full);
+        assert_eq!(&large[12..], &[CANARY; 4]);
+
+        // Null written pointer is allowed; zero capacity writes nothing; null out with nonzero capacity fails.
+        let mut no_written = [CANARY; 12];
+        assert_eq!(
+            unsafe {
+                write_standby_status_v2(
+                    &metrics,
+                    true,
+                    no_written.as_mut_ptr(),
+                    8,
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        assert_eq!(&no_written[..8], &full[..8]);
+        assert_eq!(&no_written[8..], &[CANARY; 4]);
+
+        written = 42;
+        assert_eq!(
+            unsafe {
+                write_standby_status_v2(&metrics, true, std::ptr::null_mut(), 0, &mut written)
+            },
+            0
+        );
+        assert_eq!(written, 0);
+
+        assert_eq!(
+            unsafe {
+                write_standby_status_v2(&metrics, true, std::ptr::null_mut(), 4, &mut written)
+            },
+            -1
+        );
     }
 }

@@ -551,23 +551,32 @@ pub unsafe extern "C" fn nsp_aoip_standby_status(
         return -1;
     }
     let r = &unsafe { &*handle.cast::<Standby>() }._runtime;
-    let m = &r.publisher.metrics;
-    let values = [
-        m.fault.load(Ordering::Acquire) as u64,
-        m.sent.load(Ordering::Relaxed),
-        m.accepted.load(Ordering::Relaxed),
-        m.recycled.load(Ordering::Relaxed),
-        m.silence_packets.load(Ordering::Relaxed),
-        m.underflows.load(Ordering::Relaxed),
-        m.clock_jumps.load(Ordering::Relaxed),
-        u64::from(r.active.load(Ordering::Acquire)),
-        m.overflows.load(Ordering::Relaxed),
-        u64::from(m.mmcss_registered.load(Ordering::Acquire)),
-        u64::from(m.mmcss_reverted.load(Ordering::Acquire)),
-        1u64, // clockMatching: 1 = "asrc-pi"
-    ];
     unsafe {
-        std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
+        super::aoip_source::write_standby_status_v1(
+            &r.publisher.metrics,
+            r.active.load(Ordering::Acquire),
+            out,
+        )
     }
-    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_aoip_standby_status_v2(
+    handle: *const std::ffi::c_void,
+    out: *mut u64,
+    capacity: usize,
+    written: *mut usize,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let r = &unsafe { &*handle.cast::<Standby>() }._runtime;
+    unsafe {
+        super::aoip_source::write_standby_status_v2(
+            &r.publisher.metrics,
+            r.active.load(Ordering::Acquire),
+            out,
+            capacity,
+            written,
+        )
+    }
 }

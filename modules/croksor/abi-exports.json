@@ -45,6 +45,7 @@
       "nsp_aoip_standby_create",
       "nsp_aoip_standby_destroy",
       "nsp_aoip_standby_status",
+      "nsp_aoip_standby_status_v2",
       "nsp_pipeline_aoip_fault",
       "nsp_pipeline_set_aoip_output",
       "nsp_pipeline_set_aoip_route"

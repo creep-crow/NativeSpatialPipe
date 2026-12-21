@@ -12,30 +12,76 @@ const Ready = struct {
     ownerCreated: u64,
     configFingerprint: []const u8 = "",
 };
-const Status = *const fn (?*anyopaque, *[12]u64) callconv(.C) c_int;
+const StatusV1 = *const fn (?*anyopaque, *[8]u64) callconv(.C) c_int;
+const StatusV2 = *const fn (?*anyopaque, [*]u64, usize, ?*usize) callconv(.C) c_int;
+const StatusSnapshot = struct {
+    fault: u64 = 0,
+    sentPackets: u64 = 0,
+    acceptedBlocks: u64 = 0,
+    recycledBlocks: u64 = 0,
+    silencePackets: u64 = 0,
+    sourceUnderflows: u64 = 0,
+    clockDiscontinuities: u64 = 0,
+    pcmAttached: bool = false,
+    overflows: u64 = 0,
+    mmcssRegistered: bool = false,
+    mmcssReverted: bool = false,
+    clockMatching: []const u8 = "none",
+};
+fn decodeStatus(values: []const u64) ?StatusSnapshot {
+    if (values.len < 8) return null;
+    return .{
+        .fault = values[0],
+        .sentPackets = values[1],
+        .acceptedBlocks = values[2],
+        .recycledBlocks = values[3],
+        .silencePackets = values[4],
+        .sourceUnderflows = values[5],
+        .clockDiscontinuities = values[6],
+        .pcmAttached = values[7] != 0,
+        .overflows = if (values.len > 8) values[8] else 0,
+        .mmcssRegistered = if (values.len > 9) values[9] != 0 else false,
+        .mmcssReverted = if (values.len > 10) values[10] != 0 else false,
+        .clockMatching = if (values.len > 11 and values[11] == 1) "asrc-pi" else "none",
+    };
+}
+fn readStatus(status_v2: ?StatusV2, status_v1: ?StatusV1, service: ?*anyopaque) ?StatusSnapshot {
+    if (status_v2) |f| {
+        var v = [_]u64{0} ** 12;
+        var written: usize = 0;
+        if (f(service, &v, v.len, &written) != 0) return null;
+        return decodeStatus(v[0..@min(written, v.len)]);
+    }
+    if (status_v1) |f| {
+        var v = [_]u64{0} ** 8;
+        if (f(service, &v) != 0) return null;
+        return decodeStatus(&v);
+    }
+    return null;
+}
 const Health = struct {
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     service: ?*anyopaque,
-    status: Status,
+    status_v2: ?StatusV2 = null,
+    status_v1: ?StatusV1 = null,
     path: []const u8,
     fn run(self: *Health) void {
         while (!self.stop.load(.acquire)) {
-            var v: [12]u64 = undefined;
-            if (self.status(self.service, &v) == 0) {
+            if (readStatus(self.status_v2, self.status_v1, self.service)) |s| {
                 u.writeJson(self.path, .{
                     .pid = c.GetCurrentProcessId(),
-                    .fault = v[0],
-                    .sentPackets = v[1],
-                    .acceptedBlocks = v[2],
-                    .recycledBlocks = v[3],
-                    .silencePackets = v[4],
-                    .sourceUnderflows = v[5],
-                    .clockDiscontinuities = v[6],
-                    .pcmAttached = v[7] != 0,
-                    .overflows = v[8],
-                    .mmcssRegistered = v[9] != 0,
-                    .mmcssReverted = v[10] != 0,
-                    .clockMatching = if (v[11] == 1) "asrc-pi" else "none",
+                    .fault = s.fault,
+                    .sentPackets = s.sentPackets,
+                    .acceptedBlocks = s.acceptedBlocks,
+                    .recycledBlocks = s.recycledBlocks,
+                    .silencePackets = s.silencePackets,
+                    .sourceUnderflows = s.sourceUnderflows,
+                    .clockDiscontinuities = s.clockDiscontinuities,
+                    .pcmAttached = s.pcmAttached,
+                    .overflows = s.overflows,
+                    .mmcssRegistered = s.mmcssRegistered,
+                    .mmcssReverted = s.mmcssReverted,
+                    .clockMatching = s.clockMatching,
                 }) catch {};
             }
             c.Sleep(500);
@@ -188,7 +234,9 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     defer a.free(ready);
     const healthPath = try u.join(&.{ dir, "health.json" });
     defer a.free(healthPath);
-    var health = Health{ .service = service, .status = try u.symbol(Status, &lib, "nsp_aoip_standby_status"), .path = healthPath };
+    const status_v2 = lib.lookup(StatusV2, "nsp_aoip_standby_status_v2");
+    const status_v1: ?StatusV1 = if (status_v2 == null) try u.symbol(StatusV1, &lib, "nsp_aoip_standby_status") else null;
+    var health = Health{ .service = service, .status_v2 = status_v2, .status_v1 = status_v1, .path = healthPath };
     const healthThread = try std.Thread.spawn(.{}, Health.run, .{&health});
     defer {
         health.stop.store(true, .release);
@@ -292,4 +340,89 @@ pub fn session(args: []const []const u8, root: []const u8, home: []const u8) !u8
         c.Sleep(100);
     }
     return error.AoipResidentExited;
+}
+
+test "standby status prefers v2 full 12-field layout" {
+    const Mock = struct {
+        fn v2(_: ?*anyopaque, out: [*]u64, capacity: usize, written: ?*usize) callconv(.C) c_int {
+            const values = [_]u64{ 0, 100, 90, 88, 1, 2, 3, 1, 7, 1, 0, 1 };
+            const count = @min(values.len, capacity);
+            @memcpy(out[0..count], values[0..count]);
+            if (written) |w| w.* = count;
+            return 0;
+        }
+        fn v1(_: ?*anyopaque, _: *[8]u64) callconv(.C) c_int {
+            return -1;
+        }
+    };
+    const s = readStatus(&Mock.v2, &Mock.v1, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0), s.fault);
+    try std.testing.expectEqual(@as(u64, 100), s.sentPackets);
+    try std.testing.expectEqual(@as(u64, 90), s.acceptedBlocks);
+    try std.testing.expectEqual(@as(u64, 88), s.recycledBlocks);
+    try std.testing.expectEqual(@as(u64, 1), s.silencePackets);
+    try std.testing.expectEqual(@as(u64, 2), s.sourceUnderflows);
+    try std.testing.expectEqual(@as(u64, 3), s.clockDiscontinuities);
+    try std.testing.expect(s.pcmAttached);
+    try std.testing.expectEqual(@as(u64, 7), s.overflows);
+    try std.testing.expect(s.mmcssRegistered);
+    try std.testing.expect(!s.mmcssReverted);
+    try std.testing.expectEqualStrings("asrc-pi", s.clockMatching);
+}
+
+test "standby status falls back to legacy 8-field v1 DLL with explicit defaults" {
+    const Mock = struct {
+        fn v1(_: ?*anyopaque, out: *[8]u64) callconv(.C) c_int {
+            out.* = .{ 2, 11, 22, 20, 3, 4, 5, 1 };
+            return 0;
+        }
+    };
+    const s = readStatus(null, &Mock.v1, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 2), s.fault);
+    try std.testing.expectEqual(@as(u64, 11), s.sentPackets);
+    try std.testing.expectEqual(@as(u64, 22), s.acceptedBlocks);
+    try std.testing.expectEqual(@as(u64, 20), s.recycledBlocks);
+    try std.testing.expectEqual(@as(u64, 3), s.silencePackets);
+    try std.testing.expectEqual(@as(u64, 4), s.sourceUnderflows);
+    try std.testing.expectEqual(@as(u64, 5), s.clockDiscontinuities);
+    try std.testing.expect(s.pcmAttached);
+    try std.testing.expectEqual(@as(u64, 0), s.overflows);
+    try std.testing.expect(!s.mmcssRegistered);
+    try std.testing.expect(!s.mmcssReverted);
+    try std.testing.expectEqualStrings("none", s.clockMatching);
+}
+
+test "standby status v2 defaults unwritten extended fields and rejects truncated output" {
+    const Mock = struct {
+        fn partial(_: ?*anyopaque, out: [*]u64, capacity: usize, written: ?*usize) callconv(.C) c_int {
+            if (capacity >= 12) {
+                // Fill tail beyond written with non-zero garbage to prove it is ignored.
+                out[9] = 99;
+                out[10] = 99;
+                out[11] = 1;
+            }
+            const values = [_]u64{ 0, 1, 2, 3, 4, 5, 6, 0, 9 };
+            const count = @min(values.len, capacity);
+            @memcpy(out[0..count], values[0..count]);
+            if (written) |w| w.* = count;
+            return 0;
+        }
+        fn truncated(_: ?*anyopaque, out: [*]u64, capacity: usize, written: ?*usize) callconv(.C) c_int {
+            if (capacity > 0) out[0] = 0;
+            if (written) |w| w.* = 7;
+            return 0;
+        }
+        fn failed(_: ?*anyopaque, _: [*]u64, _: usize, _: ?*usize) callconv(.C) c_int {
+            return -1;
+        }
+    };
+    const partial = readStatus(&Mock.partial, null, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!partial.pcmAttached);
+    try std.testing.expectEqual(@as(u64, 9), partial.overflows);
+    try std.testing.expect(!partial.mmcssRegistered);
+    try std.testing.expect(!partial.mmcssReverted);
+    try std.testing.expectEqualStrings("none", partial.clockMatching);
+
+    try std.testing.expect(readStatus(&Mock.truncated, null, null) == null);
+    try std.testing.expect(readStatus(&Mock.failed, null, null) == null);
 }
