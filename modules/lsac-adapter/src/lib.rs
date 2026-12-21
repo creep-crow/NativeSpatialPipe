@@ -149,8 +149,8 @@ impl Filters {
         for c in 0..12 {
             let v = &mut self.x[c];
             v.fill(C::default());
-            for t in 0..keep {
-                v[t].re = self.history[c][t];
+            for (dst, &src) in v.iter_mut().zip(&self.history[c]) {
+                dst.re = src;
             }
             for t in 0..self.n {
                 v[keep + t].re = input[c * self.n + t];

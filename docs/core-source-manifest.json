@@ -2930,7 +2930,7 @@
       "path": "modules/lsac-adapter/src/lib.rs",
       "sourcePath": "modules/lsac-adapter/src/lib.rs",
       "sourceSha256": "057ad513fd4a39d2b1b7dc15489500227cbdacfe87f7f482719746eca6e10ff7",
-      "sha256": "5eacf5d753f9507d5fd1968b4b99e0eb06cce5054834fb60d379e53d0bef22bc"
+      "sha256": "c3ff133debfc0a6134c3ed8410c11ce1815511207925d4bb34baa6a0741000d2"
     },
     {
       "path": "modules/lsac-adapter/src/loudness.rs",
