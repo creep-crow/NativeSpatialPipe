@@ -3,6 +3,7 @@ const std = @import("std");
 const u = @import("common.zig");
 const backend = @import("backend.zig");
 const playback = @import("desktop_playback.zig");
+const module_guard = @import("module_guard.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const c = @cImport({
     @cDefine("_WIN32_WINNT", "0x0A00");
@@ -59,6 +60,11 @@ fn migratePlayback(ctx: Context) !void {
         else => return err,
     };
     defer a.free(bytes);
+    if (playback.parseConfined(a, bytes, ctx.root)) |parsed| {
+        parsed.deinit();
+    } else |err| if (err == error.UntrustedModulePath) {
+        std.debug.print("Warning: legacy playback.json contains module paths outside the install root; elevated runtime will reject untrusted module paths\n", .{});
+    }
     // Preserve even malformed JSON for repair through the existing API. Never
     // delete the source or replace an existing user configuration.
     try std.fs.cwd().makePath(ctx.home);
@@ -82,9 +88,9 @@ fn configPath(ctx: Context, id: []const u8) ![]u8 {
     if (std.mem.eql(u8, id, "backend")) return u.join(&.{ ctx.home, "config.json" });
     return error.UnknownConfiguration;
 }
-fn validate(id: []const u8, bytes: []const u8) !void {
+fn validate(ctx: Context, id: []const u8, bytes: []const u8) !void {
     if (std.mem.eql(u8, id, "playback")) {
-        var parsed = try playback.parse(a, bytes);
+        var parsed = try playback.parseConfined(a, bytes, ctx.root);
         parsed.deinit();
     } else if (std.mem.eql(u8, id, "backend")) {
         var parsed = try std.json.parseFromSlice(backend.Config, a, bytes, .{ .allocate = .alloc_always });
@@ -93,11 +99,11 @@ fn validate(id: []const u8, bytes: []const u8) !void {
     } else return error.UnknownConfiguration;
 }
 fn defaultPlayback(ctx: Context) ![]u8 {
-    const bridge = try u.join(&.{ ctx.root, @import("native.zig").default_render_bridge });
+    const bridge = try u.join(&.{ ctx.root, module_guard.defaultRelativePath(.bridge_dll) });
     defer a.free(bridge);
-    const asio = try u.join(&.{ ctx.root, "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll" });
+    const asio = try u.join(&.{ ctx.root, module_guard.defaultRelativePath(.asio_dll) });
     defer a.free(asio);
-    const lira = try u.join(&.{ ctx.root, "build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll" });
+    const lira = try u.join(&.{ ctx.root, module_guard.defaultRelativePath(.renderer_dll) });
     defer a.free(lira);
     return u.json(playback.Config{ .bridgeDll = bridge, .asioDll = asio, .rendererDll = lira, .driver = "" });
 }
@@ -121,14 +127,14 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
     }
     return .{
         .pcmCapture = .{
-            .captureDll = try installedFile(allocator, ctx.root, "build/pcm-capture-v1/NSP.PcmCapture.dll"),
-            .ingressDll = try installedFile(allocator, ctx.root, "build/pcm-capture-v1/NSP.PcmIngress.dll"),
+            .captureDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.pcm_capture_dll)),
+            .ingressDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.pcm_ingress_dll)),
             .inputEndpointId = endpoint,
         },
         .wasapiUpmix = .{
-            .dllPath = try installedFile(allocator, ctx.root, "build/semantic-joint480-cpu/NSP.Joint480.dll"),
-            .modelPath = try installedFile(allocator, ctx.root, "work/stemgen-vocal/vocals.onnx"),
-            .freeSurroundDll = try installedFile(allocator, ctx.root, "build/freesurround-mature480/NSP.FreeSurround.dll"),
+            .dllPath = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.upmix_dll)),
+            .modelPath = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.upmix_model)),
+            .freeSurroundDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.upmix_free_surround_dll)),
             .cpuFallbackDll = null,
         },
     };
@@ -151,7 +157,8 @@ fn validIpv4(text: []const u8, allow_loopback: bool) bool {
     return true;
 }
 fn validAbsPath(path: []const u8) bool {
-    return std.fs.path.isAbsolute(path) and path.len <= 1024 and std.mem.indexOfScalar(u8, path, 0) == null;
+    module_guard.validateSafeDrivePath(path) catch return false;
+    return true;
 }
 fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
     const code = @errorName(err);
@@ -388,6 +395,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         }
         return .{ .code = code, .field = "master", .expected = "Valid DSP processing parameters" };
     }
+    if (err == error.UntrustedModulePath) return .{ .code = code, .field = null, .expected = "Allowlisted module path inside installation root" };
     return .{ .code = code, .field = null, .expected = "Valid JSON matching playback configuration schema" };
 }
 fn describeValidationError(allocator: std.mem.Allocator, id: []const u8, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
@@ -431,7 +439,7 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     defer parsed.deinit();
     var validation_error: ?[]const u8 = null;
     var validation_detail: ?ValidationErrorDetail = null;
-    validate(id, bytes) catch |err| {
+    validate(ctx, id, bytes) catch |err| {
         validation_error = @errorName(err);
         validation_detail = describeValidationError(arena.allocator(), id, err, bytes);
     };
@@ -447,7 +455,7 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     defer parsed.deinit();
     const encoded = try u.json(parsed.value.config);
     defer a.free(encoded);
-    validate(id, encoded) catch |err| {
+    validate(ctx, id, encoded) catch |err| {
         return sendValidationError(stream, describeValidationError(arena.allocator(), id, err, encoded));
     };
     const path = try configPath(ctx, id);
@@ -487,7 +495,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     defer parsed.deinit();
     const encoded = try u.json(parsed.value.config);
     defer a.free(encoded);
-    var next_playback = playback.parse(a, encoded) catch |err| {
+    var next_playback = playback.parseConfined(a, encoded, ctx.root) catch |err| {
         return sendValidationError(stream, describeValidationError(arena.allocator(), "playback", err, encoded));
     };
     defer next_playback.deinit();

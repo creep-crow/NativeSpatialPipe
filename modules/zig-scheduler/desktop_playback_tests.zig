@@ -444,6 +444,130 @@ test "Unified PCM follows the current session and validates the resolved sink" {
     try std.testing.expectError(error.InvalidPcmInputEndpoint, value.resolvePcmInput(arena.allocator(), "bad"));
 }
 
+test "desktop_playback.parse rejects UNC paths, traversal segments, device prefixes, and ADS" {
+    const dp = @import("desktop_playback.zig");
+    const bad_paths = [_][]const u8{
+        "\\\\\\\\attacker\\\\share\\\\evil.dll",
+        "//attacker/share/evil.dll",
+        "\\\\\\\\?\\\\C:\\\\NSP\\\\bridge.dll",
+        "\\\\\\\\.\\\\C:\\\\NSP\\\\bridge.dll",
+        "C:\\\\NSP\\\\..\\\\evil.dll",
+        "C:/NSP/build/../../Users/victim/evil.dll",
+        "C:\\\\NSP\\\\bridge.dll:evil",
+        "relative.dll",
+    };
+    for (bad_paths) |bad| {
+        const json = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "{{\"bridgeDll\":\"{s}\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:test\"}}",
+            .{bad},
+        );
+        defer std.testing.allocator.free(json);
+        try std.testing.expectError(error.InvalidDesktopPlaybackPath, dp.parse(std.testing.allocator, json));
+    }
+}
+
+test "parseConfined resolves omitted executable paths from install root and accepts allowlisted legacy paths" {
+    const dp = @import("desktop_playback.zig");
+    const root = "C:\\Program Files\\NativeSpatialPipe";
+
+    // Omitting executable/DLL paths resolves them from the install root.
+    const minimal_asio =
+        \\{"outputBackend":"asio","driver":"asio:test","master":0.5}
+    ;
+    var parsed_asio = try dp.parseConfined(std.testing.allocator, minimal_asio, root);
+    defer parsed_asio.deinit();
+    try std.testing.expectEqualStrings(
+        "C:\\Program Files\\NativeSpatialPipe\\build\\nsp-product\\runtime\\release\\nsp_croksor.dll",
+        parsed_asio.value.bridgeDll,
+    );
+    try std.testing.expectEqualStrings(
+        "C:\\Program Files\\NativeSpatialPipe\\build\\backend-relocation-20261022\\asio\\NSP.AsioOutput.dll",
+        parsed_asio.value.asioDll,
+    );
+
+    // Legacy playback.json with matching allowlisted paths (mixed slashes/case) is accepted.
+    const legacy_valid =
+        \\{"outputBackend":"wasapi","sourcePolicy":"unified","outputLayout":"7.1.4",
+        \\"bridgeDll":"c:/Program Files/NativeSpatialPipe/build/nsp-product/runtime/release/nsp_croksor.dll",
+        \\"wasapi":{"dllPath":"C:\\Program Files\\NativeSpatialPipe\\build\\audio-backends\\wasapi-exclusive-v1\\NSP.WasapiOutput.dll","endpointId":"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}"},
+        \\"lsac":{"enabled":true,"filterFile":"C:/NSP/filters.nbf"},
+        \\"pcmCapture":{"enabled":true,"captureDll":"C:/Program Files/NativeSpatialPipe/build/pcm-capture-v1/NSP.PcmCapture.dll","ingressDll":"C:/Program Files/NativeSpatialPipe/build/pcm-capture-v1/NSP.PcmIngress.dll"},
+        \\"wasapiUpmix":{"enabled":true,"dllPath":"C:/Program Files/NativeSpatialPipe/build/semantic-joint480-cpu/NSP.Joint480.dll","modelPath":"C:/Program Files/NativeSpatialPipe/work/stemgen-vocal/vocals.onnx","freeSurroundDll":"C:/Program Files/NativeSpatialPipe/build/freesurround-mature480/NSP.FreeSurround.dll"},
+        \\"browserIdentity":{"enabled":true,"nodeExe":"C:/Program Files/NativeSpatialPipe/work/node/node.exe","agentScript":"C:/Program Files/NativeSpatialPipe/modules/browser-identity/agent.mjs","backendExe":"C:/Program Files/NativeSpatialPipe/build/browser-identity-v1/NSP.BrowserIdentity.exe","identityFile":"C:/Users/alice/AppData/Local/NativeSpatialPipe/id.bin","extensionId":"abcdefghijklmnopabcdefghijklmnop"}}
+    ;
+    var parsed_legacy = try dp.parseConfined(std.testing.allocator, legacy_valid, root);
+    defer parsed_legacy.deinit();
+    try std.testing.expectEqualStrings(
+        "C:\\Program Files\\NativeSpatialPipe\\build\\audio-backends\\wasapi-exclusive-v1\\NSP.WasapiOutput.dll",
+        parsed_legacy.value.wasapi.?.dllPath,
+    );
+    try std.testing.expectEqualStrings(
+        "C:\\Program Files\\NativeSpatialPipe\\work\\node\\node.exe",
+        parsed_legacy.value.browserIdentity.?.nodeExe,
+    );
+}
+
+test "parseConfined rejects user-writable, out-of-root, prefix-confusion, and non-allowlisted paths across all module fields" {
+    const dp = @import("desktop_playback.zig");
+    const guard = @import("module_guard.zig");
+    const root = "C:\\Program Files\\NativeSpatialPipe";
+
+    const rejected_payloads = [_][]const u8{
+        // bridgeDll in user-writable %LOCALAPPDATA%
+        \\{"outputBackend":"asio","driver":"asio:test","bridgeDll":"C:\\Users\\alice\\AppData\\Local\\NativeSpatialPipe\\evil.dll"}
+        ,
+        // Prefix-confusion escape (C:\Program Files\NativeSpatialPipe-evil\...)
+        \\{"outputBackend":"asio","driver":"asio:test","bridgeDll":"C:\\Program Files\\NativeSpatialPipe-evil\\build\\nsp-product\\runtime\\release\\nsp_croksor.dll"}
+        ,
+        // Non-allowlisted DLL even inside install root
+        \\{"outputBackend":"asio","driver":"asio:test","bridgeDll":"C:\\Program Files\\NativeSpatialPipe\\evil.dll"}
+        ,
+        // asioDll outside install root
+        \\{"outputBackend":"asio","driver":"asio:test","asioDll":"C:\\Temp\\evil_asio.dll"}
+        ,
+        // rendererDll outside install root
+        \\{"outputBackend":"asio","driver":"asio:test","renderer":"lira","rendererDll":"C:\\Users\\alice\\evil_lira.dll"}
+        ,
+        // wasapi.dllPath outside install root
+        \\{"outputBackend":"wasapi","lsac":{"enabled":true,"filterFile":"C:\\NSP\\f.nbf"},"wasapi":{"dllPath":"C:\\Users\\alice\\evil_wasapi.dll","endpointId":"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}"}}
+        ,
+        // pcmCapture.captureDll outside install root
+        \\{"outputBackend":"asio","driver":"asio:test","sourcePolicy":"unified","pcmCapture":{"enabled":true,"captureDll":"C:\\Users\\alice\\evil_cap.dll"}}
+        ,
+        // pcmCapture.ingressDll outside install root
+        \\{"outputBackend":"asio","driver":"asio:test","sourcePolicy":"unified","pcmCapture":{"enabled":true,"ingressDll":"C:\\Users\\alice\\evil_ing.dll"}}
+        ,
+        // wasapiUpmix.dllPath outside install root
+        \\{"outputBackend":"asio","driver":"asio:test","sourcePolicy":"unified","pcmCapture":{"enabled":true},"wasapiUpmix":{"enabled":true,"dllPath":"C:\\Users\\alice\\evil_joint.dll"}}
+        ,
+        // wasapiUpmix.freeSurroundDll outside install root
+        \\{"outputBackend":"asio","driver":"asio:test","sourcePolicy":"unified","pcmCapture":{"enabled":true},"wasapiUpmix":{"enabled":true,"freeSurroundDll":"C:\\Users\\alice\\evil_fs.dll"}}
+        ,
+        // wasapiUpmix.cpuFallbackDll outside install root
+        \\{"outputBackend":"asio","driver":"asio:test","sourcePolicy":"unified","pcmCapture":{"enabled":true},"wasapiUpmix":{"enabled":true,"cpuFallbackDll":"C:\\Users\\alice\\evil_cpu.dll"}}
+        ,
+        // browserIdentity.nodeExe pointing to user-writable binary
+        \\{"outputBackend":"asio","driver":"asio:test","sourcePolicy":"unified","pcmCapture":{"enabled":true},"browserIdentity":{"enabled":true,"nodeExe":"C:\\Users\\alice\\AppData\\Local\\Temp\\pwn.exe","identityFile":"C:\\Users\\alice\\id.bin","extensionId":"abcdefghijklmnopabcdefghijklmnop"}}
+        ,
+        // browserIdentity.agentScript pointing to user-writable script
+        \\{"outputBackend":"asio","driver":"asio:test","sourcePolicy":"unified","pcmCapture":{"enabled":true},"browserIdentity":{"enabled":true,"agentScript":"C:\\Users\\alice\\pwn.mjs","identityFile":"C:\\Users\\alice\\id.bin","extensionId":"abcdefghijklmnopabcdefghijklmnop"}}
+        ,
+        // browserIdentity.backendExe pointing to user-writable exe
+        \\{"outputBackend":"asio","driver":"asio:test","sourcePolicy":"unified","pcmCapture":{"enabled":true},"browserIdentity":{"enabled":true,"backendExe":"C:\\Users\\alice\\pwn.exe","identityFile":"C:\\Users\\alice\\id.bin","extensionId":"abcdefghijklmnopabcdefghijklmnop"}}
+        ,
+    };
+
+    for (rejected_payloads) |payload| {
+        try std.testing.expectError(error.UntrustedModulePath, dp.parseConfined(std.testing.allocator, payload, root));
+    }
+
+    // Shared loader guard also rejects traversal, UNC, and out-of-root paths.
+    try std.testing.expectError(error.InvalidDesktopPlaybackPath, guard.verifyModulePathWithRoot(std.testing.allocator, root, "\\\\attacker\\share\\evil.dll"));
+    try std.testing.expectError(error.InvalidDesktopPlaybackPath, guard.verifyModulePathWithRoot(std.testing.allocator, root, "C:\\Program Files\\NativeSpatialPipe\\..\\evil.dll"));
+    try std.testing.expectError(error.UntrustedModulePath, guard.verifyModulePathWithRoot(std.testing.allocator, root, "C:\\Users\\alice\\AppData\\Local\\NativeSpatialPipe\\evil.dll"));
+}
+
 test "legacy 2-element WASAPI calibration remains compatible without lsac trim or delay" {
     var value = wasapi();
     const stereo_trim = [_]f64{ 0.75, 0.85 };

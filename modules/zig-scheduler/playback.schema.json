@@ -79,9 +79,10 @@
     },
     "bridgeDll": {
       "type": "string",
-      "minLength": 1,
+      "minLength": 0,
       "maxLength": 1024,
-      "description": "Absolute path; runtime additionally validates Windows path syntax and NUL exclusion."
+      "default": "",
+      "description": "Optional allowlisted install-root path; omitted or empty resolves to the installation default."
     },
     "rendererDll": {
       "type": "string",
@@ -440,14 +441,14 @@
       ],
       "additionalProperties": false,
       "required": [
-        "dllPath",
         "endpointId"
       ],
       "properties": {
         "dllPath": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 1024
+          "minLength": 0,
+          "maxLength": 1024,
+          "default": ""
         },
         "endpointId": {
           "type": "string",
@@ -578,24 +579,7 @@
           "description": "Legacy placement. New profiles use the top-level browserIdentity module."
         }
       },
-      "description": "Independent ordinary PCM capture with one admitted PCM stream; unified mode can mix it with spatial input.",
-      "if": {
-        "type": "object",
-        "required": [
-          "enabled"
-        ],
-        "properties": {
-          "enabled": {
-            "const": true
-          }
-        }
-      },
-      "then": {
-        "required": [
-          "captureDll",
-          "ingressDll"
-        ]
-      }
+      "description": "Independent ordinary PCM capture with one admitted PCM stream; unified mode can mix it with spatial input."
     },
     "mediaFoundation": {
       "type": [
@@ -859,9 +843,6 @@
       },
       "then": {
         "required": [
-          "nodeExe",
-          "agentScript",
-          "backendExe",
           "identityFile",
           "extensionId"
         ]
@@ -870,9 +851,6 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "NSP per-session playback configuration",
-  "required": [
-    "bridgeDll"
-  ],
   "allOf": [
     {
       "if": {
@@ -965,12 +943,11 @@
         },
         "else": {
           "required": [
-            "asioDll",
             "driver"
           ],
           "properties": {
             "asioDll": {
-              "minLength": 1
+              "minLength": 0
             },
             "driver": {
               "pattern": "^asio:"
@@ -991,15 +968,12 @@
         ]
       },
       "then": {
-        "required": [
-          "rendererDll"
-        ],
         "properties": {
           "rendererDll": {
             "type": "string",
-            "minLength": 1,
+            "minLength": 0,
             "maxLength": 1024,
-            "description": "Absolute path; runtime additionally validates Windows path syntax and NUL exclusion."
+            "description": "Optional allowlisted install-root path; omitted or empty resolves to the installation default."
           },
           "mode": {
             "type": "null"
