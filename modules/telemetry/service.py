@@ -21,6 +21,10 @@ def encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
 
 
+def _new_lock():
+    return threading.Lock()
+
+
 def signal_path(directory):
     def read(path, max_age=3):
         try:
@@ -102,16 +106,23 @@ def run(
 ):
     engine = SoundscapeEngine(output_layout=output_layout)
     reassembler = Reassembler()
-    lock = threading.Lock()
+    lock = _new_lock()
     slots = threading.BoundedSemaphore(8)
     origins = set(allowed_origins)
     encoded_key = encoded_body = None
 
+    def snapshot_key(snapshot):
+        return (
+            snapshot["sessionId"],
+            snapshot["streamEpoch"],
+            snapshot["telemetrySeq"],
+        )
+
     def snapshot_bytes(snapshot):
-        # Called under lock. Published snapshots are immutable: flush builds a
-        # new tree before releasing the lock. Cache one encoding for all viewers.
+        # Called under lock. Published snapshots are immutable: flush pre-encodes
+        # and publishes cached bytes atomically with engine.latest.
         nonlocal encoded_key, encoded_body
-        key = (snapshot["sessionId"], snapshot["streamEpoch"], snapshot["telemetrySeq"])
+        key = snapshot_key(snapshot)
         if key != encoded_key:
             encoded_body = encode(snapshot)
             encoded_key = key
@@ -245,11 +256,15 @@ def run(
             except (ValueError, OverflowError):
                 self.reply({"error": "unsupported-query"}, 400)
 
-        def read_frame(self):
+        def read_frame(self, buffer):
             def exact(n):
-                data = self.rfile.read(n)
-                if len(data) != n:
-                    raise ValueError("closed")
+                while len(buffer) < n:
+                    chunk = self.connection.recv(max(4096, n - len(buffer)))
+                    if not chunk:
+                        raise ValueError("closed")
+                    buffer.extend(chunk)
+                data = bytes(buffer[:n])
+                del buffer[:n]
                 return data
 
             a, b = exact(2)
@@ -301,8 +316,19 @@ def run(
             )
             self.end_headers()
             self.close_connection = True
+            ws_buffer = bytearray()
+            prev_timeout = self.connection.gettimeout()
+            self.connection.settimeout(0.0)
             try:
-                opcode, body = self.read_frame()
+                chunk = self.rfile.read1(65536)
+                if chunk:
+                    ws_buffer.extend(chunk)
+            except BlockingIOError:
+                pass
+            finally:
+                self.connection.settimeout(prev_timeout)
+            try:
+                opcode, body = self.read_frame(ws_buffer)
                 if opcode != 1:
                     raise ValueError("subscribe required")
                 request = contract.loads(body.decode())
@@ -339,15 +365,26 @@ def run(
                             self.send_frame(1, body)
                             last = ident
                         deadline = time.monotonic() + 1 / request["publishRateHz"]
-                    if select.select([self.connection], [], [], 0.02)[0]:
-                        opcode, body = self.read_frame()
+                    if not ws_buffer:
+                        if not select.select([self.connection], [], [], 0.02)[0]:
+                            continue
+                        chunk = self.connection.recv(4096)
+                        if not chunk:
+                            break
+                        ws_buffer.extend(chunk)
+                    closed = False
+                    while ws_buffer:
+                        opcode, body = self.read_frame(ws_buffer)
                         if opcode == 8:
                             self.send_frame(8, body)
+                            closed = True
                             break
                         if opcode == 9:
                             self.send_frame(10, body)
                         elif opcode != 10:
                             raise ValueError("unexpected message")
+                    if closed:
+                        break
             except (ValueError, UnicodeError, KeyError, TypeError):
                 try:
                     self.send_frame(8, struct.pack("!H", 1008) + b"unsupported message")
@@ -412,7 +449,18 @@ def run(
                                     engine.ingest(payload)
             reassembler.expire()
             with lock:
-                engine.flush()
+                pending = engine.claim_flush()
+            if pending is not None:
+                message = engine.build_snapshot(pending)
+                contract.validate(message)
+                body = encode(message)
+                key = snapshot_key(message)
+                with lock:
+                    previous_latest = engine.latest
+                    if engine.publish_snapshot(pending, message):
+                        encoded_key = key
+                        encoded_body = body
+                del previous_latest, pending, message
     except (EOFError, BrokenPipeError):
         pass
     finally:

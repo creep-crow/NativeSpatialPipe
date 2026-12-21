@@ -5,12 +5,21 @@ const routing = @import("routing.zig");
 const primary_election = @import("primary_election.zig");
 const playback = @import("output_playback.zig");
 const asio = @import("asio_control.zig");
+const teardown = @import("host_teardown.zig");
+const SocketIO = @import("socket_io.zig").SocketIO;
 const a = u.a;
 const c = u.c;
+
+fn tickMs() u64 {
+    return c.GetTickCount64();
+}
+
+fn sleepMs(ms: u64) void {
+    c.Sleep(@intCast(ms));
+}
 const Telemetry = struct {
     process: u.Process,
     control: std.net.Stream,
-    reader: std.io.BufferedReader(4096, std.net.Stream.Reader),
     secret: [32]u8,
     udp: std.net.Address,
     healthy: bool = true,
@@ -27,7 +36,7 @@ const Telemetry = struct {
         const script = try u.join(&.{ root, "modules/telemetry/standalone.py" });
         defer a.free(script);
         var process = try u.spawn(&.{ python, script, "--control-port", controlPort, "--secret", secretHex, "--http-port", port, "--origin", origin, "--output-layout", output_layout, "--observed-dir", observed });
-        errdefer process.close();
+        errdefer process.terminateAndClose(0);
         const deadline = c.GetTickCount64() + 10000;
         var stream: ?std.net.Stream = null;
         while (c.GetTickCount64() < deadline) {
@@ -42,13 +51,14 @@ const Telemetry = struct {
         }
         const control = stream orelse return error.TelemetryTimeout;
         errdefer control.close();
-        timeout(control, 10000);
-        const auth = try u.line(control, 4096);
+        var io = try SocketIO.init(control, 10000);
+        var buffered = std.io.bufferedReader(io.reader());
+        const auth = try buffered.reader().readUntilDelimiterAlloc(a, '\n', 4096);
         defer a.free(auth);
         var parsed = try u.parse(auth);
         defer parsed.deinit();
         if (!std.mem.eql(u8, try u.string(u.field(parsed.value, "secret")), secretHex)) return error.TelemetryAuthentication;
-        const info = try u.line(control, 4096);
+        const info = try buffered.reader().readUntilDelimiterAlloc(a, '\n', 4096);
         defer a.free(info);
         var details = try u.parse(info);
         defer details.deinit();
@@ -56,28 +66,24 @@ const Telemetry = struct {
         const address = u.field(details.value, "udp");
         if (address != .array or address.array.items.len != 2) return error.TelemetryAddress;
         const udp = try std.net.Address.parseIp4(try u.string(address.array.items[0]), @intCast(try u.number(address.array.items[1])));
-        timeout(control, 2000);
-        return .{ .process = process, .control = control, .reader = std.io.bufferedReader(control.reader()), .secret = secret, .udp = udp, .info = try a.dupe(u8, info) };
-    }
-    fn timeout(stream: std.net.Stream, ms: u32) void {
-        _ = c.setsockopt(@intFromPtr(stream.handle), c.SOL_SOCKET, c.SO_RCVTIMEO, @ptrCast(&ms), 4);
-        _ = c.setsockopt(@intFromPtr(stream.handle), c.SOL_SOCKET, c.SO_SNDTIMEO, @ptrCast(&ms), 4);
+        return .{ .process = process, .control = control, .secret = secret, .udp = udp, .info = try a.dupe(u8, info) };
     }
     pub fn query(self: *Telemetry, command: []const u8) ![]u8 {
         if (!self.healthy) return error.TelemetryUnavailable;
         errdefer self.healthy = false;
         const msg = try u.json(command);
         defer a.free(msg);
-        try self.control.writeAll(msg);
-        try self.control.writeAll("\n");
-        return self.reader.reader().readUntilDelimiterAlloc(a, '\n', 8 * 1024 * 1024);
+        var io = try SocketIO.init(self.control, 2000);
+        try io.writer().writeAll(msg);
+        try io.writer().writeAll("\n");
+        var buffered = std.io.bufferedReader(io.reader());
+        return buffered.reader().readUntilDelimiterAlloc(a, '\n', 8 * 1024 * 1024);
     }
     pub fn close(self: *Telemetry) void {
         const result = self.query("stop") catch null;
         if (result) |bytes| a.free(bytes);
         self.control.close();
-        _ = c.WaitForSingleObject(self.process.handle, 3000);
-        self.process.close();
+        self.process.terminateAndClose(3000);
         a.free(self.info);
     }
 };
@@ -349,6 +355,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const pipelines = pipeline_storage[0..if (unified) @as(usize, 1) else 4];
     var initialized_pipelines: usize = 0;
     var capture_may_have_started = false;
+    var producer_stopped = false;
     errdefer if (!capture_may_have_started) {
         for (pipelines[0..initialized_pipelines]) |*pipeline| pipeline.close();
     };
@@ -433,15 +440,25 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         };
     }
     defer if (wasapi) |*session| {
-        if (!wasapi_pipeline.finished and !capture_may_have_started) {
-            var unused = wasapi_pipeline.finish() catch null;
-            if (unused) |*value| value.deinit();
+        const pcm_routed = pcm_settings != null and pcm_settings.?.enabled and pcm_settings.?.routeToOutput;
+        const can_retry = if (pcm_routed)
+            (!capture_may_have_started or (pcm != null and pcm.?.stopped))
+        else
+            (!capture_may_have_started or producer_stopped);
+        if (teardown.ensurePipelineFinished(
+            wasapi_pipeline,
+            can_retry,
+            teardown.default_finish_timeout_ms,
+            teardown.default_finish_poll_ms,
+            tickMs,
+            sleepMs,
+        )) {
+            session.drain() catch {};
+            session.report(wasapi_report, wasapi_profile.?.endpointId, @intCast(wasapi_source)) catch {};
+            session.deinit();
+        } else {
+            std.debug.print("host teardown fault: wasapi pipeline did not finish within {d}ms; retaining session context\n", .{teardown.default_finish_timeout_ms});
         }
-        // Keep native callbacks and their DLL alive until the Rust writer joins.
-        while (!wasapi_pipeline.finished) c.Sleep(1000);
-        session.drain() catch {};
-        session.report(wasapi_report, wasapi_profile.?.endpointId, @intCast(wasapi_source)) catch {};
-        session.deinit();
     };
     defer if (pcm) |*session| session.stopAndFinish();
     var aoip_source: ?usize = null;
@@ -498,21 +515,26 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         };
     }
     defer if (audio) |session| {
-        if (!pipelines[audio_source].finished and !capture_may_have_started) {
-            var unused = pipelines[audio_source].finish() catch null;
-            if (unused) |*value| value.deinit();
+        const can_retry = !capture_may_have_started or producer_stopped;
+        if (teardown.ensurePipelineFinished(
+            &pipelines[audio_source],
+            can_retry,
+            teardown.default_finish_timeout_ms,
+            teardown.default_finish_poll_ms,
+            tickMs,
+            sleepMs,
+        )) {
+            session.finish();
+            const status = session.stream.snapshot();
+            const path = u.join(&.{ out, "asio-output.json" }) catch null;
+            if (path) |p| {
+                defer a.free(p);
+                u.writeJson(p, .{ .outputLayout = output_layout, .outputChannels = output_channels, .renderer = renderer, .rendererMode = selection.mode, .rendererDelayFrames = @as(u32, if (lira_dll != null) 512 else 0), .state = @tagName(status.state), .receivedFrames = status.received_frames, .outputOrder = audio_order, .outputChannelLabels = audio_labels[0..output_channels], .sourceChannelIndices = audio_sources[0..output_channels], .physicalChannelIndices = audio_physical[0..output_channels], .outputHandoff = .{ .mode = "rust-pool-lease", .pcmCopiesBeforeAsioSubmit = @as(u32, 0), .poolBlocksReceived = status.pool_blocks_received, .poolBlocksReleased = status.pool_blocks_released, .dspTailFrames = status.dsp_tail_frames }, .outputProcessing = .{ .bypass = audio_config.?.processing.bypass, .effectiveBypass = status.dsp_bypassed, .placement = "rust-output-pool", .master = audio_config.?.processing.master, .trim = audio_config.?.processing.trim[0..output_channels], .delayFrames = audio_config.?.processing.delay_frames[0..output_channels], .limiter = .{ .enabled = audio_config.?.processing.limiter, .ceiling = audio_config.?.processing.ceiling, .releaseMs = audio_config.?.processing.release_ms, .lookaheadFrames = audio_config.?.processing.lookahead_frames } }, .playbackPolicy = .{ .lifetime = "session", .noInput = "silence", .clockSync = audio_config.?.clock_sync, .prebufferFrames = audio_config.?.prebuffer_frames, .startupTimeoutMs = @as(u32, 0), .rebufferTimeoutMs = @as(u32, 0), .maxRebuffers = @as(u32, 0), .drainTimeoutMs = audio_config.?.drain_timeout_ms }, .submittedFrames = status.submitted_frames, .callbacks = status.callbacks, .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers, .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames, .bufferedSourceFrames = status.buffered_source_frames, .sourceFrame = status.source_frame, .calibrationMaxFrames = status.calibration_max_frames, .lookaheadFrames = status.lookahead_frames, .prebufferFrames = status.prebuffer_frames, .rebufferWaitNs = status.rebuffer_wait_ns, .errorDetail = std.mem.sliceTo(&session.detail, 0), .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null) }) catch {};
+            }
+            session.destroy();
+        } else {
+            std.debug.print("host teardown fault: asio pipeline did not finish within {d}ms; retaining session context\n", .{teardown.default_finish_timeout_ms});
         }
-        // A failed upstream teardown cannot free a context still borrowed by
-        // its writer. Retain the host/resources until that proof is available.
-        while (!pipelines[audio_source].finished) c.Sleep(1000);
-        session.finish();
-        const status = session.stream.snapshot();
-        const path = u.join(&.{ out, "asio-output.json" }) catch null;
-        if (path) |p| {
-            defer a.free(p);
-            u.writeJson(p, .{ .outputLayout = output_layout, .outputChannels = output_channels, .renderer = renderer, .rendererMode = selection.mode, .rendererDelayFrames = @as(u32, if (lira_dll != null) 512 else 0), .state = @tagName(status.state), .receivedFrames = status.received_frames, .outputOrder = audio_order, .outputChannelLabels = audio_labels[0..output_channels], .sourceChannelIndices = audio_sources[0..output_channels], .physicalChannelIndices = audio_physical[0..output_channels], .outputHandoff = .{ .mode = "rust-pool-lease", .pcmCopiesBeforeAsioSubmit = @as(u32, 0), .poolBlocksReceived = status.pool_blocks_received, .poolBlocksReleased = status.pool_blocks_released, .dspTailFrames = status.dsp_tail_frames }, .outputProcessing = .{ .bypass = audio_config.?.processing.bypass, .effectiveBypass = status.dsp_bypassed, .placement = "rust-output-pool", .master = audio_config.?.processing.master, .trim = audio_config.?.processing.trim[0..output_channels], .delayFrames = audio_config.?.processing.delay_frames[0..output_channels], .limiter = .{ .enabled = audio_config.?.processing.limiter, .ceiling = audio_config.?.processing.ceiling, .releaseMs = audio_config.?.processing.release_ms, .lookaheadFrames = audio_config.?.processing.lookahead_frames } }, .playbackPolicy = .{ .lifetime = "session", .noInput = "silence", .clockSync = audio_config.?.clock_sync, .prebufferFrames = audio_config.?.prebuffer_frames, .startupTimeoutMs = @as(u32, 0), .rebufferTimeoutMs = @as(u32, 0), .maxRebuffers = @as(u32, 0), .drainTimeoutMs = audio_config.?.drain_timeout_ms }, .submittedFrames = status.submitted_frames, .callbacks = status.callbacks, .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers, .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames, .bufferedSourceFrames = status.buffered_source_frames, .sourceFrame = status.source_frame, .calibrationMaxFrames = status.calibration_max_frames, .lookaheadFrames = status.lookahead_frames, .prebufferFrames = status.prebuffer_frames, .rebufferWaitNs = status.rebuffer_wait_ns, .errorDetail = std.mem.sliceTo(&session.detail, 0), .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null) }) catch {};
-        }
-        session.destroy();
     };
     const auto_primary = unified and (desktop.?.value.unifiedPrimaryPolicy == .objectCount or
         u.flag(args, "--experimental-auto-primary"));
@@ -589,6 +611,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     };
     var recorder = Recorder{ .telemetry = &telemetry, .out = out };
     var recordThread: ?std.Thread = if (recording.telemetrySnapshots) try std.Thread.spawn(.{}, Recorder.run, .{&recorder}) else null;
+    defer teardown.joinRecordThread(&recorder, &recordThread);
     // Establish cleanup before the first Hook activation attempt, including timeouts.
     capture_may_have_started = true;
     var activation = hook.call("start") catch |err| {
@@ -598,13 +621,13 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             u.writeJson(path, .{ .errorName = @errorName(err) }) catch {};
         }
         if (pcm) |*session| session.stopAndFinish();
-        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
+        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out, &producer_stopped);
         return err;
     };
     activation.deinit();
     publishReady(out, ready_event) catch |err| {
         if (pcm) |*session| session.stopAndFinish();
-        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
+        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out, &producer_stopped);
         return err;
     };
     const deadline = if (u.option(args, "--duration-ms")) |v| c.GetTickCount64() + try std.fmt.parseInt(u64, v, 10) else std.math.maxInt(u64);
@@ -660,7 +683,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         c.Sleep(100);
     }
     if (pcm) |*session| session.stopAndFinish();
-    try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
+    try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out, &producer_stopped);
     if (wasapi) |*session| {
         try session.drain();
         if (session.failed()) return error.WasapiOutputFailed;
@@ -670,11 +693,16 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         if (session.stream.snapshot().failure != null) return error.AsioOutputFailed;
     }
 }
-fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *std.Thread, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8) !void {
+fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *std.Thread, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8, producer_stopped: *bool) !void {
     // Never free a mapping/renderer until Hook stop and receiver join are proven.
+    var first_err: ?anyerror = null;
     var stats: ?std.json.Parsed(u.Value) = null;
     while (stats == null) {
-        if ((try u.processIdentity(hook.pid)) != hook.config.target_created) break;
+        const identity = u.processIdentity(hook.pid) catch |err| {
+            teardown.recordError(&first_err, err);
+            break;
+        };
+        if (identity != hook.config.target_created) break;
         var result = hook.call("stop") catch {
             var inventory = u.modules(hook.pid) catch {
                 c.Sleep(1000);
@@ -717,47 +745,76 @@ fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridg
         break r;
     };
     defer report.deinit();
-    try receiver.close();
-    recorder.stop.store(true, .release);
-    if (recordThread.*) |worker| worker.join();
+    producer_stopped.* = true;
+    receiver.close() catch |err| {
+        teardown.recordError(&first_err, err);
+    };
+    teardown.joinRecordThread(recorder, recordThread);
     // Renderer finish joins its producer; drain EOS from still-live tap handles
     // only after the bridge thread has joined, before destroying each pipeline.
     bridge.socket = c.socket(c.AF_INET, c.SOCK_DGRAM, c.IPPROTO_UDP);
     defer {
         if (bridge.socket != c.INVALID_SOCKET) _ = c.closesocket(bridge.socket);
     }
-    var nonblock: c_ulong = 1;
-    _ = c.ioctlsocket(bridge.socket, @as(c_long, @bitCast(@as(u32, 0x8004667e))), &nonblock);
+    if (bridge.socket != c.INVALID_SOCKET) {
+        var nonblock: c_ulong = 1;
+        _ = c.ioctlsocket(bridge.socket, @as(c_long, @bitCast(@as(u32, 0x8004667e))), &nonblock);
+    }
     var passed = u.yes(u.field(report.value, "passed")) and (u.number(u.field(report.value, "received")) catch 0) == expected;
     if (stats) |v| {
         passed = passed and u.yes(u.field(v.value, "captureLibraryReleased")) and u.yes(u.field(v.value, "transportLibraryReleased"));
         for ([_][]const u8{ "queueDropped", "budgetRejected", "queueRemaining", "concurrentRejected", "faults", "sendErrors" }) |key| passed = passed and (u.number(u.field(v.value, key)) catch 1) == 0;
     }
-    for (pipelines, 0..) |*pipeline, i| {
-        var summary = try pipeline.finish();
-        defer summary.deinit();
-        if (bridge.selected == i and bridge.socket != c.INVALID_SOCKET) {
-            for (0..16) |_| try bridge.pump(pipeline);
+    const SummaryCtx = struct {
+        bridge: *Bridge,
+        out: []const u8,
+    };
+    var summary_ctx = SummaryCtx{ .bridge = bridge, .out = out };
+    const handleSummary = struct {
+        fn run(ctx: *SummaryCtx, pipeline: *n.Pipeline, i: usize, summary_value: u.Value, err_slot: *?anyerror, ok: *bool) void {
+            if (ctx.bridge.selected == i and ctx.bridge.socket != c.INVALID_SOCKET) {
+                for (0..16) |_| {
+                    ctx.bridge.pump(pipeline) catch |err| {
+                        teardown.recordError(err_slot, err);
+                        break;
+                    };
+                }
+            }
+            const enqueued = u.number(u.field(summary_value, "enqueued")) catch 0;
+            ok.* = ok.* and (u.yes(u.field(summary_value, "passed")) or (enqueued == 0 and u.field(summary_value, "error") == .null and u.yes(u.field(summary_value, "threadStopped")) and (u.number(u.field(summary_value, "queueDropped")) catch 1) == 0));
+            if (u.fmt("{s}/stream-{d}/native-summary.json", .{ ctx.out, i })) |path| {
+                defer a.free(path);
+                u.writeJson(path, summary_value) catch |err| {
+                    teardown.recordError(err_slot, err);
+                };
+            } else |err| {
+                teardown.recordError(err_slot, err);
+            }
         }
-        const enqueued = u.number(u.field(summary.value, "enqueued")) catch 0;
-        passed = passed and (u.yes(u.field(summary.value, "passed")) or (enqueued == 0 and u.field(summary.value, "error") == .null and u.yes(u.field(summary.value, "threadStopped")) and (u.number(u.field(summary.value, "queueDropped")) catch 1) == 0));
-        const path = try u.fmt("{s}/stream-{d}/native-summary.json", .{ out, i });
-        defer a.free(path);
-        try u.writeJson(path, summary.value);
-        pipeline.close();
+    }.run;
+    teardown.runPipelineShutdown(pipelines, &first_err, &passed, &summary_ctx, handleSummary);
+    if (u.join(&.{ out, "observer.json" })) |reportPath| {
+        defer a.free(reportPath);
+        u.writeJson(reportPath, .{ .scheduler = "zig", .finalStats = if (stats) |v| v.value else @as(u.Value, .null), .nativeTransport = report.value, .streamSummary = .{ .passed = passed }, .telemetryBridgeError = bridge.failure, .telemetryRecordError = recorder.failure, .bridgeForwardedOutputBlocks = bridge.forwarded, .bridgeSendErrors = bridge.dropped }) catch |err| {
+            teardown.recordError(&first_err, err);
+        };
+    } else |err| {
+        teardown.recordError(&first_err, err);
     }
-    const reportPath = try u.join(&.{ out, "observer.json" });
-    defer a.free(reportPath);
-    try u.writeJson(reportPath, .{ .scheduler = "zig", .finalStats = if (stats) |v| v.value else @as(u.Value, .null), .nativeTransport = report.value, .streamSummary = .{ .passed = passed }, .telemetryBridgeError = bridge.failure, .telemetryRecordError = recorder.failure, .bridgeForwardedOutputBlocks = bridge.forwarded, .bridgeSendErrors = bridge.dropped });
     c.Sleep(200);
     const final = finalTelemetry(bridge) catch null;
     if (final) |bytes| {
         defer a.free(bytes);
-        const path = try u.join(&.{ out, "telemetry-summary.json" });
-        defer a.free(path);
-        try u.write(path, bytes);
+        if (u.join(&.{ out, "telemetry-summary.json" })) |path| {
+            defer a.free(path);
+            u.write(path, bytes) catch |err| {
+                teardown.recordError(&first_err, err);
+            };
+        } else |err| {
+            teardown.recordError(&first_err, err);
+        }
     }
-    if (!passed) return error.SessionValidationFailed;
+    try teardown.finalizeShutdown(first_err, passed);
 }
 fn finalTelemetry(bridge: *Bridge) ![]u8 {
     const status = try bridge.telemetry.query("status");
@@ -769,4 +826,108 @@ fn finalTelemetry(bridge: *Bridge) ![]u8 {
     const history3600 = try bridge.telemetry.query("history3600");
     defer a.free(history3600);
     return u.fmt("{{\"status\":{s},\"snapshot\":{s},\"history600\":{s},\"history3600\":{s},\"bridgeForwardedOutputBlocks\":{d},\"bridgeSendErrors\":{d}}}", .{ status, snapshot, history600, history3600, bridge.forwarded, bridge.dropped });
+}
+
+test "Process.terminateAndClose terminates hung child and clears handle" {
+    var child = try u.spawn(&.{ "python.exe", "-c", "import time; time.sleep(30)" });
+    const pid = child.pid;
+    try std.testing.expect((try u.processIdentity(pid)) != null);
+    child.terminateAndClose(0);
+    try std.testing.expect(child.handle == null);
+    try std.testing.expect((try u.processIdentity(pid)) == null);
+}
+
+test "Telemetry.start terminates child and releases port on authentication failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root_dir);
+    const script_path = try u.join(&.{ root_dir, "modules/telemetry/standalone.py" });
+    defer a.free(script_path);
+    const pid_path = try u.join(&.{ root_dir, "child.pid" });
+    defer a.free(pid_path);
+    try u.write(
+        script_path,
+        "import argparse, json, os, socket, time\n" ++
+            "p = argparse.ArgumentParser()\n" ++
+            "p.add_argument('--control-port', type=int, required=True)\n" ++
+            "p.add_argument('--secret', required=True)\n" ++
+            "p.add_argument('--http-port', type=int, required=True)\n" ++
+            "p.add_argument('--origin', default='')\n" ++
+            "p.add_argument('--output-layout', default='7.1.4')\n" ++
+            "p.add_argument('--observed-dir', required=True)\n" ++
+            "args = p.parse_args()\n" ++
+            "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n" ++
+            "if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):\n" ++
+            "    srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)\n" ++
+            "srv.bind(('127.0.0.1', args.http_port))\n" ++
+            "srv.listen(1)\n" ++
+            "with open(os.path.join(args.observed_dir, 'child.pid'), 'w', encoding='utf-8') as f:\n" ++
+            "    f.write(str(os.getpid()))\n" ++
+            "ctrl = socket.create_connection(('127.0.0.1', args.control_port), timeout=5)\n" ++
+            "ctrl.sendall((json.dumps({'secret': 'wrong'}) + '\\n').encode('utf-8'))\n" ++
+            "time.sleep(30)\n",
+    );
+    var probe = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{});
+    const port = probe.listen_address.getPort();
+    probe.deinit();
+    const port_str = try u.fmt("{d}", .{port});
+    defer a.free(port_str);
+    try std.testing.expectError(
+        error.TelemetryAuthentication,
+        Telemetry.start(root_dir, "python.exe", port_str, "http://127.0.0.1:8765", "7.1.4", root_dir),
+    );
+    const pid_bytes = try u.read(pid_path);
+    defer a.free(pid_bytes);
+    const child_pid = try std.fmt.parseInt(u32, std.mem.trim(u8, pid_bytes, " \r\n\t"), 10);
+    try std.testing.expect((try u.processIdentity(child_pid)) == null);
+    var rebound = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{});
+    rebound.deinit();
+}
+
+test "Telemetry.close terminates hung child and releases port after timeout" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root_dir);
+    const script_path = try u.join(&.{ root_dir, "modules/telemetry/standalone.py" });
+    defer a.free(script_path);
+    try u.write(
+        script_path,
+        "import argparse, json, socket, time\n" ++
+            "p = argparse.ArgumentParser()\n" ++
+            "p.add_argument('--control-port', type=int, required=True)\n" ++
+            "p.add_argument('--secret', required=True)\n" ++
+            "p.add_argument('--http-port', type=int, required=True)\n" ++
+            "p.add_argument('--origin', default='')\n" ++
+            "p.add_argument('--output-layout', default='7.1.4')\n" ++
+            "p.add_argument('--observed-dir', required=True)\n" ++
+            "args = p.parse_args()\n" ++
+            "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n" ++
+            "if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):\n" ++
+            "    srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)\n" ++
+            "srv.bind(('127.0.0.1', args.http_port))\n" ++
+            "srv.listen(1)\n" ++
+            "ctrl = socket.create_connection(('127.0.0.1', args.control_port), timeout=5)\n" ++
+            "ctrl.sendall((json.dumps({'secret': args.secret}) + '\\n').encode('utf-8'))\n" ++
+            "ctrl.sendall((json.dumps({'udp': ['127.0.0.1', 9999]}) + '\\n').encode('utf-8'))\n" ++
+            "time.sleep(30)\n",
+    );
+    var probe = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{});
+    const port = probe.listen_address.getPort();
+    probe.deinit();
+    const port_str = try u.fmt("{d}", .{port});
+    defer a.free(port_str);
+    var telemetry = try Telemetry.start(root_dir, "python.exe", port_str, "http://127.0.0.1:8765", "7.1.4", root_dir);
+    const child_pid = telemetry.process.pid;
+    try std.testing.expect((try u.processIdentity(child_pid)) != null);
+    const started_ms = c.GetTickCount64();
+    telemetry.close();
+    const elapsed_ms = c.GetTickCount64() - started_ms;
+    try std.testing.expect(!telemetry.healthy);
+    try std.testing.expect(elapsed_ms >= 4_000 and elapsed_ms < 15_000);
+    try std.testing.expect(telemetry.process.handle == null);
+    try std.testing.expect((try u.processIdentity(child_pid)) == null);
+    var rebound = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{});
+    rebound.deinit();
 }

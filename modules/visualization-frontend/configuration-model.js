@@ -38,24 +38,31 @@ export function prepare(config,id){
    value.lsac.virtualBass??={};
    const bass=value.lsac.virtualBass;bass.enabled??=false;bass.amount??=0.18;bass.highpassHz??=130;
   }
-  value.outputLayout??='7.1.4';const count=deviceChannels(value).length;
+  value.outputLayout??='7.1.4';
+  const inactiveLayout=value.outputBackend==='wasapi'&&value.preservedOutputLayout?value.preservedOutputLayout:value.outputLayout;
+  const layoutCount=layoutFor(inactiveLayout).channels.length;
+  if(value.outputBackend==='wasapi'||value.lsac?.enabled){
+   value.lsac??={enabled:value.outputBackend==='wasapi',filterFile:''};
+   value.lsac.trim??=(value.outputProcessing?.trim?.length===2?value.outputProcessing.trim.slice():[1,1]);
+   value.lsac.delayFrames??=(value.outputProcessing?.delayFrames?.length===2?value.outputProcessing.delayFrames.slice():[0,0]);
+  }
   if(value.renderer==='olr')value.renderer='roar';
   value.mode=value.renderer==='lira'?null:(value.mode??'olr');value.channelOrder??='olr';value.rendererDll??='';
   value.outputProcessing??={};value.outputProcessing.bypass??=false;
-  value.outputProcessing.trim??=Array(count).fill(1);value.outputProcessing.delayFrames??=Array(count).fill(0);
+  value.outputProcessing.trim??=Array(layoutCount).fill(1);value.outputProcessing.delayFrames??=Array(layoutCount).fill(0);
   value.outputProcessing.limiter??={};
   for(const limiter of [value.outputProcessing.limiter,value.lsac?.limiter]){
    if(!limiter)continue;
-   limiter.enabled??=false;limiter.ceiling??=1;limiter.releaseMs??=50;limiter.lookaheadFrames??=0;
+   limiter.enabled??=true;limiter.ceiling??=0.99;limiter.releaseMs??=50;limiter.lookaheadFrames??=0;
   }
-  value.routing??={};value.routing.physicalChannels??=Array.from({length:count},(_,i)=>i);
+  value.routing??={};value.routing.physicalChannels??=Array.from({length:layoutCount},(_,i)=>i);
   value.sourceStream??=0;value.sampleRate??=48000;value.bufferFrames??=0;value.master??=1;value.clockSync??=true;value.prebufferFrames??=0;value.drainTimeoutMs??=5000;
  }
  if(value.roarCustomLayout?.measurementFile==='')value.roarCustomLayout.measurementFile=null;
  return value;
 }
 export function numeric(text,integer=false){if(text.trim()==='')throw Error('数值不能为空');const number=Number(text);if(!Number.isFinite(number)||(integer&&!Number.isInteger(number)))throw Error('请输入有效'+(integer?'整数':'数值'));return number;}
-export function finish(value){
+export function finish(value,{preserveInactive=false}={}){
  if(value.sourcePolicy==='unified'&&value.pcmCapture)delete value.pcmCapture.inputEndpointId;
  if(value.outputBackend!=='aoip'&&!value.aoip?.interfaceIp&&!value.aoip?.masterIp&&!value.aoip?.mac)value.aoip=null;
  if(value.pcmCapture?.enabled===false){
@@ -65,8 +72,9 @@ export function finish(value){
   if(value.pcmCapture.browserIdentity?.enabled)value.pcmCapture.browserIdentity.enabled=false;
  }
  if(value.wasapiUpmix?.cpuFallbackDll==='')value.wasapiUpmix.cpuFallbackDll=null;
- if(value.renderer==='lira'){value.mode=null;delete value.positionMapping;delete value.roarCustomLayout;}else value.mode='olr';
- if(value.channelOrder!=='custom'&&value.routing)delete value.routing.sourceChannelIndices;
+ if(value.renderer==='lira'){value.mode=null;if(!preserveInactive){delete value.positionMapping;delete value.roarCustomLayout;}}else value.mode='olr';
+ if(!preserveInactive&&value.channelOrder!=='custom'&&value.routing)delete value.routing.sourceChannelIndices;
+ if(!preserveInactive&&value.outputBackend!=='wasapi')delete value.preservedOutputLayout;
  if(value.roarCustomLayout?.measurementFile==='')value.roarCustomLayout.measurementFile=null;
  return value;
 }

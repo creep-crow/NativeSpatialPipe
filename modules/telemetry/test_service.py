@@ -670,6 +670,8 @@ class ServiceTests(unittest.TestCase):
                         break
                     time.sleep(0.01)
                 self.assertIsNotNone(snapshot, "Snapshot was not flushed")
+                # Flush pre-encodes the snapshot once outside the lock before publishing.
+                self.assertEqual(encoded_messages.count("snapshot"), 1)
 
                 encoded_messages.clear()
 
@@ -683,7 +685,7 @@ class ServiceTests(unittest.TestCase):
                 self.assertNotIn("snapshot", encoded_messages)
 
                 # Two consecutive GET /v1/routes/native-route/snapshot calls must return
-                # identical bytes and invoke encode() only once for the snapshot.
+                # identical pre-encoded bytes without calling encode() under the lock.
                 snap_url = info["url"] + "/v1/routes/native-route/snapshot"
                 with urlopen(
                     Request(snap_url, headers={"Origin": "http://127.0.0.1:8765"}),
@@ -702,7 +704,7 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual(second.headers.get("Cache-Control"), "no-store")
                 self.assertEqual(first_bytes, second_bytes)
                 contract.validate(json.loads(first_bytes))
-                self.assertEqual(encoded_messages.count("snapshot"), 1)
+                self.assertEqual(encoded_messages.count("snapshot"), 0)
             finally:
                 udp.close()
                 try:
@@ -714,6 +716,267 @@ class ServiceTests(unittest.TestCase):
                 parent.close()
                 child.close()
                 worker.join(timeout=5)
+
+    def test_flush_validates_and_encodes_snapshot_outside_global_lock(self):
+        parent, child = multiprocessing.Pipe()
+        secret = b"L" * 32
+        service_lock = threading.Lock()
+        validate_lock_states = []
+        encode_lock_states = []
+        real_validate = contract.validate
+        real_encode = telemetry_service.encode
+
+        def spy_validate(message):
+            if isinstance(message, dict) and message.get("messageType") == "snapshot":
+                validate_lock_states.append(service_lock.locked())
+            return real_validate(message)
+
+        def spy_encode(value):
+            if isinstance(value, dict) and value.get("messageType") == "snapshot":
+                encode_lock_states.append(service_lock.locked())
+            return real_encode(value)
+
+        with (
+            mock.patch.object(
+                telemetry_service, "_new_lock", return_value=service_lock
+            ) as lock_factory,
+            mock.patch.object(contract, "validate", side_effect=spy_validate),
+            mock.patch.object(telemetry_service, "encode", side_effect=spy_encode),
+        ):
+            worker = threading.Thread(
+                target=telemetry_service.run,
+                args=(child, secret, ("http://127.0.0.1:8765",), False, 0),
+                daemon=True,
+            )
+            worker.start()
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.assertTrue(parent.poll(5), "Telemetry thread startup timeout")
+                info = parent.recv()
+                self.assertNotIn("error", info)
+
+                udp.sendto(secret + block(seq=0), info["udp"])
+                for part in fragments(objects(count=128), 1):
+                    udp.sendto(secret + part, info["udp"])
+                deadline = time.monotonic() + 2.0
+                snapshot = None
+                while time.monotonic() < deadline:
+                    parent.send("snapshot")
+                    self.assertTrue(parent.poll(2))
+                    snapshot = parent.recv()
+                    if snapshot is not None:
+                        break
+                    time.sleep(0.01)
+                self.assertIsNotNone(snapshot, "Snapshot was not flushed")
+                lock_factory.assert_called_once_with()
+                self.assertEqual(validate_lock_states, [False])
+                self.assertEqual(encode_lock_states, [False])
+            finally:
+                udp.close()
+                try:
+                    parent.send("stop")
+                    if parent.poll(2):
+                        parent.recv()
+                except OSError:
+                    pass
+                parent.close()
+                child.close()
+                worker.join(timeout=5)
+
+    def test_coalesced_subscribe_and_ping_replies_promptly(self):
+        def mask_frame(opcode, body, mask=b"abcd"):
+            head = bytes([0x80 | opcode])
+            if len(body) < 126:
+                head += bytes([0x80 | len(body)])
+            else:
+                head += b"\xfe" + struct.pack("!H", len(body))
+            return head + mask + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
+
+        def read_frame(sock):
+            def exact(n):
+                data = b""
+                while len(data) < n:
+                    chunk = sock.recv(n - len(data))
+                    if not chunk:
+                        raise AssertionError("WebSocket closed")
+                    data += chunk
+                return data
+
+            a, b = exact(2)
+            size = b & 127
+            if size == 126:
+                size = struct.unpack("!H", exact(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", exact(8))[0]
+            return a & 15, exact(size)
+
+        subscribe_body = json.dumps(
+            dict(
+                schemaVersion="0.2.0",
+                messageType="subscribe",
+                routeId="native-route",
+                mode="both",
+                publishRateHz=10,
+                bands=["all"],
+            )
+        ).encode()
+
+        with TelemetryService() as svc:
+            port = int(svc.info["url"].rsplit(":", 1)[1])
+
+            # Case 1: coalesced subscribe + Ping after upgrade
+            with websocket(svc, subscribe=False) as sock:
+                sock.settimeout(1.0)
+                started = time.monotonic()
+                sock.sendall(
+                    mask_frame(1, subscribe_body) + mask_frame(9, b"ping-coalesced")
+                )
+                op1, body1 = read_frame(sock)
+                op2, body2 = read_frame(sock)
+                elapsed = time.monotonic() - started
+                self.assertEqual(op1, 1)
+                self.assertEqual(json.loads(body1)["messageType"], "negotiated")
+                self.assertEqual(op2, 10)
+                self.assertEqual(body2, b"ping-coalesced")
+                self.assertLess(elapsed, 0.5)
+
+            # Case 2: HTTP upgrade + subscribe + Ping + Close all pipelined together
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0) as sock:
+                key = base64.b64encode(os.urandom(16)).decode()
+                upgrade = (
+                    f"GET /v1/telemetry HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Origin: http://127.0.0.1:8765\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n\r\n"
+                ).encode()
+                started = time.monotonic()
+                sock.sendall(
+                    upgrade
+                    + mask_frame(1, subscribe_body)
+                    + mask_frame(9, b"pipelined")
+                    + mask_frame(8, struct.pack("!H", 1000))
+                )
+                response = b""
+                while not response.endswith(b"\r\n\r\n"):
+                    chunk = sock.recv(1)
+                    if not chunk:
+                        raise AssertionError("Upgrade closed")
+                    response += chunk
+                self.assertTrue(response.startswith(b"HTTP/1.1 101 "))
+                op1, body1 = read_frame(sock)
+                op2, body2 = read_frame(sock)
+                op3, body3 = read_frame(sock)
+                elapsed = time.monotonic() - started
+                self.assertEqual(op1, 1)
+                self.assertEqual(json.loads(body1)["messageType"], "negotiated")
+                self.assertEqual(op2, 10)
+                self.assertEqual(body2, b"pipelined")
+                self.assertEqual(op3, 8)
+                self.assertEqual(body3, struct.pack("!H", 1000))
+                self.assertLess(elapsed, 0.5)
+
+    def test_coalesced_subscribe_and_close_releases_slots_across_many_clients(self):
+        def mask_frame(opcode, body, mask=b"abcd"):
+            head = bytes([0x80 | opcode])
+            if len(body) < 126:
+                head += bytes([0x80 | len(body)])
+            else:
+                head += b"\xfe" + struct.pack("!H", len(body))
+            return head + mask + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
+
+        def read_frame(sock):
+            def exact(n):
+                data = b""
+                while len(data) < n:
+                    chunk = sock.recv(n - len(data))
+                    if not chunk:
+                        raise AssertionError("WebSocket closed")
+                    data += chunk
+                return data
+
+            a, b = exact(2)
+            size = b & 127
+            if size == 126:
+                size = struct.unpack("!H", exact(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", exact(8))[0]
+            return a & 15, exact(size)
+
+        subscribe_body = json.dumps(
+            dict(
+                schemaVersion="0.2.0",
+                messageType="subscribe",
+                routeId="native-route",
+                mode="both",
+                publishRateHz=10,
+                bands=["all"],
+            )
+        ).encode()
+        coalesced_close = mask_frame(1, subscribe_body) + mask_frame(
+            8, struct.pack("!H", 1000)
+        )
+
+        with TelemetryService() as svc:
+            # 10 sequential clients keep sockets open after Close handshake to prove
+            # BoundedSemaphore(8) slots are released immediately by the Close frame.
+            with ExitStack() as stack:
+                for _ in range(10):
+                    sock = stack.enter_context(websocket(svc, subscribe=False))
+                    sock.settimeout(1.0)
+                    sock.sendall(coalesced_close)
+                    op1, body1 = read_frame(sock)
+                    op2, body2 = read_frame(sock)
+                    self.assertEqual(op1, 1)
+                    self.assertEqual(json.loads(body1)["messageType"], "negotiated")
+                    self.assertEqual(op2, 8)
+                    self.assertEqual(body2, struct.pack("!H", 1000))
+                with urlopen(svc.info["url"] + "/v1/capabilities", timeout=2) as reply:
+                    self.assertEqual(reply.status, 200)
+                    contract.validate(json.load(reply))
+
+            # Concurrent batches exceeding the 8-slot cap must also release cleanly.
+            errors = []
+
+            def run_client():
+                try:
+                    with websocket(svc, subscribe=False) as sock:
+                        sock.settimeout(2.0)
+                        sock.sendall(coalesced_close)
+                        op1, body1 = read_frame(sock)
+                        op2, _ = read_frame(sock)
+                        if op1 != 1 or json.loads(body1)["messageType"] != "negotiated":
+                            raise AssertionError("Negotiation failed")
+                        if op2 != 8:
+                            raise AssertionError(f"Expected close frame, got {op2}")
+                except BaseException as exc:
+                    errors.append(exc)
+
+            for _ in range(2):
+                threads = [threading.Thread(target=run_client) for _ in range(6)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=5)
+                self.assertEqual(errors, [])
+
+            # Protocol error frames across >8 clients must also release slots promptly.
+            coalesced_bad = mask_frame(1, subscribe_body) + mask_frame(2, b"bad")
+            for _ in range(10):
+                with websocket(svc, subscribe=False) as sock:
+                    sock.settimeout(1.0)
+                    sock.sendall(coalesced_bad)
+                    op1, _ = read_frame(sock)
+                    op2, body2 = read_frame(sock)
+                    self.assertEqual(op1, 1)
+                    self.assertEqual(op2, 8)
+                    self.assertEqual(struct.unpack("!H", body2[:2])[0], 1008)
+
+            with urlopen(svc.info["url"] + "/v1/capabilities", timeout=2) as reply:
+                self.assertEqual(reply.status, 200)
+                contract.validate(json.load(reply))
 
 
 if __name__ == "__main__":
