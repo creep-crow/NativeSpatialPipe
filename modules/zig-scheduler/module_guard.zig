@@ -188,15 +188,18 @@ pub fn verifyModulePathWithRoot(allocator: std.mem.Allocator, root: []const u8, 
     const lexical = try canonicalizeLexical(allocator, path);
     defer allocator.free(lexical);
 
-    const canonical_target = try finalPathForFile(allocator, lexical, false);
-    errdefer allocator.free(canonical_target);
-
     if (diagnostic and !elevated) {
-        return canonical_target;
+        return finalPathForFile(allocator, lexical, false);
     }
 
     const lexical_root = try canonicalizeLexical(allocator, root);
     defer allocator.free(lexical_root);
+    if (!isWithinRootLexical(lexical_root, lexical) or lexical.len == lexical_root.len)
+        return error.UntrustedModulePath;
+
+    const canonical_target = try finalPathForFile(allocator, lexical, false);
+    errdefer allocator.free(canonical_target);
+
     const canonical_root = try finalPathForFile(allocator, lexical_root, true);
     defer allocator.free(canonical_root);
 
@@ -305,6 +308,7 @@ fn verifySingleObjectAcl(allocator: std.mem.Allocator, path: []const u8, is_dir:
         win.FILE_WRITE_DATA |
         win.FILE_APPEND_DATA |
         win.FILE_WRITE_EA |
+        win.FILE_DELETE_CHILD |
         win.FILE_WRITE_ATTRIBUTES |
         win.DELETE |
         win.WRITE_DAC |
@@ -319,13 +323,17 @@ fn verifySingleObjectAcl(allocator: std.mem.Allocator, path: []const u8, is_dir:
             return error.ModuleAclCheckFailed;
         const header: *const win.ACE_HEADER = @ptrCast(@alignCast(ace_ptr.?));
         if (header.AceType != win.ACCESS_ALLOWED_ACE_TYPE) continue;
-        // Skip inherit-only ACEs on directories that do not apply to the object itself?
-        // No: inherit-only write ACEs would let non-admins write newly created child files/DLLs!
         const allowed: *const win.ACCESS_ALLOWED_ACE = @ptrCast(@alignCast(ace_ptr.?));
         if ((allowed.Mask & write_mask) == 0) continue;
         const sid_ptr: *anyopaque = @ptrCast(@constCast(&allowed.SidStart));
-        if (!isTrustedAdminOrSystemSid(sid_ptr))
-            return error.UntrustedModuleAcl;
+        if (isTrustedAdminOrSystemSid(sid_ptr)) continue;
+        // Standard C:\Program Files directories carry an inherit-only CREATOR OWNER
+        // placeholder ACE. It grants no access to the directory itself and can only
+        // apply to newly created children, which non-admins cannot create because any
+        // non-admin write/create ACE on the directory is rejected above.
+        if (is_dir and (header.AceFlags & win.INHERIT_ONLY_ACE) != 0 and isCreatorOwnerSid(sid_ptr))
+            continue;
+        return error.UntrustedModuleAcl;
     }
 }
 
@@ -340,6 +348,35 @@ fn isTrustedAdminOrSystemSid(sid: *anyopaque) bool {
     var system_size: u32 = system_sid.len;
     if (win.CreateWellKnownSid(win.WinLocalSystemSid, null, &system_sid, &system_size) != 0) {
         if (win.EqualSid(sid, &system_sid) != 0) return true;
+    }
+    // NT SERVICE\TrustedInstaller (S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)
+    var nt_authority = win.SID_IDENTIFIER_AUTHORITY{ .Value = .{ 0, 0, 0, 0, 0, 5 } };
+    var ti_sid: ?*anyopaque = null;
+    if (win.AllocateAndInitializeSid(
+        &nt_authority,
+        6,
+        80,
+        956008885,
+        3418522649,
+        1831038044,
+        1853292631,
+        2271478464,
+        0,
+        0,
+        &ti_sid,
+    ) != 0 and ti_sid != null) {
+        defer _ = win.FreeSid(ti_sid.?);
+        if (win.EqualSid(sid, ti_sid.?) != 0) return true;
+    }
+    return false;
+}
+
+fn isCreatorOwnerSid(sid: *anyopaque) bool {
+    if (win.IsValidSid(sid) == 0) return false;
+    var creator_sid: [68]u8 = undefined;
+    var creator_size: u32 = creator_sid.len;
+    if (win.CreateWellKnownSid(win.WinCreatorOwnerSid, null, &creator_sid, &creator_size) != 0) {
+        if (win.EqualSid(sid, &creator_sid) != 0) return true;
     }
     return false;
 }
@@ -369,10 +406,12 @@ const win = struct {
     const DACL_SECURITY_INFORMATION: u32 = 0x00000004;
     const AclSizeInformation: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x0;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
 
     const FILE_WRITE_DATA: u32 = 0x0002;
     const FILE_APPEND_DATA: u32 = 0x0004;
     const FILE_WRITE_EA: u32 = 0x0010;
+    const FILE_DELETE_CHILD: u32 = 0x0040;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
     const DELETE: u32 = 0x00010000;
     const WRITE_DAC: u32 = 0x00040000;
@@ -380,8 +419,13 @@ const win = struct {
     const GENERIC_WRITE: u32 = 0x40000000;
     const GENERIC_ALL: u32 = 0x10000000;
 
+    const WinCreatorOwnerSid: u32 = 3;
     const WinLocalSystemSid: u32 = 22;
     const WinBuiltinAdministratorsSid: u32 = 26;
+
+    const SID_IDENTIFIER_AUTHORITY = extern struct {
+        Value: [6]u8,
+    };
 
     const ACL = extern struct {
         AclRevision: u8,
@@ -466,6 +510,20 @@ const win = struct {
         pSid: *anyopaque,
         cbSid: *DWORD,
     ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "advapi32" fn AllocateAndInitializeSid(
+        pIdentifierAuthority: *const SID_IDENTIFIER_AUTHORITY,
+        nSubAuthorityCount: u8,
+        nSubAuthority0: DWORD,
+        nSubAuthority1: DWORD,
+        nSubAuthority2: DWORD,
+        nSubAuthority3: DWORD,
+        nSubAuthority4: DWORD,
+        nSubAuthority5: DWORD,
+        nSubAuthority6: DWORD,
+        nSubAuthority7: DWORD,
+        pSid: *?*anyopaque,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "advapi32" fn FreeSid(pSid: *anyopaque) callconv(std.os.windows.WINAPI) ?*anyopaque;
 };
 
 test "module_guard rejects UNC, traversal, device paths, ADS, and prefix escapes" {
@@ -498,4 +556,56 @@ test "module_guard rejects UNC, traversal, device paths, ADS, and prefix escapes
         error.UntrustedModulePath,
         validateAllowlistedPath(alloc, "C:\\Program Files\\NativeSpatialPipe", .bridge_dll, "C:\\Program Files\\NativeSpatialPipe\\evil.dll"),
     );
+}
+
+fn runIcaclsForTest(allocator: std.mem.Allocator, argv: []const []const u8) !void {
+    const result = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = argv,
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .Exited => |code| if (code != 0) return error.IcaclsFailed,
+        else => return error.IcaclsFailed,
+    }
+}
+
+test "verifyModulePathWithRoot enforces Windows ACLs on elevated tokens" {
+    if (builtin.os.tag != .windows or !isProcessElevated()) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("sub");
+    try tmp.dir.writeFile(.{ .sub_path = "sub/dummy.dll", .data = "fixture" });
+
+    const root_path = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(root_path);
+    const sub_path = try tmp.dir.realpathAlloc(alloc, "sub");
+    defer alloc.free(sub_path);
+    const dll_path = try tmp.dir.realpathAlloc(alloc, "sub/dummy.dll");
+    defer alloc.free(dll_path);
+
+    // 1. Align temp install root with expected admin-owned ACL layout: must pass.
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", root_path, "/setowner", "*S-1-5-32-544", "/T", "/Q" });
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", root_path, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX", "/Q" });
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", sub_path, "/reset", "/T", "/Q" });
+
+    const verified_ok = try verifyModulePathWithRoot(alloc, root_path, dll_path);
+    defer alloc.free(verified_ok);
+
+    // 2. Standard C:\Program Files inherit-only CREATOR OWNER ACE on directory: must pass.
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", root_path, "/grant", "*S-1-3-0:(OI)(CI)(IO)F", "/Q" });
+    const verified_co = try verifyModulePathWithRoot(alloc, root_path, dll_path);
+    defer alloc.free(verified_co);
+
+    // 3. Untrusted parent directory (BUILTIN\Users Modify): must be rejected.
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", sub_path, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q" });
+    try std.testing.expectError(error.UntrustedModuleAcl, verifyModulePathWithRoot(alloc, root_path, dll_path));
+
+    // 4. Reset parent directory, then make module file itself writable by Everyone: must be rejected.
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", sub_path, "/reset", "/T", "/Q" });
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", dll_path, "/grant", "*S-1-1-0:W", "/Q" });
+    try std.testing.expectError(error.UntrustedModuleAcl, verifyModulePathWithRoot(alloc, root_path, dll_path));
 }

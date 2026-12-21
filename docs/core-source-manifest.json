@@ -5203,7 +5203,7 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "318e1f27bf40cf59f1a5bcc6d39fca09808cba797b687ba330c3f60256d9cdda",
+      "sha256": "db065ecfdd6365596c4096565818567d46b51bdeabaf7145fd9834c0ec4ee4e0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5589,7 +5589,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "6e26fb32f6311343470d41267c0078a8e9328999dbd4e5be1795b50c4dd48638",
+      "sha256": "a7d45befc83ba707c68a4dc005a5b02fc8d3fd7336815585de601116a4094ed7",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

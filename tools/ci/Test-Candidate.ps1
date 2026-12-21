@@ -4,6 +4,31 @@ $root=(Resolve-Path "$PSScriptRoot/../..").Path
 Set-Location -LiteralPath $root
 New-Item -ItemType Directory -Force build/ci-logs | Out-Null
 New-Item -ItemType Directory -Force build/zig-scheduler | Out-Null
+$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+$principal=[Security.Principal.WindowsPrincipal]::new($identity)
+if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+ # Align the elevated test checkout and build tree with the expected admin-owned
+ # install layout (SYSTEM/Administrators full control, Users read-execute) so
+ # runtime ACL verification in module_guard.zig exercises the real install boundary.
+ & icacls.exe $root /setowner '*S-1-5-32-544' /Q
+ if($LASTEXITCODE){throw 'Failed to set install-root owner'}
+ $adminSid=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+ $systemSid=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+ $usersSid=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+ $inherit=[Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+ $propagate=[Security.AccessControl.PropagationFlags]::None
+ $allow=[Security.AccessControl.AccessControlType]::Allow
+ $acl=[Security.AccessControl.DirectorySecurity]::new()
+ $acl.SetAccessRuleProtection($true,$false)
+ $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($systemSid,[Security.AccessControl.FileSystemRights]::FullControl,$inherit,$propagate,$allow))
+ $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($adminSid,[Security.AccessControl.FileSystemRights]::FullControl,$inherit,$propagate,$allow))
+ $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($usersSid,[Security.AccessControl.FileSystemRights]::ReadAndExecute,$inherit,$propagate,$allow))
+ Set-Acl -LiteralPath $root -AclObject $acl
+ & icacls.exe (Join-Path $root 'build') /setowner '*S-1-5-32-544' /T /Q
+ if($LASTEXITCODE){throw 'Failed to set build-tree owner'}
+ & icacls.exe (Join-Path $root 'build') /reset /T /Q
+ if($LASTEXITCODE){throw 'Failed to reset build-tree ACL inheritance'}
+}
 Start-Transcript build/ci-logs/contracts.txt
 try {
  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
