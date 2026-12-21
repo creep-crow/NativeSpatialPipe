@@ -16,6 +16,7 @@
     "test:visual-space": "node test-visual-space.js",
     "test:weak-field": "node test-weak-field.js",
     "test:cloud-field": "node test-cloud-field.js",
+    "test:spectrum-field": "node test-spectrum-field.js",
     "test:voice-visual": "node test-voice-visual.js"
   }
 }
