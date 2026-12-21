@@ -231,13 +231,13 @@ pub async fn run_server(
           )
           .filter_map(|rename| {
             let channel_id = rename.channel_id;
-            let name_offset = rename.new_name_offset.saturating_sub(HEADER_LENGTH as _) as usize;
-            if channel_id == 0 || name_offset == 0 {
+            let index = usize::from(channel_id.checked_sub(1)?);
+            let name_offset = usize::from(rename.new_name_offset).checked_sub(HEADER_LENGTH)?;
+            if name_offset == 0 {
               return None;
             }
             match read_0term_str_from_buffer(content, name_offset) {
               Ok(new_name) => {
-                let index = (channel_id - 1) as usize;
                 if index < self_info.tx_channels.len() {
                   info!("renaming TX channel id {channel_id} to {new_name}");
                   mdns_server.remove_tx_channel(index);
@@ -273,13 +273,13 @@ pub async fn run_server(
           )
           .filter_map(|rename| {
             let channel_id = rename.channel_id;
-            let name_offset = rename.new_name_offset.saturating_sub(HEADER_LENGTH as _) as usize;
-            if channel_id == 0 || name_offset == 0 {
+            let index = usize::from(channel_id.checked_sub(1)?);
+            let name_offset = usize::from(rename.new_name_offset).checked_sub(HEADER_LENGTH)?;
+            if name_offset == 0 {
               return None;
             }
             match read_0term_str_from_buffer(content, name_offset) {
               Ok(new_name) => {
-                let index = (channel_id - 1) as usize;
                 if index < self_info.rx_channels.len() {
                   info!("renaming RX channel id {channel_id} to {new_name}");
                   saved_channels.rename_rx_channel(index, new_name.to_owned());
@@ -398,71 +398,33 @@ pub async fn run_server(
           let content = request.content();
           let mut flow_ids = vec![];
           for descr_offset in deserialize_items::<u16>(content) {
-            let descr_offset: usize = descr_offset.into();
-            if descr_offset - HEADER_LENGTH
-              + create_multicast_tx_flow::FlowDescriptorHeader::SERIALIZED_SIZE
-              > content.len()
+            let Some(parsed) = parse_multicast_tx_flow_descriptor(content, descr_offset) else {
+              continue;
+            };
             {
-              continue;
-            }
-            if let Ok(descr) = create_multicast_tx_flow::FlowDescriptorHeader::binary_deserialize(
-              &content[descr_offset - HEADER_LENGTH..]
-                [..create_multicast_tx_flow::FlowDescriptorHeader::SERIALIZED_SIZE],
-              binary_serde::Endianness::Big,
-            ) {
-              if descr.flow_type != 2 {
-                error!("wanted to create unknown flow type {}", descr.flow_type);
-                continue;
-              }
-              if descr.flow_id == 0 || descr.flow_id as usize > MAX_TX_FLOWS as _ {
-                // MAYBE TODO move this check to tx_multicasts
-                error!("wanted to create multicast tx flow with invalid flow id: {}", descr.flow_id);
-                continue;
-              }
-              let flow_index = (descr.flow_id as usize) - 1;
-              {
-                let mut flows_tx_opt = flows_tx.lock().await;
-                let flows_tx = if let Some(flows_tx) = flows_tx_opt.as_mut() {
-                  flows_tx
-                } else {
-                  error!("trying to create multicast tx flow but we have no flows transmitter active");
-                  continue;
-                };
-                if flows_tx.get_flows_info()[flow_index].is_some() {
-                  // TODO move this check to tx_multicasts or flows_tx
-                  error!("tx flow id busy: {}", descr.flow_id);
-                  continue;
-                }
-              }
-              let after_header = &content[descr_offset - HEADER_LENGTH
-                + create_multicast_tx_flow::FlowDescriptorHeader::SERIALIZED_SIZE..];
-              if after_header.len()
-                < (descr.channels_count as usize)
-                  + create_multicast_tx_flow::FlowDescriptorFooter::SERIALIZED_SIZE
-              {
-                error!("multicast tx flow descriptor parse failed, too short channels list or footer");
-                continue;
-              }
-              let channels_bytes = &after_header[..(descr.channels_count as usize) * 2];
-              let channel_indices = channels_bytes
-                .chunks_exact(2)
-                .map(|chunk| u16::from_be_bytes(chunk.try_into().unwrap()))
-                .map(|id| if id > 0 { Some((id - 1).try_into().unwrap()) } else { None })
-                .collect_vec();
-
-              if let Some(txm) = tx_multicasts.lock().await.as_ref() {
-                txm.add_flow(flow_index, channel_indices).await;
+              let mut flows_tx_opt = flows_tx.lock().await;
+              let flows_tx = if let Some(flows_tx) = flows_tx_opt.as_mut() {
+                flows_tx
               } else {
-                error!("tx_multicasts None but got add multicast request");
+                error!("trying to create multicast tx flow but we have no flows transmitter active");
+                continue;
+              };
+              if flows_tx.get_flows_info().get(parsed.flow_index).map_or(true, |f| f.is_some()) {
+                // TODO move this check to tx_multicasts or flows_tx
+                error!("tx flow id busy: {}", parsed.flow_id);
                 continue;
               }
-              flow_ids.push(flow_index + 1);
+            }
+
+            if let Some(txm) = tx_multicasts.lock().await.as_ref() {
+              txm.add_flow(parsed.flow_index, parsed.channel_indices).await;
             } else {
-              error!("failed to parse multicast tx flow descriptor");
+              error!("tx_multicasts None but got add multicast request");
               continue;
             }
+            flow_ids.push(parsed.flow_index + 1);
           }
-          if flow_ids.len() > 0 {
+          if !flow_ids.is_empty() {
             let mut response = ByteBuffer::new();
             response.write_u16(flow_ids.len().try_into().unwrap());
             response.write_u16(0);
@@ -476,12 +438,11 @@ pub async fn run_server(
         }
         delete_multicast_tx_flow::OPCODE => {
           let content = request.content();
-          let count = make_u16(content[0], content[1]).try_into().unwrap();
-          let flow_indices = content[4..]
-            .chunks_exact(2)
-            .map(|chunk| u16::from_be_bytes(chunk.try_into().unwrap()))
-            .take(count)
-            .filter_map(|id| if id > 0 { Some((id as usize) - 1) } else { None });
+          let Some(flow_indices) = parse_delete_multicast_tx_flows(content) else {
+            error!("delete multicast tx flow packet too short: {}", hex::encode(content));
+            conn.respond_with_code(0xFFFF /* TODO */, &[]).await;
+            continue;
+          };
 
           let mut deleted_any = false;
 
@@ -663,24 +624,24 @@ pub async fn run_server(
             for req in
               deserialize_items::<set_channels_subscriptions::SingleChannelSubscriptionRequest>(c_whole)
             {
-              if req.local_channel_id == 0 {
+              let Some(local_channel_index) = req.local_channel_id.checked_sub(1).map(usize::from)
+              else {
                 continue;
-              }
-              let local_channel_index = (req.local_channel_id - 1).try_into().unwrap();
+              };
               if local_channel_index >= self_info.rx_channels.len() {
                 error!("got connect/disconnect request for nonexisting channel {}", req.local_channel_id);
                 continue;
               }
               if req.tx_channel_name_offset > 0 && req.tx_hostname_offset > 0 {
-                let str_or_none = |offset: u16| match offset {
-                  _ if offset < (HEADER_LENGTH as _) => None,
-                  v => match read_0term_str_from_buffer(&c_whole, v as usize - HEADER_LENGTH) {
+                let str_or_none = |offset: u16| {
+                  let rel_offset = usize::from(offset).checked_sub(HEADER_LENGTH)?;
+                  match read_0term_str_from_buffer(c_whole, rel_offset) {
                     Ok(s) => Some(s),
                     Err(e) => {
                       error!("failed to decode string: {e:?}");
                       None
                     }
-                  },
+                  }
                 };
                 let tx_channel_name = str_or_none(req.tx_channel_name_offset);
                 let tx_hostname = str_or_none(req.tx_hostname_offset);
@@ -688,12 +649,10 @@ pub async fn run_server(
                   "connection requested: {} <- {:?} @ {:?}",
                   req.local_channel_id, tx_channel_name, tx_hostname
                 );
-                if tx_channel_name.is_some() && tx_hostname.is_some() {
-                  channels_recv
-                    .subscribe(local_channel_index, tx_channel_name.unwrap(), tx_hostname.unwrap())
-                    .await;
+                if let (Some(tx_channel_name), Some(tx_hostname)) = (tx_channel_name, tx_hostname) {
+                  channels_recv.subscribe(local_channel_index, tx_channel_name, tx_hostname).await;
                 } else {
-                  error!("couldn't read tx names from subscription request: {}", hex::encode(&c_whole));
+                  error!("couldn't read tx names from subscription request: {}", hex::encode(c_whole));
                 }
               } else {
                 info!("disconnect requested: local channel {}", req.local_channel_id);
@@ -710,8 +669,14 @@ pub async fn run_server(
           // whole packet: "27ff00104a1c30140000000100000002"
           if let Some(channels_recv) = &subscriber {
             let content = request.content();
-            let local_channel = make_u16(content[4], content[5]);
-            let local_channel_index = (local_channel - 1) as usize;
+            let Some((local_channel, local_channel_index)) = parse_unsubscribe_0x3014(content) else {
+              error!("invalid opcode 0x3014 packet: {}", hex::encode(content));
+              continue;
+            };
+            if local_channel_index >= self_info.rx_channels.len() {
+              error!("opcode 0x3014 disconnect request for nonexisting channel {}", local_channel);
+              continue;
+            }
             info!("disconnect requested: local channel {}", local_channel);
             channels_recv.unsubscribe(local_channel_index).await;
             conn.respond(&[]).await;
@@ -731,5 +696,146 @@ pub async fn run_server(
       );
       error!("whole packet: {:?}", hex::encode(request.into_storage()));
     }
+  }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedMulticastTxFlowDescriptor {
+  flow_id: u16,
+  flow_index: usize,
+  channel_indices: Vec<Option<usize>>,
+}
+
+fn parse_multicast_tx_flow_descriptor(
+  content: &[u8],
+  descr_offset: u16,
+) -> Option<ParsedMulticastTxFlowDescriptor> {
+  let reader = SliceReader::new(content);
+  let header_size = create_multicast_tx_flow::FlowDescriptorHeader::SERIALIZED_SIZE;
+  let content_offset = usize::from(descr_offset).checked_sub(HEADER_LENGTH)?;
+  let header_bytes = reader.slice(content_offset, header_size)?;
+  let descr = match create_multicast_tx_flow::FlowDescriptorHeader::binary_deserialize(
+    header_bytes,
+    binary_serde::Endianness::Big,
+  ) {
+    Ok(d) => d,
+    Err(_) => {
+      error!("failed to parse multicast tx flow descriptor");
+      return None;
+    }
+  };
+  if descr.flow_type != 2 {
+    error!("wanted to create unknown flow type {}", descr.flow_type);
+    return None;
+  }
+  if descr.flow_id == 0 || usize::from(descr.flow_id) > MAX_TX_FLOWS as usize {
+    // MAYBE TODO move this check to tx_multicasts
+    error!("wanted to create multicast tx flow with invalid flow id: {}", descr.flow_id);
+    return None;
+  }
+  let flow_index = usize::from(descr.flow_id).checked_sub(1)?;
+  let after_header_offset = content_offset.checked_add(header_size)?;
+  let after_header = reader.slice_from(after_header_offset)?;
+  let channels_bytes_len = usize::from(descr.channels_count).checked_mul(2)?;
+  let required_len =
+    channels_bytes_len.checked_add(create_multicast_tx_flow::FlowDescriptorFooter::SERIALIZED_SIZE)?;
+  if after_header.len() < required_len {
+    error!("multicast tx flow descriptor parse failed, too short channels list or footer");
+    return None;
+  }
+  let channels_bytes = after_header.get(..channels_bytes_len)?;
+  let channel_indices = channels_bytes
+    .chunks_exact(2)
+    .map(|chunk| make_u16(chunk[0], chunk[1]))
+    .map(|id| id.checked_sub(1).map(usize::from))
+    .collect_vec();
+  Some(ParsedMulticastTxFlowDescriptor { flow_id: descr.flow_id, flow_index, channel_indices })
+}
+
+fn parse_delete_multicast_tx_flows(content: &[u8]) -> Option<impl Iterator<Item = usize> + '_> {
+  let reader = SliceReader::new(content);
+  let count = usize::from(reader.read_u16_be(0)?);
+  let ids_bytes = reader.slice_from(4)?;
+  Some(
+    ids_bytes
+      .chunks_exact(2)
+      .take(count)
+      .map(|chunk| make_u16(chunk[0], chunk[1]))
+      .filter_map(|id| id.checked_sub(1).map(usize::from)),
+  )
+}
+
+fn parse_unsubscribe_0x3014(content: &[u8]) -> Option<(u16, usize)> {
+  let reader = SliceReader::new(content);
+  let local_channel = reader.read_u16_be(4)?;
+  let local_channel_index = local_channel.checked_sub(1).map(usize::from)?;
+  Some((local_channel, local_channel_index))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parse_multicast_tx_flow_rejects_underflow_and_short_channels() {
+    // descr_offset < HEADER_LENGTH must return None without panicking.
+    assert_eq!(parse_multicast_tx_flow_descriptor(&[0u8; 32], 0), None);
+    assert_eq!(parse_multicast_tx_flow_descriptor(&[0u8; 32], (HEADER_LENGTH - 1) as u16), None);
+    // descr_offset past end must return None.
+    assert_eq!(parse_multicast_tx_flow_descriptor(&[0u8; 32], u16::MAX), None);
+
+    // Construct a header with channels_count = 4 (needs 8 channel bytes + 2 footer bytes = 10 bytes),
+    // but only provide 6 bytes after header (which would have passed the old `channels_count + footer` check).
+    let header = create_multicast_tx_flow::FlowDescriptorHeader {
+      flow_id: 1,
+      flow_type: 2,
+      unknown1_0: [0; 10],
+      channels_count: 4,
+    };
+    let mut content =
+      header.binary_serialize_to_array(binary_serde::Endianness::Big).as_slice().to_vec();
+    content.extend_from_slice(&[0u8; 6]);
+    assert_eq!(parse_multicast_tx_flow_descriptor(&content, HEADER_LENGTH as u16), None);
+
+    // Valid descriptor with 2 channels + 2-byte footer.
+    let valid_header = create_multicast_tx_flow::FlowDescriptorHeader {
+      flow_id: 2,
+      flow_type: 2,
+      unknown1_0: [0; 10],
+      channels_count: 2,
+    };
+    let mut valid_content =
+      valid_header.binary_serialize_to_array(binary_serde::Endianness::Big).as_slice().to_vec();
+    valid_content.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00]); // ch1, None, footer
+    let parsed = parse_multicast_tx_flow_descriptor(&valid_content, HEADER_LENGTH as u16).unwrap();
+    assert_eq!(parsed.flow_id, 2);
+    assert_eq!(parsed.flow_index, 1);
+    assert_eq!(parsed.channel_indices, vec![Some(0), None]);
+  }
+
+  #[test]
+  fn parse_delete_multicast_tx_flows_bounds() {
+    assert!(parse_delete_multicast_tx_flows(&[]).is_none());
+    assert!(parse_delete_multicast_tx_flows(&[0, 1]).is_none());
+    assert!(parse_delete_multicast_tx_flows(&[0, 1, 0]).is_none());
+
+    // Exact 4-byte header with inflated count yields empty iterator without panicking.
+    let empty: Vec<usize> = parse_delete_multicast_tx_flows(&[0xFF, 0xFF, 0, 0]).unwrap().collect();
+    assert!(empty.is_empty());
+
+    // Valid payload: count = 2, ids = [1, 0, 3] -> takes first 2 -> [Some(0), None] -> [0].
+    let valid: Vec<usize> =
+      parse_delete_multicast_tx_flows(&[0, 2, 0, 0, 0, 1, 0, 0, 0, 3]).unwrap().collect();
+    assert_eq!(valid, vec![0]);
+  }
+
+  #[test]
+  fn parse_unsubscribe_0x3014_bounds() {
+    assert_eq!(parse_unsubscribe_0x3014(&[]), None);
+    assert_eq!(parse_unsubscribe_0x3014(&[0, 1, 0, 0, 0]), None);
+    // local_channel == 0 must be rejected without underflow.
+    assert_eq!(parse_unsubscribe_0x3014(&[0, 1, 0, 0, 0, 0]), None);
+    // Valid local_channel == 2 -> index 1.
+    assert_eq!(parse_unsubscribe_0x3014(&[0, 1, 0, 0, 0, 2]), Some((2, 1)));
   }
 }

@@ -4,7 +4,10 @@ use binary_serde::BinarySerde;
 use bytebuffer::ByteBuffer;
 use log::error;
 
-use crate::{byte_utils::make_u16, device_info::DeviceInfo};
+use crate::{
+  byte_utils::SliceReader,
+  device_info::DeviceInfo,
+};
 
 use super::req_resp::{Connection, HEADER_LENGTH};
 
@@ -329,11 +332,14 @@ where
 }
 
 pub fn extract_start_index(request_payload: &[u8]) -> Option<usize> {
-  if request_payload.len() < 4 || (request_payload[2] | request_payload[3]) == 0 {
-    error!("got invalid paginate request, payload: {request_payload:?}");
-    return None;
+  let reader = SliceReader::new(request_payload);
+  match reader.read_u16_be(2).and_then(|v| v.checked_sub(1)) {
+    Some(idx) => Some(idx.into()),
+    None => {
+      error!("got invalid paginate request, payload: {request_payload:?}");
+      None
+    }
   }
-  Some((make_u16(request_payload[2], request_payload[3]) - 1).into())
 }
 
 pub fn paginate_make_response<InItem, OutItem>(
@@ -380,23 +386,23 @@ pub struct ItemsInPacketIterator<'a, T> {
 impl<'a, T: BinarySerde> Iterator for ItemsInPacketIterator<'a, T> {
   type Item = T;
   fn next(&mut self) -> Option<Self::Item> {
+    if T::SERIALIZED_SIZE == 0 {
+      return None;
+    }
     loop {
       let item_start = self.item_start;
-      let item_end = item_start + T::SERIALIZED_SIZE;
+      let item_end = item_start.checked_add(T::SERIALIZED_SIZE)?;
+      let item_bytes = self.items_bytes.get(item_start..item_end)?;
       self.item_start = item_end;
-      if item_end > self.items_bytes.len() {
-        return None;
-      }
-      match T::binary_deserialize(&self.items_bytes[item_start..item_end], binary_serde::Endianness::Big)
-      {
+      match T::binary_deserialize(item_bytes, binary_serde::Endianness::Big) {
         Ok(item) => {
           return Some(item);
         }
         Err(e) => {
           error!(
             "unable to deserialize item in incoming packet: {e:?}, item: {}, all items: {}",
-            hex::encode(&self.items_bytes[item_start..item_end]),
-            hex::encode(&self.items_bytes)
+            hex::encode(item_bytes),
+            hex::encode(self.items_bytes)
           );
         }
       }
@@ -405,10 +411,20 @@ impl<'a, T: BinarySerde> Iterator for ItemsInPacketIterator<'a, T> {
 }
 
 pub fn deserialize_items<'a, T: BinarySerde>(payload: &'a [u8]) -> ItemsInPacketIterator<'a, T> {
-  let num_items: usize = (*payload.get(1).unwrap_or(&0)).into();
-  let num_items = num_items.min(payload.len() / T::SERIALIZED_SIZE);
+  let reader = SliceReader::new(payload);
+  let items_bytes = if T::SERIALIZED_SIZE == 0 {
+    &[]
+  } else if let Some(after_header) = reader.slice_from(2) {
+    let declared_items: usize = reader.read_u8(1).unwrap_or(0).into();
+    let max_items = after_header.len() / T::SERIALIZED_SIZE;
+    let num_items = declared_items.min(max_items);
+    let total_bytes = num_items.checked_mul(T::SERIALIZED_SIZE).unwrap_or(0);
+    after_header.get(..total_bytes).unwrap_or(&[])
+  } else {
+    &[]
+  };
   ItemsInPacketIterator::<'a, T> {
-    items_bytes: &payload[2..][..num_items * T::SERIALIZED_SIZE],
+    items_bytes,
     item_start: 0,
     _t: Default::default(),
   }
@@ -640,6 +656,45 @@ mod tests {
   #[test]
   fn deserialize_items_empty() {
     let items: Vec<get_receive_channels::ChannelDescriptor> = deserialize_items(&[0, 0]).collect();
+    assert!(items.is_empty());
+  }
+
+  #[test]
+  fn deserialize_items_short_payloads_do_not_panic() {
+    let items_0: Vec<rename_tx_channels::SingleChannelRenameRequest> = deserialize_items(&[]).collect();
+    assert!(items_0.is_empty());
+
+    let items_1: Vec<rename_tx_channels::SingleChannelRenameRequest> = deserialize_items(&[0]).collect();
+    assert!(items_1.is_empty());
+
+    let items_2: Vec<rename_tx_channels::SingleChannelRenameRequest> =
+      deserialize_items(&[0, 5]).collect();
+    assert!(items_2.is_empty());
+  }
+
+  #[test]
+  fn deserialize_items_exact_multiple_of_serialized_size_does_not_panic() {
+    // SingleChannelRenameRequest is 6 bytes; a 6-byte payload only has 4 bytes after the 2-byte header.
+    assert_eq!(rename_tx_channels::SingleChannelRenameRequest::SERIALIZED_SIZE, 6);
+    let payload = [0u8, 1, 0, 0, 0, 1];
+    let items: Vec<rename_tx_channels::SingleChannelRenameRequest> = deserialize_items(&payload).collect();
+    assert!(items.is_empty());
+
+    // 12-byte payload has 10 bytes after header -> at most 1 item, not 2.
+    let payload_12 = [0u8, 2, 0, 0, 0, 3, 0, 20, 0, 0, 0, 4];
+    let items_12: Vec<rename_tx_channels::SingleChannelRenameRequest> =
+      deserialize_items(&payload_12).collect();
+    assert_eq!(items_12.len(), 1);
+    assert_eq!(items_12[0].channel_id, 3);
+    assert_eq!(items_12[0].new_name_offset, 20);
+  }
+
+  #[test]
+  fn deserialize_items_zero_sized_type_returns_empty() {
+    #[derive(Debug, BinarySerde, Default)]
+    struct EmptyItem {}
+    assert_eq!(EmptyItem::SERIALIZED_SIZE, 0);
+    let items: Vec<EmptyItem> = deserialize_items(&[0, 10, 1, 2, 3, 4]).collect();
     assert!(items.is_empty());
   }
 }

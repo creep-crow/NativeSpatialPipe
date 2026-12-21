@@ -2023,7 +2023,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/arc_server.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/device_server/arc_server.rs",
       "sourceSha256": "30c7817368cf8b8e7ce5643eccfa97f86f73fca999e0b6301caafa6dbdc90fea",
-      "sha256": "30c7817368cf8b8e7ce5643eccfa97f86f73fca999e0b6301caafa6dbdc90fea"
+      "sha256": "2a13c56b586abfefc877d11531b82ab86224a9387dcafbc54cd2b63e5f6c98f2"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/channels_subscriber.rs",
@@ -2041,7 +2041,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/flows_control_server.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/device_server/flows_control_server.rs",
       "sourceSha256": "633a13486528ab5ee8b994eb727daefb9ba0e93f1b4d7031a7936062221696ef",
-      "sha256": "633a13486528ab5ee8b994eb727daefb9ba0e93f1b4d7031a7936062221696ef"
+      "sha256": "12193686b94d1eb08ce7074812da832b34bdcf70e36136f28ae1baa02b84d194"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/flows_rx.rs",
@@ -2155,7 +2155,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/protocol/proto_arc.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/protocol/proto_arc.rs",
       "sourceSha256": "2d3e9748c205d967336159f725e6fd258bb0e3eefb1f17b0befaa60ff6f24344",
-      "sha256": "2d3e9748c205d967336159f725e6fd258bb0e3eefb1f17b0befaa60ff6f24344"
+      "sha256": "15ab4cc1b0cadc2b763009fb2626cb1fb504f877bf74e7b8deede5dbc2aec1b7"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/protocol/proto_cmc.rs",
@@ -2185,7 +2185,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/util/bytes.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/util/bytes.rs",
       "sourceSha256": "a10e21826de9ecdf2862a5f0933e9cfbba609cfb0a0081353f88d6163564e339",
-      "sha256": "a10e21826de9ecdf2862a5f0933e9cfbba609cfb0a0081353f88d6163564e339"
+      "sha256": "e1d18d186e3e036de1e8bbf7dee26a3218aa2abc726be2408cc9b2252a9b9949"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/util/mod.rs",
@@ -2228,6 +2228,12 @@
       "sourcePath": "modules/inferno-windows/inferno_aoip/tests/loopback_trx.rs",
       "sourceSha256": "eadfdc2d377beafa7e28c19070303dcf1e73d5a623f66dd99df76a337551957f",
       "sha256": "eadfdc2d377beafa7e28c19070303dcf1e73d5a623f66dd99df76a337551957f"
+    },
+    {
+      "path": "modules/inferno-windows/inferno_aoip/tests/udp_bounds.rs",
+      "sha256": "9ad388cf6b8761f26a0fefa36a5b54476f3f89fcbaeb0e7bf52602bd95cad895",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/inferno-windows/os_integration/systemd_allow_clock.conf",
