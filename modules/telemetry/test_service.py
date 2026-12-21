@@ -341,13 +341,15 @@ class ServiceTests(unittest.TestCase):
             url = svc.info['url'] + '/v1/status'
             with self.assertRaises(HTTPError) as caught:
                 urlopen(url, timeout=2)
-            self.assertEqual(caught.exception.code, 404)
-            self.assertEqual(caught.exception.headers.get('Cache-Control'), 'no-store')
-            self.assertLess(len(caught.exception.read()), 512)
+            with caught.exception as err:
+                self.assertEqual(err.code, 404)
+                self.assertEqual(err.headers.get('Cache-Control'), 'no-store')
+                self.assertLess(len(err.read()), 512)
 
             with self.assertRaises(HTTPError) as caught:
                 urlopen(Request(url, headers={'Origin': 'https://untrusted.invalid'}), timeout=2)
-            self.assertEqual(caught.exception.code, 403)
+            with caught.exception as err:
+                self.assertEqual(err.code, 403)
 
             svc.socket.sendto(svc.secret + block(), svc.info['udp'])
             deadline = time.monotonic() + 1.0
@@ -360,7 +362,8 @@ class ServiceTests(unittest.TestCase):
                         body = reply.read()
                         headers = reply.headers
                         break
-                except HTTPError:
+                except HTTPError as err:
+                    err.close()
                     time.sleep(0.01)
             self.assertIsNotNone(body, '/v1/status did not become live')
             self.assertLess(len(body), 512)
@@ -373,7 +376,8 @@ class ServiceTests(unittest.TestCase):
             time.sleep(0.35)
             with self.assertRaises(HTTPError) as caught:
                 urlopen(url, timeout=2)
-            self.assertEqual(caught.exception.code, 404)
+            with caught.exception as err:
+                self.assertEqual(err.code, 404)
 
     def test_http_snapshot_caches_bytes_and_status_probe_never_encodes_snapshot(self):
         parent, child = multiprocessing.Pipe()

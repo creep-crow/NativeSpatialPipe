@@ -4588,7 +4588,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "2e50c1ff1f6ee60f834c3c9e5f393e94e42b3cb494da69643e429403e83c3d6e",
+      "sha256": "291e0f20ad4be4f7995cf22457faf6e77b31b0bba50d9c5217f0207ea1dd0ba8",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
