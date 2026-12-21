@@ -356,13 +356,13 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "829ed0673f451d0ab96a0cd322bc73f46e3a98a1114718ed384172d1cd1465cf",
+      "sha256": "5c21a7110fb0551003f14540a77693a62931575f4871242a06419e912c420f57",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "docs/development.md",
-      "sha256": "14828bd9b8ca0efe0540e144a67c56bd343c36b304ffc41c57a70756d66c77ec",
+      "sha256": "18fa588018fb3fff8007cf35cffe99a07f9881953ccb9916a1f60b7d5cd01214",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -883,7 +883,7 @@
       "path": "modules/croksor/Build.ps1",
       "sourcePath": "modules/croksor/Build.ps1",
       "sourceSha256": "50f645608edf3624f381c08d98eb4acead31fa870e330e1ca2ce769e84a90d7e",
-      "sha256": "f141f7917b3a6fadb13bd3184d2c003bd51bb91b1f9c7e41cf1d75b9aeb81861"
+      "sha256": "0d4c0052dc43329e13e6b85f404df1779fdf5168877d3d5b780ff537bc693b39"
     },
     {
       "path": "modules/croksor/Cargo.lock",
@@ -1351,7 +1351,7 @@
       "path": "modules/fsa-integration/Build-Integration.ps1",
       "sourcePath": "modules/fsa-integration/Build-Integration.ps1",
       "sourceSha256": "30bf81e24dcea3eabcf8fb9f80e91ea809f2f5073342aef285afdb44b8fbeebe",
-      "sha256": "fd25039f110e7f8051234b330f549a036fd9f1bef461aa11f8a0e66ff4c2a105",
+      "sha256": "ff71f72c9baf2065bad879b0d79df7137d4935e9cc1f0a07a868cfb84b2f3173",
       "adaptations": [
         "Omit private enumeration builder and local installation default"
       ]
@@ -1660,7 +1660,7 @@
       "path": "modules/fsa-integration/native/popup_test.c",
       "sourcePath": "modules/fsa-integration/native/popup_test.c",
       "sourceSha256": "0f6b0b6cff06a40ebbd2534875ee256ee561219a193a7ec8cb37aa8820505bdd",
-      "sha256": "0f6b0b6cff06a40ebbd2534875ee256ee561219a193a7ec8cb37aa8820505bdd"
+      "sha256": "b9d97ffa2c6af1748532234439c0c95c68a20f7573c4c29d633aa6418057f077"
     },
     {
       "path": "modules/fsa-integration/native/profile_store.h",
@@ -3424,7 +3424,7 @@
       "path": "modules/media-foundation/Build.ps1",
       "sourcePath": "modules/media-foundation/Build.ps1",
       "sourceSha256": "24fcda961ff01027f23e7223366a1e45245b2fca2fe735b15db3a6644076a02e",
-      "sha256": "19c3c0f77e5b4eb9d209a914988e0a267f9e37aa71d41abcb9c628a40d220af7"
+      "sha256": "8041b482b06cdba19cc1e43516746a97c255ec40577ebef2b589e101122dfda3"
     },
     {
       "path": "modules/media-foundation/LICENSING.md",
@@ -4129,7 +4129,7 @@
       "path": "modules/native-receiver/Build.ps1",
       "sourcePath": "modules/native-receiver/Build.ps1",
       "sourceSha256": "6014f592df5a4bb79cf98e7fbad081fd0b4b44e31054439dbc5b74f3b87f19cc",
-      "sha256": "0f6babb3d6976c13d0001f296f8a48d87322a705a8ba7722594dcfb6b2d457cc"
+      "sha256": "ecaa18482b8c3014bc40c86463c5d1602a286784e302a2580b38cbd4ff3d1f0d"
     },
     {
       "path": "modules/native-receiver/Cargo.lock",
@@ -4688,7 +4688,7 @@
       "path": "modules/visualization-contract/test_contract.py",
       "sourcePath": "modules/visualization-contract/test_contract.py",
       "sourceSha256": "0740caa1fcf8fa824c25cbd976aea3e48361c36a4cbc05f82d6ec5430e7bf525",
-      "sha256": "7c346632cf976bf7b66efe18a6f0c8dab9252c7b6d64cc635744bdcfb1c92e5d"
+      "sha256": "17aa1083fc8ed54c248e487f0f36af2787cac2a9e2bc8b5a94a282618f2db6fa"
     },
     {
       "path": "modules/visualization-frontend/README.md",
@@ -4844,7 +4844,7 @@
       "path": "modules/visualization-frontend/package.json",
       "sourcePath": "modules/visualization-frontend/package.json",
       "sourceSha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
-      "sha256": "7d44b259bd44f9848608b6e7fb4f20effb82784bb7f32bde1c30bd18f4c8afb4",
+      "sha256": "98c4995948bec8f62d0a359943a6f21dcc58553d7745406fd385cd5bf3c0d823",
       "adaptations": [
         "Omit private-recording test commands"
       ]
@@ -5443,7 +5443,7 @@
       "path": "tools/Build-Product.ps1",
       "sourcePath": "tools/Build-Product.ps1",
       "sourceSha256": "92f7dcab8f98edc5abe71c3524975ca717fcb240faf3dda9e1a6216e221b9ffd",
-      "sha256": "b91a548731232a4d536ae49510dde15311aab5e18bba7605e1deb0af81035718",
+      "sha256": "3fcb8b363ad1243d9d3f28ed36ef0366e96a4b00bf290784de886f895bd3aa1d",
       "adaptations": [
         "Omit private AudioSrv enumeration build and reuse switch"
       ]
@@ -5613,7 +5613,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "6e26fb32f6311343470d41267c0078a8e9328999dbd4e5be1795b50c4dd48638",
+      "sha256": "81765f1cc8fd516a7699284a1b96b337425f2d2702152d95dc5a371752e5e240",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
