@@ -5504,7 +5504,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "e60f3479322851170e47c70bdc94c24d9c5b3045612cabfcc1eaaef140686a8b",
+      "sha256": "579044534ef97d8ca0ca2b1aab7fa08e190d784c7ae8b3c8ce212a7cc5636ca5",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
