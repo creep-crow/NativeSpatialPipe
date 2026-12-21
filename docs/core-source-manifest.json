@@ -1510,7 +1510,7 @@
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f"
+      "sha256": "bf28c8abe6320195787c74243936847ec5fe7bc641a566b839915b642b6f84aa"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -4712,7 +4712,7 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "a98de2f800317624472100c0f0deb7f5acc2091313669771652813a5dfb3e6d4"
+      "sha256": "b42371b0340d546f5c0ae2c8481bb26b55c5ff157925a97e07928e8379bb76ed"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4736,7 +4736,7 @@
       "path": "modules/visualization-frontend/assets/toilet-wire.js",
       "sourcePath": "modules/visualization-frontend/assets/toilet-wire.js",
       "sourceSha256": "dad83d76bf6f81cfe6cccb2c41f8a7b8543835a616c9e57104168bde063f761d",
-      "sha256": "dad83d76bf6f81cfe6cccb2c41f8a7b8543835a616c9e57104168bde063f761d"
+      "sha256": "d790967fd3331d8dd2d80486a511854d30151857f31f87bfe85847702aecb653"
     },
     {
       "path": "modules/visualization-frontend/cloud-field.js",
@@ -4790,7 +4790,7 @@
       "path": "modules/visualization-frontend/i18n-en.js",
       "sourcePath": "modules/visualization-frontend/i18n-en.js",
       "sourceSha256": "ef15e0f30782f11c88d5035effb09c890b0eb90cc7f0bc1d7c725c90ace45839",
-      "sha256": "6ba6e9f1d2064dfe95d1829240e2f966cbcac5280a60e116ac7aa3907ce25ff2"
+      "sha256": "9b65ff18a47d0140ffaae6a087cb7a9d04ca00dafa9df69705cfd6599294bd9b"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4802,13 +4802,25 @@
       "path": "modules/visualization-frontend/index.html",
       "sourcePath": "modules/visualization-frontend/index.html",
       "sourceSha256": "2ad9e0c017d16a9a2987a5062a0feff3c0c90e3d3a9c6cc2283a70469e4762d2",
-      "sha256": "3c8a65d2689c61c8fffcca29e508cc60e989c55637bced7bb478d9f8117ec004"
+      "sha256": "4f4970730cd2a7793937c24142222344ab34a97c881c8b89353f53bbdcbdaffa"
     },
     {
       "path": "modules/visualization-frontend/layout-presets.js",
       "sourcePath": "modules/visualization-frontend/layout-presets.js",
       "sourceSha256": "45befcddb64408dbad36a5064ce2a786091c9dac8ff3fa9fd59904fd0e4087f9",
       "sha256": "45befcddb64408dbad36a5064ce2a786091c9dac8ff3fa9fd59904fd0e4087f9"
+    },
+    {
+      "path": "modules/visualization-frontend/listener-follow.js",
+      "origin": "public-maintained",
+      "sha256": "db2cff8a2593a1afd9515101cad99549d8154d395524fef3c80a56398fbb895a",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/visualization-frontend/listener-occlusion.js",
+      "origin": "public-maintained",
+      "sha256": "e469b4bb4b93cfe0e0f0644880fc7a35461314c488df7a828d3e013d702db9de",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/visualization-frontend/navigation-core.js",
@@ -4850,7 +4862,7 @@
       "path": "modules/visualization-frontend/package.json",
       "sourcePath": "modules/visualization-frontend/package.json",
       "sourceSha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
-      "sha256": "98c4995948bec8f62d0a359943a6f21dcc58553d7745406fd385cd5bf3c0d823",
+      "sha256": "6320815738ea7112812aa22d63b25e8845d86443312fcce30f490a75c25cd442",
       "adaptations": [
         "Omit private-recording test commands"
       ]
@@ -4895,7 +4907,7 @@
       "path": "modules/visualization-frontend/style.css",
       "sourcePath": "modules/visualization-frontend/style.css",
       "sourceSha256": "29eb4335387761544da190e0ee1c3fbfb199e28634f12302420713137ad55cd8",
-      "sha256": "d2c655e81c1988bfdbf48a8bb7351aa4e2adbc0387b399bc0af50c9004d527a2"
+      "sha256": "67c05fcba8c3a0700ee65e39e53a72a5a1637647af05ae00fae147760a1ddd6e"
     },
     {
       "path": "modules/visualization-frontend/test-a11y.js",
@@ -4936,6 +4948,12 @@
       "sourcePath": "modules/visualization-frontend/test-i18n.js",
       "sourceSha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370",
       "sha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370"
+    },
+    {
+      "path": "modules/visualization-frontend/test-live-default-ui.js",
+      "origin": "public-maintained",
+      "sha256": "c7adf52cf8c363b49ac30e98184091e25aa83e0469a5082e65b3dc5fbb1cedac",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/visualization-frontend/test-navigation-core.js",
@@ -5043,13 +5061,13 @@
       "path": "modules/visualization-frontend/toilet-follow.js",
       "sourcePath": "modules/visualization-frontend/toilet-follow.js",
       "sourceSha256": "4d45bf9c4461f04e9918e7d3c5c004f8c0225eb2deb26f96d3d7782ef05a2034",
-      "sha256": "4d45bf9c4461f04e9918e7d3c5c004f8c0225eb2deb26f96d3d7782ef05a2034"
+      "sha256": "519a856550816203e3e75c4eb3003ebae8d55efa5d76fc6377245e3e7b6d3640"
     },
     {
       "path": "modules/visualization-frontend/toilet-occlusion.js",
       "sourcePath": "modules/visualization-frontend/toilet-occlusion.js",
       "sourceSha256": "ed28192302385b4f608152af885a72bc35cc324c8aeaf9cb1e9d15ad5e9a0a94",
-      "sha256": "ed28192302385b4f608152af885a72bc35cc324c8aeaf9cb1e9d15ad5e9a0a94"
+      "sha256": "f02d670d30594d6d37c4a8807df064264f477543b61ee0c03345bd65ac63c386"
     },
     {
       "path": "modules/visualization-frontend/transient-visual.js",
@@ -5061,7 +5079,7 @@
       "path": "modules/visualization-frontend/view-camera.js",
       "sourcePath": "modules/visualization-frontend/view-camera.js",
       "sourceSha256": "5763def0c429af8ed4d6bf8fb7aec4b445ba0ae748c3b05d719f4ca2c7db7b3d",
-      "sha256": "a861a0c104d82a664dffbf8b7c3224cece3c0ca0e5d9e0414ce8437ce1e7f6b0"
+      "sha256": "e4f64a4f0e39aad51ad13f7f36f50a982eea961fd7786d0540d76acbc64e61a0"
     },
     {
       "path": "modules/visualization-frontend/visual-space.js",

@@ -213,7 +213,7 @@ static void web_start(void) {
 }
 static void web_open(void) {
     web_start();
-    ShellExecuteW(window,L"open",L"http://127.0.0.1:8767/",NULL,NULL,SW_SHOWNORMAL);
+    ShellExecuteW(window,L"open",L"http://127.0.0.1:8767/#live",NULL,NULL,SW_SHOWNORMAL);
 }
 
 static void log_line(const wchar_t *message,HRESULT hr) {
