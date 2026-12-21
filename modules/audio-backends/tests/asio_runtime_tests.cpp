@@ -48,6 +48,9 @@ bool WaitUntil(Pred&& predicate, std::chrono::milliseconds timeout) {
     }
     return true;
 }
+void RethrowIfWorkerExited(const std::atomic<bool>& exited, const std::exception_ptr& ex) {
+    if (exited.load(std::memory_order_acquire) && ex) std::rethrow_exception(ex);
+}
 long preferred=128, failCreate=0;
 double driverRate=48000;
 bool allow48k=true;
@@ -743,7 +746,7 @@ int main() {
                                     std::to_string(bufFrames) + " cbTicks=" +
                                     std::to_string(cbTicks.load(std::memory_order_relaxed)) + ")");
                             }
-                            if (cbException) std::rethrow_exception(cbException);
+                            RethrowIfWorkerExited(cbExited, cbException);
                             dev.Prime(pcm);
                             if (!WaitUntil([&] {
                                     return handedOff.load(std::memory_order_acquire) ||
@@ -910,7 +913,7 @@ int main() {
                                 "Timed out waiting for resetSent during concurrent Prime reset test (cbTicks=" +
                                 std::to_string(cbTicks.load(std::memory_order_relaxed)) + ")");
                         }
-                        if (cbException) std::rethrow_exception(cbException);
+                        RethrowIfWorkerExited(cbExited, cbException);
                         dev.Prime(pcm);
                         primeDone.store(true, std::memory_order_release);
                         if (!WaitUntil([&] {
@@ -981,6 +984,103 @@ int main() {
                     Expect(dev.BufferedFrames(pcm) == pcm.EndFrame() - static_cast<std::uint64_t>(bufFrames),
                            "Pre-start reset recovery drifted source frame");
                     dev.Pause();
+                }
+            }
+            // 5. Simulated post-ready worker exception propagation and clean exit
+            //    (verifies race-free early check and post-join rethrow).
+            {
+                constexpr auto kWaitBudget = std::chrono::milliseconds(5000);
+                // 5a. Worker throws immediately after setting ready flag (exercises race window).
+                for (int iter = 0; iter < 32; ++iter) {
+                    std::atomic<bool> ready{false};
+                    std::atomic<bool> stopCb{false};
+                    std::atomic<bool> cbExited{false};
+                    std::exception_ptr cbException;
+                    std::thread cbThread([&] {
+                        try {
+                            ready.store(true, std::memory_order_release);
+                            throw std::runtime_error("Simulated post-ready worker failure");
+                        } catch (...) {
+                            cbException = std::current_exception();
+                        }
+                        cbExited.store(true, std::memory_order_release);
+                    });
+                    bool caught = false;
+                    std::string caughtMessage;
+                    try {
+                        {
+                            ThreadStopGuard guard{stopCb, cbThread};
+                            Expect(WaitUntil([&] {
+                                       return ready.load(std::memory_order_acquire) ||
+                                              cbExited.load(std::memory_order_acquire);
+                                   }, kWaitBudget),
+                                   "Timed out waiting for ready flag in immediate post-ready throw simulation");
+                            RethrowIfWorkerExited(cbExited, cbException);
+                            std::this_thread::yield();
+                            Expect(WaitUntil([&] {
+                                       return cbExited.load(std::memory_order_acquire);
+                                   }, kWaitBudget),
+                                   "Timed out waiting for worker exit in immediate post-ready throw simulation");
+                        }
+                        if (cbException) std::rethrow_exception(cbException);
+                    } catch (const std::runtime_error& e) {
+                        caught = true;
+                        caughtMessage = e.what();
+                    }
+                    Expect(!cbThread.joinable(), "Immediate post-ready throw worker was not joined");
+                    Expect(ready.load(std::memory_order_acquire), "Immediate post-ready throw did not set ready flag");
+                    Expect(cbExited.load(std::memory_order_acquire), "Immediate post-ready throw worker did not mark exited");
+                    Expect(caught && caughtMessage == "Simulated post-ready worker failure",
+                           "Immediate post-ready worker exception was not reliably propagated");
+                }
+                // 5b. Worker throws after main thread has already passed the early post-ready check.
+                {
+                    std::atomic<bool> ready{false};
+                    std::atomic<bool> mainProceeded{false};
+                    std::atomic<bool> stopCb{false};
+                    std::atomic<bool> cbExited{false};
+                    std::exception_ptr cbException;
+                    std::thread cbThread([&] {
+                        try {
+                            ready.store(true, std::memory_order_release);
+                            while (!mainProceeded.load(std::memory_order_acquire) &&
+                                   !stopCb.load(std::memory_order_acquire)) {
+                                std::this_thread::yield();
+                            }
+                            throw std::runtime_error("Simulated delayed post-ready worker failure");
+                        } catch (...) {
+                            cbException = std::current_exception();
+                        }
+                        cbExited.store(true, std::memory_order_release);
+                    });
+                    bool caught = false;
+                    std::string caughtMessage;
+                    try {
+                        {
+                            ThreadStopGuard guard{stopCb, cbThread};
+                            Expect(WaitUntil([&] {
+                                       return ready.load(std::memory_order_acquire) ||
+                                              cbExited.load(std::memory_order_acquire);
+                                   }, kWaitBudget),
+                                   "Timed out waiting for ready flag in delayed post-ready throw simulation");
+                            RethrowIfWorkerExited(cbExited, cbException);
+                            mainProceeded.store(true, std::memory_order_release);
+                            Expect(WaitUntil([&] {
+                                       return cbExited.load(std::memory_order_acquire);
+                                   }, kWaitBudget),
+                                   "Timed out waiting for worker exit in delayed post-ready throw simulation");
+                        }
+                        if (cbException) std::rethrow_exception(cbException);
+                    } catch (const std::runtime_error& e) {
+                        caught = true;
+                        caughtMessage = e.what();
+                    }
+                    Expect(!cbThread.joinable(), "Delayed post-ready throw worker was not joined");
+                    Expect(ready.load(std::memory_order_acquire), "Delayed post-ready throw did not set ready flag");
+                    Expect(mainProceeded.load(std::memory_order_acquire), "Delayed post-ready throw did not pass early check");
+                    Expect(cbExited.load(std::memory_order_acquire), "Delayed post-ready throw worker did not mark exited");
+                    Expect(caught && caughtMessage == "Simulated delayed post-ready worker failure",
+                           "Delayed post-ready worker exception was not reliably propagated");
                 }
             }
             preferred = 128;
