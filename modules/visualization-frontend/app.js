@@ -82,8 +82,8 @@ function simulate(now){
 function visibleOnsets(sourceNow){
   return selectVisibleOnsets(state.events.values(),sourceNow,spaceScale);
 }
-function accept(m){
-  validate(m);
+function accept(m,{validated=false}={}){
+  if(!validated)validate(m);
   if(m.messageType==='layout'){state.layout=m;updateUI();return;}
   if(m.messageType==='history'){state.history=m;updateUI();return;}
   if(m.messageType==='negotiated'){negotiated=true;$('frameLabel').textContent=`${m.publishRateHz} Hz 数据 / 30 fps 画面`;return;}
@@ -677,7 +677,7 @@ async function loadReplay(){
     }
     replayManifest=manifest;state.layout=loadedLayout;
     const player=new Replay(manifest,async file=>{const r=await fetch(`/replay/${file}`);assert(r.ok,'回放分块读取失败');const frames=await r.json();for(const frame of frames)validate(overlay(frame));return frames;},
-      (frame,seek,previousFrames=[])=>{if(generation!==replayGeneration)return;if(seek){state.scope='';state.snapshot=null;state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.events.clear();state.selected=null;}accept(frame);
+      (frame,seek,previousFrames=[])=>{if(generation!==replayGeneration)return;if(seek){state.scope='';state.snapshot=null;state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.events.clear();state.selected=null;}accept(frame,{validated:true});
         if(seek&&!baseline){pattern.reset();for(const previous of previousFrames)pattern.ingest(previous);pattern.ingest(frame);}
       },
       (status,position,error)=>{if(generation===replayGeneration)replayStatus(status,position,error);});
@@ -817,7 +817,7 @@ $('connect').onclick=()=>{
 $('file').onchange=async e=>{try{
   const messages=[];for(const file of e.target.files){assert(file.size<=2*1024*1024,'文件超过 2 MiB');messages.push(validate(JSON.parse(await file.text())));}
   assert(messages.every(m=>['layout','snapshot','history'].includes(m.messageType)),'仅支持 layout、snapshot 或 history 文件');
-    if(messages.some(m=>m.messageType!=='layout'))resetSource('import');for(const type of ['layout','snapshot','history'])for(const m of messages.filter(x=>x.messageType===type)){if(type==='history'){state.window=m.requestedWindowSeconds;state.history=m;}else accept(m);}
+    if(messages.some(m=>m.messageType!=='layout'))resetSource('import');for(const type of ['layout','snapshot','history'])for(const m of messages.filter(x=>x.messageType===type)){if(type==='history'){state.window=m.requestedWindowSeconds;state.history=m;}else accept(m,{validated:true});}
   syncHistoryWindow(state.window);updateUI();
 }catch(err){notice(`导入失败：${err.message}`);}finally{e.target.value='';}};
 async function init(){try{schema=await fetchJSON('schema.json');validate=createValidator(schema);seed=await fetchJSON('fixtures/silence.json');state.layout=validate(await fetchJSON('fixtures/layout.json'));simulate(performance.now());}catch(e){notice(`启动失败：${e.message}`);return;}
