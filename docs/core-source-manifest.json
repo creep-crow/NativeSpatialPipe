@@ -911,7 +911,7 @@
     },
     {
       "path": "modules/croksor/README.md",
-      "sha256": "58e390c8e4a6fc13a9ac07c314b6a3ba76060b9893e8fe1da7f9090cf1fefa5e",
+      "sha256": "a4251c66615e8a2f2e64a5e12842af8734f1b5d534cea97946b7820fce3630c4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1187,7 +1187,7 @@
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "296084dbd351c63d2e611786fa2ff547a0747fc3127d614d18554c4c39c756c4",
+      "sha256": "99d4af1cb00cf418e771a90c753b554c9702d913a6b0a081f2d9e4f04ca4b4e6",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

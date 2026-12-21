@@ -40,4 +40,4 @@ Build individually using [Build.ps1](Build.ps1). The fixed version and patches o
 
 - Source & manifest check: `python modules/croksor/Check-AbiExports.py`
 - Unit tests: `python -m unittest discover -s modules/croksor -p "test_*.py"`
-- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 42 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.
+- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 43 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.
