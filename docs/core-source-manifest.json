@@ -1183,7 +1183,7 @@
       "path": "modules/croksor/src/render/spatial_input.rs",
       "sourcePath": "modules/croksor/src/render/spatial_input.rs",
       "sourceSha256": "998f84b234a01aa3c2a29377f8ba2c780064cfd1c8cd054df885b05630e53edc",
-      "sha256": "6e5b2ce837608be1fb2933ede0b9480edd869ad8e82b9fdfe2fa8625114ad16a"
+      "sha256": "521c91de94405640d5d792396fbf0b4bc09106d83a2d92824eac9f158cbb1d14"
     },
     {
       "path": "modules/croksor/test_abi_exports.py",

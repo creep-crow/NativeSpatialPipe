@@ -44,20 +44,35 @@ impl Drop for Spatial {
         }
     }
 }
+fn normalize_library_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        path.replace('/', "\\")
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_owned()
+    }
+}
+
 impl Spatial {
     pub fn new(n: u32, path: &str) -> Result<Self, String> {
         Self::new_layout(n, path, 714)
     }
     pub fn new_layout(n: u32, path: &str, code: u32) -> Result<Self, String> {
         let channels = crate::layouts::get(code)?.labels.len();
-        if !(1..=4096).contains(&n) || !std::path::Path::new(path).is_absolute() {
+        let load_path = normalize_library_path(path);
+        if !(1..=4096).contains(&n) || !std::path::Path::new(&load_path).is_absolute() {
             return Err("Spatial renderer needs absolute DLL path and valid frames".into());
         }
-        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let wide: Vec<u16> = load_path.encode_utf16().chain(Some(0)).collect();
         unsafe {
             let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x1100);
             if module.is_null() {
-                return Err("Spatial renderer DLL load failed".into());
+                let os_err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "Spatial renderer DLL load failed for '{load_path}': {os_err}"
+                ));
             }
             let owned = Module(module);
             let symbol = |name: &[u8]| -> Result<*mut c_void, String> {
@@ -353,8 +368,34 @@ mod tests {
         }
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let root = manifest_dir.parent()?.parent()?;
-        let candidate = root.join("build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll");
+        let candidate = root
+            .join("build")
+            .join("backend-relocation-20261022")
+            .join("lira")
+            .join("NSP.SpatialRenderer.dll");
         candidate.is_file().then_some(candidate)
+    }
+
+    #[test]
+    fn spatial_load_failure_reports_path_and_os_error() {
+        let missing = std::env::temp_dir().join("nsp-missing-spatial-renderer-nonexistent.dll");
+        let missing_str = missing.to_str().expect("temp path must be UTF-8");
+        let err = Spatial::new_layout(480, missing_str, 714)
+            .err()
+            .expect("loading missing DLL must fail");
+        assert!(
+            err.contains("Spatial renderer DLL load failed"),
+            "unexpected error: {err}"
+        );
+        let expected_path = normalize_library_path(missing_str);
+        assert!(
+            err.contains(&expected_path),
+            "error should contain attempted absolute path '{expected_path}': {err}"
+        );
+        assert!(
+            err.contains("(os error") || err.contains("code "),
+            "error should include OS error details: {err}"
+        );
     }
 
     #[test]
@@ -366,6 +407,19 @@ mod tests {
             );
             return;
         };
+        #[cfg(windows)]
+        if std::env::var_os("NSP_SPATIAL_RENDERER_DLL").is_none() {
+            let dir = dll_path
+                .parent()
+                .expect("renderer DLL must have parent dir");
+            for runtime in ["libc++.dll", "libunwind.dll"] {
+                assert!(
+                    dir.join(runtime).is_file(),
+                    "missing sibling runtime {runtime} beside {}",
+                    dll_path.display()
+                );
+            }
+        }
         let path_str = dll_path.to_str().expect("renderer path must be UTF-8");
 
         // 1. Consecutive packets -> skip one packet -> subsequent consecutive packets -> flush.
