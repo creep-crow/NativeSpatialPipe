@@ -4637,15 +4637,15 @@
     },
     {
       "path": "modules/visualization-frontend/README.md",
-      "sha256": "8133b36e4b172d878e6f9c51a8c929e129b3010532e0b61ef0e02efddde2936a",
+      "sha256": "efe8c7598422d81fe60c6c1bb34ccd0b1b350c2d148aef0cdbe7242ad36f4204",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
-      "sourceSha256": "207e688cfb26c73fd61695d9ad3cad94b498fada4b83c1fb7dedd0ec57abe54d",
-      "sha256": "207e688cfb26c73fd61695d9ad3cad94b498fada4b83c1fb7dedd0ec57abe54d"
+      "sourceSha256": "6bb84be073a2e4115b70962aecd6a73c128e20c1b06caede3787101671a03326",
+      "sha256": "6bb84be073a2e4115b70962aecd6a73c128e20c1b06caede3787101671a03326"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4722,8 +4722,8 @@
     {
       "path": "modules/visualization-frontend/i18n-en.js",
       "sourcePath": "modules/visualization-frontend/i18n-en.js",
-      "sourceSha256": "274ebf836cf1260c8717468321dea3329327f484937211fb9cbdb33996d44121",
-      "sha256": "274ebf836cf1260c8717468321dea3329327f484937211fb9cbdb33996d44121"
+      "sourceSha256": "ef15e0f30782f11c88d5035effb09c890b0eb90cc7f0bc1d7c725c90ace45839",
+      "sha256": "ef15e0f30782f11c88d5035effb09c890b0eb90cc7f0bc1d7c725c90ace45839"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4754,12 +4754,6 @@
       "sourcePath": "modules/visualization-frontend/navigation-forecast.js",
       "sourceSha256": "c51083dd497c3132a84320dd8d3ff518fa15097a18089bc0fc0bde8b4731828f",
       "sha256": "c51083dd497c3132a84320dd8d3ff518fa15097a18089bc0fc0bde8b4731828f"
-    },
-    {
-      "path": "modules/visualization-frontend/navigation-legacy.js",
-      "sourcePath": "modules/visualization-frontend/navigation-legacy.js",
-      "sourceSha256": "0f3be0429bbe568c3cf0b6fbbb892da448214161cf8b8deb33e709d9f65197c2",
-      "sha256": "0f3be0429bbe568c3cf0b6fbbb892da448214161cf8b8deb33e709d9f65197c2"
     },
     {
       "path": "modules/visualization-frontend/navigation-scenarios.js",

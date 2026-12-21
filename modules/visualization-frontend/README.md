@@ -93,7 +93,7 @@ The original position on the system side of the one-minute playback is consisten
 
 ## Original audio track vocal candidate test
 
-First install `onnxruntime` and `silero-vad==6.2.1` to `build/voice-vad-deps`, and then run `python modules/visualization-frontend/probe-voice.py`. The script reads `work/wwise-minute/sources/Slot*.wav` and generates an independent `voice-candidates.json` in the original playback directory without changing the WAV or measured playback chunks. Open `/?replay=wwise-minute&voice=probe` to see the arc surface corresponding to the candidate interval; remove `voice=probe` to return to the original playback. Do not append `navigation=legacy` unless interested in comparing to an older solver. This label is only a hypothesis of offline voice activity and cannot prove that it is a human voice or corresponding person, nor can it infer the content of the speech from VAD.
+First install `onnxruntime` and `silero-vad==6.2.1` to `build/voice-vad-deps`, and then run `python modules/visualization-frontend/probe-voice.py`. The script reads `work/wwise-minute/sources/Slot*.wav` and generates an independent `voice-candidates.json` in the original playback directory without changing the WAV or measured playback chunks. Open `/?replay=wwise-minute&voice=probe` to see the arc surface corresponding to the candidate interval; remove `voice=probe` to return to the original playback. This label is only a hypothesis of offline voice activity and cannot prove that it is a human voice or corresponding person, nor can it infer the content of the speech from VAD.
 
 ```powershell
 python -m pip install --target build/voice-vad-deps onnxruntime silero-vad==6.2.1
@@ -102,7 +102,7 @@ python modules/visualization-frontend/probe-voice.py
 
 ## Sound Navigation V0.3 motion estimation
 
-The current default is to use short-term stable reference filtering, weighted Procrustes, RANSAC/IRLS, and source-independent residual streams; Wwise playback estimates relative steering and common flow direction using internally consistent source coordinates, and the units are not calibrated to metric. See V0.3 Review and Validation (reference outside this source tree) for details and input boundaries. Add `?navigation=legacy` after the page address (add `&navigation=legacy` if there are parameters) to switch to the reserved V0.2 solver, and `navigation=off` to turn off automatic heading. Run `node modules/visualization-frontend/test-registration.js`, `test-navigation-core.js`, `test-navigation.js`, and `test-navigation-recording.js` verification after one minute of ready playback.
+The current default is to use short-term stable reference filtering, weighted Procrustes, RANSAC/IRLS, and source-independent residual streams; Wwise playback estimates relative steering and common flow direction using internally consistent source coordinates, and the units are not calibrated to metric. See V0.3 Review and Validation (reference outside this source tree) for details and input boundaries. Add `?navigation=off` after the page address (add `&navigation=off` if there are parameters) to turn off automatic heading. Run `node modules/visualization-frontend/test-registration.js`, `test-navigation-core.js`, `test-navigation.js`, and `test-navigation-recording.js` verification after one minute of ready playback.
 
 ## Peripheral grid connection and inertial feedback
 
