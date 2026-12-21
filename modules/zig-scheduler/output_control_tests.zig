@@ -9,7 +9,6 @@ const Context = struct {
     owner: ?std.Thread.Id = null,
     opens: usize = 0,
     closes: usize = 0,
-    close_attempts: usize = 0,
     fail_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     fail_close: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     block_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -47,7 +46,6 @@ const Fake = struct {
     }
     pub fn close(self: *Fake) !void {
         try self.context.check();
-        self.context.close_attempts += 1;
         if (self.context.fail_close.load(.acquire)) return error.DriverClose;
         self.context.closes += 1;
     }
@@ -148,22 +146,34 @@ test "exit cancels queued work; failed cleanup retains worker until explicit ret
     try finish(worker);
     try expect(context.closes == 1);
 }
-test "fail_close bounds cleanup retries and exits within 500ms" {
+test "session retire bounds failed close within timeout and retains worker" {
+    const TestSession = playback.SessionFor(Worker);
     var context = Context{};
     context.fail_stop.store(true, .release);
     context.fail_close.store(true, .release);
+    const stream = try playback.Stream.create(std.testing.allocator);
     const worker = try Worker.create(std.testing.allocator, .{ .context = &context });
+    const session = try std.testing.allocator.create(TestSession);
+    session.* = .{ .allocator = std.testing.allocator, .stream = stream, .worker = worker, .wait_ms = 50, .retire_timeout_ms = 60 };
     _ = try worker.submit(1, .open, .{}, null);
     try expect((try result(worker)).outcome == .ok);
     var timer = try std.time.Timer.start();
-    worker.requestExit();
-    while (!worker.tryDestroy()) {
-        try expect(timer.read() < 500 * std.time.ns_per_ms);
-        std.time.sleep(std.time.ns_per_ms);
-    }
-    try expect(timer.read() < 500 * std.time.ns_per_ms);
-    try expect(context.close_attempts >= 1 and context.close_attempts <= 3);
-    try expect(context.closes == 0);
+    session.retire();
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
+    try expect(elapsed_ms >= 50 and elapsed_ms < 500);
+    try expect(session.retired and session.retire_timed_out);
+    try expect(session.worker != null and context.closes == 0);
+    try std.testing.expectEqual(@as(?anyerror, error.DriverStop), session.stream.snapshot().failure);
+    try std.testing.expectEqualStrings("ASIO stop failed (-999).", std.mem.sliceTo(&session.detail, 0));
+    // Repeated retire must remain idempotent and keep protecting the live worker reference.
+    session.retire();
+    try expect(session.worker != null);
+    // Once close recovers, explicit retry frees the worker cleanly with zero leaks.
+    context.fail_close.store(false, .release);
+    try finish(worker);
+    try expect(context.closes == 1);
+    session.worker = null;
+    session.destroy();
 }
 test "faulted stop closes backend, records error detail, and reaches exited" {
     var context = Context{};

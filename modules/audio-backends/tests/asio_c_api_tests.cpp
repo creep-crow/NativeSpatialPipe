@@ -250,6 +250,7 @@ int main(){
         Expect(nsp_asio_test_has_scheduling(h)==0,"Scheduling leaked after failed stop");
         Expect(nsp_asio_stop(h)==0&&stops==stopsBeforeFault+1,"Repeated stop after fault not idempotent");
         Expect(nsp_asio_close(&h)==0&&!h&&opens==releases,"Close failed or leaked after stop error");
+        Expect(nsp_asio_close(&h)==0&&!h,"Repeated close after fault was not idempotent");
         failStop=0;
         Expect(nsp_asio_open(&config,&h)==0&&h&&nsp_asio_start(h)==0,"Reopen after stop error failed");
         current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr);

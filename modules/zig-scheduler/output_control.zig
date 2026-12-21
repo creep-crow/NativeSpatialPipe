@@ -13,8 +13,6 @@ pub fn Worker(comptime Backend: type) type {
     return struct {
         const Self = @This();
         const capacity = 8;
-        const max_cleanup_retries: u32 = 3;
-        const cleanup_retry_delay_ns: u64 = 50 * std.time.ns_per_ms;
         const Command = struct { id: u64, generation: u64, op: Operation, config: ?Backend.Config, timeout_ms: ?u32, submitted_at: std.time.Instant };
         allocator: std.mem.Allocator,
         backend: Backend,
@@ -35,7 +33,6 @@ pub fn Worker(comptime Backend: type) type {
         phase: Phase = .idle,
         closing: bool = false,
         retry_cleanup: bool = false,
-        cleanup_attempts: u32 = 0,
         failure: ?anyerror = null,
         detail: [256:0]u8 = std.mem.zeroes([256:0]u8),
 
@@ -191,24 +188,14 @@ pub fn Worker(comptime Backend: type) type {
                         self.count -= 1;
                         self.publish(.{ .id = cmd.id, .generation = cmd.generation, .operation = cmd.op, .outcome = .cancelled });
                     }
-                    if (self.owned == null) {
-                        self.phase = .exited;
-                        return;
-                    }
                     if (self.retry_cleanup) {
                         self.retry_cleanup = false;
                         if (self.cleanup()) {
                             self.phase = .exited;
                             return;
                         }
-                        self.cleanup_attempts += 1;
-                        if (self.cleanup_attempts >= max_cleanup_retries) {
-                            self.phase = .exited;
-                            return;
-                        }
                     }
-                    self.wake.timedWait(&self.mutex, cleanup_retry_delay_ns) catch {};
-                    self.retry_cleanup = true;
+                    self.wake.wait(&self.mutex);
                     continue;
                 }
                 if (self.owned != null and self.owned.? != self.generation and self.phase != .cleanup_failed)
