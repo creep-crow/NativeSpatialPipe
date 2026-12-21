@@ -19,16 +19,21 @@ function validatePlayback(config){
  }
 }
 class Element {
- constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.listeners={};this.value='';this.checked=false;this.hidden=false;this.attrs={};}
+ constructor(tag='div'){this.tag=tag;this.tagName=tag.toUpperCase();this.children=[];this.dataset={};this.listeners={};this.value='';this.checked=false;this.hidden=false;this.open=false;this.attrs={};this.focused=false;}
  set value(value){this._value=String(value);}
  get value(){return this._value;}
  append(...children){for(const child of children){child.parentElement=this;this.children.push(child);}}
  replaceChildren(...children){this.children=[];this.append(...children);}
  setAttribute(key,value){this.attrs[key]=value;}
+ removeAttribute(key){delete this.attrs[key];}
+ focus(){this.focused=true;focusedElement=this;}
+ scrollIntoView(){}
+ remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(c=>c!==this);}
  addEventListener(key,fn){const previous=this.listeners[key];this.listeners[key]=previous?(...args)=>{previous(...args);return fn(...args);}:fn;}
- querySelectorAll(selector){const result=[];for(const child of this.children){if(selector==='[data-path]'?child.dataset.path:child.tag===selector)result.push(child);result.push(...child.querySelectorAll(selector));}return result;}
+ querySelectorAll(selector){const result=[];for(const child of this.children){const match=selector==='[data-path]'?Boolean(child.dataset.path):selector.startsWith('.')?String(child.className||'').split(/\s+/).includes(selector.slice(1)):child.tag===selector;if(match)result.push(child);result.push(...child.querySelectorAll(selector));}return result;}
  querySelector(selector){return this.querySelectorAll(selector)[0]??null;}
 }
+let focusedElement=null;
 const elements=new Map();
 const element=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
 const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,confirm:globalThis.confirm};
@@ -38,6 +43,7 @@ element('configForm').append(element('fields'));
 let nextPoll=null;
 globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;globalThis.setTimeout=fn=>{nextPoll=fn;return 0;};
 let saves=0,liveApplies=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',currentRevision='fixture-revision';
+let nextPutError=null,nextGetValidationDetail=null;
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
 const formDefaults={pcmCapture:{captureDll:'D:/capture.dll',ingressDll:'D:/ingress.dll',inputEndpointId:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}'},
  wasapiUpmix:{dllPath:'D:/joint.dll',modelPath:'D:/vocals.onnx',freeSurroundDll:'D:/fs.dll',cpuFallbackDll:'D:/cpu.dll'}};
@@ -45,7 +51,7 @@ globalThis.fetch=async(url,options={})=>{
  let body;
  if(url.endsWith('/bootstrap'))body={token:'fixture'};
  else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
- else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
+ else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback)}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
  else if(url.endsWith('/dsp/apply')){
   liveApplies++;
   const request=JSON.parse(options.body);
@@ -59,7 +65,14 @@ globalThis.fetch=async(url,options={})=>{
   else if(running&&liveApplyMode==='failed'){pendingConfigurationRevision=null;dspReloadError='NoDspPipelineAvailable';}
   body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,appliedLive,pendingLive,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
  }
- else if(url.endsWith('/config/playback')){if(options.method==='PUT'){saves++;const request=JSON.parse(options.body);assert.equal(request.revision,currentRevision);playback=request.config;}body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults};}
+ else if(url.endsWith('/config/playback')){
+  if(options.method==='PUT'){
+   if(nextPutError){const err=nextPutError;nextPutError=null;return {ok:false,status:400,json:async()=>err};}
+   saves++;const request=JSON.parse(options.body);assert.equal(request.revision,currentRevision);playback=request.config;
+  }
+  const detail=nextGetValidationDetail;nextGetValidationDetail=null;
+  body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,validationError:detail?.code??null,validationErrorDetail:detail??null};
+ }
  else if(url.endsWith('/config/backend'))body={id:'backend',exists:true,path:'D:/backend.json',revision:'fixture-revision',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}};
  else throw Error('Unexpected API '+url);
  return {ok:true,json:async()=>body};
@@ -148,8 +161,8 @@ try{
   assert.equal(playback.outputProcessing.trim.length,count);
  }
  input('renderer').value='roar';input('renderer').listeners.change();
- assert.ok(input('roarCustomLayout.measurementFile'));
- assert.ok(input('outputLayout').children.some(o=>o.value==='roar-custom-6dof'&&o.disabled));
+ assert.equal(input('roarCustomLayout.measurementFile'),undefined);
+ assert.ok(!input('outputLayout').children.some(o=>o.value==='roar-custom-6dof'));
  const asioBefore=structuredClone(playback);
  input('outputBackend').value='aoip';input('outputBackend').listeners.change();
  assert.equal(input('driver'),undefined);assert.equal(input('routing.physicalChannels.0'),undefined);
@@ -233,15 +246,16 @@ try{
   assert.equal(Number(input(`routing.physicalChannels.${i}`).value),reversed12[i]+1);
  }
  assert.equal(input('channelOrder').value,'dvs-speakers');
- // Renderer toggle: roar -> lira -> roar without saving preserves positionMapping and roarCustomLayout.
+ // Renderer toggle: roar -> lira -> roar without saving preserves positionMapping and roarCustomLayout (in model JSON without rendering 6DoF fieldset).
  input('renderer').value='lira';input('renderer').listeners.change();
  assert.equal(input('positionMapping.reference'),undefined);
  assert.equal(input('roarCustomLayout.measurementFile'),undefined);
  input('renderer').value='roar';input('renderer').listeners.change();
  assert.equal(input('positionMapping.reference').value,'2.5');
- assert.equal(input('roarCustomLayout.measurementFile').value,'D:/measure.json');
+ assert.equal(input('roarCustomLayout.measurementFile'),undefined);
  // Save + reload roundtrip: asio -> wasapi (save + reload) -> asio (save + reload).
  await element('configForm').listeners.submit({preventDefault(){}});
+ assert.deepEqual(playback.roarCustomLayout,{version:1,measurementFile:'D:/measure.json'});
  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
  input('lsac.trim.0').value='0.65';input('lsac.delayFrames.1').value='9';
  await element('configForm').listeners.submit({preventDefault(){}});
@@ -408,5 +422,54 @@ try{
  assert.equal(element('saveApply').dataset.structural,'true');
  assert.equal(element('saveApply').disabled,true);
  assert.equal(element('dirtyState').dataset.tone,'warn');
- console.log('PASS configuration page renders fields, submits shared JSON, applies live DSP, gates structural edits, guards unsynced raw JSON and loads backend tab');
+ // Verify progressive disclosure structure, ASIO driver display names, runtime summary, and structured error handling.
+ const topChildren=element('fields').children;
+ const firstDetailsIdx=topChildren.findIndex(c=>c.tag==='details');
+ assert.ok(firstDetailsIdx>=3,'Essential Output & Device, Speaker Layout, and Master Volume groups must precede all <details>');
+ const topLevelFieldsets=topChildren.slice(0,firstDetailsIdx).filter(c=>c.tag==='fieldset');
+ const topLevelPaths=topLevelFieldsets.flatMap(fs=>fs.querySelectorAll('[data-path]').map(el=>el.dataset.path));
+ assert.ok(topLevelPaths.includes('outputBackend'));
+ assert.ok(topLevelPaths.includes('driver'));
+ assert.ok(topLevelPaths.includes('outputLayout'));
+ assert.ok(topLevelPaths.includes('master'));
+ for(const hiddenPath of ['bridgeDll','asioDll','rendererDll','recording.pcm','recording.rawStreamStats','recording.telemetrySnapshots','unifiedSlotProfile','unifiedPrimaryPolicy','roarCustomLayout.measurementFile']){
+  assert.ok(!topLevelPaths.includes(hiddenPath),`${hiddenPath} must not appear outside collapsed disclosures`);
+ }
+ const disclosures=topChildren.filter(c=>c.tag==='details');
+ assert.ok(disclosures.length>=3);
+ assert.ok(disclosures.every(d=>d.open===false),'All advanced disclosures start collapsed');
+ // Human-readable ASIO driver name in <select> while keeping asio:{CLSID} value.
+ const driverSelect=input('driver');
+ assert.equal(driverSelect.tag,'select');
+ const driverOpt=driverSelect.children.find(o=>o.value==='asio:{fixture}');
+ assert.ok(driverOpt);
+ assert.equal(driverOpt.textContent,'Fixture driver');
+ // Structured runtime summary instead of raw JSON dump in #runtimeConfig.
+ const runtimeItems=element('runtimeConfig').querySelectorAll('.runtime-item');
+ assert.ok(runtimeItems.length>=4,'#runtimeConfig renders structured key-value items');
+ assert.ok(!runtimeItems.some(item=>String(item.textContent||'').includes('{"')));
+ assert.ok(element('runtimeRawJson').textContent.includes('"spatialFormat"'));
+ // Structured validation error inside a collapsed disclosure auto-expands parent <details>, sets aria-invalid, renders .field-error, and focuses input.
+ focusedElement=null;
+ nextPutError={error:'DuplicatePhysicalChannel',field:'routing.physicalChannels.1',expected:'Unique 1-based physical channel per output slot'};
+ await element('configForm').listeners.submit({preventDefault(){}});
+ const badChannel=input('routing.physicalChannels.1');
+ assert.equal(badChannel.attrs['aria-invalid'],'true');
+ assert.ok(badChannel.parentElement.querySelector('.field-error'));
+ assert.equal(focusedElement,badChannel);
+ const routingDisclosure=disclosures.find(d=>d.dataset.section==='routing');
+ assert.equal(routingDisclosure.open,true,'Parent disclosure auto-expands on validation error');
+ // Editing the invalid field clears aria-invalid and inline error.
+ badChannel.value='2';badChannel.listeners.input();
+ assert.equal(badChannel.attrs['aria-invalid'],undefined);
+ assert.equal(badChannel.parentElement.querySelector('.field-error'),null);
+ // Load-time structured validationErrorDetail highlights and focuses the target field.
+ focusedElement=null;
+ nextGetValidationDetail={code:'AoipRequires48000',field:'sampleRate',expected:'48000'};
+ await element('reload').onclick();
+ const sampleRateInput=input('sampleRate');
+ assert.equal(sampleRateInput.attrs['aria-invalid'],'true');
+ assert.ok(sampleRateInput.parentElement.querySelector('.field-error'));
+ assert.equal(focusedElement,sampleRateInput);
+ console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, and backend tab');
 }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
