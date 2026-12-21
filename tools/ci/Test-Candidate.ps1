@@ -68,8 +68,8 @@ try {
  }
  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-WebHostUser.ps1 -Python $Python -HostExecutable $env:NSP_SCHEDULER_TEST_EXE
  if($LASTEXITCODE){throw 'Web host contracts failed'}
- foreach($directory in @('modules/pipeline-init','modules/telemetry','modules/croksor')){
-  & $Python -m unittest discover -s $directory -p 'test_*.py'
+ foreach($directory in @('modules/pipeline-init','modules/telemetry','modules/croksor','tools/edid-probe','modules/visualization-contract')){
+  & $Python -m unittest discover -s $directory -p 'test_*.py' -v
   if($LASTEXITCODE){throw "Python contracts failed: $directory"}
  }
  & $Python tools/capture-profile/test_extract.py
@@ -78,10 +78,11 @@ try {
  if($LASTEXITCODE){throw 'Frontend contrast contract failed'}
  Push-Location modules/visualization-frontend
  try {
-  foreach($script in @('test-data.js','test-configuration.js','test-configuration-page.js','test-i18n.js')){
-   & node $script
-   if($LASTEXITCODE){throw "Frontend contract failed: $script"}
-  }
+  $env:NPM_CONFIG_UPDATE_NOTIFIER='false'
+  & npm run test:offline
+  if($LASTEXITCODE){throw 'Frontend offline contracts failed'}
  } finally { Pop-Location }
+ & node --test modules/browser-identity/atomic-file.test.mjs
+ if($LASTEXITCODE){throw 'Browser identity atomic-file contract failed'}
  Write-Output 'Public candidate source/build/isolated checks completed; no device playback or package acceptance claimed.'
 } finally { Stop-Transcript }

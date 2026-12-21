@@ -91,8 +91,19 @@ pub const Process = struct {
     handle: c.HANDLE,
     pid: u32,
     pub fn close(self: *Process) void {
-        _ = c.CloseHandle(self.handle);
-        self.handle = null;
+        if (self.handle != null) {
+            _ = c.CloseHandle(self.handle);
+            self.handle = null;
+        }
+    }
+    pub fn terminateAndClose(self: *Process, grace_ms: u32) void {
+        if (self.handle != null) {
+            if (c.WaitForSingleObject(self.handle, grace_ms) != c.WAIT_OBJECT_0) {
+                _ = c.TerminateProcess(self.handle, 1);
+                _ = c.WaitForSingleObject(self.handle, 1000);
+            }
+            self.close();
+        }
     }
 };
 pub fn quote(args: []const []const u8) ![]u8 {

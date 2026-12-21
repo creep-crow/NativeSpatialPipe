@@ -215,13 +215,13 @@
           "properties": {
             "enabled": {
               "type": "boolean",
-              "default": false
+              "default": true
             },
             "ceiling": {
               "type": "number",
               "exclusiveMinimum": 0,
               "maximum": 1,
-              "default": 1
+              "default": 0.99
             },
             "releaseMs": {
               "type": "number",
