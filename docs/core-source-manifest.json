@@ -2908,7 +2908,7 @@
       "path": "modules/lsac-adapter/src/lib.rs",
       "sourcePath": "modules/lsac-adapter/src/lib.rs",
       "sourceSha256": "057ad513fd4a39d2b1b7dc15489500227cbdacfe87f7f482719746eca6e10ff7",
-      "sha256": "057ad513fd4a39d2b1b7dc15489500227cbdacfe87f7f482719746eca6e10ff7"
+      "sha256": "d1343f6ae1012c7c501f8e22844f0a3c45c1bf4985333aed50683c64d982c9dc"
     },
     {
       "path": "modules/lsac-adapter/src/loudness.rs",
@@ -2920,7 +2920,7 @@
       "path": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourcePath": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourceSha256": "ef5566498edd724570ab3e9aa96c92730ece5767dfd5dc7b0b20801f6a90212c",
-      "sha256": "ef5566498edd724570ab3e9aa96c92730ece5767dfd5dc7b0b20801f6a90212c"
+      "sha256": "172c91b172c35e71fe52c8bdce10a358a9a0bde538925a3371ac8bb02b58c96a"
     },
     {
       "path": "modules/lsac-capture/Prepare-FieldViewer.ps1",
