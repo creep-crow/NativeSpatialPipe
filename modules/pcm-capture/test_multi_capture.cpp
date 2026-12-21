@@ -49,8 +49,157 @@ static void test_roster() {
     assert(pool.slots[0].active);
 }
 
+static void test_session_notification_com() {
+    struct FakeAudioSessionEnumerator final : IAudioSessionEnumerator {
+        std::atomic<LONG> refs{0};
+        HRESULT getCountHr = S_OK;
+        int count = 3;
+        uint32_t getCountCalls = 0;
+
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+            if (!ppv) return E_POINTER;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioSessionEnumerator)) {
+                *ppv = static_cast<IAudioSessionEnumerator*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++refs); }
+        ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(--refs); }
+        HRESULT STDMETHODCALLTYPE GetCount(int* sessionCount) override {
+            ++getCountCalls;
+            if (FAILED(getCountHr)) return getCountHr;
+            if (sessionCount) *sessionCount = count;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetSession(int, IAudioSessionControl** session) override {
+            if (session) *session = nullptr;
+            return E_NOTIMPL;
+        }
+    };
+
+    struct FakeAudioSessionManager2 final : IAudioSessionManager2 {
+        HRESULT registerHr = S_OK;
+        HRESULT getEnumeratorHr = S_OK;
+        FakeAudioSessionEnumerator enumerator{};
+        IAudioSessionNotification* registered = nullptr;
+        uint32_t registerCalls = 0;
+        uint32_t unregisterCalls = 0;
+
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+            if (!ppv) return E_POINTER;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioSessionManager) ||
+                riid == __uuidof(IAudioSessionManager2)) {
+                *ppv = static_cast<IAudioSessionManager2*>(this);
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+        ULONG STDMETHODCALLTYPE Release() override { return 1; }
+        HRESULT STDMETHODCALLTYPE GetAudioSessionControl(LPCGUID, DWORD, IAudioSessionControl** out) override {
+            if (out) *out = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT STDMETHODCALLTYPE GetSimpleAudioVolume(LPCGUID, DWORD, ISimpleAudioVolume** out) override {
+            if (out) *out = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT STDMETHODCALLTYPE GetSessionEnumerator(IAudioSessionEnumerator** out) override {
+            if (FAILED(getEnumeratorHr)) {
+                if (out) *out = nullptr;
+                return getEnumeratorHr;
+            }
+            enumerator.AddRef();
+            if (out) *out = &enumerator;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE RegisterSessionNotification(IAudioSessionNotification* n) override {
+            ++registerCalls;
+            if (FAILED(registerHr)) return registerHr;
+            registered = n;
+            if (registered) registered->AddRef();
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE UnregisterSessionNotification(IAudioSessionNotification* n) override {
+            ++unregisterCalls;
+            if (registered == n && registered) {
+                registered->Release();
+                registered = nullptr;
+            }
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE RegisterDuckNotification(LPCWSTR, IAudioVolumeDuckNotification*) override {
+            return E_NOTIMPL;
+        }
+        HRESULT STDMETHODCALLTYPE UnregisterDuckNotification(IAudioVolumeDuckNotification*) override {
+            return E_NOTIMPL;
+        }
+    };
+
+    HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    assert(wake != nullptr);
+    std::atomic<uint32_t> wakeFlags{PCM_WAKE_NONE};
+
+    // 1. Success: Register -> GetSessionEnumerator -> GetCount -> Release, then OnSessionCreated wakes.
+    {
+        FakeAudioSessionManager2 manager;
+        auto* notification = new PcmSessionNotification(wake, &wakeFlags);
+        assert(enable_session_notifications(&manager, notification));
+        assert(manager.registerCalls == 1 && manager.unregisterCalls == 0);
+        assert(manager.enumerator.getCountCalls == 1 && manager.enumerator.refs.load() == 0);
+        assert(manager.registered == notification);
+        assert(SUCCEEDED(notification->OnSessionCreated(nullptr)));
+        assert((wakeFlags.load() & PCM_WAKE_SESSION_CREATED) != 0);
+        assert(WaitForSingleObject(wake, 0) == WAIT_OBJECT_0);
+        notification->detach();
+        assert(SUCCEEDED(manager.UnregisterSessionNotification(notification)));
+        assert(notification->Release() == 0);
+    }
+
+    // 2. GetSessionEnumerator failure: rolls back registration and suppresses callbacks.
+    {
+        wakeFlags.store(PCM_WAKE_NONE);
+        ResetEvent(wake);
+        FakeAudioSessionManager2 manager;
+        manager.getEnumeratorHr = E_FAIL;
+        auto* notification = new PcmSessionNotification(wake, &wakeFlags);
+        assert(!enable_session_notifications(&manager, notification));
+        assert(manager.registerCalls == 1 && manager.unregisterCalls == 1);
+        assert(manager.registered == nullptr);
+        assert(manager.enumerator.getCountCalls == 0 && manager.enumerator.refs.load() == 0);
+        assert(SUCCEEDED(notification->OnSessionCreated(nullptr)));
+        assert(wakeFlags.load() == PCM_WAKE_NONE);
+        assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+        assert(notification->Release() == 0);
+    }
+
+    // 3. GetCount failure: releases enumerator, rolls back registration, and suppresses callbacks.
+    {
+        wakeFlags.store(PCM_WAKE_NONE);
+        ResetEvent(wake);
+        FakeAudioSessionManager2 manager;
+        manager.enumerator.getCountHr = E_FAIL;
+        auto* notification = new PcmSessionNotification(wake, &wakeFlags);
+        assert(!enable_session_notifications(&manager, notification));
+        assert(manager.registerCalls == 1 && manager.unregisterCalls == 1);
+        assert(manager.registered == nullptr);
+        assert(manager.enumerator.getCountCalls == 1 && manager.enumerator.refs.load() == 0);
+        assert(SUCCEEDED(notification->OnSessionCreated(nullptr)));
+        assert(wakeFlags.load() == PCM_WAKE_NONE);
+        assert(WaitForSingleObject(wake, 0) == WAIT_TIMEOUT);
+        assert(notification->Release() == 0);
+    }
+
+    CloseHandle(wake);
+}
+
 int main() {
     test_roster();
+    test_session_notification_com();
     PcmCapture capture;
     capture.multi = true;
     capture.process = GetCurrentProcess();
@@ -210,5 +359,30 @@ int main() {
     capture.stats(stats, sizeof(stats));
     assert(strstr(stats, "\"capacityMisses\":1"));
     assert(strstr(stats, "\"slot\":7"));
+
+    // Verify reader retirement signals discovery wake event and wakeFlags.
+    capture.wakeFlags.store(PCM_WAKE_NONE);
+    ResetEvent(capture.wake);
+    const auto wakeLease = capture.pool.slots[0].lease;
+    capture.retire(0, wakeLease);
+    assert((capture.wakeFlags.load() & PCM_WAKE_SLOT_RETIRED) != 0);
+    assert(WaitForSingleObject(capture.wake, 0) == WAIT_OBJECT_0);
+
+    // Verify lightweight sync_and_expire expires idle slots after PCM_SOURCE_IDLE_NS.
+    const uint64_t expireBase = pcm_qpc_ns();
+    {
+        std::lock_guard guard(capture.lock);
+        for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
+            if (capture.pool.slots[i].active) {
+                capture.pool.slots[i].lastProgress = expireBase;
+                capture.transports[i].lastProgress.store(expireBase);
+            }
+        }
+    }
+    const auto stillHealthy = capture.sync_and_expire(expireBase + PCM_SOURCE_IDLE_NS - 1);
+    assert(stillHealthy.activeSlots > 0 && stillHealthy.expiredCount == 0);
+    const auto expiredAll = capture.sync_and_expire(expireBase + PCM_SOURCE_IDLE_NS);
+    assert(expiredAll.activeSlots == 0 && expiredAll.expiredCount == stillHealthy.activeSlots);
+
     puts("PCM multi capture: four prepared, eight candidates, ninth rejected, reuse and independent samples passed");
 }
