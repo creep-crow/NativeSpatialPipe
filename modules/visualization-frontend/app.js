@@ -11,9 +11,9 @@ import {SpatialPattern} from './spatial-pattern.js';
 import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,weakBlockFlash,weakConnectionBrightness,weakFilamentBrightness,WeakInertia,growWeakFilaments,exploreWeakConnection,swimWeakPoint,createWeakEcho,sampleWeakEcho,weakMembraneBetween,weakMembraneFromFilaments} from './weak-field.js';
 import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegments} from './voice-visual.js';
 import {createVoiceOverlay} from './voice-labels.js';
-import {toiletLines,toiletFaces} from './assets/toilet-wire.js';
-import {ToiletFollow,toiletBoundsCenter,toiletTransform} from './toilet-follow.js';
-import {prepareToiletOccluders,coveredToiletLine} from './toilet-occlusion.js';
+import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
+import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
+import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {projectViewPoint,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
 import {FrontendDiagnostics} from './diagnostics.js';
@@ -25,10 +25,10 @@ let diagnosticStorage=null;try{diagnosticStorage=localStorage;}catch{}
 const diagnostics=new FrontendDiagnostics({storage:diagnosticStorage});
 function diagnostic(kind,message,details={}){const event=diagnostics.record(kind,message,details);if(event)console.info('[NSp frontend]',JSON.stringify(event));}
 const baseline=new URLSearchParams(location.search).get('navigation')==='off';
-const navigation=new Navigation(),heading=new VisualHeading(),forecast=new NavigationForecast(),pattern=new SpatialPattern(),weakInertia=new WeakInertia(),toiletFollow=new ToiletFollow(),toiletCenter=toiletBoundsCenter(toiletLines);
+const navigation=new Navigation(),heading=new VisualHeading(),forecast=new NavigationForecast(),pattern=new SpatialPattern(),weakInertia=new WeakInertia(),listenerFollow=new ListenerFollow(),listenerCenter=listenerBoundsCenter(listenerLines);
 let demoTick=0,spaceScale=null;
 let scenario='turn',manualUntil=0,lastNavigation=0,gridOffset=[0,0,0],lastHeadingYaw=0,lastHeadingPitch=0,lastRollSeq=-1;
-let toiletHidden=[],lastToiletOcclusion=-Infinity;
+let listenerHidden=[],lastListenerOcclusion=-Infinity;
 const stats={estimate:[],cpu:[],gpu:[]},record=(name,value)=>{stats[name].push(value);if(stats[name].length>600)stats[name].shift();};
 const $ = id => document.getElementById(id);
 let channelIds = ['FL','FR','C','LFE','SL','SR','BL','BR','TFL','TFR','TBL','TBR'];
@@ -40,14 +40,15 @@ const dbText = x => x == null ? '—' : x.toFixed(1);
 const upmixDirections = Object.fromEntries(Object.entries({FL:-30,FR:30,C:0,SL:-90,SR:90,BL:-150,BR:150}).map(([channel,az])=>[
   channel,[1.12*Math.sin(az*rad),0,-1.12*Math.cos(az*rad)]
 ]));
-const savedToiletHeight=()=>{try{const value=Number(localStorage.getItem('nsp.toiletHeight'));return Number.isFinite(value)&&localStorage.getItem('nsp.toiletHeight')!==null?clamp(value,-.2,.55):.2;}catch{return .2;}};
+const savedListenerHeight=()=>{try{const raw=localStorage.getItem('nsp.listenerHeight')??localStorage.getItem('nsp.toiletHeight');const value=Number(raw);return raw!==null&&Number.isFinite(value)?clamp(value,-.2,.55):.2;}catch{return .2;}};
 const readDefaultView=()=>{try{const value=JSON.parse(localStorage.getItem('nsp.defaultView'));
-  if(value&&Number.isFinite(value.yaw)&&Number.isFinite(value.tilt)&&Number.isFinite(value.zoom)&&Number.isFinite(value.toiletHeight))
-    return {yaw:value.yaw,tilt:clamp(value.tilt,-Math.PI/2,Math.PI/2),zoom:clamp(value.zoom,.05,1.8),toiletHeight:clamp(value.toiletHeight,-.2,.55)};
-}catch{}return {yaw:-.28,tilt:.36,zoom:1,toiletHeight:savedToiletHeight()};};
+  const height=value?.listenerHeight??value?.toiletHeight;
+  if(value&&Number.isFinite(value.yaw)&&Number.isFinite(value.tilt)&&Number.isFinite(value.zoom)&&Number.isFinite(height))
+    return {yaw:value.yaw,tilt:clamp(value.tilt,-Math.PI/2,Math.PI/2),zoom:clamp(value.zoom,.05,1.8),listenerHeight:clamp(height,-.2,.55)};
+}catch{}return {yaw:-.28,tilt:.36,zoom:1,listenerHeight:savedListenerHeight()};};
 const readCanvasShortcuts=()=>{try{return localStorage.getItem('nsp.canvasShortcuts')!=='false';}catch{return true;}};
 let defaultView=namedView('oblique',readDefaultView(),[],1);
-const state = {mode:'navigation', source:'demo', paused:false, reduced:matchMedia('(prefers-reduced-motion: reduce)').matches, canvasShortcuts:readCanvasShortcuts(),
+const state = {mode:'navigation', source:'socket', connectionState:'connecting', paused:false, reduced:matchMedia('(prefers-reduced-motion: reduce)').matches, canvasShortcuts:readCanvasShortcuts(),
   snapshot:null, layout:null, selected:null, window:0, history:null, received:0, events:new Map(), objects:new Map(), weakEchoes:new Map(), transientUntil:new Map(), onsetHistory:new Map(), scope:'', ...defaultView, error:''};
 let schema, validate, seed, demoStart=performance.now(), lastDemo=0, lastDraw=0, lastStatus=0, socket=null, socketGeneration=0, historyGeneration=0, negotiated=false, selectorSignature='';
 let replay=null,replayGeneration=0,replayManifest=null,hiddenReplayPlaying=false;
@@ -91,8 +92,8 @@ function accept(m,{validated=false}={}){
   if(state.source==='socket')assert(negotiated,'服务需先返回 negotiated 再发送快照');
   const scope=JSON.stringify([m.routeId,m.sessionId,m.streamEpoch]);
   if(state.scope===scope&&state.snapshot){assert(m.telemetrySeq>state.snapshot.telemetrySeq&&m.sourceSequenceRange.start>=state.snapshot.sourceSequenceRange.endExclusive,'已忽略重复或倒序快照');}
-  if(state.scope!==scope){lastSpectrumSignature=null;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
-  if(state.snapshot&&state.snapshot.meterRevision!==m.meterRevision){heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
+  if(state.scope!==scope){lastSpectrumSignature=null;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
+  if(state.snapshot&&state.snapshot.meterRevision!==m.meterRevision){heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
   if(state.snapshot&&(m.sourceTimeUs<=state.snapshot.sourceTimeUs||m.sourceTimeUs-state.snapshot.sourceTimeUs>550000))forecast.reset();
   const estimateStart=performance.now();if(!baseline){navigation.ingest(m,{stableScale:state.source==='demo'&&metricScenario(scenario),sourceSpace:state.source==='replay'||state.source==='socket'&&m.dataOrigin==='measured'});pattern.ingest(m);}record('estimate',performance.now()-estimateStart);
   const sourceContinuous=state.snapshot&&m.sourceTimeUs>state.snapshot.sourceTimeUs&&m.sourceTimeUs-state.snapshot.sourceTimeUs<=250000&&state.snapshot.sourceSequenceRange.endExclusive===m.sourceSequenceRange.start;
@@ -177,14 +178,76 @@ function updateUpmixPanel(){
   ]));
 }
 $('pcmUpmixedBed').addEventListener('toggle',()=>{if($('pcmUpmixedBed').open)updateUpmixPanel();});
+function updateLiveBar(){
+  const bar=$('liveBar');
+  if(!bar)return;
+  const endpoint=$('endpoint').value.trim();
+  const isSocket=state.source==='socket';
+  const connected=isSocket&&socket?.readyState===WebSocket.OPEN;
+  const connecting=isSocket&&state.connectionState==='connecting'&&!connected;
+  bar.classList.toggle('connected',connected);
+  bar.classList.toggle('offline',isSocket&&!connected&&!connecting);
+  $('liveEndpoint').textContent=endpoint;
+  $('liveEndpoint').hidden=!isSocket;
+  $('liveBarSep').hidden=!isSocket;
+  if(isSocket){
+    $('liveStatus').textContent=connected?'已连接':connecting?'正在连接':'已断开';
+    const detailText=connected?'':connecting?'正在连接实时遥测…':state.error||'后端未运行或连接失败';
+    $('liveDetail').textContent=detailText;
+    $('liveDetail').hidden=!detailText;
+    $('liveReconnect').hidden=connected;
+    $('liveDisconnect').hidden=!connected;
+    $('liveEditEndpoint').hidden=connected;
+    $('liveSwitchDemo').hidden=false;
+    $('liveConnectLive').hidden=true;
+  }else if(state.source==='demo'){
+    $('liveStatus').textContent='模拟演示';
+    $('liveDetail').hidden=true;
+    $('liveReconnect').hidden=true;
+    $('liveDisconnect').hidden=true;
+    $('liveEditEndpoint').hidden=true;
+    $('liveSwitchDemo').hidden=true;
+    $('liveConnectLive').hidden=false;
+  }else{
+    $('liveStatus').textContent=state.source==='replay'?'录制数据回放':'离线记录';
+    $('liveDetail').hidden=true;
+    $('liveReconnect').hidden=true;
+    $('liveDisconnect').hidden=true;
+    $('liveEditEndpoint').hidden=true;
+    $('liveSwitchDemo').hidden=false;
+    $('liveConnectLive').hidden=false;
+  }
+  syncConnectButton();
+}
 function updateUI(){
+  updateLiveBar();
   const ids=state.layout?.channels.map(c=>c.channelId);
   if(ids&&ids.join(',')!==channelIds.join(','))buildChannelButtons(ids);
   $('channelCaption').textContent=`${channelIds.length} 声道 · 固定色标`;
 
-  const m=state.snapshot||state.history;if(!m)return;
-  const simulated=m.dataOrigin==='simulated';$('sourceLabel').textContent=state.source==='replay'?'录制数据回放':simulated?(state.source==='import'?'导入 · 模拟数据':'模拟演示'):(state.source==='import'?'导入 · 测量记录':'测量遥测');document.querySelector('.source-tag').classList.toggle('measured',!simulated);
-  const q=quality(state.mode==='navigation'?'decoded-input':'render-ready');$('quality').textContent=`${simulated?'模拟 · ':''}${labels[q]}`;
+  const m=state.snapshot||state.history;
+  if(!m){
+    const connected=state.source==='socket'&&socket?.readyState===WebSocket.OPEN;
+    $('sourceLabel').textContent=state.source==='socket'?'实时遥测':state.source==='replay'?'录制数据回放':state.source==='import'?'离线记录':'模拟演示';
+    document.querySelector('.source-tag').classList.toggle('measured',connected);
+    document.querySelector('.live-dot')?.classList.toggle('measured',connected);
+    $('quality').textContent=state.source==='socket'?(connected?'已连接':state.connectionState==='connecting'?'正在连接':'已断开'):'等待数据';
+    $('inputQuality').textContent=labels[quality('decoded-input')];
+    $('outputQuality').textContent=labels[quality('render-ready')];
+    $('objectCount').textContent='—';
+    $('coverage').textContent='—';
+    $('drops').textContent='—';
+    $('footerState').textContent=`${state.source==='socket'?'实时遥测':'模拟演示'} · 48 kHz / 480 帧 · 全带`;
+    updateUpmixPanel();
+    updateInspector();
+    return;
+  }
+  const simulated=m.dataOrigin==='simulated';
+  const liveMeasured=!simulated&&state.source==='socket'&&socket?.readyState===WebSocket.OPEN;
+  $('sourceLabel').textContent=state.source==='replay'?'录制数据回放':simulated?(state.source==='import'?'导入 · 模拟数据':'模拟演示'):(state.source==='import'?'导入 · 测量记录':'实时遥测');
+  document.querySelector('.source-tag').classList.toggle('measured',!simulated);
+  document.querySelector('.live-dot')?.classList.toggle('measured',liveMeasured);
+  const q=quality(state.mode==='navigation'?'decoded-input':'render-ready');$('quality').textContent=`${simulated?'模拟 · ':'实测 · '}${labels[q]}`;
   $('inputQuality').textContent=labels[quality('decoded-input')];$('outputQuality').textContent=labels[quality('render-ready')];
   $('objectCount').textContent=m.taps?.['decoded-input'].objects.length??'—';
   const c=state.window&&state.history?state.history.coverage:m.taps[state.mode==='navigation'?'decoded-input':'render-ready'].coverage;
@@ -398,7 +461,7 @@ function navigationStep(now){
     rollFresh&&navigation.result.valid&&navigation.result.confidence>=.7?navigation.result.sceneDelta[2]/observationDt:0
   ];
   weakInertia.step(heading.flow,angular,dt,{enabled:motionEnabled});
-  toiletFollow.step(heading.flow.map(value=>-value),-angular[1],dt,{enabled:motionEnabled});
+  listenerFollow.step(heading.flow.map(value=>-value),-angular[1],dt,{enabled:motionEnabled});
   lastHeadingYaw=heading.yaw;lastHeadingPitch=heading.pitch;
   for(let i=0;i<3;i++)gridOffset[i]=(gridOffset[i]+heading.flow[i]*dt)% .5;
   const r=navigation.result,translation=r.translation,turn=Math.abs(r.sceneDelta[0])>.0003?(r.sceneDelta[0]>0?'场景左转':'场景右转'):'旋转稳定';
@@ -466,16 +529,25 @@ function draw(now){
     flush(true);
   }
   if(state.mode==='navigation'){
-    // Pose about the model's own bounding-box center, then position it below
-    // the fixed listener/head origin. The camera projection remains shared.
-    const pose=toiletTransform(toiletCenter,toiletFollow,state.toiletHeight);
-    const posed=toiletLines.map(([a,b])=>[pose(a),pose(b)]);
-    if(now-lastToiletOcclusion>=50||toiletHidden.length!==posed.length){
-      const occluders=prepareToiletOccluders(toiletFaces,pose,project);
-      toiletHidden=posed.map(([a,b])=>coveredToiletLine(a,b,occluders,project));
-      lastToiletOcclusion=now;
+    // Pose the geometric acoustic listener glyph about its bounds center, then
+    // position it below the fixed listener origin. Camera projection stays shared.
+    const pose=listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
+    for(const face of listenerConeFaces){
+      for(const p of face)vertex(pose(p),[.37,.92,.83,.72]);
     }
-    for(let i=0;i<posed.length;i++)line(posed[i][0],posed[i][1],[.65,.91,.84,toiletHidden[i] ? .075 : .46]);
+    flush('triangles');
+    const posed=listenerLines.map(([a,b])=>[pose(a),pose(b)]);
+    if(now-lastListenerOcclusion>=50||listenerHidden.length!==posed.length){
+      const occluders=prepareListenerOccluders(listenerFaces,pose,project);
+      listenerHidden=posed.map(([a,b])=>coveredListenerLine(a,b,occluders,project));
+      lastListenerOcclusion=now;
+    }
+    for(let i=0;i<posed.length;i++)line(posed[i][0],posed[i][1],[.28,.87,.68,listenerHidden[i] ? .14 : .78]);
+    flush(false);
+    const corePos=pose(listenerCore);
+    vertex(corePos,[.20,.83,.60,.32],16*dpr);
+    vertex(corePos,[.65,.95,.82,.95],5.5*dpr);
+    flush(true);
   }
   if(state.mode==='spectrum')for(let ring=0;ring<3;ring++)for(let i=0;i<96;i++){const a=i*Math.PI/48,b=(i+1)*Math.PI/48;
     const p=t=>ring===0?[Math.cos(t),0,Math.sin(t)]:ring===1?[Math.cos(t),Math.sin(t),0]:[0,Math.sin(t),Math.cos(t)];line(p(a),p(b),[.3,.5,.53,.21]);}
@@ -547,14 +619,14 @@ function viewFitPoints(now){
       :object.spatial.positionValid?positionAt(value,now):null;
     if(p?.every(Number.isFinite))points.push(p);
   }
-  const pose=toiletTransform(toiletCenter,toiletFollow,state.toiletHeight);
-  for(const [a,b] of toiletLines){points.push(pose(a),pose(b));}
+  const pose=listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
+  for(const [a,b] of listenerLines){points.push(pose(a),pose(b));}
   return points;
 }
 function setNamedView(name){
   const aspect=canvas.clientWidth/Math.max(1,canvas.clientHeight);
   Object.assign(state,namedView(name,defaultView,viewFitPoints(performance.now()),aspect));
-  markView(name);manualUntil=performance.now()+2500;lastToiletOcclusion=-Infinity;
+  markView(name);manualUntil=performance.now()+2500;lastListenerOcclusion=-Infinity;
   if(state.paused)draw(performance.now());
 }
 document.querySelectorAll('[data-view]').forEach(button=>button.onclick=()=>setNamedView(button.dataset.view));
@@ -595,7 +667,7 @@ canvas.addEventListener('keydown',e=>{
   if(orbit){
     e.preventDefault();
     Object.assign(state,orbit);
-    markView(null);manualUntil=performance.now()+2500;lastToiletOcclusion=-Infinity;
+    markView(null);manualUntil=performance.now()+2500;lastListenerOcclusion=-Infinity;
     if(state.paused)draw(performance.now());
     return;
   }
@@ -617,7 +689,7 @@ function setMode(mode){state.mode=mode;$('viewSwitch').hidden=mode!=='navigation
   $('headingPanel').hidden=mode!=='navigation';$('navigationControls').hidden=mode!=='navigation'||state.source!=='demo';$('sceneContext').textContent=mode==='navigation'?'监听者相对方位':'声道能量示意';$('meaning').textContent=mode==='navigation'?'开放声场 · 原始向量压缩映射；云雾为能量意象，不代表真实距离或声压。':'热区是声道能量示意，不代表真实声压、房间反射或测得声束。';updateUI();}
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
 $('reset').onclick=()=>setNamedView('oblique');
-$('saveView').onclick=()=>{defaultView={yaw:state.yaw,tilt:state.tilt,zoom:state.zoom,toiletHeight:state.toiletHeight};
+$('saveView').onclick=()=>{defaultView={yaw:state.yaw,tilt:state.tilt,zoom:state.zoom,listenerHeight:state.listenerHeight};
   try{localStorage.setItem('nsp.defaultView',JSON.stringify(defaultView));}catch{}
   markView('oblique');$('saveView').textContent='已保存斜侧';setTimeout(()=>$('saveView').textContent='保存斜侧视角',1800);};
 $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'▶ 继续画面':'Ⅱ 暂停画面';syncToggleButton($('pause'),state.paused);announceStatus($('pausedBadge'),state.paused?'画面已暂停 · 数据继续接收':'');if(!state.paused)updateUI();};
@@ -631,12 +703,18 @@ document.addEventListener('keydown',e=>{
   if(isInteractiveTarget(e.target))return;
   if(e.key==='Escape')$('clearSelection').click();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);$('signalPath').hidden=true;if(socket){socket.close();socket=null;}negotiated=false;$('connect').textContent='连接';}
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);$('signalPath').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function syncHistoryWindow(seconds){syncToggleGroup(document.querySelectorAll('[data-window]'),b=>Number(b.dataset.window)===seconds,'active');}
-function resetSource(source){lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;navigation.reset();heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.error='';selectorSignature='reset';syncHistoryWindow(0);}
+function resetSource(source){lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.error='';selectorSignature='reset';syncHistoryWindow(0);updateLiveBar();}
 for(const [value,label]of Object.entries(scenarios)){const option=document.createElement('option');option.value=value;option.textContent=label;$('scenario').append(option);}
 $('scenario').onchange=()=>{scenario=$('scenario').value;$('demo').click();};
-$('demo').onclick=async()=>{resetSource('demo');state.layout=await fetchJSON('fixtures/layout.json');demoStart=performance.now();demoTick=0;lastDemo=0;simulate(demoStart);};
+async function enterDemoMode(){resetSource('demo');state.layout=await fetchJSON('fixtures/layout.json');demoStart=performance.now();demoTick=0;lastDemo=0;simulate(demoStart);}
+$('demo').onclick=enterDemoMode;
+$('liveSwitchDemo').onclick=()=>{$('demo').click();};
+$('liveReconnect').onclick=()=>{connectLive();};
+$('liveConnectLive').onclick=()=>{connectLive();};
+$('liveDisconnect').onclick=()=>{stopLiveConnection();};
+$('liveEditEndpoint').onclick=()=>{$('connection').hidden=false;$('settings').setAttribute('aria-expanded','true');syncConnectButton();$('endpoint').focus();$('endpoint').select();};
 async function fetchJSON(path){const r=await fetch(fixtureRoot+path);assert(r.ok,`读取失败 ${r.status}`);return r.json();}
 async function getHistory(seconds){const request=++historyGeneration;
   if(!seconds){state.window=0;state.history=null;syncHistoryWindow(0);updateUI();return;}
@@ -658,12 +736,19 @@ function replayStatus(status,position,error){
   $('replayPlay').textContent=status==='playing'?'暂停回放':status==='ended'?'重新回放':'播放回放';
   if(error){state.error=error;notice(error);}
 }
+async function probeReplayAvailability(query){
+  if(query.get('dev')==='1'){$('loadReplay').hidden=false;return;}
+  try{
+    const response=await fetch('/replay/manifest.json',{method:'GET',signal:AbortSignal.timeout(2000),cache:'no-store'});
+    $('loadReplay').hidden=!response.ok;
+  }catch{$('loadReplay').hidden=true;}
+}
 async function loadReplay(){
   resetSource('replay');const generation=replayGeneration;
   state.paused=false;$('pause').textContent='Ⅱ 暂停画面';syncToggleButton($('pause'),false);announceStatus($('pausedBadge'),'');
   notice('正在加载 Wwise 一分钟录制记录…');
   try{
-    const response=await fetch('/replay/manifest.json');assert(response.ok,'尚未生成回放数据，请先运行 prepare-replay.py');const manifest=await response.json();if(generation!==replayGeneration)return;
+    const response=await fetch('/replay/manifest.json');assert(response.ok,'未找到录制回放数据');const manifest=await response.json();if(generation!==replayGeneration)return;
     assert(manifest.dataOrigin==='measured'&&manifest.playbackKind==='recorded-source-offline-rerender','回放来源不符合预期');
     const responseLayout=await fetch('/replay/layout.json');assert(responseLayout.ok,'缺少回放布局');const loadedLayout=validate(await responseLayout.json());if(generation!==replayGeneration)return;
     const voiceProbe=new URLSearchParams(location.search).get('voice')==='probe';
@@ -691,7 +776,10 @@ $('replayRestart').onclick=()=>replay?.seek(0,true).catch(e=>notice(e.message));
 $('replaySeek').oninput=()=>{if(!replayScrubbing){replayResumeAfterScrub=replay?.playing||false;replayScrubbing=true;replay?.pause();}};
 $('replaySeek').onchange=e=>{const resume=replayScrubbing?replayResumeAfterScrub:replay?.playing;replayScrubbing=false;replay?.seek(Number(e.target.value),resume).catch(e=>notice(e.message));};
 document.addEventListener('visibilitychange',()=>{if(!replay)return;if(document.hidden){hiddenReplayPlaying=replay.playing;replay.pause();}else if(hiddenReplayPlaying){hiddenReplayPlaying=false;replay.play();}});
-let reconnectTimer=null,liveWanted=false;
+let reconnectTimer=null,liveWanted=false,activeEndpoint='';
+function canDisconnectCurrentEndpoint(){return Boolean(socket&&state.source==='socket'&&$('endpoint').value.trim()===activeEndpoint);}
+function syncConnectButton(){if($('connect'))$('connect').textContent=canDisconnectCurrentEndpoint()?'断开':'连接';}
+function stopLiveConnection(){liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);disconnect();state.connectionState='disconnected';state.error='连接已断开';notice(state.error);updateUI();}
 let signalPathTimer;
 function watchSignalPath(http, generation) {
   upmixAvailable=false;upmixActivity='';updateUpmixPanel();
@@ -716,6 +804,14 @@ function watchSignalPath(http, generation) {
       const mft = status?.mediaFoundation;
       const pcmCapture = status?.pcm;
       const browser = status?.browserIdentity;
+      const outputPathLabel=[status?.rendererLayout,status?.adapter,status?.deviceLayout].filter(Boolean).join(' → ')||'—';
+      const peakLabel=meter?`${meter.postPeakDbfs.toFixed(1)} dBFS`:'—';
+      rows($('signalPathSummary'), [
+        ['输出链', outputPathLabel],
+        ['空间流', input ? activity(spatial, previous?.spatial) : '等待采样'],
+        ['限幅后峰值', peakLabel],
+      ]);
+      $('signalPathDiagMeta').textContent=[status?.rendererLayout||'7.1.4','48 kHz',peakLabel].join(' · ');
       rows($('signalPathRows'), [
         ...(status?.rendererLayout ? [['输出链', [status.rendererLayout,status.adapter,status.deviceLayout].filter(Boolean).join(' → ')]] : []),
         ['Media Foundation', mft?.state ?? '未收到状态'],
@@ -793,38 +889,65 @@ function watchSignalPath(http, generation) {
   signalPathTimer = setInterval(update, 1000);
 }
 function rememberConnection(){try{localStorage.setItem('nsp.liveConnection',JSON.stringify({enabled:liveWanted,endpoint:$('endpoint').value}));}catch{}}
-$('demo').addEventListener('click',()=>{liveWanted=false;rememberConnection();clearTimeout(reconnectTimer);});
-$('loadReplay').addEventListener('click',()=>{liveWanted=false;rememberConnection();clearTimeout(reconnectTimer);});
-$('file').addEventListener('change',()=>{liveWanted=false;rememberConnection();clearTimeout(reconnectTimer);});
+$('demo').addEventListener('click',()=>{liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);});
+$('loadReplay').addEventListener('click',()=>{liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);});
+$('file').addEventListener('change',()=>{liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);});
 function scheduleReconnect(){clearTimeout(reconnectTimer);if(liveWanted&&state.source==='socket')reconnectTimer=setTimeout(()=>{if(!socket&&liveWanted)connectLive();},2000);}
 async function connectLive(){
-  liveWanted=true;rememberConnection();
-  try{const url=new URL($('endpoint').value);assert(['ws:','wss:'].includes(url.protocol),'请输入 ws:// 或 wss:// 地址');resetSource('socket');const generation=socketGeneration;
+  liveWanted=true;rememberConnection();clearTimeout(reconnectTimer);
+  let generation=null;
+  try{
+    const endpoint=$('endpoint').value.trim();
+    const url=new URL(endpoint);assert(['ws:','wss:'].includes(url.protocol),'请输入 ws:// 或 wss:// 地址');
+    activeEndpoint=endpoint;
+    resetSource('socket');state.connectionState='connecting';updateUI();generation=socketGeneration;
     const http=new URL(url);http.protocol=url.protocol==='wss:'?'https:':'http:';http.pathname='/v1/capabilities';http.search='';
-    notice('正在读取服务能力…');const response=await fetch(http,{signal:AbortSignal.timeout(5000)});assert(response.ok,'无法读取 capabilities；请检查服务和跨域配置');const caps=validate(await response.json());assert(caps.messageType==='capabilities'&&caps.routes.length,'服务未提供路由');if(generation!==socketGeneration)return;
-    const route=caps.routes[0];http.pathname=`/v1/routes/${encodeURIComponent(route.routeId)}/layout`;const lr=await fetch(http,{signal:AbortSignal.timeout(5000)});assert(lr.ok,'布局读取失败');state.layout=validate(await lr.json());if(generation!==socketGeneration)return;
-    socket=new WebSocket(url);$('connect').textContent='断开';
+    notice('正在读取服务能力…');
+    const response=await fetch(http,{signal:AbortSignal.timeout(5000)});
+    if(generation!==socketGeneration)return;
+    assert(response.ok,'无法读取 capabilities；请检查服务和跨域配置');
+    const caps=validate(await response.json());
+    if(generation!==socketGeneration)return;
+    assert(caps.messageType==='capabilities'&&caps.routes.length,'服务未提供路由');
+    const route=caps.routes[0];http.pathname=`/v1/routes/${encodeURIComponent(route.routeId)}/layout`;
+    const lr=await fetch(http,{signal:AbortSignal.timeout(5000)});
+    if(generation!==socketGeneration)return;
+    assert(lr.ok,'布局读取失败');
+    const loadedLayout=validate(await lr.json());
+    if(generation!==socketGeneration)return;
+    state.layout=loadedLayout;
+    socket=new WebSocket(url);syncConnectButton();
     watchSignalPath(http, generation);
-    socket.onopen=()=>{if(generation!==socketGeneration)return;socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice('已连接 · 等待协商与快照');};
+    socket.onopen=()=>{if(generation!==socketGeneration)return;state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice('已连接 · 等待协商与快照');updateUI();};
     socket.onmessage=e=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,'消息格式错误或超过 2 MiB');accept(JSON.parse(e.data));}catch(err){state.error=`数据被拒绝：${err.message}`;notice(state.error);}};
-    socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.error='服务已断开 · 正在等待重连';notice(state.error);updateUI();scheduleReconnect();};socket.onerror=()=>notice('连接失败，请检查地址与服务状态');
-  }catch(e){state.error=e.message;notice(e.message);scheduleReconnect();}
+    socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.connectionState='disconnected';state.error='服务已断开 · 正在等待重连';notice(state.error);updateUI();scheduleReconnect();};
+    socket.onerror=()=>{if(generation!==socketGeneration)return;notice('连接失败，请检查地址与服务状态');};
+  }catch(e){
+    if(generation!==null&&generation!==socketGeneration)return;
+    state.connectionState='disconnected';state.error=e.message;notice(e.message);updateUI();
+    if(generation!==null)scheduleReconnect();
+  }
 }
 $('connect').onclick=()=>{
-  if(socket||liveWanted){liveWanted=false;rememberConnection();clearTimeout(reconnectTimer);disconnect();state.error='连接已断开';notice(state.error);updateUI();return;}
+  if(canDisconnectCurrentEndpoint()){stopLiveConnection();return;}
   connectLive();
 };
+$('endpoint').addEventListener('input',syncConnectButton);
+$('endpoint').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();connectLive();}});
 $('file').onchange=async e=>{try{
   const messages=[];for(const file of e.target.files){assert(file.size<=2*1024*1024,'文件超过 2 MiB');messages.push(validate(JSON.parse(await file.text())));}
   assert(messages.every(m=>['layout','snapshot','history'].includes(m.messageType)),'仅支持 layout、snapshot 或 history 文件');
     if(messages.some(m=>m.messageType!=='layout'))resetSource('import');for(const type of ['layout','snapshot','history'])for(const m of messages.filter(x=>x.messageType===type)){if(type==='history'){state.window=m.requestedWindowSeconds;state.history=m;}else accept(m,{validated:true});}
   syncHistoryWindow(state.window);updateUI();
 }catch(err){notice(`导入失败：${err.message}`);}finally{e.target.value='';}};
-async function init(){try{schema=await fetchJSON('schema.json');validate=createValidator(schema);seed=await fetchJSON('fixtures/silence.json');state.layout=validate(await fetchJSON('fixtures/layout.json'));simulate(performance.now());}catch(e){notice(`启动失败：${e.message}`);return;}
+async function init(){try{schema=await fetchJSON('schema.json');validate=createValidator(schema);seed=await fetchJSON('fixtures/silence.json');state.layout=validate(await fetchJSON('fixtures/layout.json'));}catch(e){notice(`启动失败：${e.message}`);return;}
   const query = new URLSearchParams(location.search);
+  try{const saved=JSON.parse(localStorage.getItem('nsp.liveConnection'));if(typeof saved?.endpoint==='string'&&saved.endpoint.trim())$('endpoint').value=saved.endpoint.trim();}catch{}
+  probeReplayAvailability(query);
+  const demoRequested=location.hash==='#demo'||query.get('demo')==='1';
   if(query.get('replay')==='wwise-minute')await loadReplay();
-  else if(location.hash==='#live')connectLive();
-  else try{const saved=JSON.parse(localStorage.getItem('nsp.liveConnection'));if(saved?.enabled&&typeof saved.endpoint==='string'){$('endpoint').value=saved.endpoint;connectLive();}}catch{}
+  else if(demoRequested)await enterDemoMode();
+  else connectLive();
   function loop(now){requestAnimationFrame(loop);if(document.hidden)return;if(state.source==='demo'&&now-lastDemo>=100){lastDemo=now;simulate(now);}if(state.source==='replay')replay?.tick(now);if(!state.paused&&now-lastNavigation>=50)navigationStep(now);if(!state.paused&&now-lastDraw>=1000/30){lastDraw=now;draw(now);}if(state.source==='socket'&&now-state.received>1500&&!state.paused&&now-lastStatus>500){lastStatus=now;updateUI();}}requestAnimationFrame(loop);
 }
 // Only subscribes; no route-control or Hook lifecycle requests exist in this page.
