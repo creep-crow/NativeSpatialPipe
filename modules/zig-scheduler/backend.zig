@@ -40,32 +40,157 @@ test "hot output control writes only route intent and preserves capture session"
     try std.testing.expectError(error.OutputRouteUnavailable, controller.command("select-output", testRequest.value));
 }
 
-test "reload-dsp writes monotonic request, tracks activeConfigurationRevision, and rejects structural edits" {
+test "reload-dsp separates pending and active revisions across unprocessed, failed, and consecutive saves" {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
     const home = try temp.dir.realpathAlloc(a, ".");
     defer a.free(home);
     const output = try u.join(&.{ home, "sessions", "dsp-test" });
     defer a.free(output);
+    const initial_rev = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const initial_playback = Playback{ .bridgeDll = "C:\\fixture\\bridge.dll", .asioDll = "C:\\fixture\\asio.dll", .driver = "asio:{00000000-0000-0000-0000-000000000000}", .master = 1.0 };
-    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0, .state = "running", .session = .{ .id = "dsp-test", .outputDirectory = output, .config = .{}, .ownerPid = 123, .endpoint = "fixture", .orchestratorPid = 456, .playback = initial_playback, .activeConfigurationRevision = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" } };
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0, .state = "running", .session = .{ .id = "dsp-test", .outputDirectory = output, .config = .{}, .ownerPid = 123, .endpoint = "fixture", .orchestratorPid = 456, .playback = initial_playback, .activeConfigurationRevision = initial_rev } };
+    defer if (controller.playback_owner) |*parsed| parsed.deinit();
+    defer if (controller.pending_playback_owner) |*parsed| parsed.deinit();
 
-    const valid_rev = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-    var live_req = try u.parse("{\"revision\":\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:{00000000-0000-0000-0000-000000000000}\",\"master\":0.75,\"outputProcessing\":{\"bypass\":false,\"limiter\":{\"enabled\":true,\"ceiling\":0.9,\"releaseMs\":40,\"lookaheadFrames\":120}}}}");
-    defer live_req.deinit();
-    const response = try controller.command("reload-dsp", live_req.value);
-    defer a.free(response);
-    try std.testing.expectEqualStrings(valid_rev, controller.session.?.activeConfigurationRevision.?);
+    const rev1 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const rev2 = "1111111122222222333333334444444455555555666666667777777788888888";
+    const rev3 = "9999999988888888777777776666666655555555444444443333333322222222";
     const req_path = try u.join(&.{ output, "observed", "dsp-reload-request.json" });
     defer a.free(req_path);
-    var saved_req = try u.load(req_path);
-    defer saved_req.deinit();
-    try std.testing.expectEqualStrings(valid_rev, try u.string(u.field(saved_req.value, "configRevision")));
+    const ack_path = try u.join(&.{ output, "observed", "dsp-reload-status.json" });
+    defer a.free(ack_path);
 
+    // 1. Pipeline has not processed request yet: active revision and playback must stay on initial version.
+    var live_req1 = try u.parse("{\"revision\":\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:{00000000-0000-0000-0000-000000000000}\",\"master\":0.75,\"outputProcessing\":{\"bypass\":false,\"limiter\":{\"enabled\":true,\"ceiling\":0.9,\"releaseMs\":40,\"lookaheadFrames\":120}}}}");
+    defer live_req1.deinit();
+    const response1 = try controller.command("reload-dsp", live_req1.value);
+    defer a.free(response1);
+    try std.testing.expectEqualStrings(initial_rev, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expectEqualStrings(rev1, controller.session.?.pendingConfigurationRevision.?);
+    try std.testing.expect(controller.session.?.pendingDspRequestRevision != null);
+    try std.testing.expect(controller.session.?.dspReloadError == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), controller.session.?.playback.?.master, 1e-9);
+    const req1_id = controller.session.?.pendingDspRequestRevision.?;
+    {
+        var saved_req = try u.load(req_path);
+        defer saved_req.deinit();
+        try std.testing.expectEqual(req1_id, try u.number(u.field(saved_req.value, "revision")));
+        try std.testing.expectEqualStrings(rev1, try u.string(u.field(saved_req.value, "configRevision")));
+    }
+
+    // 2. Apply failure (e.g. no DSP pipeline available): must not overwrite active revision or playback.
+    try u.writeJson(ack_path, .{
+        .revision = req1_id,
+        .configRevision = rev1,
+        .applied = false,
+        .@"error" = "NoDspPipelineAvailable",
+        .appliedRevision = @as(?u64, null),
+        .appliedConfigRevision = @as(?[]const u8, null),
+    });
+    const status_after_fail = try controller.status();
+    defer a.free(status_after_fail);
+    try std.testing.expectEqualStrings(initial_rev, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expect(controller.session.?.pendingConfigurationRevision == null);
+    try std.testing.expect(controller.session.?.pendingDspRequestRevision == null);
+    try std.testing.expectEqualStrings("NoDspPipelineAvailable", controller.session.?.dspReloadError.?);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), controller.session.?.playback.?.master, 1e-9);
+
+    // 3. Consecutive saves (V1 then V2 before V1 is confirmed): stale V1 acks must be ignored.
+    const resp_v1 = try controller.command("reload-dsp", live_req1.value);
+    defer a.free(resp_v1);
+    const req_v1_id = controller.session.?.pendingDspRequestRevision.?;
+    try std.testing.expect(req_v1_id > req1_id);
+    try std.testing.expectEqualStrings(rev1, controller.session.?.pendingConfigurationRevision.?);
+    try std.testing.expect(controller.session.?.dspReloadError == null);
+
+    var live_req2 = try u.parse("{\"revision\":\"1111111122222222333333334444444455555555666666667777777788888888\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:{00000000-0000-0000-0000-000000000000}\",\"master\":0.5}}");
+    defer live_req2.deinit();
+    const resp_v2 = try controller.command("reload-dsp", live_req2.value);
+    defer a.free(resp_v2);
+    const req_v2_id = controller.session.?.pendingDspRequestRevision.?;
+    try std.testing.expect(req_v2_id > req_v1_id);
+    try std.testing.expectEqualStrings(initial_rev, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expectEqualStrings(rev2, controller.session.?.pendingConfigurationRevision.?);
+
+    // Stale success ack for V1 must not promote V1 or clear V2 pending state.
+    try u.writeJson(ack_path, .{
+        .revision = req_v1_id,
+        .configRevision = rev1,
+        .applied = true,
+        .@"error" = @as(?[]const u8, null),
+        .appliedRevision = req_v1_id,
+        .appliedConfigRevision = rev1,
+    });
+    const status_stale_ok = try controller.status();
+    defer a.free(status_stale_ok);
+    try std.testing.expectEqualStrings(initial_rev, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expectEqualStrings(rev2, controller.session.?.pendingConfigurationRevision.?);
+    try std.testing.expectEqual(req_v2_id, controller.session.?.pendingDspRequestRevision.?);
+    try std.testing.expect(controller.session.?.dspReloadError == null);
+
+    // Stale failure ack for V1 must not clear V2 pending state or set dspReloadError.
+    try u.writeJson(ack_path, .{
+        .revision = req_v1_id,
+        .configRevision = rev1,
+        .applied = false,
+        .@"error" = "OutputDspUpdateFailed",
+        .appliedRevision = @as(?u64, null),
+        .appliedConfigRevision = @as(?[]const u8, null),
+    });
+    const status_stale_err = try controller.status();
+    defer a.free(status_stale_err);
+    try std.testing.expectEqualStrings(initial_rev, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expectEqualStrings(rev2, controller.session.?.pendingConfigurationRevision.?);
+    try std.testing.expect(controller.session.?.dspReloadError == null);
+
+    // Matching success ack for V2 promotes V2 to activeConfigurationRevision and playback.
+    try u.writeJson(ack_path, .{
+        .revision = req_v2_id,
+        .configRevision = rev2,
+        .applied = true,
+        .@"error" = @as(?[]const u8, null),
+        .appliedRevision = req_v2_id,
+        .appliedConfigRevision = rev2,
+    });
+    const status_v2_ok = try controller.status();
+    defer a.free(status_v2_ok);
+    try std.testing.expectEqualStrings(rev2, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expect(controller.session.?.pendingConfigurationRevision == null);
+    try std.testing.expect(controller.session.?.pendingDspRequestRevision == null);
+    try std.testing.expect(controller.session.?.dspReloadError == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), controller.session.?.playback.?.master, 1e-9);
+
+    // 4. Subsequent V3 failure preserves V2 as active and does not get satisfied by V2's prior ack.
+    var live_req3 = try u.parse("{\"revision\":\"9999999988888888777777776666666655555555444444443333333322222222\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:{00000000-0000-0000-0000-000000000000}\",\"master\":0.25}}");
+    defer live_req3.deinit();
+    const resp_v3 = try controller.command("reload-dsp", live_req3.value);
+    defer a.free(resp_v3);
+    const req_v3_id = controller.session.?.pendingDspRequestRevision.?;
+    try std.testing.expect(req_v3_id > req_v2_id);
+    try std.testing.expectEqualStrings(rev2, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expectEqualStrings(rev3, controller.session.?.pendingConfigurationRevision.?);
+
+    try u.writeJson(ack_path, .{
+        .revision = req_v3_id,
+        .configRevision = rev3,
+        .applied = false,
+        .@"error" = "OutputDspUpdateFailed",
+        .appliedRevision = req_v2_id,
+        .appliedConfigRevision = rev2,
+    });
+    const status_v3_fail = try controller.status();
+    defer a.free(status_v3_fail);
+    try std.testing.expectEqualStrings(rev2, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expect(controller.session.?.pendingConfigurationRevision == null);
+    try std.testing.expectEqualStrings("OutputDspUpdateFailed", controller.session.?.dspReloadError.?);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), controller.session.?.playback.?.master, 1e-9);
+
+    // 5. Structural edit is rejected without modifying active state.
     var structural_req = try u.parse("{\"revision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:{11111111-1111-1111-1111-111111111111}\",\"master\":0.75}}");
     defer structural_req.deinit();
     try std.testing.expectError(error.RestartRequiredForStructuralChange, controller.command("reload-dsp", structural_req.value));
-    try std.testing.expectEqualStrings(valid_rev, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expectEqualStrings(rev2, controller.session.?.activeConfigurationRevision.?);
 }
 
 const Playback = @import("desktop_playback.zig").Config;
@@ -105,7 +230,7 @@ pub fn onlyLiveDspChanged(a_cfg: Playback, b_cfg: Playback) !bool {
     return std.mem.eql(u8, norm_a, norm_b);
 }
 
-const Session = struct { playback: ?Playback = null, activeConfigurationRevision: ?[]const u8 = null, id: []const u8, outputDirectory: []const u8, config: Config, ownerPid: u32, endpoint: []const u8, orchestratorPid: u32 = 0, state: []const u8 = "starting", @"error": ?[]const u8 = null };
+const Session = struct { playback: ?Playback = null, activeConfigurationRevision: ?[]const u8 = null, pendingConfigurationRevision: ?[]const u8 = null, pendingDspRequestRevision: ?u64 = null, dspReloadError: ?[]const u8 = null, id: []const u8, outputDirectory: []const u8, config: Config, ownerPid: u32, endpoint: []const u8, orchestratorPid: u32 = 0, state: []const u8 = "starting", @"error": ?[]const u8 = null };
 pub const Controller = struct {
     root: []const u8,
     home: []const u8,
@@ -114,6 +239,7 @@ pub const Controller = struct {
     telemetryPort: u16,
     config: Config = .{},
     playback_owner: ?std.json.Parsed(Playback) = null,
+    pending_playback_owner: ?std.json.Parsed(Playback) = null,
     session: ?Session = null,
     process: ?u.Process = null,
     ready_event: c.HANDLE = null,
@@ -154,7 +280,17 @@ pub const Controller = struct {
             defer parsed.deinit();
             const v = parsed.value;
             const prior = try u.string(u.field(v, "state"));
-            self.session = .{ .id = try a.dupe(u8, try u.string(u.field(v, "id"))), .outputDirectory = try a.dupe(u8, try u.string(u.field(v, "outputDirectory"))), .config = self.config, .ownerPid = @intCast(u.number(u.field(v, "ownerPid")) catch 0), .endpoint = try a.dupe(u8, u.string(u.field(v, "endpoint")) catch ""), .activeConfigurationRevision = if (u.string(u.field(v, "activeConfigurationRevision"))) |rev| try a.dupe(u8, rev) else |_| null };
+            self.session = .{
+                .id = try a.dupe(u8, try u.string(u.field(v, "id"))),
+                .outputDirectory = try a.dupe(u8, try u.string(u.field(v, "outputDirectory"))),
+                .config = self.config,
+                .ownerPid = @intCast(u.number(u.field(v, "ownerPid")) catch 0),
+                .endpoint = try a.dupe(u8, u.string(u.field(v, "endpoint")) catch ""),
+                .activeConfigurationRevision = if (u.string(u.field(v, "activeConfigurationRevision"))) |rev| try a.dupe(u8, rev) else |_| null,
+                .pendingConfigurationRevision = if (u.string(u.field(v, "pendingConfigurationRevision"))) |rev| try a.dupe(u8, rev) else |_| null,
+                .pendingDspRequestRevision = if (u.number(u.field(v, "pendingDspRequestRevision"))) |req_rev| req_rev else |_| null,
+                .dspReloadError = if (u.string(u.field(v, "dspReloadError"))) |err_msg| try a.dupe(u8, err_msg) else |_| null,
+            };
             self.session.?.orchestratorPid = std.math.cast(u32, u.number(u.field(v, "orchestratorPid")) catch 0) orelse 0;
             if (!std.mem.eql(u8, prior, "stopped") and !std.mem.eql(u8, prior, "idle")) {
                 self.state = "recovery-required";
@@ -221,6 +357,44 @@ pub const Controller = struct {
         }
         return false;
     }
+    fn syncDspReloadStatus(self: *Controller) !void {
+        if (!std.mem.eql(u8, self.state, "running")) return;
+        const session = if (self.session) |*s| s else return;
+        const pending_req = session.pendingDspRequestRevision orelse return;
+        const ack_path = try u.join(&.{ session.outputDirectory, "observed", "dsp-reload-status.json" });
+        defer a.free(ack_path);
+        if (!u.exists(ack_path)) return;
+        var ack = u.load(ack_path) catch return;
+        defer ack.deinit();
+        const ack_rev = u.number(u.field(ack.value, "revision")) catch return;
+        if (ack_rev != pending_req) return;
+        const ack_applied = u.yes(u.field(ack.value, "applied"));
+        const ack_err: ?[]const u8 = u.string(u.field(ack.value, "error")) catch null;
+        const ack_cfg_rev: ?[]const u8 = u.string(u.field(ack.value, "configRevision")) catch null;
+        const pending_cfg = session.pendingConfigurationRevision;
+        if (ack_applied and ack_err == null and pending_cfg != null and ack_cfg_rev != null and std.mem.eql(u8, ack_cfg_rev.?, pending_cfg.?)) {
+            session.activeConfigurationRevision = pending_cfg;
+            if (self.pending_playback_owner) |pending_owner| {
+                if (self.playback_owner) |*prior| prior.deinit();
+                self.playback_owner = pending_owner;
+                self.pending_playback_owner = null;
+                session.playback = self.playback_owner.?.value;
+            }
+            session.pendingConfigurationRevision = null;
+            session.pendingDspRequestRevision = null;
+            session.dspReloadError = null;
+            try self.save();
+            return;
+        }
+        if (self.pending_playback_owner) |*pending_owner| {
+            pending_owner.deinit();
+            self.pending_playback_owner = null;
+        }
+        session.pendingConfigurationRevision = null;
+        session.pendingDspRequestRevision = null;
+        session.dspReloadError = if (ack_err) |msg| try a.dupe(u8, msg) else if (ack_applied) "DspReloadRevisionMismatch" else "DspReloadFailed";
+        try self.save();
+    }
     pub fn tick(self: *Controller) !void {
         if (self.process) |*process| {
             if (try u.done(process)) |code| {
@@ -246,6 +420,7 @@ pub const Controller = struct {
                 try self.save();
             }
         }
+        try self.syncDspReloadStatus();
     }
     pub fn status(self: *Controller) ![]u8 {
         try self.tick();
@@ -310,6 +485,10 @@ pub const Controller = struct {
             if (self.playback_owner) |*prior| prior.deinit();
             self.playback_owner = playback_owner;
             playback_owner = null;
+            if (self.pending_playback_owner) |*prior_pending| {
+                prior_pending.deinit();
+                self.pending_playback_owner = null;
+            }
             self.session.?.config.spatialFormat = try a.dupe(u8, frontend);
             try self.save(); // Durable intent precedes endpoint and Hook effects.
             errdefer {
@@ -407,6 +586,10 @@ pub const Controller = struct {
             const path = try u.join(&.{ session.outputDirectory, "observed", "dsp-reload-request.json" });
             defer a.free(path);
             var revision = c.GetTickCount64();
+            if (revision == 0) revision = 1;
+            if (session.pendingDspRequestRevision) |prev| {
+                revision = @max(revision, prev + 1);
+            }
             if (u.exists(path)) {
                 var previous = try u.load(path);
                 defer previous.deinit();
@@ -428,11 +611,12 @@ pub const Controller = struct {
                     .delayFrames = dsp.delay_frames[0..dsp.channels],
                 },
             });
-            if (self.playback_owner) |*prior| prior.deinit();
-            self.playback_owner = next_owner;
+            if (self.pending_playback_owner) |*prior_pending| prior_pending.deinit();
+            self.pending_playback_owner = next_owner;
             next_owner = null;
-            self.session.?.playback = self.playback_owner.?.value;
-            self.session.?.activeConfigurationRevision = config_revision;
+            self.session.?.pendingConfigurationRevision = config_revision;
+            self.session.?.pendingDspRequestRevision = revision;
+            self.session.?.dspReloadError = null;
             try self.save();
         } else if (std.mem.eql(u8, action, "stop-session")) {
             // Additive guarded stop for clients. Existing FSA requests retain

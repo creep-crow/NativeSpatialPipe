@@ -18,7 +18,7 @@ globalThis.document={getElementById:element,createElement:tag=>new Element(tag),
 // Mirror the real form hierarchy used by configuration.js.
 element('configForm').append(element('fields'));
 globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;globalThis.setTimeout=()=>0;
-let saves=0,liveApplies=0,sessionState=null,activeConfigurationRevision=null,currentRevision='fixture-revision';
+let saves=0,liveApplies=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',currentRevision='fixture-revision';
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
 const formDefaults={pcmCapture:{captureDll:'D:/capture.dll',ingressDll:'D:/ingress.dll',inputEndpointId:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}'},
  wasapiUpmix:{dllPath:'D:/joint.dll',modelPath:'D:/vocals.onnx',freeSurroundDll:'D:/fs.dll',cpuFallbackDll:'D:/cpu.dll'}};
@@ -26,16 +26,19 @@ globalThis.fetch=async(url,options={})=>{
  let body;
  if(url.endsWith('/bootstrap'))body={token:'fixture'};
  else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
- else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState}:null,activeConfigurationRevision};
+ else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
  else if(url.endsWith('/dsp/apply')){
   liveApplies++;
   const request=JSON.parse(options.body);
   assert.equal(request.revision,currentRevision);
   playback=request.config;
   currentRevision='fixture-revision-live-'+liveApplies;
-  const appliedLive=sessionState==='running';
-  if(appliedLive)activeConfigurationRevision=currentRevision;
-  body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,appliedLive,activeConfigurationRevision};
+  const running=sessionState==='running';
+  let appliedLive=false,pendingLive=false;
+  if(running&&liveApplyMode==='applied'){appliedLive=true;activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;}
+  else if(running&&liveApplyMode==='pending'){pendingLive=true;pendingConfigurationRevision=currentRevision;dspReloadError=null;}
+  else if(running&&liveApplyMode==='failed'){pendingConfigurationRevision=null;dspReloadError='NoDspPipelineAvailable';}
+  body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,appliedLive,pendingLive,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
  }
  else if(url.endsWith('/config/playback')){if(options.method==='PUT'){saves++;const request=JSON.parse(options.body);assert.equal(request.revision,currentRevision);playback=request.config;}body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults};}
  else if(url.endsWith('/config/backend'))body={id:'backend',exists:true,path:'D:/backend.json',revision:'fixture-revision',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}};
@@ -183,14 +186,33 @@ try{
  assert.equal(element('saveApply').hidden,true);
  assert.equal(element('playbackTab').attrs['aria-pressed'],'false');
  assert.equal(element('backendTab').attrs['aria-pressed'],'true');
- // Switch back to playback tab with a running session and apply live.
- sessionState='running';activeConfigurationRevision=currentRevision;
+ // Switch back to playback tab with a running session and test pending, failed, and confirmed live apply.
+ sessionState='running';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await element('playbackTab').onclick();
  assert.equal(element('saveApply').hidden,false);
  assert.equal(element('saveApply').disabled,false);
+ const priorActiveRev=activeConfigurationRevision;
+ // Pending live apply must NOT mark the unconfirmed revision as synced/active.
+ liveApplyMode='pending';
+ input('master').value='0.88';input('master').listeners.input();
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,2);assert.equal(playback.master,0.88);
+ assert.equal(activeConfigurationRevision,priorActiveRev);
+ assert.equal(element('dirtyState').dataset.tone,'pending');
+ assert.equal(element('sessionRevision').dataset.state,'pending');
+ // Failed live apply must surface error and keep prior active revision.
+ liveApplyMode='failed';
+ input('master').value='0.85';input('master').listeners.input();
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,3);assert.equal(activeConfigurationRevision,priorActiveRev);
+ assert.equal(element('dirtyState').dataset.tone,'warn');
+ assert.equal(element('sessionRevision').dataset.state,'drift');
+ assert.equal(element('result').dataset.error,'true');
+ // Confirmed live apply updates activeConfigurationRevision and transitions to synced.
+ liveApplyMode='applied';
  input('master').value='0.91';input('master').listeners.input();
  await element('saveApply').onclick();
- assert.equal(liveApplies,2);assert.equal(playback.master,0.91);
+ assert.equal(liveApplies,4);assert.equal(playback.master,0.91);
  assert.equal(element('dirtyState').textContent,'Applied live to active session (0 dropouts)');
  assert.equal(element('sessionRevision').dataset.state,'synced');
  // Structural edit while running disables Save & Apply Live.

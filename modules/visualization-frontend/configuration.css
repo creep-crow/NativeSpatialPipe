@@ -20,6 +20,7 @@
 #endpointInfo{color:#dee3e7}
 .configuration .session-revision{color:#61f3d0}
 .configuration .session-revision[data-state=drift]{color:#f6c96b}
+.configuration .session-revision[data-state=pending]{color:#8cd3ff}
 .configuration .session-revision[data-state=offline],.configuration .session-revision[data-state=unknown]{color:#9db4ba}
 .runtime-config{margin-top:8px!important;font:12px/1.5 Consolas,'JetBrains Mono',monospace;color:#8fa4aa!important;overflow-wrap:anywhere}
 .config-tabs{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:16px 0}
@@ -38,6 +39,7 @@
 .apply-status{font:12px/1.5 Consolas,'JetBrains Mono',monospace;color:#bbcac3}
 .apply-status[data-tone=live]{color:#61f3d0}
 .apply-status[data-tone=warn]{color:#f6c96b}
+.apply-status[data-tone=pending]{color:#8cd3ff}
 .apply-status[data-tone=saved]{color:#bbcac3}
 .configuration fieldset{min-width:0;border:1px solid #2f3e3b;border-radius:10px;background:#1a2024;padding:18px 20px;margin:18px 0}
 .configuration fieldset[data-live-apply=true]{border-color:#35524b}

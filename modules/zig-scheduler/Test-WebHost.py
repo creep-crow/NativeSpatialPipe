@@ -469,11 +469,15 @@ def main():
                 assert not (home / "runtime.json").exists()
                 checks.append("dsp-apply-auth-conflict-and-offline-fallback")
 
-                # Mock running backend to verify live reload and activeConfigurationRevision.
+                # Mock running backend to verify pending, failed, consecutive, and
+                # confirmed live DSP reload + activeConfigurationRevision tracking.
                 mock_state = {
                     "active_rev": offline_apply["revision"],
+                    "pending_rev": None,
+                    "dsp_error": None,
                     "playback": offline_apply["config"],
                     "reloads": [],
+                    "mode": "pending",
                 }
                 mock_token = "mock-backend-token"
 
@@ -501,12 +505,25 @@ def main():
                                     "activeConfigurationRevision": mock_state[
                                         "active_rev"
                                     ],
+                                    "pendingConfigurationRevision": mock_state[
+                                        "pending_rev"
+                                    ],
+                                    "dspReloadError": mock_state["dsp_error"],
                                 },
                             }
                         elif self.path == "/api/backend/reload-dsp":
                             mock_state["reloads"].append(payload_obj)
-                            mock_state["playback"] = payload_obj["playback"]
-                            mock_state["active_rev"] = payload_obj["revision"]
+                            if mock_state["mode"] == "pending":
+                                mock_state["pending_rev"] = payload_obj["revision"]
+                                mock_state["dsp_error"] = None
+                            elif mock_state["mode"] == "fail":
+                                mock_state["pending_rev"] = None
+                                mock_state["dsp_error"] = "NoDspPipelineAvailable"
+                            else:
+                                mock_state["playback"] = payload_obj["playback"]
+                                mock_state["active_rev"] = payload_obj["revision"]
+                                mock_state["pending_rev"] = None
+                                mock_state["dsp_error"] = None
                             reply = {
                                 "backend": "ready",
                                 "scheduler": "zig",
@@ -517,6 +534,10 @@ def main():
                                     "activeConfigurationRevision": mock_state[
                                         "active_rev"
                                     ],
+                                    "pendingConfigurationRevision": mock_state[
+                                        "pending_rev"
+                                    ],
+                                    "dspReloadError": mock_state["dsp_error"],
                                 },
                             }
                         else:
@@ -554,6 +575,8 @@ def main():
                         live_status["activeConfigurationRevision"]
                         == offline_apply["revision"]
                     )
+                    assert live_status["pendingConfigurationRevision"] is None
+                    assert live_status["dspReloadError"] is None
 
                     # Structural edit must be rejected by live apply with 409.
                     structural_cfg = {
@@ -577,7 +600,8 @@ def main():
                     )
                     assert len(mock_state["reloads"]) == 0
 
-                    # Live-safe DSP edit applies live and updates activeConfigurationRevision.
+                    # Live-safe DSP edit before host confirmation returns live-pending
+                    # and keeps activeConfigurationRevision on prior revision.
                     live_cfg = {
                         **offline_apply["config"],
                         "master": 0.65,
@@ -603,14 +627,86 @@ def main():
                         headers,
                     )
                     assert code == 200, (code, body)
-                    applied = json.loads(body)
-                    assert applied["appliedLive"] is True
-                    assert applied["activeConfigurationRevision"] == applied["revision"]
+                    pending = json.loads(body)
+                    assert pending["apply"] == "live-pending"
+                    assert pending["appliedLive"] is False
+                    assert pending["pendingLive"] is True
+                    assert (
+                        pending["activeConfigurationRevision"]
+                        == offline_apply["revision"]
+                    )
+                    assert (
+                        pending["pendingConfigurationRevision"] == pending["revision"]
+                    )
+                    assert pending["dspReloadError"] is None
                     assert len(mock_state["reloads"]) == 1
+                    pending_status = get("/api/web/status")
+                    assert (
+                        pending_status["activeConfigurationRevision"]
+                        == offline_apply["revision"]
+                    )
+                    assert (
+                        pending_status["pendingConfigurationRevision"]
+                        == pending["revision"]
+                    )
+
+                    # Consecutive second live save while first is pending, then host confirms second.
+                    mock_state["mode"] = "apply"
+                    live_cfg_v2 = {**live_cfg, "master": 0.55}
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": pending["revision"],
+                                "config": live_cfg_v2,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    applied = json.loads(body)
+                    assert applied["apply"] == "live-applied"
+                    assert applied["appliedLive"] is True
+                    assert applied["pendingLive"] is False
+                    assert applied["activeConfigurationRevision"] == applied["revision"]
+                    assert applied["pendingConfigurationRevision"] is None
+                    assert len(mock_state["reloads"]) == 2
                     assert (
                         get("/api/web/status")["activeConfigurationRevision"]
                         == applied["revision"]
                     )
+
+                    # Failed live apply preserves prior activeConfigurationRevision and reports error.
+                    mock_state["mode"] = "fail"
+                    failed_cfg = {**live_cfg_v2, "master": 0.45}
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": applied["revision"],
+                                "config": failed_cfg,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    failed_apply = json.loads(body)
+                    assert failed_apply["apply"] == "live-failed"
+                    assert failed_apply["appliedLive"] is False
+                    assert failed_apply["pendingLive"] is False
+                    assert (
+                        failed_apply["activeConfigurationRevision"]
+                        == applied["revision"]
+                    )
+                    assert failed_apply["dspReloadError"] == "NoDspPipelineAvailable"
+                    failed_status = get("/api/web/status")
+                    assert (
+                        failed_status["activeConfigurationRevision"]
+                        == applied["revision"]
+                    )
+                    assert failed_status["dspReloadError"] == "NoDspPipelineAvailable"
 
                     # Save-only structural edit keeps activeConfigurationRevision on prior rev.
                     code, body, _ = request(
@@ -618,7 +714,7 @@ def main():
                         "/api/web/config/playback",
                         json.dumps(
                             {
-                                "revision": applied["revision"],
+                                "revision": failed_apply["revision"],
                                 "config": structural_cfg,
                             }
                         ),

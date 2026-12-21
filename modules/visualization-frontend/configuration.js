@@ -4,7 +4,7 @@ import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
 const $=id=>document.getElementById(id);
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null;
-let activeSessionRevision=null,sessionRunning=false,activePlaybackBaseline=null;
+let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null;
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
 function shortRev(rev){return rev?String(rev).slice(0,8):'';}
 function message(text,error=false){$('result').textContent=text.split(/(?<=。)/u).filter(Boolean).map(part=>translate(part)).join(' ');$('result').dataset.error=String(error);}
@@ -14,7 +14,23 @@ function updateSyncStatus(){
  const sessionEl=$('sessionRevision');
  const revisionEl=$('revisionInfo');
  if(id==='playback'){
-  if(sessionRunning&&activeSessionRevision){
+  if(sessionRunning&&pendingSessionRevision){
+   if(sessionEl){
+    sessionEl.dataset.state='pending';
+    sessionEl.textContent=(activeSessionRevision?translate('当前会话修订：')+' '+shortRev(activeSessionRevision)+' · ':'')+translate('待应用修订：')+' '+shortRev(pendingSessionRevision)+' · '+translate('等待会话管线确认');
+   }
+   if(revisionEl&&loaded){
+    revisionEl.textContent=translate('文件修订：')+' '+loaded.revision+' · '+translate('待应用修订：')+' '+shortRev(pendingSessionRevision);
+   }
+  }else if(sessionRunning&&dspReloadError){
+   if(sessionEl){
+    sessionEl.dataset.state='drift';
+    sessionEl.textContent=(activeSessionRevision?translate('当前会话修订：')+' '+shortRev(activeSessionRevision)+' · ':'')+translate('实时 DSP 应用失败：')+' '+dspReloadError;
+   }
+   if(revisionEl&&loaded){
+    revisionEl.textContent=translate('文件修订：')+' '+loaded.revision+' · '+translate('实时 DSP 应用失败：')+' '+dspReloadError;
+   }
+  }else if(sessionRunning&&activeSessionRevision){
    const synced=Boolean(loaded?.revision&&activeSessionRevision===loaded.revision);
    if(sessionEl){
     sessionEl.dataset.state=synced?'synced':'drift';
@@ -209,11 +225,32 @@ async function applyLive(){
   if(applied.appliedLive){
    sessionRunning=true;
    activeSessionRevision=applied.activeConfigurationRevision??applied.revision;
+   pendingSessionRevision=null;
+   dspReloadError=null;
    activePlaybackBaseline=structuredClone(applied.config);
    $('dirtyState').dataset.tone='live';
    announceStatus($('dirtyState'),'已实时应用到当前会话（0 丢帧）');
    message('已实时应用到当前会话（0 丢帧）。');
+  }else if(applied.pendingLive){
+   sessionRunning=true;
+   activeSessionRevision=applied.activeConfigurationRevision??activeSessionRevision;
+   pendingSessionRevision=applied.pendingConfigurationRevision??applied.revision;
+   dspReloadError=null;
+   $('dirtyState').dataset.tone='pending';
+   announceStatus($('dirtyState'),'已提交实时 DSP 更新，等待会话管线确认');
+   message('已保存并提交实时 DSP 更新，等待运行中的会话管线确认生效。');
+   setTimeout(poll,250);
+  }else if(applied.dspReloadError){
+   sessionRunning=true;
+   activeSessionRevision=applied.activeConfigurationRevision??activeSessionRevision;
+   pendingSessionRevision=null;
+   dspReloadError=applied.dspReloadError;
+   $('dirtyState').dataset.tone='warn';
+   announceStatus($('dirtyState'),'已保存到文件，但实时 DSP 应用失败');
+   message('已保存至 playback.json，但实时 DSP 应用失败：'+applied.dspReloadError+'。',true);
   }else{
+   pendingSessionRevision=null;
+   dspReloadError=null;
    $('dirtyState').dataset.tone='saved';
    announceStatus($('dirtyState'),'已保存，将在下次会话启动时生效');
    message('当前无运行中的会话，已保存至 playback.json，将在下次会话启动时生效。');
@@ -232,5 +269,5 @@ $('toJson').onclick=()=>{try{$('rawConfig').value=JSON.stringify(collect(),null,
 $('rawConfig').addEventListener('input',()=>{rawDirty=true;markDirty();});
 $('fromJson').onclick=()=>{try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error('配置必须是 JSON 对象');working=prepare(value,id);render();rawDirty=false;markDirty();message('JSON 已应用到表单，尚未保存。');}catch(error){message(error.message,true);}};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
-async function poll(){try{const state=await api('status');const fsa=state.fsa;const code=state.backend?.sessionState??'后端离线 / 未启动';sessionRunning=state.backend?.sessionState==='running';activeSessionRevision=state.activeConfigurationRevision??null;if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}if(!sessionRunning){activePlaybackBaseline=null;}const dot=$('statusDot');if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}$('runtime').textContent=translate(fsa.known?(fsa.stale?'FSA 状态已过期':'FSA 在线'):'FSA 状态未知')+' · '+translate(code)+(fsa.message?' · '+fsa.message:'');$('endpointInfo').textContent=fsa.endpoint?translate('活动端点：')+' '+fsa.endpoint:'';$('runtimeConfig').textContent=state.backend?.config?translate('后端当前内存配置：')+' '+JSON.stringify(state.backend.config):translate('读取状态不会启动 NSp。');updateSyncStatus();updateActionButtons();}catch(error){$('runtime').textContent='状态读取失败：'+error.message;}finally{setTimeout(()=>{if(document.hidden)setTimeout(poll,2000);else poll();},2000);}}
+async function poll(){try{const state=await api('status');const fsa=state.fsa;const code=state.backend?.sessionState??'后端离线 / 未启动';sessionRunning=state.backend?.sessionState==='running';activeSessionRevision=state.activeConfigurationRevision??null;pendingSessionRevision=state.pendingConfigurationRevision??null;dspReloadError=state.dspReloadError??null;if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;}const dot=$('statusDot');if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}$('runtime').textContent=translate(fsa.known?(fsa.stale?'FSA 状态已过期':'FSA 在线'):'FSA 状态未知')+' · '+translate(code)+(fsa.message?' · '+fsa.message:'');$('endpointInfo').textContent=fsa.endpoint?translate('活动端点：')+' '+fsa.endpoint:'';$('runtimeConfig').textContent=state.backend?.config?translate('后端当前内存配置：')+' '+JSON.stringify(state.backend.config):translate('读取状态不会启动 NSp。');updateSyncStatus();updateActionButtons();}catch(error){$('runtime').textContent='状态读取失败：'+error.message;}finally{setTimeout(()=>{if(document.hidden)setTimeout(poll,2000);else poll();},2000);}}
 try{const bootstrap=await api('bootstrap');token=bootstrap.token;const listing=await api('drivers');for(const driver of listing.drivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}await load();poll();}catch(error){message('无法连接 Web API Host：'+error.message+'。请通过 FSA 的 Web 地址打开此页。',true);}

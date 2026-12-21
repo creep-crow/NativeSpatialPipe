@@ -237,10 +237,47 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         const reloaded = backend.request(ctx.home, "reload-dsp", .{ .playback = next_playback.value, .revision = &new_rev }) catch {
             return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
         };
-        a.free(reloaded);
-        return send(stream, 200, .{ .id = "playback", .path = path, .exists = true, .revision = &new_rev, .config = parsed.value.config, .validationError = @as(?[]const u8, null), .formDefaults = suggestions, .apply = "live-applied", .appliedLive = true, .activeConfigurationRevision = &new_rev });
+        defer a.free(reloaded);
+        var reloaded_parsed = u.parse(reloaded) catch null;
+        defer if (reloaded_parsed) |*value| value.deinit();
+        const reloaded_session = if (reloaded_parsed) |value| u.field(value.value, "session") else @as(u.Value, .null);
+        const active_rev: ?[]const u8 = u.string(u.field(reloaded_session, "activeConfigurationRevision")) catch null;
+        const pending_rev: ?[]const u8 = u.string(u.field(reloaded_session, "pendingConfigurationRevision")) catch null;
+        const dsp_err: ?[]const u8 = u.string(u.field(reloaded_session, "dspReloadError")) catch null;
+        const applied_live = if (active_rev) |rev| std.mem.eql(u8, rev, &new_rev) else false;
+        const pending_live = if (pending_rev) |rev| (!applied_live and std.mem.eql(u8, rev, &new_rev)) else false;
+        const apply_state: []const u8 = if (applied_live) "live-applied" else if (pending_live) "live-pending" else if (dsp_err != null) "live-failed" else "next-session";
+        return send(stream, 200, .{
+            .id = "playback",
+            .path = path,
+            .exists = true,
+            .revision = &new_rev,
+            .config = parsed.value.config,
+            .validationError = @as(?[]const u8, null),
+            .formDefaults = suggestions,
+            .apply = apply_state,
+            .appliedLive = applied_live,
+            .pendingLive = pending_live,
+            .activeConfigurationRevision = active_rev,
+            .pendingConfigurationRevision = pending_rev,
+            .dspReloadError = dsp_err,
+        });
     }
-    try send(stream, 200, .{ .id = "playback", .path = path, .exists = true, .revision = &new_rev, .config = parsed.value.config, .validationError = @as(?[]const u8, null), .formDefaults = suggestions, .apply = "next-session", .appliedLive = false, .activeConfigurationRevision = @as(?[]const u8, null) });
+    try send(stream, 200, .{
+        .id = "playback",
+        .path = path,
+        .exists = true,
+        .revision = &new_rev,
+        .config = parsed.value.config,
+        .validationError = @as(?[]const u8, null),
+        .formDefaults = suggestions,
+        .apply = "next-session",
+        .appliedLive = false,
+        .pendingLive = false,
+        .activeConfigurationRevision = @as(?[]const u8, null),
+        .pendingConfigurationRevision = @as(?[]const u8, null),
+        .dspReloadError = @as(?[]const u8, null),
+    });
 }
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     if (ctx.isolated_preview) return null;
@@ -275,12 +312,14 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
     defer if (reply) |bytes| a.free(bytes);
     var observed: ?std.json.Parsed(u.Value) = if (reply) |bytes| u.parse(bytes) catch null else null;
     defer if (observed) |*value| value.deinit();
-    const active_revision: ?[]const u8 = if (observed) |value| blk: {
+    const session_active = if (observed) |value| blk: {
         const state = u.string(u.field(value.value, "sessionState")) catch "";
-        if (!std.mem.eql(u8, state, "running") and !std.mem.eql(u8, state, "starting")) break :blk null;
-        break :blk u.string(u.field(u.field(value.value, "session"), "activeConfigurationRevision")) catch null;
-    } else null;
-    try send(stream, 200, .{ .control = false, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = active_revision });
+        break :blk std.mem.eql(u8, state, "running") or std.mem.eql(u8, state, "starting");
+    } else false;
+    const active_revision: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "activeConfigurationRevision")) catch null else null;
+    const pending_revision: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "pendingConfigurationRevision")) catch null else null;
+    const dsp_reload_error: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "dspReloadError")) catch null else null;
+    try send(stream, 200, .{ .control = false, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = active_revision, .pendingConfigurationRevision = pending_revision, .dspReloadError = dsp_reload_error });
 }
 fn drivers(stream: std.net.Stream) !void {
     var result = std.ArrayList(struct { name: []const u8, driver: []const u8 }).init(a);
