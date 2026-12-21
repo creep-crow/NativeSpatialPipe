@@ -162,13 +162,10 @@ impl VirtualBass {
                 let h = if self.amount == 0. {
                     0.
                 } else {
-                    channel.shape.run(
-                        channel
-                            .bands
-                            .iter_mut()
-                            .map(|b| b.harmonic(x))
-                            .sum::<f64>(),
-                    ) * self.amount
+                    channel
+                        .shape
+                        .run(channel.bands.iter_mut().map(|b| b.harmonic(x)).sum::<f64>())
+                        * self.amount
                 };
                 let dry = if self.protect {
                     let protected = channel.hp[0].run(x);
@@ -214,28 +211,76 @@ mod tests {
     use super::*;
     #[test]
     fn protection_bypass_is_independent_and_bit_exact_when_harmonics_zero() {
-        let mut vb=VirtualBass::new(480,0.,0.).unwrap();
-        let mut x:Vec<f32>=(0..5760).map(|i|if i%7==0{-0.0}else{((i as f32)*0.17).sin()*0.1}).collect();
-        let bits:Vec<_>=x.iter().map(|v|v.to_bits()).collect();vb.process(&mut x,480);
-        assert_eq!(x.iter().map(|v|v.to_bits()).collect::<Vec<_>>(),bits);
-        let mut on=VirtualBass::new(480,0.26,0.).unwrap();on.process(&mut x,480);assert!(x.iter().all(|x|x.is_finite()));
+        let mut vb = VirtualBass::new(480, 0., 0.).unwrap();
+        let mut x: Vec<f32> = (0..5760)
+            .map(|i| {
+                if i % 7 == 0 {
+                    -0.0
+                } else {
+                    ((i as f32) * 0.17).sin() * 0.1
+                }
+            })
+            .collect();
+        let bits: Vec<_> = x.iter().map(|v| v.to_bits()).collect();
+        vb.process(&mut x, 480);
+        assert_eq!(x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), bits);
+        let mut on = VirtualBass::new(480, 0.26, 0.).unwrap();
+        on.process(&mut x, 480);
+        assert!(x.iter().all(|x| x.is_finite()));
     }
-    fn component(x:&[f32],f:f64)->f64 {let n=x.len();let (mut re,mut im)=(0.,0.);for(i,&v)in x.iter().enumerate(){let w=2.*std::f64::consts::PI*f*i as f64/48000.;re+=v as f64*w.cos();im+=v as f64*w.sin();}2.*re.hypot(im)/n as f64}
+    fn component(x: &[f32], f: f64) -> f64 {
+        let n = x.len();
+        let (mut re, mut im) = (0., 0.);
+        for (i, &v) in x.iter().enumerate() {
+            let w = 2. * std::f64::consts::PI * f * i as f64 / 48000.;
+            re += v as f64 * w.cos();
+            im += v as f64 * w.sin();
+        }
+        2. * re.hypot(im) / n as f64
+    }
     #[test]
     fn harmonic_band_and_lfe_route_preserve_direction() {
-        for source in [0,3,7] {
-            let mut vb=VirtualBass::new(480,0.18,130.).unwrap();let mut result=Vec::new();
-            for block in 0..200 {let mut x=vec![0.;12*480];for i in 0..480{x[source*480+i]=(0.1*(2.*std::f64::consts::PI*100.*(block*480+i) as f64/48000.).sin()) as f32;}vb.process(&mut x,480);if block>=100 {result.extend_from_slice(&x[(if source==3{2}else{source})*480..(if source==3{3}else{source+1})*480]);}for c in 0..12 {if c!=source && !(source==3 && c==2){assert!(x[c*480..(c+1)*480].iter().all(|&v|v==0.));}}}
-            assert!(component(&result,300.)>1e-4);
-            assert!(component(&result,400.)>1e-5);
-            assert!(component(&result,0.)<1e-5);
-            assert!(result.iter().all(|x|x.is_finite()&&x.abs()<0.2));
+        for source in [0, 3, 7] {
+            let mut vb = VirtualBass::new(480, 0.18, 130.).unwrap();
+            let mut result = Vec::new();
+            for block in 0..200 {
+                let mut x = vec![0.; 12 * 480];
+                for i in 0..480 {
+                    x[source * 480 + i] = (0.1
+                        * (2. * std::f64::consts::PI * 100. * (block * 480 + i) as f64 / 48000.)
+                            .sin()) as f32;
+                }
+                vb.process(&mut x, 480);
+                if block >= 100 {
+                    result.extend_from_slice(
+                        &x[(if source == 3 { 2 } else { source }) * 480..(if source == 3 {
+                            3
+                        } else {
+                            source + 1
+                        }) * 480],
+                    );
+                }
+                for c in 0..12 {
+                    if c != source && !(source == 3 && c == 2) {
+                        assert!(x[c * 480..(c + 1) * 480].iter().all(|&v| v == 0.));
+                    }
+                }
+            }
+            assert!(component(&result, 300.) > 1e-4);
+            assert!(component(&result, 400.) > 1e-5);
+            assert!(component(&result, 0.) < 1e-5);
+            assert!(result.iter().all(|x| x.is_finite() && x.abs() < 0.2));
         }
     }
     #[test]
     fn bounds_and_silence() {
-        assert!(VirtualBass::new(480,f64::NAN,130.).is_err());assert!(VirtualBass::new(480,0.6,130.).is_err());assert!(VirtualBass::new(480,0.1,50.).is_err());
-        let mut vb=VirtualBass::new(480,0.18,130.).unwrap();let mut x=vec![0.;5760];vb.process(&mut x,480);assert!(x.iter().all(|&v|v==0.));
+        assert!(VirtualBass::new(480, f64::NAN, 130.).is_err());
+        assert!(VirtualBass::new(480, 0.6, 130.).is_err());
+        assert!(VirtualBass::new(480, 0.1, 50.).is_err());
+        let mut vb = VirtualBass::new(480, 0.18, 130.).unwrap();
+        let mut x = vec![0.; 5760];
+        vb.process(&mut x, 480);
+        assert!(x.iter().all(|&v| v == 0.));
     }
 
     fn rms(x: &[f32]) -> f64 {
@@ -255,7 +300,10 @@ mod tests {
             for block in 0..100 {
                 let mut x = vec![0f32; 12 * 480];
                 for i in 0..480 {
-                    let s = (0.5 * (2. * std::f64::consts::PI * freq * (block * 480 + i) as f64 / SAMPLE_RATE).sin()) as f32;
+                    let s = (0.5
+                        * (2. * std::f64::consts::PI * freq * (block * 480 + i) as f64
+                            / SAMPLE_RATE)
+                            .sin()) as f32;
                     x[3 * 480 + i] = s;
                     if block >= 50 {
                         input_ref.push(s);
@@ -323,7 +371,9 @@ mod tests {
             for block in 0..30 {
                 let mut x = vec![0f32; 12 * 480];
                 for i in 0..480 {
-                    let s = (2. * std::f64::consts::PI * 200. * (block * 480 + i) as f64 / SAMPLE_RATE).sin() as f32;
+                    let s = (2. * std::f64::consts::PI * 200. * (block * 480 + i) as f64
+                        / SAMPLE_RATE)
+                        .sin() as f32;
                     x[2 * 480 + i] = s;
                     x[3 * 480 + i] = s;
                 }
@@ -348,7 +398,10 @@ mod tests {
             for block in 0..30 {
                 let mut x = vec![0f32; 12 * 480];
                 for i in 0..480 {
-                    let s = amp * (2. * std::f64::consts::PI * 100. * (block * 480 + i) as f64 / SAMPLE_RATE).sin();
+                    let s = amp
+                        * (2. * std::f64::consts::PI * 100. * (block * 480 + i) as f64
+                            / SAMPLE_RATE)
+                            .sin();
                     x[3 * 480 + i] = s as f32;
                 }
                 vb.process(&mut x, 480);
@@ -356,21 +409,36 @@ mod tests {
                     steady.extend_from_slice(&x[2 * 480..3 * 480]);
                 }
             }
-            (component(&steady, 200.0) / amp, component(&steady, 300.0) / amp)
+            (
+                component(&steady, 200.0) / amp,
+                component(&steady, 300.0) / amp,
+            )
         };
         let (ref2, ref3) = measure(1e-3);
         let (low2, low3) = measure(1e-5);
         let diff2 = (20.0 * (low2 / ref2).log10()).abs();
         let diff3 = (20.0 * (low3 / ref3).log10()).abs();
-        assert!(diff2 <= 1.0, "2nd harmonic gain-law diff {diff2:.3} dB > 1.0 dB");
-        assert!(diff3 <= 1.0, "3rd harmonic gain-law diff {diff3:.3} dB > 1.0 dB");
+        assert!(
+            diff2 <= 1.0,
+            "2nd harmonic gain-law diff {diff2:.3} dB > 1.0 dB"
+        );
+        assert!(
+            diff3 <= 1.0,
+            "3rd harmonic gain-law diff {diff3:.3} dB > 1.0 dB"
+        );
     }
 
     #[test]
     fn latency_frames_matches_active_and_bypass_states() {
         assert_eq!(VirtualBass::new(480, 0.0, 0.0).unwrap().latency_frames(), 0);
-        assert_eq!(VirtualBass::new(480, 0.0, 130.0).unwrap().latency_frames(), 0);
+        assert_eq!(
+            VirtualBass::new(480, 0.0, 130.0).unwrap().latency_frames(),
+            0
+        );
         let active = VirtualBass::new(480, 0.25, 130.0).unwrap().latency_frames();
-        assert!(active > 0 && active < 336, "latency {active} frames must be > 0 and < 7 ms (336 frames)");
+        assert!(
+            active > 0 && active < 336,
+            "latency {active} frames must be > 0 and < 7 ms (336 frames)"
+        );
     }
 }

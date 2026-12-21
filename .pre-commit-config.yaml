@@ -48,13 +48,14 @@ repos:
           manifests = [
             'modules/native-receiver/Cargo.toml',
             'modules/croksor/Cargo.toml',
+            'modules/lsac-adapter/Cargo.toml',
             'modules/media-foundation/decoder/Cargo.toml',
           ];
           rc = 0;
           [rc := rc or subprocess.call(['cargo', 'fmt', '--manifest-path', m, '--', '--check']) for m in manifests];
           sys.exit(rc)"
         language: system
-        files: ^modules/(native-receiver|croksor|media-foundation/decoder/src)/.*\.rs$
+        files: ^modules/(native-receiver|croksor|lsac-adapter|media-foundation/decoder/src)/.*\.rs$
         pass_filenames: false
         stages: [manual]
       - id: zig-fmt-check
