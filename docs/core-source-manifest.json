@@ -4583,7 +4583,7 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "d9099ef51bfb9647cb4db8cc0fb8687877095c07b9477b9b294d049aa608de28"
+      "sha256": "43b7f1bce504a64868b524fbaa258aa5f168b27b200dea66ded6decfcd9303d7"
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -4625,7 +4625,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "189c1edad8d5cc2ca0aad4b1e20f0c3fa598dacc0bc9811a9ed5822e02bd364d",
+      "sha256": "9f905a4257dcea3b8bfebf08601160eec1c7ae0fcf217a6f06e8d10e60bd39d2",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -5067,7 +5067,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a"
+      "sha256": "dd86b971af224558fe80ba8bc3e407ec7d54f178c3a796f7ad85b747cb458c83"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -5139,7 +5139,7 @@
       "path": "modules/zig-scheduler/common.zig",
       "sourcePath": "modules/zig-scheduler/common.zig",
       "sourceSha256": "d652f24c1ce24b9b8bd3d69b0254fbfd3397c4fd2b74ec356fae2bd5f6abfddd",
-      "sha256": "c30a1359a8b26925705c58c0b77874c033dfeb37603775abb730de80409246fd"
+      "sha256": "08746564b9a347d5778785ac1441da0ce2604dece8332c2a7dd97b5ba7b2692c"
     },
     {
       "path": "modules/zig-scheduler/control.zig",
@@ -5181,7 +5181,7 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "0dfe7aa6d46cd56c29c2c4d41ddecc62c706d4f4f56871b8e9ffcfced552c998"
+      "sha256": "7cc83c3ff248a2987d733264bfc03069e0cca26b34b10dd882ce297ed54e73da"
     },
     {
       "path": "modules/zig-scheduler/json_processing_probe.zig",
