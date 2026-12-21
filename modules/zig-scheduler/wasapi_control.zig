@@ -21,6 +21,7 @@ pub const Session = struct {
     closeFn: *const fn (?*anyopaque) callconv(.C) void,
     drainFn: *const fn (?*anyopaque, u32) callconv(.C) c_int,
     errorFn: *const fn (?*anyopaque) callconv(.C) i32,
+    stateFn: ?*const fn (?*anyopaque) callconv(.C) u32 = null,
     statsFn: *const fn (?*anyopaque, [*]u8, u32) callconv(.C) void,
     drain_timeout: u32,
     mode: []const u8,
@@ -35,6 +36,7 @@ pub const Session = struct {
         const publish = try u.symbol(Publish, &lib, "nsp_wasapi_publish");
         const drain_fn = try u.symbol(*const fn (?*anyopaque, u32) callconv(.C) c_int, &lib, "nsp_wasapi_drain");
         const err = try u.symbol(*const fn (?*anyopaque) callconv(.C) i32, &lib, "nsp_wasapi_error");
+        const state_fn = lib.lookup(*const fn (?*anyopaque) callconv(.C) u32, "nsp_wasapi_state");
         const stats = try u.symbol(*const fn (?*anyopaque, [*]u8, u32) callconv(.C) void, &lib, "nsp_wasapi_stats");
         const wide = try u.wide(endpoint);
         defer u.a.free(wide);
@@ -42,7 +44,7 @@ pub const Session = struct {
             const open_v2 = try u.symbol(*const fn ([*:0]const u16, u32, u32) callconv(.C) ?*anyopaque, &lib, "nsp_wasapi_open_v2");
             break :blk open_v2(wide.ptr, 1, period) orelse return error.WasapiExclusiveEndpointOpen;
         } else open(wide.ptr) orelse return error.WasapiEndpointOpen;
-        return .{ .lib = lib, .handle = handle, .publish = publish, .closeFn = close, .drainFn = drain_fn, .errorFn = err, .statsFn = stats, .drain_timeout = timeout, .mode = mode };
+        return .{ .lib = lib, .handle = handle, .publish = publish, .closeFn = close, .drainFn = drain_fn, .errorFn = err, .stateFn = state_fn, .statsFn = stats, .drain_timeout = timeout, .mode = mode };
     }
     pub fn bind(self: *Session, lib: *std.DynLib, pipeline: ?*anyopaque, config: processing.Config, loudness: ?playback.Loudness) !void {
         const native = processing.NativeConfig.from(config);
@@ -68,8 +70,22 @@ pub const Session = struct {
             volume.set(volume.pipeline, db);
         }
     }
+    pub fn recovering(self: *Session) bool {
+        if (self.stateFn) |fn_ptr| return fn_ptr(self.handle) == 2;
+        return false;
+    }
     pub fn failed(self: *Session) bool {
+        if (self.stateFn) |fn_ptr| {
+            const st = fn_ptr(self.handle);
+            if (st == 2) return false;
+            if (st == 3) return true;
+        }
         return self.errorFn(self.handle) < 0;
+    }
+    pub fn stateName(self: *Session) []const u8 {
+        if (self.failed()) return "faulted";
+        if (self.recovering()) return "recovering";
+        return "running";
     }
     pub fn report(self: *Session, path: []const u8, endpoint: []const u8, source: u32) !void {
         var bytes: [2048]u8 = std.mem.zeroes([2048]u8);
@@ -82,7 +98,7 @@ pub const Session = struct {
             .referenceSplDb = volume.reference,
             .estimatedSplDb = if (volume.attenuation) |db| volume.reference + db else null,
         } else null;
-        try u.writeJson(path, .{ .outputBackend = "wasapi", .endpointId = endpoint, .mode = self.mode, .outputLayout = "2.0", .sourceStream = source, .state = if (self.failed()) "faulted" else "running", .stats = stats.value, .loudness = loudness });
+        try u.writeJson(path, .{ .outputBackend = "wasapi", .endpointId = endpoint, .mode = self.mode, .outputLayout = "2.0", .sourceStream = source, .state = self.stateName(), .stats = stats.value, .loudness = loudness });
     }
     /// Caller must finish every bound Rust producer before draining or closing.
     pub fn drain(self: *Session) !void {

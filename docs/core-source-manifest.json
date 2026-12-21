@@ -442,7 +442,7 @@
       "path": "modules/audio-backends/Build-Wasapi.ps1",
       "sourcePath": "modules/audio-backends/Build-Wasapi.ps1",
       "sourceSha256": "191124e292eaa9e7c08108f03684ca87072c050e6ff337f5a4eebf4405956df6",
-      "sha256": "4d728ff5bf41ba5cfc231fa2b4595c02a2d2d9ba82f1bb5381cae06799cf48b1"
+      "sha256": "4e394a815ed94f6e7e4beb89bf6d86146f334ec483270c39cf9ba354985e8e46"
     },
     {
       "path": "modules/audio-backends/Build.ps1",
@@ -454,7 +454,7 @@
       "path": "modules/audio-backends/CMakeLists.txt",
       "sourcePath": "modules/audio-backends/CMakeLists.txt",
       "sourceSha256": "ccef0410dd4c7afd22c50df8f6d140ff737155f086bb579117cb1a5979b5fe14",
-      "sha256": "ccef0410dd4c7afd22c50df8f6d140ff737155f086bb579117cb1a5979b5fe14"
+      "sha256": "92700fb9c447ce38e4b32463e8aa8c3f10d5cdd26dd05936ea9d501006314198"
     },
     {
       "path": "modules/audio-backends/LICENSING.md",
@@ -694,7 +694,7 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b"
+      "sha256": "8fe6d19319a6964acd1ffef0c831591fd36b36952b09440aa7b0eaa073dd5a71"
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -743,6 +743,18 @@
       "sourcePath": "modules/audio-backends/tests/asio_test_driver.h",
       "sourceSha256": "91718ec70e046d80c509339fd259e6a19a30b1767bbb00003c671643c836c939",
       "sha256": "91718ec70e046d80c509339fd259e6a19a30b1767bbb00003c671643c836c939"
+    },
+    {
+      "path": "modules/audio-backends/tests/wasapi_mock_platform.h",
+      "sha256": "41a3e919f7362bf4e9884bcf05e17ad71a605c2272cbeed64c99e665cd2a03f0",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
+      "sha256": "574c3d76910091142b38e760d5fed0c12220861765ed77317747245b02191052",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -4742,7 +4754,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5"
+      "sha256": "34fdda34217ecc3f1bce7f1880f83ecfa921c22a76d15c763f140a1e34d7c2a3"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -5151,13 +5163,13 @@
       "path": "modules/zig-scheduler/desktop_playback.zig",
       "sourcePath": "modules/zig-scheduler/desktop_playback.zig",
       "sourceSha256": "d5ea0ff6b4cff3845ee12a4987c6a35aa0f6c58651ea124ce458b8e39b2177e7",
-      "sha256": "2146d44d71ed7f79263b97215e337a582d29da4764ca250b67aa163560598eef"
+      "sha256": "46be186dab7b7e51b711dd483dc2f2c6be2bae629c69ff627230bb0ac5d688ba"
     },
     {
       "path": "modules/zig-scheduler/desktop_playback_tests.zig",
       "sourcePath": "modules/zig-scheduler/desktop_playback_tests.zig",
       "sourceSha256": "656d9edeb76718adf6e248cdde8962aa20bb6d1ddbff014432b367d57c933ea2",
-      "sha256": "91943d109ba208de18e3bb7ebc86a186412485fa7a2005d93af939de7bdbebe9"
+      "sha256": "cce1dfff5a649d52cb4de1fcd16cbfbcb0a94e29d565eb9d9ea105be5c3c8515"
     },
     {
       "path": "modules/zig-scheduler/dsp_probe_client.zig",
@@ -5322,7 +5334,7 @@
       "path": "modules/zig-scheduler/playback.schema.json",
       "sourcePath": "modules/zig-scheduler/playback.schema.json",
       "sourceSha256": "12cea5d50d230e7567cfa1b60ebc8909a57bb280a090b0534204f9d7c40ee3fd",
-      "sha256": "12cea5d50d230e7567cfa1b60ebc8909a57bb280a090b0534204f9d7c40ee3fd"
+      "sha256": "fc37de0fe9ebdec49ae2dd788e1c63e5526a6029c3ade9c4f8466f9528604a4c"
     },
     {
       "path": "modules/zig-scheduler/playback.wasapi.example.json",
@@ -5400,7 +5412,7 @@
       "path": "modules/zig-scheduler/wasapi_control.zig",
       "sourcePath": "modules/zig-scheduler/wasapi_control.zig",
       "sourceSha256": "dd657524fda4498a0916c14eacf8a9b79e86398ddb21df31ef93854282ecb659",
-      "sha256": "7473af87c358644b5767b1771f5ac48772ef608f5d1b5bd635910321a7752a3c"
+      "sha256": "9819d492b65abf73b0425603e685dfa7eeb33ba9d61e98b815fc5a62d58dd104"
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
