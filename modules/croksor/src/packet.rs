@@ -1087,7 +1087,7 @@ impl Pipeline {
     fn with_ingress(n:u32,capacity:usize,scaled:bool,reference:f64,path:&str,mut engine:Backend,record:bool,reliable:bool,unified:bool,joint:Option<crate::joint::Joint>)->Result<Self,String>{
         if !(1..=256).contains(&capacity) {return err("Queue capacity");}
         let lira=engine.is_lira();
-        let notebook_post=matches!(&engine,Backend::Notebook(..)|Backend::Lsac(..));
+        let notebook_post=matches!(&engine,Backend::Lsac(..));
         let layout=engine.layout();let channels=engine.channels();
         let _ = qpc_ns(); // Initialize frequency before either worker starts.
         let mut recording = if record {match crate::recording::Capture::file(path,n as usize*channels,channels,reliable){Ok(v)=>v,Err(e) if reliable=>return Err(e),Err(e)=>crate::recording::Capture::failed(e)}} else {crate::recording::Capture::disabled()};
@@ -1121,7 +1121,7 @@ impl Pipeline {
         let object_telemetry = telemetry::Control::objects(n == 480);
         let mut object_tap = object_telemetry.producer();
         if std::env::var("NSP_TELEMETRY").is_ok_and(|s| s == "1") { telemetry.enable(true); object_telemetry.enable(true); }
-        let renderer_mmcss = unified||engine.has_semantic()||std::env::var("NSP_RENDER_MMCSS").map(|s| s == "1").unwrap_or(false);
+        let renderer_mmcss = unified||std::env::var("NSP_RENDER_MMCSS").map(|s| s == "1").unwrap_or(false);
         let unified_stats = Arc::new(UnifiedStats { upmix_loaded: joint.is_some(), ..UnifiedStats::default() });
         let worker_unified_stats = unified_stats.clone();
         let render_wake = unified.then(crate::render_wake::RenderWake::new).transpose()?.map(Arc::new);
@@ -1779,20 +1779,6 @@ pub unsafe extern "C" fn nsp_pipeline_input(p: *mut c_void, lane: u32) -> *mut c
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_submit_input(
-    input: *mut c_void, seq: u64, count: u32, data: *const u8, len: usize,
-) -> i32 {
-    unsafe { nsp_pipeline_submit_input_timed(input, seq, count, data, len, 0) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_submit_input_timed(
-    input: *mut c_void, seq: u64, count: u32, data: *const u8, len: usize, capture_ns: u64,
-) -> i32 {
-    unsafe { submit_input(input, seq, count, data, len, capture_ns, 0) }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_submit_input_leased(
     input: *mut c_void, seq: u64, count: u32, data: *const u8, len: usize,
     capture_ns: u64, source_lease: u64,
@@ -1986,24 +1972,6 @@ pub unsafe extern "C" fn nsp_pipeline_progress(p:*mut c_void)->u64{
     if p.is_null(){return 0;}unsafe{&*(p as *const Pipeline)}.progress.load(Ordering::Acquire)
 }
 
-/// Experimental 7.1.4 virtual directions -> explicit measured-device FIR -> L/R.
-/// Separate entry keeps every existing layout and ABI unchanged.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_create_notebook_live(n:u32,capacity:u32,scaled:u32,reference:f64,filters:*const c_char,path:*const c_char,record:u32)->*mut c_void {
-    unsafe{nsp_pipeline_create_notebook_live_v2(n,capacity,scaled,reference,filters,path,record,0,0.,130.)}
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_create_notebook_live_v2(n:u32,capacity:u32,scaled:u32,reference:f64,filters:*const c_char,path:*const c_char,record:u32,bass:u32,amount:f64,highpass:f64)->*mut c_void {
-    if filters.is_null() || path.is_null() || record>1 || bass>1 || scaled>1 || (scaled==0 && reference!=1.) {return std::ptr::null_mut();}
-    catch_unwind(||->Result<*mut c_void,String>{
-        let file=unsafe{CStr::from_ptr(filters)}.to_str().map_err(|e|e.to_string())?;
-        let path=unsafe{CStr::from_ptr(path)}.to_str().map_err(|e|e.to_string())?;
-        let engine=Engine::new_layout(n,48000,false,false,scaled!=0,reference,714)?;
-        let backend=Backend::Notebook(Box::new(Backend::Roar(RoarMode::Olr(engine))),crate::notebook::Post::new(file,n as usize,bass!=0,amount,highpass,path)?);
-        Pipeline::with_recording(n,capacity as usize,scaled!=0,reference,path,backend,record!=0,false).map(|p|Box::into_raw(Box::new(p)).cast())
-    }).ok().and_then(|r|r.map_err(|e|eprintln!("Notebook pipeline initialization failed: {e}")).ok()).unwrap_or(std::ptr::null_mut())
-}
-
 fn lsac_backend(core: Backend, filters: &str, n: usize, bass: bool, amount: f64, highpass: f64) -> Result<Backend, String> {
     let stage = nsp_lsac_adapter::Stage::new(filters, n, bass, amount, highpass)?;
     Ok(Backend::Lsac(Box::new(core), stage, vec![0.; n * 12], vec![0.; n * 12]))
@@ -2032,14 +2000,6 @@ pub unsafe extern "C" fn nsp_pipeline_create_lsac_live(
         .unwrap_or(std::ptr::null_mut())
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_create_unified(
-    capacity: u32, scaled: u32, reference: f64, filters: *const c_char,
-    path: *const c_char, record: u32, bass: u32, amount: f64, highpass: f64,
-) -> *mut c_void {
-    unsafe { create_unified(capacity, scaled, reference, filters, path, record, bass, amount, highpass, 714, None, true, false) }
-}
-
 #[repr(C)]
 pub struct UnifiedUpmix {
     dll: *const c_char,
@@ -2054,7 +2014,7 @@ pub unsafe extern "C" fn nsp_pipeline_create_unified_v2(
     path: *const c_char, record: u32, bass: u32, amount: f64, highpass: f64,
     code: u32, upmix: *const UnifiedUpmix,
 ) -> *mut c_void {
-    unsafe { create_unified(capacity, scaled, reference, filters, path, record, bass, amount, highpass, code, upmix.as_ref(), false, false) }
+    unsafe { create_unified(capacity, scaled, reference, filters, path, record, bass, amount, highpass, code, upmix.as_ref(), false) }
 }
 
 #[unsafe(no_mangle)]
@@ -2066,13 +2026,13 @@ pub unsafe extern "C" fn nsp_pipeline_create_unified_v3(
     if spatial_profile > 1 {
         return std::ptr::null_mut();
     }
-    unsafe { create_unified(capacity, scaled, reference, filters, path, record, bass, amount, highpass, code, upmix.as_ref(), false, spatial_profile == 1) }
+    unsafe { create_unified(capacity, scaled, reference, filters, path, record, bass, amount, highpass, code, upmix.as_ref(), spatial_profile == 1) }
 }
 
 unsafe fn create_unified(
     capacity: u32, scaled: u32, reference: f64, filters: *const c_char,
     path: *const c_char, record: u32, bass: u32, amount: f64, highpass: f64,
-    code: u32, upmix: Option<&UnifiedUpmix>, legacy_upmix: bool, compact: bool,
+    code: u32, upmix: Option<&UnifiedUpmix>, compact: bool,
 ) -> *mut c_void {
     if path.is_null() || record > 1 || bass > 1 || scaled > 1 || (scaled == 0 && reference != 1.) {
         return std::ptr::null_mut();
@@ -2102,8 +2062,6 @@ unsafe fn create_unified(
             }
             let fallback = if cfg.cpu_fallback.is_null() { None } else { Some(text(cfg.cpu_fallback)?) };
             Some(crate::joint::Joint::open_unified(text(cfg.dll)?, fallback, text(cfg.model)?, text(cfg.freesurround)?)?)
-        } else if legacy_upmix {
-            crate::joint::Joint::configured_unified()?
         } else {
             None
         };
@@ -2116,18 +2074,6 @@ unsafe fn create_unified(
         Ok(Box::into_raw(pipeline).cast())
     }).ok().and_then(|r| r.map_err(|e| eprintln!("Unified pipeline initialization failed: {e}")).ok())
         .unwrap_or(std::ptr::null_mut())
-}
-
-/// LIRA virtual 7.1.4 followed by the exact same notebook post-render stage.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_create_notebook_lira_live(n:u32,capacity:u32,dll:*const c_char,filters:*const c_char,path:*const c_char,record:u32,bass:u32,amount:f64,highpass:f64)->*mut c_void {
-    if dll.is_null()||filters.is_null()||path.is_null()||record>1||bass>1{return std::ptr::null_mut();}
-    catch_unwind(||->Result<*mut c_void,String>{
-        let text=|ptr|unsafe{CStr::from_ptr(ptr)}.to_str().map_err(|e|e.to_string());
-        let core=Backend::Lira(crate::spatial_input::Spatial::new_layout(n,text(dll)?,714)?,Mapping::default());
-        let backend=Backend::Notebook(Box::new(core),crate::notebook::Post::new(text(filters)?,n as usize,bass!=0,amount,highpass,text(path)?)?);
-        Pipeline::with_recording(n,capacity as usize,false,1.,text(path)?,backend,record!=0,false).map(|p|Box::into_raw(Box::new(p)).cast())
-    }).ok().and_then(Result::ok).unwrap_or(std::ptr::null_mut())
 }
 
 #[cfg(test)]
