@@ -61,9 +61,16 @@ Download-Verified 'https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-pc-
 $env:RUSTUP_INIT_SKIP_PATH_CHECK='yes'
 & "$tools/rustup-init.exe" -y --no-modify-path --profile minimal --default-host x86_64-pc-windows-gnullvm --default-toolchain 1.97.1
 if ($LASTEXITCODE) { throw 'Pinned Rust installation failed' }
+$rustup=Join-Path $env:CARGO_HOME 'bin/rustup.exe'
+& $rustup component add --toolchain 1.97.1-x86_64-pc-windows-gnullvm rustfmt clippy
+if ($LASTEXITCODE) { throw 'Pinned Rust lint component installation failed' }
 $cargo=Join-Path $env:CARGO_HOME 'bin/cargo.exe'
 & $cargo --version
 if ($LASTEXITCODE) { throw 'Cargo is unavailable' }
+& $cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --version
+if ($LASTEXITCODE) { throw 'rustfmt is unavailable' }
+& $cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --version
+if ($LASTEXITCODE) { throw 'clippy is unavailable' }
 }
 
 function Checkout-Pinned([string]$Url,[string]$Path,[string]$Revision) {

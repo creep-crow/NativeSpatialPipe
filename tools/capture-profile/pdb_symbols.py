@@ -7,6 +7,7 @@ No signature scanning: the entry point and the vtable addresses are taken from
 public symbol names, and the caller is expected to confirm the anchor afterwards
 (the hook compares the prologue before patching).
 """
+
 import struct
 
 RSDS = b"RSDS"
@@ -25,7 +26,7 @@ def read_rsds(image_path):
     if len(pe) < 0x40 or pe[:2] != b"MZ":
         raise ProfileError("not a PE image")
     e_lfanew = struct.unpack_from("<I", pe, 0x3C)[0]
-    if pe[e_lfanew:e_lfanew + 4] != b"PE\0\0":
+    if pe[e_lfanew : e_lfanew + 4] != b"PE\0\0":
         raise ProfileError("missing PE signature")
     nsec = struct.unpack_from("<H", pe, e_lfanew + 6)[0]
     opt_size = struct.unpack_from("<H", pe, e_lfanew + 20)[0]
@@ -41,7 +42,7 @@ def read_rsds(image_path):
         raise ProfileError("debug directory outside any section")
     size_of_data = struct.unpack_from("<I", pe, offset + 16)[0]
     raw = struct.unpack_from("<I", pe, offset + 24)[0]
-    data = pe[raw:raw + size_of_data]
+    data = pe[raw : raw + size_of_data]
     if data[:4] != RSDS:
         raise ProfileError("first debug entry is not CodeView RSDS")
     d1, d2, d3 = struct.unpack_from("<IHH", data, 4)
@@ -56,7 +57,7 @@ def _sections(pe, opt, opt_size, nsec):
     base = opt + opt_size
     for i in range(nsec):
         o = base + i * 40
-        name = pe[o:o + 8].rstrip(b"\0").decode("ascii", "replace")
+        name = pe[o : o + 8].rstrip(b"\0").decode("ascii", "replace")
         vsize, vaddr, rawsize, rawptr = struct.unpack_from("<IIII", pe, o + 8)
         out.append((name, vaddr, max(vsize, rawsize), rawptr))
     return out
@@ -74,9 +75,9 @@ def _msf_streams(pdb):
         raise ProfileError("not an MSF 7.0 PDB")
     block, _, _, dir_bytes, _, dir_block = struct.unpack_from("<IIIIII", pdb, 32)
     n_dir = (dir_bytes + block - 1) // block
-    mapping = pdb[dir_block * block: dir_block * block + n_dir * 4]
+    mapping = pdb[dir_block * block : dir_block * block + n_dir * 4]
     blocks = struct.unpack_from("<%dI" % n_dir, mapping)
-    dirstream = b"".join(pdb[b * block:(b + 1) * block] for b in blocks)[:dir_bytes]
+    dirstream = b"".join(pdb[b * block : (b + 1) * block] for b in blocks)[:dir_bytes]
     count = struct.unpack_from("<I", dirstream, 0)[0]
     sizes = struct.unpack_from("<%dI" % count, dirstream, 4)
     pos = 4 + count * 4
@@ -88,10 +89,12 @@ def _msf_streams(pdb):
         n = (size + block - 1) // block
         layout.append(struct.unpack_from("<%dI" % n, dirstream, pos))
         pos += n * 4
+
     def stream(i):
         if i >= len(sizes) or sizes[i] in (0, 0xFFFFFFFF):
             return b""
-        return b"".join(pdb[b * block:(b + 1) * block] for b in layout[i])[:sizes[i]]
+        return b"".join(pdb[b * block : (b + 1) * block] for b in layout[i])[: sizes[i]]
+
     return stream
 
 
@@ -119,7 +122,7 @@ def public_symbols(pdb):
         length, kind = struct.unpack_from("<HH", records, i)
         if length < 4:
             break
-        body = records[i + 4:i + 2 + length]
+        body = records[i + 4 : i + 2 + length]
         if kind == S_PUB32 and len(body) >= 10:
             _flags, offset, segment = struct.unpack_from("<IIH", body, 0)
             name = body[10:].split(b"\0")[0].decode("ascii", "replace")

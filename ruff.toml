@@ -1,0 +1,14 @@
+target-version = "py312"
+
+exclude = [
+    "modules/inferno-windows",
+    "modules/media-foundation/decoder/vendor",
+    "modules/audio-backends/third_party",
+    "modules/freesurround/vendor",
+    "build",
+    "work",
+    ".zig-cache",
+]
+
+[lint]
+select = ["E4", "E7", "E9", "F"]

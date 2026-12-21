@@ -33,3 +33,18 @@ export function namedView(name,oblique,points,aspect){
 export function dragView(view,dx,dy){
   return {yaw:view.yaw-dx*.006,tilt:clamp(view.tilt-dy*.006,-Math.PI/2,Math.PI/2)};
 }
+
+export function keyboardOrbitView(view,key,shiftKey=false){
+  const step=shiftKey?45:15;
+  if(key==='ArrowLeft')return dragView(view,-step,0);
+  if(key==='ArrowRight')return dragView(view,step,0);
+  if(key==='ArrowUp')return dragView(view,0,-step);
+  if(key==='ArrowDown')return dragView(view,0,step);
+  return null;
+}
+
+export function keyboardZoomView(view,key){
+  if(key==='+'||key==='=')return {zoom:clamp(view.zoom*Math.exp(.12),.05,1.8)};
+  if(key==='-'||key==='_')return {zoom:clamp(view.zoom*Math.exp(-.12),.05,1.8)};
+  return null;
+}

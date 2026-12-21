@@ -11,8 +11,20 @@ type Handle = *mut c_void;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateEventW(attributes: Handle, manual: i32, initial: i32, name: *const u16) -> Handle;
-    fn CreateWaitableTimerExW(attributes: Handle, name: *const u16, flags: u32, access: u32) -> Handle;
-    fn SetWaitableTimer(timer: Handle, due: *const i64, period: i32, callback: Handle, context: Handle, resume: i32) -> i32;
+    fn CreateWaitableTimerExW(
+        attributes: Handle,
+        name: *const u16,
+        flags: u32,
+        access: u32,
+    ) -> Handle;
+    fn SetWaitableTimer(
+        timer: Handle,
+        due: *const i64,
+        period: i32,
+        callback: Handle,
+        context: Handle,
+        resume: i32,
+    ) -> i32;
     fn SetEvent(event: Handle) -> i32;
     fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
     fn WaitForMultipleObjects(count: u32, handles: *const Handle, all: i32, millis: u32) -> u32;
@@ -76,22 +88,31 @@ pub(crate) struct RenderWakeStats {
 fn last_error() -> u32 {
     // WAIT_FAILED/SetEvent failure must not turn into an apparent success if
     // a provider unexpectedly leaves last-error unset.
-    std::io::Error::last_os_error().raw_os_error().filter(|&code| code != 0)
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .filter(|&code| code != 0)
         .map_or(31, |code| code as u32) // ERROR_GEN_FAILURE
 }
 
 fn timeout_millis(timeout: Duration) -> u32 {
-    timeout.as_nanos().div_ceil(1_000_000).min((u32::MAX - 1) as u128) as u32
+    timeout
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min((u32::MAX - 1) as u128) as u32
 }
 
 impl RenderWake {
     pub(crate) fn new() -> Result<Self, String> {
         let event = unsafe { CreateEventW(null_mut(), 0, 0, std::ptr::null()) };
         if event.is_null() {
-            return Err(format!("Render wake event: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "Render wake event: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         const TIMER_ACCESS: u32 = 0x0010_0002; // SYNCHRONIZE | TIMER_MODIFY_STATE
-        let mut timer = unsafe { CreateWaitableTimerExW(null_mut(), std::ptr::null(), 2, TIMER_ACCESS) };
+        let mut timer =
+            unsafe { CreateWaitableTimerExW(null_mut(), std::ptr::null(), 2, TIMER_ACCESS) };
         let mut timer_mode = "highResolution";
         let mut high_resolution_create_error = 0;
         let mut standard_create_error = 0;
@@ -99,7 +120,8 @@ impl RenderWake {
             high_resolution_create_error = last_error();
             // Older systems may reject the high-resolution flag while still
             // supporting a waitable timer. Keep that fallback observable.
-            timer = unsafe { CreateWaitableTimerExW(null_mut(), std::ptr::null(), 0, TIMER_ACCESS) };
+            timer =
+                unsafe { CreateWaitableTimerExW(null_mut(), std::ptr::null(), 0, TIMER_ACCESS) };
             timer_mode = "standard";
             if timer.is_null() {
                 standard_create_error = last_error();
@@ -116,13 +138,17 @@ impl RenderWake {
         })
     }
 
-    pub(crate) fn event(&self) -> Handle { self.event as Handle }
+    pub(crate) fn event(&self) -> Handle {
+        self.event as Handle
+    }
 
     pub(crate) fn notify(&self) {
         if unsafe { SetEvent(self.event()) } == 0 {
             let error = last_error();
             self.diagnostics.notify_failures.fetch_add(1, Relaxed);
-            self.diagnostics.last_notify_error.store(error as u64, Relaxed);
+            self.diagnostics
+                .last_notify_error
+                .store(error as u64, Relaxed);
         }
     }
 
@@ -155,8 +181,9 @@ impl RenderWake {
     /// back to the requested delay.
     #[allow(dead_code)]
     pub(crate) fn wait(&self, timeout: Option<Duration>) -> Result<(), u32> {
-        let deadline = timeout.map(|timeout| Instant::now().checked_add(timeout)
-            .ok_or(87u32)).transpose()?; // ERROR_INVALID_PARAMETER: unrepresentable deadline
+        let deadline = timeout
+            .map(|timeout| Instant::now().checked_add(timeout).ok_or(87u32))
+            .transpose()?; // ERROR_INVALID_PARAMETER: unrepresentable deadline
         self.wait_until(deadline)
     }
 
@@ -169,7 +196,9 @@ impl RenderWake {
             let result = unsafe { WaitForSingleObject(self.event(), u32::MAX) };
             return self.complete_wait(result, false, None);
         };
-        if deadline <= Instant::now() { return Ok(()); }
+        if deadline <= Instant::now() {
+            return Ok(());
+        }
         self.diagnostics.timed_waits.fetch_add(1, Relaxed);
         let timer = self.timer as Handle;
         let armed = if !timer.is_null() {
@@ -177,10 +206,14 @@ impl RenderWake {
             // deadline. Recompute as close to the arm call as possible. A
             // preemption inside/after the syscall can still delay the wake.
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() { return Ok(()); }
+            if remaining.is_zero() {
+                return Ok(());
+            }
             let ticks = -(remaining.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64);
             (unsafe { SetWaitableTimer(timer, &ticks, 0, null_mut(), null_mut(), 0) }) != 0
-        } else { false };
+        } else {
+            false
+        };
         if armed {
             let handles = [self.event(), timer];
             let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
@@ -189,11 +222,15 @@ impl RenderWake {
             if !timer.is_null() {
                 let error = last_error();
                 self.diagnostics.timer_arm_failures.fetch_add(1, Relaxed);
-                self.diagnostics.last_timer_arm_error.store(error as u64, Relaxed);
+                self.diagnostics
+                    .last_timer_arm_error
+                    .store(error as u64, Relaxed);
             }
             // Preserve the same target after an unsuccessful timer arm.
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() { return Ok(()); }
+            if remaining.is_zero() {
+                return Ok(());
+            }
             self.diagnostics.fallback_waits.fetch_add(1, Relaxed);
             let millis = timeout_millis(remaining);
             let result = unsafe { WaitForSingleObject(self.event(), millis) };
@@ -201,16 +238,27 @@ impl RenderWake {
         }
     }
 
-    fn complete_wait(&self, result: u32, timer_wait: bool, deadline: Option<Instant>) -> Result<(), u32> {
+    fn complete_wait(
+        &self,
+        result: u32,
+        timer_wait: bool,
+        deadline: Option<Instant>,
+    ) -> Result<(), u32> {
         // Read last-error immediately, before another operation could replace it.
         let error = (result == u32::MAX).then(last_error);
         let overrun = deadline.map(|deadline| Instant::now().saturating_duration_since(deadline));
         let d = &self.diagnostics;
         d.last_wait_result.store(result as u64, Relaxed);
         match result {
-            0 => { d.event_wakes.fetch_add(1, Relaxed); }
-            1 if timer_wait => { d.timer_wakes.fetch_add(1, Relaxed); }
-            258 if !timer_wait && deadline.is_some() => { d.fallback_timeouts.fetch_add(1, Relaxed); }
+            0 => {
+                d.event_wakes.fetch_add(1, Relaxed);
+            }
+            1 if timer_wait => {
+                d.timer_wakes.fetch_add(1, Relaxed);
+            }
+            258 if !timer_wait && deadline.is_some() => {
+                d.fallback_timeouts.fetch_add(1, Relaxed);
+            }
             _ => {
                 let error = error.unwrap_or(13); // ERROR_INVALID_DATA: unexpected wait result
                 d.wait_failures.fetch_add(1, Relaxed);
@@ -234,7 +282,9 @@ impl Drop for RenderWake {
     fn drop(&mut self) {
         unsafe {
             CloseHandle(self.event());
-            if self.timer != 0 { CloseHandle(self.timer as Handle); }
+            if self.timer != 0 {
+                CloseHandle(self.timer as Handle);
+            }
         }
     }
 }
@@ -296,6 +346,9 @@ mod tests {
         let stats = wake.stats();
         assert_eq!(stats.deadline_wakes, 1);
         assert!(stats.deadline_overrun_ns_total >= 2_000_000);
-        assert_eq!(stats.deadline_overrun_ns_total, stats.deadline_overrun_ns_max);
+        assert_eq!(
+            stats.deadline_overrun_ns_total,
+            stats.deadline_overrun_ns_max
+        );
     }
 }
