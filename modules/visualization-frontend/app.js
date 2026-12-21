@@ -2,6 +2,7 @@ import {assert, createValidator} from "./data.js";
 import {outputLayouts,deviceLayouts} from './layout-presets.js';
 import {mapPosition,referenceScale,cloudDepthStyle,burstOffset} from './visual-space.js';
 import {updateCloudEnvelope} from './cloud-field.js';
+import {SPECTRUM_POINT_COUNT,getSpectrumField,evaluateSpectrumField,spectrumLayoutSignature,spectrumFrameSignature} from './spectrum-field.js';
 import {gridFlowOpacity,gridJunctionOpacity} from './ground-grid.js';
 import {Replay} from "./replay.js";
 import {Navigation,VisualHeading,rotation,apply,unit,norm,direction,rad} from './navigation.js';
@@ -230,8 +231,8 @@ buildChannelButtons(channelIds);
 
 // Small WebGL2 renderer: shared buffers, one line pass and one point pass.
 const canvas=$('scene'),gl=canvas.getContext('webgl2',{alpha:true,antialias:true});
-let program,buffer,pointMode,cloudTime,vertexCount=0,picks=[];
-const vertices=new Float32Array(20000*7);
+let program,buffer,pointMode,cloudTime,vertexCount=0,picks=[],lastSpectrumSignature=null;
+const vertices=new Float32Array(20000*7),spectrumDb=new Float64Array(SPECTRUM_POINT_COUNT),spectrumPoint=[0,0,0];
 const gpuTimer=gl?.getExtension('EXT_disjoint_timer_query_webgl2'),gpuPending=[];
 if(gl){
   function shader(type,source){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);assert(gl.getShaderParameter(s,gl.COMPILE_STATUS),gl.getShaderInfoLog(s));return s;}
@@ -417,9 +418,20 @@ function navigationStep(now){
   $('headingStatus').dataset.estimate=JSON.stringify({algorithm:legacyMode?'legacy':'weighted',yaw:navigation.yaw/rad,pitch:navigation.pitch/rad,confidence:r.confidence,valid:r.valid,inlierRatio:r.inlierRatio??null,medianResidual:r.medianResidual??null,degenerate:r.degenerate??null,groups:r.groupMotion?.groups??0,signals:r.navigationCandidate?.signals??[],observerStatus:r.observerMotion?.status??'legacy-unknown',prediction:prediction||null});
 }
 function draw(now){
-  if(!gl)return;const start=performance.now();let query=null;
-  if(gpuTimer){while(gpuPending.length&&gl.getQueryParameter(gpuPending[0],gl.QUERY_RESULT_AVAILABLE)){const q=gpuPending.shift();if(!gl.getParameter(gpuTimer.GPU_DISJOINT_EXT))record('gpu',gl.getQueryParameter(q,gl.QUERY_RESULT)/1e6);gl.deleteQuery(q);}if(gpuPending.length<4){query=gl.createQuery();gl.beginQuery(gpuTimer.TIME_ELAPSED_EXT,query);}}
+  if(!gl)return;
   const dpr=Math.min(devicePixelRatio,1.5),w=Math.round(canvas.clientWidth*dpr),h=Math.round(canvas.clientHeight*dpr);
+  const m=state.snapshot||state.history;
+  const layoutOk=Boolean(m&&state.layout?.layoutRevision===m.layoutRevision&&state.layout?.routeId===m.routeId);
+  const spectrumSignature=state.mode==='spectrum'?spectrumFrameSignature({
+    mode:state.mode,width:w,height:h,dpr,yaw:state.yaw,tilt:state.tilt,zoom:state.zoom,
+    selected:state.selected,window:state.window,history:state.history,layoutOk,
+    layoutSignature:spectrumLayoutSignature(state.layout),telemetrySeq:state.snapshot?.telemetrySeq??null
+  }):null;
+  if(state.mode==='spectrum'){
+    if(canvas.width===w&&canvas.height===h&&spectrumSignature===lastSpectrumSignature)return;
+  }else lastSpectrumSignature=null;
+  const start=performance.now();let query=null;
+  if(gpuTimer){while(gpuPending.length&&gl.getQueryParameter(gpuPending[0],gl.QUERY_RESULT_AVAILABLE)){const q=gpuPending.shift();if(!gl.getParameter(gpuTimer.GPU_DISJOINT_EXT))record('gpu',gl.getQueryParameter(q,gl.QUERY_RESULT)/1e6);gl.deleteQuery(q);}if(gpuPending.length<4){query=gl.createQuery();gl.beginQuery(gpuTimer.TIME_ELAPSED_EXT,query);}}
   if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;gl.viewport(0,0,w,h);}gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);picks=[];
   const active=state.mode==='navigation'&&!baseline,grid=[.27,.52,.53,.21*(active?heading.fade:1)],ref=rotation(active?heading.yaw:0,active?heading.pitch:0);
   const gridLine=(a,b)=>line(apply(ref,a),apply(ref,b),grid),gridNodes=[];
@@ -468,15 +480,17 @@ function draw(now){
     const p=t=>ring===0?[Math.cos(t),0,Math.sin(t)]:ring===1?[Math.cos(t),Math.sin(t),0]:[0,Math.sin(t),Math.cos(t)];line(p(a),p(b),[.3,.5,.53,.21]);}
   if(state.mode==='spectrum'){line([-1.4,0,0],[1.4,0,0],[.42,.68,.65,.26]);line([0,0,-1.4],[0,0,1.4],[.42,.68,.65,.26]);}
   flush(false);
-  const m=state.snapshot||state.history;if(!m){if(query){gl.endQuery(gpuTimer.TIME_ELAPSED_EXT);gpuPending.push(query);}return;}
+  if(!m){if(state.mode==='spectrum')lastSpectrumSignature=spectrumSignature;if(query){gl.endQuery(gpuTimer.TIME_ELAPSED_EXT);gpuPending.push(query);}return;}
   const age=state.source==='socket'?now-state.received:0,alpha=age>1500?.15:1;
-  const layoutOk=state.layout?.layoutRevision===m.layoutRevision&&state.layout?.routeId===m.routeId;
   if(state.mode==='spectrum'&&layoutOk){
-    const channels=displayedChannels(),directions=state.layout.channels.filter(c=>c.direction&&c.channelId!=='LFE');
-    for(let i=0;i<1300;i++){const y=1-2*(i+.5)/1300,r=Math.sqrt(1-y*y),a=i*2.39996,p=[Math.sin(a)*r,y,Math.cos(a)*r];let sum=0,weight=0;
-      for(const c of directions){const v=channels.find(x=>x.channelId===c.channelId)?.meter.meanSquare;if(v==null)continue;const dot=p.reduce((s,x,j)=>s+x*c.direction[j],0),k=Math.exp(10*(dot-1));sum+=k*v;weight+=k;}
-      const db=sum>0?10*Math.log10(sum/Math.max(weight,1e-9)):-60,col=tint(db);vertex(p,[...col,.12+clamp((db+60)/60)*.65],12*dpr);}
-    for(const c of directions){const q=vertex(c.direction,[.79,.94,.83,.95],(state.selected===c.channelId?23:16)*dpr);picks.push({q,key:c.channelId});}
+    const field=getSpectrumField(state.layout),points=field.points;
+    evaluateSpectrumField(field,displayedChannels(),spectrumDb);
+    for(let i=0;i<field.count;i++){
+      const db=spectrumDb[i],col=tint(db),offset=i*3;
+      spectrumPoint[0]=points[offset];spectrumPoint[1]=points[offset+1];spectrumPoint[2]=points[offset+2];
+      vertex(spectrumPoint,[...col,.12+clamp((db+60)/60)*.65],12*dpr);
+    }
+    for(const c of field.directions){const q=vertex(c.direction,[.79,.94,.83,.95],(state.selected===c.channelId?23:16)*dpr);picks.push({q,key:c.channelId});}
   }
   if(state.mode==='navigation'&&state.snapshot){
     const advancing=state.source==='demo'||state.source==='socket'||state.source==='replay'&&replay?.playing;
@@ -514,6 +528,7 @@ function draw(now){
     }
   }
   flush(true);
+  if(state.mode==='spectrum')lastSpectrumSignature=spectrumSignature;
   if(query){gl.endQuery(gpuTimer.TIME_ELAPSED_EXT);gpuPending.push(query);}record('cpu',performance.now()-start);
   if(stats.cpu.length%30===0){const report={};for(const [name,values]of Object.entries(stats)){const sorted=[...values].sort((a,b)=>a-b);report[name]={n:sorted.length,p50:sorted[Math.floor(sorted.length*.5)]??null,p95:sorted[Math.floor(sorted.length*.95)]??null};}canvas.dataset.performance=JSON.stringify(report);}
 }
@@ -551,6 +566,7 @@ function syncSceneFullscreen(){
   fullscreenButton.textContent=active?'退出全屏':'⛶ 全屏';
   fullscreenButton.setAttribute('aria-label',active?'退出三维视图全屏':'三维视图全屏');
   fullscreenButton.setAttribute('aria-pressed',active);
+  lastSpectrumSignature=null;
 }
 fullscreenButton.onclick=async()=>{
   try{
@@ -585,7 +601,7 @@ $('objectSelect').onchange=e=>{state.selected=e.target.value||null;updateUI();};
 $('settings').onclick=()=>{$('connection').hidden=!$('connection').hidden;$('settings').setAttribute('aria-expanded',!$('connection').hidden);};
 document.addEventListener('keydown',e=>{if(['INPUT','TEXTAREA','BUTTON'].includes(e.target.tagName))return;if(e.code==='Space'){e.preventDefault();$('pause').click();}if(e.key.toLowerCase()==='r')$('reset').click();if(e.key==='Escape')$('clearSelection').click();});
 function disconnect(){socketGeneration++;clearInterval(signalPathTimer);$('signalPath').hidden=true;if(socket){socket.close();socket=null;}negotiated=false;$('connect').textContent='连接';}
-function resetSource(source){disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;navigation.reset();heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.error='';selectorSignature='reset';document.querySelectorAll('[data-window]').forEach(b=>b.classList.toggle('active',b.dataset.window==='0'));}
+function resetSource(source){lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;navigation.reset();heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.error='';selectorSignature='reset';document.querySelectorAll('[data-window]').forEach(b=>b.classList.toggle('active',b.dataset.window==='0'));}
 for(const [value,label]of Object.entries(scenarios)){const option=document.createElement('option');option.value=value;option.textContent=label;$('scenario').append(option);}
 $('scenario').onchange=()=>{scenario=$('scenario').value;$('demo').click();};
 $('demo').onclick=async()=>{resetSource('demo');state.layout=await fetchJSON('fixtures/layout.json');demoStart=performance.now();demoTick=0;lastDemo=0;simulate(demoStart);};
