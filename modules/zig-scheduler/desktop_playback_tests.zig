@@ -115,14 +115,16 @@ test "FSA playback profile selects native AoIP without ASIO paths" {
 test "diagnostic archives default off and are independent of playback DSP" {
     var value = valid();
     try value.validate();
+    const baseline = value.processingConfig();
+    try std.testing.expect(baseline.limiter and baseline.ceiling == 0.99 and !baseline.neutral());
     try std.testing.expect(!value.recording.pcm and !value.recording.telemetrySnapshots);
     value.recording.pcm = true;
     try value.validate();
-    try std.testing.expect(!value.recording.telemetrySnapshots and value.processingConfig().neutral());
+    try std.testing.expect(!value.recording.telemetrySnapshots and std.meta.eql(value.processingConfig(), baseline));
     value.recording.pcm = false;
     value.recording.telemetrySnapshots = true;
     try value.validate();
-    try std.testing.expect(!value.recording.pcm and value.processingConfig().neutral());
+    try std.testing.expect(!value.recording.pcm and std.meta.eql(value.processingConfig(), baseline));
 }
 
 test "seven layouts share channel counts, routing and DSP dimensions across backends" {
@@ -228,9 +230,14 @@ test "legacy JSON defaults and partial DSP preserve the existing processing cont
     try std.testing.expect(p.channels == 12 and p.sample_rate == 48000 and p.limiter and p.ceiling == 0.8 and p.release_ms == 25 and p.lookahead_frames == 13);
     const old = valid();
     try old.validate();
-    const neutral = old.processingConfig();
-    try std.testing.expect(!neutral.limiter and neutral.lookahead_frames == 0 and neutral.master == 1);
-    for (0..12) |ch| try std.testing.expect(neutral.trim[ch] == 1 and neutral.delay_frames[ch] == 0);
+    const default_dsp = old.processingConfig();
+    try std.testing.expect(default_dsp.limiter and default_dsp.ceiling == 0.99 and default_dsp.lookahead_frames == 0 and default_dsp.master == 1);
+    for (0..12) |ch| try std.testing.expect(default_dsp.trim[ch] == 1 and default_dsp.delay_frames[ch] == 0);
+    var opt_out = valid();
+    opt_out.outputProcessing = .{ .limiter = .{ .enabled = false } };
+    try opt_out.validate();
+    const neutral = opt_out.processingConfig();
+    try std.testing.expect(!neutral.limiter and neutral.neutral() and neutral.lookahead_frames == 0 and neutral.master == 1);
 }
 
 test "DSP resource limits and malformed arrays reject before session creation" {

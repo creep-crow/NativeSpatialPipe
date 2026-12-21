@@ -1,11 +1,25 @@
 #include "fluent_menu.h"
 #include <stdio.h>
 #include <dwmapi.h>
-static int test_case,ticks,geometry_failed,phase;
+#define CASE_WATCHDOG_TIMER 2u
+#define CASE_WATCHDOG_MS 5000u
+static int test_case,ticks,geometry_failed,phase,case_timed_out;
+static int first_geometry_case=-1;
+static const char *first_geometry_reason=NULL;
 static POINT original_cursor;
 static FSA_MenuState live_state;
 static UINT live_action;
 static RECT before_removal;
+static void record_geometry_failure(const char *reason){
+    if(!geometry_failed){
+        first_geometry_case=test_case;
+        first_geometry_reason=reason;
+        printf("Popup case %d: FIRST geometry failure: %s\n",test_case,reason);
+    }else{
+        printf("Popup case %d: geometry failure: %s\n",test_case,reason);
+    }
+    geometry_failed=1;
+}
 static void open_extreme(HWND popup){
     SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);
     for(int i=0;i<12;i++)SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);
@@ -19,15 +33,29 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==FSA_WM_MENU_ACTION){
         live_action=(UINT)w;HWND popup=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio");
         if(w==311 && test_case>=35){live_state.extreme^=FSA_MENU_ROUTE_LOCK;live_state.frontend=5;fsa_popup_update(&live_state);phase=1;SetTimer(hwnd,1,250,NULL);return 0;}
-        if(test_case>=30){
-            live_state.extreme^=1u<<((UINT)w-410);fsa_popup_update(&live_state);
-            phase=1;SetTimer(hwnd,1,60,NULL);
-        }else SendMessageW(popup,WM_CLOSE,0,0);
+        if(popup)SendMessageW(popup,WM_CLOSE,0,0);
         return 0;
     }
     if(msg==WM_TIMER) {
+        if(w==CASE_WATCHDOG_TIMER){
+            KillTimer(hwnd,1);KillTimer(hwnd,CASE_WATCHDOG_TIMER);
+            case_timed_out=1;
+            printf("Popup case %d: TIMEOUT (phase=%d ticks=%d)\n",test_case,phase,ticks);
+            HWND popup=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio");
+            if(popup){SendMessageW(popup,WM_CLOSE,0,0);if(IsWindow(popup))DestroyWindow(popup);}
+            PostQuitMessage(1);
+            return 0;
+        }
         HWND popup=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio");
-        if(!popup) {if(++ticks>25) PostQuitMessage(1);return 0;}
+        if(!popup) {
+            if(++ticks>25){
+                KillTimer(hwnd,1);KillTimer(hwnd,CASE_WATCHDOG_TIMER);
+                case_timed_out=1;
+                printf("Popup case %d: TIMEOUT waiting for popup window (ticks=%d)\n",test_case,ticks);
+                PostQuitMessage(1);
+            }
+            return 0;
+        }
         KillTimer(hwnd,1);
         if(test_case>=35){
             if(test_case==36){SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);for(int i=0;i<4;i++)SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);return 0;}
@@ -36,8 +64,8 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
             }
             RECT now;GetWindowRect(popup,&now);
             int delta=(before_removal.bottom-before_removal.top)-(now.bottom-now.top);
-            if((test_case==35 && delta<=0) || (test_case==37 && delta>=0))geometry_failed=1;
-            if(!FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced"))geometry_failed=1;
+            if((test_case==35 && delta<=0) || (test_case==37 && delta>=0))record_geometry_failure("route-lock height delta");
+            if(!FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced"))record_geometry_failure("route-lock advanced submenu missing");
             SendMessageW(popup,WM_KEYDOWN,VK_ESCAPE,0);SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);
             for(int i=0;i<(test_case==35?3:4);i++)SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);
             SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);return 0;
@@ -45,12 +73,9 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         if(test_case>=30){
             if(!phase){
                 GetWindowRect(popup,&before_removal);open_extreme(popup);
-                if(test_case==32){live_state.available&=~((1u<<7)|(1u<<8)|(1u<<9)|(1u<<10));fsa_popup_update(&live_state);phase=1;SetTimer(hwnd,1,60,NULL);}
-                else{
-                    SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);
-                    for(int i=0;i<(test_case==30 || test_case>=33?1:2);i++)SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);
-                    SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);
-                }
+                if(test_case==32)live_state.available&=~((1u<<7)|(1u<<8)|(1u<<9)|(1u<<10));
+                else live_state.extreme^=(test_case==31?2u:4u);
+                fsa_popup_update(&live_state);phase=1;SetTimer(hwnd,1,60,NULL);
                 return 0;
             }
             RECT now;GetWindowRect(popup,&now);
@@ -65,14 +90,14 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
                     SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);return 0;
                 }
                 BOOL animation=TRUE,client=TRUE;SystemParametersInfoW(SPI_GETMENUANIMATION,0,&animation,0);SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&client,0);
-                if(animation && client && current>=before)geometry_failed=1;
+                if(animation && client && current>=before)record_geometry_failure("removal animation did not shrink");
                 phase=2;SetTimer(hwnd,1,220,NULL);return 0;
             }
             UINT dpi=GetDpiForWindow(popup);int stride=(MulDiv(before,96,dpi)-23)/14;
             int expected=MulDiv(stride*(test_case==32?4:2),dpi,96);
-            if(abs((before-current)-expected)>2 || now.bottom!=before_removal.bottom)geometry_failed=1;
+            if(abs((before-current)-expected)>2 || now.bottom!=before_removal.bottom)record_geometry_failure("removal final height or bottom anchor");
             HWND advanced=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced"),extreme=FindWindowW(L"FSAFluentPopup",L"NS Extreme");
-            if(!advanced || !extreme || GetWindow(extreme,GW_OWNER)!=advanced)geometry_failed=1;
+            if(!advanced || !extreme || GetWindow(extreme,GW_OWNER)!=advanced)record_geometry_failure("removal submenu ownership");
             SendMessageW(popup,WM_KEYDOWN,VK_ESCAPE,0);SendMessageW(popup,WM_KEYDOWN,VK_ESCAPE,0);
             SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);
             for(int i=0;i<(test_case==31?5:4);i++)SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);
@@ -88,10 +113,12 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
                 SendMessageW(popup,WM_KEYDOWN,VK_RIGHT,0);
                 HWND child=FindWindowW(L"FSAFluentPopup",L"NS Extreme");
                 HWND advanced=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced");
-                RECT a,b;GetWindowRect(advanced,&a);if(!child || GetWindow(child,GW_OWNER)!=advanced)geometry_failed=1;
-                else{GetWindowRect(child,&b);if(b.right>a.left && b.left<a.right)geometry_failed=1;}
+                RECT a,b;GetWindowRect(advanced,&a);if(!child || GetWindow(child,GW_OWNER)!=advanced)record_geometry_failure("NS Extreme submenu owner");
+                else{GetWindowRect(child,&b);if(b.right>a.left && b.left<a.right)record_geometry_failure("NS Extreme submenu overlap");}
                 SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);
-                for(int i=0;i<test_case-26;i++)SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);
+                SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);
+                if(test_case>=28 && IsWindow(popup))SendMessageW(popup,WM_CLOSE,0,0);
+                return 0;
             }
             SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);return 0;
         }
@@ -121,13 +148,13 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
                 phase=1;SetTimer(hwnd,1,250,NULL);return 0;
             }
             HWND child=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced");
-            if(!child){geometry_failed=1;SendMessageW(popup,WM_CLOSE,0,0);SetCursorPos(original_cursor.x,original_cursor.y);return 0;}
+            if(!child){record_geometry_failure("pointer submenu missing");SendMessageW(popup,WM_CLOSE,0,0);SetCursorPos(original_cursor.x,original_cursor.y);return 0;}
             UINT dpi=GetDpiForWindow(popup);
             if(phase==1) {
                 POINT margin={MulDiv(3,dpi,96),MulDiv(303,dpi,96)},screen=margin;
                 ClientToScreen(popup,&screen);SetCursorPos(screen.x,screen.y);
                 SendMessageW(popup,WM_MOUSEMOVE,0,MAKELPARAM(margin.x,margin.y));
-                if(!IsWindow(child))geometry_failed=1;
+                if(!IsWindow(child))record_geometry_failure("pointer margin closed submenu");
                 phase=2;SetTimer(hwnd,1,200,NULL);return 0;
             }
             if(phase==2) {
@@ -143,23 +170,35 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         }
         if(test_case>=10) {
             if(phase==0) {
+                HWND active_before=GetActiveWindow();
                 SendMessageW(popup,WM_KEYDOWN,VK_LEFT,0);
                 HWND child=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced");
                 DWORD border=0xfffffffeu;
                 LRESULT activation=SendMessageW(child,WM_MOUSEACTIVATE,(WPARAM)popup,MAKELPARAM(HTCLIENT,WM_LBUTTONDOWN));
-                if(!child || GetActiveWindow()!=popup || activation!=MA_NOACTIVATE){printf("Activation failure %d: child=%p active=%p root=%p result=%lld\n",test_case,(void*)child,(void*)GetActiveWindow(),(void*)popup,(long long)activation);geometry_failed=1;}
-                /* Border color is a setter-only DWM attribute; querying it is invalid. */
+                HWND active_after=GetActiveWindow();
+                if(!child || activation!=MA_NOACTIVATE || active_after==child || (active_before==popup && active_after!=popup)){
+                    printf("Activation failure %d: child=%p active_before=%p active_after=%p root=%p result=%lld\n",test_case,(void*)child,(void*)active_before,(void*)active_after,(void*)popup,(long long)activation);
+                    record_geometry_failure("submenu nonactivation");
+                }
+                /* Border color (DWMWA_BORDER_COLOR, 34) is a Windows 11+ setter-only attribute. */
                 HRESULT border_hr=DwmSetWindowAttribute(popup,34,&border,sizeof(border));
-                if(FAILED(border_hr)){printf("Border API failure: %lx\n",(unsigned long)border_hr);geometry_failed=1;}
+                if(FAILED(border_hr)){
+                    if(border_hr==E_INVALIDARG || border_hr==(HRESULT)0x80263001L /* DWM_E_COMPOSITIONDISABLED */){
+                        printf("Popup case %d: border attribute 34 unsupported on this OS/desktop (0x%lx)\n",test_case,(unsigned long)border_hr);
+                    }else{
+                        printf("Border API failure: 0x%lx\n",(unsigned long)border_hr);
+                        record_geometry_failure("border DWM attribute");
+                    }
+                }
                 if(test_case==10) {
                     SendMessageW(popup,WM_MOUSEMOVE,0,MAKELPARAM(70,20));
-                    if(IsWindow(child))geometry_failed=1;
+                    if(IsWindow(child))record_geometry_failure("submenu did not close on hover away");
                     SendMessageW(popup,WM_CLOSE,0,0);return 0;
                 }
                 SetCursorPos(0,0);SendMessageW(popup,WM_MOUSELEAVE,0,0);
                 phase=1;SetTimer(hwnd,1,750,NULL);return 0;
             }
-            if(FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced") || !IsWindowVisible(popup))geometry_failed=1;
+            if(FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced") || !IsWindowVisible(popup))record_geometry_failure("submenu mouseleave dismiss");
             SendMessageW(popup,WM_CLOSE,0,0);SetCursorPos(original_cursor.x,original_cursor.y);return 0;
         }
         if(test_case>=8) {
@@ -167,11 +206,11 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
                 POINT at={70,303};UINT dpi=GetDpiForWindow(popup);at.x=MulDiv(at.x,dpi,96);at.y=MulDiv(at.y,dpi,96);
                 POINT screen=at;ClientToScreen(popup,&screen);SetCursorPos(screen.x,screen.y);
                 SendMessageW(popup,WM_MOUSEMOVE,0,MAKELPARAM(at.x,at.y));
-                if(FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced"))geometry_failed=1;
+                if(FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced"))record_geometry_failure("submenu opened before hover delay");
                 phase=1;SetTimer(hwnd,1,100,NULL);return 0;
             }
             if(phase==1) {
-                if(FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced"))geometry_failed=1;
+                if(FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced"))record_geometry_failure("submenu opened too early");
                 if(test_case==9) {
                     POINT screen={70,20};ClientToScreen(popup,&screen);SetCursorPos(screen.x,screen.y);
                     SendMessageW(popup,WM_MOUSELEAVE,0,0);
@@ -179,7 +218,7 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
                 phase=2;SetTimer(hwnd,1,1100,NULL);return 0;
             }
             HWND child=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced");
-            if((test_case==8 && !child) || (test_case==9 && child))geometry_failed=1;
+            if((test_case==8 && !child) || (test_case==9 && child))record_geometry_failure("submenu hover delay outcome");
             SendMessageW(popup,WM_CLOSE,0,0);SetCursorPos(original_cursor.x,original_cursor.y);return 0;
         }
         if(test_case==0) {SendMessageW(popup,WM_KEYDOWN,VK_END,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);}
@@ -190,9 +229,9 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
             SendMessageW(popup,WM_KEYDOWN,VK_LEFT,0);
             HWND child=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced");
             GetWindowRect(popup,&after);
-            if(!child || !IsWindowVisible(popup) || !EqualRect(&before,&after))geometry_failed=1;
-            if(child){GetWindowRect(child,&child_rect);if(child_rect.right>before.left && child_rect.left<before.right)geometry_failed=1;}
-SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);}
+            if(!child || !IsWindowVisible(popup) || !EqualRect(&before,&after))record_geometry_failure("advanced submenu root stability");
+            if(child){GetWindowRect(child,&child_rect);if(child_rect.right>before.left && child_rect.left<before.right)record_geometry_failure("advanced submenu overlap");}
+            SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);}
         if(test_case==5){SendMessageW(popup,WM_KEYDOWN,VK_RIGHT,0);SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);for(int i=0;i<5;i++)SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);}
         if(test_case==6){SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);}
         if(test_case==7){SendMessageW(popup,WM_KEYDOWN,VK_RIGHT,0);SendMessageW(popup,WM_KEYDOWN,VK_ESCAPE,0);SendMessageW(popup,WM_KEYDOWN,VK_END,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);}
@@ -202,6 +241,7 @@ SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN
     return DefWindowProcW(hwnd,msg,w,l);
 }
 int main(int argc,char **argv) {
+    setvbuf(stdout,NULL,_IONBF,0);
     FSA_Language test_language=argc>1 && !strcmp(argv[1],"en")?FSA_EN:FSA_ZH;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HINSTANCE instance=GetModuleHandleW(NULL);
@@ -213,22 +253,30 @@ int main(int argc,char **argv) {
         FSA_MenuState preview={10,0,0,2047,FSA_EN,0,7,5,0,0};
         UINT command=fsa_popup(owner,&preview);printf("Preview command: %u\n",command);DestroyWindow(owner);return 0;
     }
-    UINT expected[]={205,0,101,0,206,209,200,205,0,0,0,0,206,106,209,106,100,102,105,105,107,108,103,109,110,104,410,412,411,413,107,103,103,107,0,106,200,107,209};int failed=0,skipped=0;
+    UINT expected[]={205,0,101,0,206,209,200,205,0,0,0,0,206,106,209,106,100,102,105,105,107,108,103,109,110,104,414,414,0,0,107,103,103,107,0,106,200,107,209};int failed=0,skipped=0;
     for(test_case=0;test_case<39;test_case++) {
         if(!pointer_available && (test_case==8 || test_case==9 || test_case==12)){printf("SKIP popup pointer case %d: input desktop unavailable\n",test_case);skipped++;continue;}
-        ticks=phase=0;live_action=0;GetCursorPos(&original_cursor);SetCursorPos(0,0);SetTimer(owner,1,250,NULL);
+        ticks=phase=case_timed_out=0;live_action=0;GetCursorPos(&original_cursor);SetCursorPos(0,0);
+        SetTimer(owner,1,250,NULL);
+        SetTimer(owner,CASE_WATCHDOG_TIMER,CASE_WATCHDOG_MS,NULL);
         FSA_MenuState state={2,1,0,test_case>=19?2047u:test_case==6?1u:test_case==17?125u:127u,test_language,test_case>=14 && test_case<19,7,0,0,test_case==5?FSA_CP_READABLE:0u};
+        if(test_case==26)state.edid=FSA_EDID_ELIGIBLE;
+        if(test_case==27)state.edid=FSA_EDID_ELIGIBLE|FSA_EDID_SUPPORTED;
+        if(test_case==29)state.edid=FSA_EDID_ELIGIBLE|FSA_EDID_BUSY;
         if(test_case==36 || test_case==37){state.extreme|=FSA_MENU_ROUTE_LOCK;state.frontend=5;}
         if(test_case==36){state.selected=6;state.nsp_locked=1;}
         if(test_case==38)state.extreme|=FSA_MENU_LOCK_PENDING;
         live_state=state;
+        printf("Popup case %d: start expected=%u\n",test_case,expected[test_case]);
         UINT actual=fsa_popup(owner,&state);
         if(test_case>=26 && test_case<30)actual=live_action;
         SetCursorPos(original_cursor.x,original_cursor.y);
         KillTimer(owner,1);
-        printf("Popup case %d: got %u expected %u geometry=%d\n",test_case,actual,expected[test_case],geometry_failed);
-        if(actual!=expected[test_case] || ticks>25) {failed=1;break;}
+        KillTimer(owner,CASE_WATCHDOG_TIMER);
+        printf("Popup case %d: end got=%u expected=%u geometry=%d timed_out=%d ticks=%d\n",test_case,actual,expected[test_case],geometry_failed,case_timed_out,ticks);
+        if(actual!=expected[test_case] || ticks>25 || case_timed_out) {failed=1;break;}
     }
-    printf("Popup command routing, submenu geometry, nonactivation and dismissal: %s; pointer cases skipped=%d\n",geometry_failed?"FAIL":"PASS",skipped);
+    if(geometry_failed)printf("First geometry failure: case %d (%s)\n",first_geometry_case,first_geometry_reason?first_geometry_reason:"unknown");
+    printf("Popup command routing, submenu geometry, nonactivation and dismissal: %s; pointer cases skipped=%d\n",(failed || geometry_failed)?"FAIL":"PASS",skipped);
     DestroyWindow(owner);return failed || geometry_failed;
 }

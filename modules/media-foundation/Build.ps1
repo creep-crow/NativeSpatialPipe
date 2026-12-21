@@ -41,7 +41,11 @@ try {
   if($LASTEXITCODE){throw 'Spatial test host build failed'}
   & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/mixer_test.cpp -o "$out/NspMixerTest.exe" -lole32
   if($LASTEXITCODE){throw 'Mixer regression host build failed'}
+  & "$out/NspMixerTest.exe"
+  if($LASTEXITCODE){throw 'Mixer regression tests failed'}
   & "$llvm/clang++.exe" -std=c++20 -O2 -static-libstdc++ -static-libgcc modules/media-foundation/src/queue_test.cpp -o "$out/NspQueueTest.exe" -lmf -lmfplat -lmfuuid -lole32 -lavrt
   if($LASTEXITCODE){throw 'Queue ownership regression host build failed'}
+  & "$out/NspQueueTest.exe"
+  if($LASTEXITCODE){throw 'Queue ownership regression tests failed'}
  }
 } finally { Pop-Location }
