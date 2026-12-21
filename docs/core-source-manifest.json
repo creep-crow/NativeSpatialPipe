@@ -80,13 +80,13 @@
     },
     {
       "path": "README.md",
-      "sha256": "0a089fab12c8f38de3a69b690899afd7c84d678f4bfec3d7d01c8ab819f187a3",
+      "sha256": "0aea4eedaa391f68b5a60d7cab3bb6b3b6d80a8e932993b3d65e59cec74e6a69",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "README.zh-CN.md",
-      "sha256": "708f6588d999e8fd0354092853b7f2a55d3cc7bf9b314f1f6a116d4d9d9cb31e",
+      "sha256": "f1bac2fc1c3f735664a5df4a1791696e5d4c91d1f37cb176efc0672883b32910",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
