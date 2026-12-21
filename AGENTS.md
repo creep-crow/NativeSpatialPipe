@@ -48,7 +48,12 @@ commands on `ubuntu-latest`:
 ```bash
 ruff check tools modules
 ruff format --check tools modules
-for file in modules/visualization-frontend/*.js; do node --check "$file"; done
+while IFS= read -r -d '' file; do
+  case "$file" in
+    modules/inferno-windows/*|modules/media-foundation/decoder/vendor/*|modules/audio-backends/third_party/*|modules/freesurround/vendor/*) continue ;;
+  esac
+  node --check "$file"
+done < <(git ls-files -z '*.js' '*.mjs')
 python tools/Check-MarkdownEncoding.py .
 pre-commit run --all-files
 python tools/ci/Verify-Candidate.py
@@ -75,12 +80,14 @@ This script executes:
    ```powershell
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/native-receiver/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/croksor/Cargo.toml '--' --check
+   cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/lsac-adapter/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/media-foundation/decoder/Cargo.toml '--' --check
    ```
 2. **Rust linting** (`clippy` offline with lockfiles, warnings denied):
    ```powershell
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/native-receiver/Cargo.toml '--' -D warnings
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --config tools/aoip/cargo-official-index.toml --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml '--' -D warnings
    $env:HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0'
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/media-foundation/decoder/Cargo.toml '--' -D warnings
    ```
@@ -106,24 +113,27 @@ Windows CI builds the product and runs isolated contracts with:
 Individual contract suites:
 
 ```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --lib --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml
 ./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product
 $env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/nsp-scheduler.exe"
 $env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"
 python modules/zig-scheduler/Test-Scheduler.py
-python -m unittest discover -s modules/pipeline-init -p 'test_*.py'
-python -m unittest discover -s modules/telemetry -p 'test_*.py'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-WebHostUser.ps1 -Python (Get-Command python.exe).Source -HostExecutable $env:NSP_SCHEDULER_TEST_EXE
+python -m unittest discover -s modules/pipeline-init -p 'test_*.py' -v
+python -m unittest discover -s modules/telemetry -p 'test_*.py' -v
+python -m unittest discover -s modules/croksor -p 'test_*.py' -v
+python -m unittest discover -s tools/edid-probe -p 'test_*.py' -v
+python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
 python tools/capture-profile/test_extract.py
 ```
 
-Frontend contract tests (cross-platform with Node 22):
+Node contract tests (cross-platform with Node 22):
 
 ```bash
-cd modules/visualization-frontend
-node test-data.js
-node test-configuration.js
-node test-configuration-page.js
-node test-i18n.js
+node modules/visualization-frontend/test-contrast.js
+(cd modules/visualization-frontend && npm run test:offline)
+node --test modules/browser-identity/atomic-file.test.mjs
 ```
 
 ## Updating `docs/core-source-manifest.json`

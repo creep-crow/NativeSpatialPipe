@@ -13,8 +13,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 1561,
-      "sha256": "6a7cc9269d9957b5f1b88284929ebbb72459a3943dedff5edc6039e1a9015d98"
+      "bytes": 1821,
+      "sha256": "988b33173b89b2ce06ca5ce9c7329ced570de1de409f9c36d925c50e198750d3"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -38,15 +38,15 @@
       "path": ".pre-commit-config.yaml",
       "sourcePath": ".pre-commit-config.yaml",
       "origin": "public-maintained",
-      "bytes": 2189,
-      "sha256": "3405fb317de69b4e19e8fe6276357a6e5406c801fb817c5c7ea54b644ab5f6d0"
+      "bytes": 2249,
+      "sha256": "a19e657ef304f5e9bd9588bcc7059e414087454bc32829b72939d22831f6ba52"
     },
     {
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 5497,
-      "sha256": "a5b6fc9791fbcc0f4346d62471b433bdc444399dd30c0b2d67f263ba2b0d18f9"
+      "bytes": 6491,
+      "sha256": "fe30779c39238045e0047e6813bf4ef6c27a6f70470a39fea35c1e9a6e71538f"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -2930,19 +2930,19 @@
       "path": "modules/lsac-adapter/src/lib.rs",
       "sourcePath": "modules/lsac-adapter/src/lib.rs",
       "sourceSha256": "057ad513fd4a39d2b1b7dc15489500227cbdacfe87f7f482719746eca6e10ff7",
-      "sha256": "d1343f6ae1012c7c501f8e22844f0a3c45c1bf4985333aed50683c64d982c9dc"
+      "sha256": "a09747fe6725b940a71dad1ddb943bece2f7b18c1ad60f314dd938fe8a904b88"
     },
     {
       "path": "modules/lsac-adapter/src/loudness.rs",
       "sourcePath": "modules/lsac-adapter/src/loudness.rs",
       "sourceSha256": "4b8117b7ba14cb415e7df8cf298a6c4624db379a56253d1b023ccf5c65497d42",
-      "sha256": "4b8117b7ba14cb415e7df8cf298a6c4624db379a56253d1b023ccf5c65497d42"
+      "sha256": "1607f6cacacbbf70507464c318e885118f10041e71dd2b0ce5dcc619b2c3eaaa"
     },
     {
       "path": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourcePath": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourceSha256": "ef5566498edd724570ab3e9aa96c92730ece5767dfd5dc7b0b20801f6a90212c",
-      "sha256": "172c91b172c35e71fe52c8bdce10a358a9a0bde538925a3371ac8bb02b58c96a"
+      "sha256": "46c68eb4d79aa2239846253b9e2976bd5c25b0cf125a3c30548594111280e168"
     },
     {
       "path": "modules/lsac-capture/Prepare-FieldViewer.ps1",
@@ -5655,8 +5655,8 @@
       "path": "tools/ci/Lint-Windows.ps1",
       "sourcePath": "tools/ci/Lint-Windows.ps1",
       "origin": "public-maintained",
-      "bytes": 4722,
-      "sha256": "3d7908ade4d47442d52cf48cbe26298e157e1a67fa2194bdb31684f4883dd5d8"
+      "bytes": 4825,
+      "sha256": "c625aedb886caacf23f6fc8d2c9e6eaf855d1f0bceb63e3d7fe7bafb8f54a511"
     },
     {
       "path": "tools/ci/Package-Release.py",
@@ -5666,7 +5666,7 @@
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
-      "sha256": "2d008492078cb4dd781887a2cdebe7744b171755e949d0d215272c03bf5e4fd7",
+      "sha256": "b0654832c94bf568826dfdd127054c65c8ba4280517fcb4fcd70e80f302233e0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
