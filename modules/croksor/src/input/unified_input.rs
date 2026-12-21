@@ -934,7 +934,11 @@ impl Ingress {
     }
 
     pub(crate) fn upmixed_bed(&mut self, packet: &Packet) -> Option<&[f32]> {
-        self.upmix.as_mut()?.joint.read_planar(packet.upmix_ticket?)
+        self.upmix
+            .as_mut()?
+            .joint
+            .read_planar(packet.upmix_ticket?)
+            .filter(|bed| bed.iter().all(|value| value.is_finite()))
     }
 
     pub(crate) fn next(

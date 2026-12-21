@@ -4,8 +4,15 @@ const original={renderer:'roar',bridgeDll:'C:/bridge.dll',asioDll:'C:/asio.dll',
 const prepared=prepare(original,'playback');
 assert.equal(original.outputProcessing,undefined);
 assert.equal(prepared.outputProcessing.trim.length,12);
-assert.equal(prepared.outputProcessing.limiter.enabled,false);
+assert.equal(prepared.outputProcessing.limiter.enabled,true);
+assert.equal(prepared.outputProcessing.limiter.ceiling,0.99);
 assert.equal(prepared.startupTimeoutMs,120000);
+const omittedLimiterRoundTrip=finish(prepare(original,'playback'));
+assert.deepEqual(omittedLimiterRoundTrip.outputProcessing.limiter,{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:0});
+const explicitDisabledRoundTrip=finish(prepare({...original,outputProcessing:{limiter:{enabled:false,ceiling:0.85,releaseMs:120,lookaheadFrames:48}}},'playback'));
+assert.deepEqual(explicitDisabledRoundTrip.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:120,lookaheadFrames:48});
+const lsacLimiterRoundTrip=finish(prepare({...original,outputBackend:'wasapi',lsac:{enabled:true,filterFile:'C:/f.nbf',limiter:{enabled:false,ceiling:0.8}}},'playback'));
+assert.deepEqual(lsacLimiterRoundTrip.lsac.limiter,{enabled:false,ceiling:0.8,releaseMs:50,lookaheadFrames:0});
 assert.equal(prepare({...original,renderer:'olr'},'playback').renderer,'roar');
 setPath(prepared,'outputProcessing.trim.2',.7);
 assert.equal(prepared.outputProcessing.trim[2],.7);

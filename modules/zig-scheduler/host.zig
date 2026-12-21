@@ -6,6 +6,7 @@ const primary_election = @import("primary_election.zig");
 const playback = @import("output_playback.zig");
 const asio = @import("asio_control.zig");
 const teardown = @import("host_teardown.zig");
+const SocketIO = @import("socket_io.zig").SocketIO;
 const a = u.a;
 const c = u.c;
 
@@ -19,7 +20,6 @@ fn sleepMs(ms: u64) void {
 const Telemetry = struct {
     process: u.Process,
     control: std.net.Stream,
-    reader: std.io.BufferedReader(4096, std.net.Stream.Reader),
     secret: [32]u8,
     udp: std.net.Address,
     healthy: bool = true,
@@ -36,7 +36,7 @@ const Telemetry = struct {
         const script = try u.join(&.{ root, "modules/telemetry/standalone.py" });
         defer a.free(script);
         var process = try u.spawn(&.{ python, script, "--control-port", controlPort, "--secret", secretHex, "--http-port", port, "--origin", origin, "--output-layout", output_layout, "--observed-dir", observed });
-        errdefer process.close();
+        errdefer process.terminateAndClose(0);
         const deadline = c.GetTickCount64() + 10000;
         var stream: ?std.net.Stream = null;
         while (c.GetTickCount64() < deadline) {
@@ -51,13 +51,14 @@ const Telemetry = struct {
         }
         const control = stream orelse return error.TelemetryTimeout;
         errdefer control.close();
-        timeout(control, 10000);
-        const auth = try u.line(control, 4096);
+        var io = try SocketIO.init(control, 10000);
+        var buffered = std.io.bufferedReader(io.reader());
+        const auth = try buffered.reader().readUntilDelimiterAlloc(a, '\n', 4096);
         defer a.free(auth);
         var parsed = try u.parse(auth);
         defer parsed.deinit();
         if (!std.mem.eql(u8, try u.string(u.field(parsed.value, "secret")), secretHex)) return error.TelemetryAuthentication;
-        const info = try u.line(control, 4096);
+        const info = try buffered.reader().readUntilDelimiterAlloc(a, '\n', 4096);
         defer a.free(info);
         var details = try u.parse(info);
         defer details.deinit();
@@ -65,28 +66,24 @@ const Telemetry = struct {
         const address = u.field(details.value, "udp");
         if (address != .array or address.array.items.len != 2) return error.TelemetryAddress;
         const udp = try std.net.Address.parseIp4(try u.string(address.array.items[0]), @intCast(try u.number(address.array.items[1])));
-        timeout(control, 2000);
-        return .{ .process = process, .control = control, .reader = std.io.bufferedReader(control.reader()), .secret = secret, .udp = udp, .info = try a.dupe(u8, info) };
-    }
-    fn timeout(stream: std.net.Stream, ms: u32) void {
-        _ = c.setsockopt(@intFromPtr(stream.handle), c.SOL_SOCKET, c.SO_RCVTIMEO, @ptrCast(&ms), 4);
-        _ = c.setsockopt(@intFromPtr(stream.handle), c.SOL_SOCKET, c.SO_SNDTIMEO, @ptrCast(&ms), 4);
+        return .{ .process = process, .control = control, .secret = secret, .udp = udp, .info = try a.dupe(u8, info) };
     }
     pub fn query(self: *Telemetry, command: []const u8) ![]u8 {
         if (!self.healthy) return error.TelemetryUnavailable;
         errdefer self.healthy = false;
         const msg = try u.json(command);
         defer a.free(msg);
-        try self.control.writeAll(msg);
-        try self.control.writeAll("\n");
-        return self.reader.reader().readUntilDelimiterAlloc(a, '\n', 8 * 1024 * 1024);
+        var io = try SocketIO.init(self.control, 2000);
+        try io.writer().writeAll(msg);
+        try io.writer().writeAll("\n");
+        var buffered = std.io.bufferedReader(io.reader());
+        return buffered.reader().readUntilDelimiterAlloc(a, '\n', 8 * 1024 * 1024);
     }
     pub fn close(self: *Telemetry) void {
         const result = self.query("stop") catch null;
         if (result) |bytes| a.free(bytes);
         self.control.close();
-        _ = c.WaitForSingleObject(self.process.handle, 3000);
-        self.process.close();
+        self.process.terminateAndClose(3000);
         a.free(self.info);
     }
 };
@@ -829,4 +826,108 @@ fn finalTelemetry(bridge: *Bridge) ![]u8 {
     const history3600 = try bridge.telemetry.query("history3600");
     defer a.free(history3600);
     return u.fmt("{{\"status\":{s},\"snapshot\":{s},\"history600\":{s},\"history3600\":{s},\"bridgeForwardedOutputBlocks\":{d},\"bridgeSendErrors\":{d}}}", .{ status, snapshot, history600, history3600, bridge.forwarded, bridge.dropped });
+}
+
+test "Process.terminateAndClose terminates hung child and clears handle" {
+    var child = try u.spawn(&.{ "python.exe", "-c", "import time; time.sleep(30)" });
+    const pid = child.pid;
+    try std.testing.expect((try u.processIdentity(pid)) != null);
+    child.terminateAndClose(0);
+    try std.testing.expect(child.handle == null);
+    try std.testing.expect((try u.processIdentity(pid)) == null);
+}
+
+test "Telemetry.start terminates child and releases port on authentication failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root_dir);
+    const script_path = try u.join(&.{ root_dir, "modules/telemetry/standalone.py" });
+    defer a.free(script_path);
+    const pid_path = try u.join(&.{ root_dir, "child.pid" });
+    defer a.free(pid_path);
+    try u.write(
+        script_path,
+        "import argparse, json, os, socket, time\n" ++
+            "p = argparse.ArgumentParser()\n" ++
+            "p.add_argument('--control-port', type=int, required=True)\n" ++
+            "p.add_argument('--secret', required=True)\n" ++
+            "p.add_argument('--http-port', type=int, required=True)\n" ++
+            "p.add_argument('--origin', default='')\n" ++
+            "p.add_argument('--output-layout', default='7.1.4')\n" ++
+            "p.add_argument('--observed-dir', required=True)\n" ++
+            "args = p.parse_args()\n" ++
+            "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n" ++
+            "if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):\n" ++
+            "    srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)\n" ++
+            "srv.bind(('127.0.0.1', args.http_port))\n" ++
+            "srv.listen(1)\n" ++
+            "with open(os.path.join(args.observed_dir, 'child.pid'), 'w', encoding='utf-8') as f:\n" ++
+            "    f.write(str(os.getpid()))\n" ++
+            "ctrl = socket.create_connection(('127.0.0.1', args.control_port), timeout=5)\n" ++
+            "ctrl.sendall((json.dumps({'secret': 'wrong'}) + '\\n').encode('utf-8'))\n" ++
+            "time.sleep(30)\n",
+    );
+    var probe = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{});
+    const port = probe.listen_address.getPort();
+    probe.deinit();
+    const port_str = try u.fmt("{d}", .{port});
+    defer a.free(port_str);
+    try std.testing.expectError(
+        error.TelemetryAuthentication,
+        Telemetry.start(root_dir, "python.exe", port_str, "http://127.0.0.1:8765", "7.1.4", root_dir),
+    );
+    const pid_bytes = try u.read(pid_path);
+    defer a.free(pid_bytes);
+    const child_pid = try std.fmt.parseInt(u32, std.mem.trim(u8, pid_bytes, " \r\n\t"), 10);
+    try std.testing.expect((try u.processIdentity(child_pid)) == null);
+    var rebound = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{});
+    rebound.deinit();
+}
+
+test "Telemetry.close terminates hung child and releases port after timeout" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root_dir);
+    const script_path = try u.join(&.{ root_dir, "modules/telemetry/standalone.py" });
+    defer a.free(script_path);
+    try u.write(
+        script_path,
+        "import argparse, json, socket, time\n" ++
+            "p = argparse.ArgumentParser()\n" ++
+            "p.add_argument('--control-port', type=int, required=True)\n" ++
+            "p.add_argument('--secret', required=True)\n" ++
+            "p.add_argument('--http-port', type=int, required=True)\n" ++
+            "p.add_argument('--origin', default='')\n" ++
+            "p.add_argument('--output-layout', default='7.1.4')\n" ++
+            "p.add_argument('--observed-dir', required=True)\n" ++
+            "args = p.parse_args()\n" ++
+            "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n" ++
+            "if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):\n" ++
+            "    srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)\n" ++
+            "srv.bind(('127.0.0.1', args.http_port))\n" ++
+            "srv.listen(1)\n" ++
+            "ctrl = socket.create_connection(('127.0.0.1', args.control_port), timeout=5)\n" ++
+            "ctrl.sendall((json.dumps({'secret': args.secret}) + '\\n').encode('utf-8'))\n" ++
+            "ctrl.sendall((json.dumps({'udp': ['127.0.0.1', 9999]}) + '\\n').encode('utf-8'))\n" ++
+            "time.sleep(30)\n",
+    );
+    var probe = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{});
+    const port = probe.listen_address.getPort();
+    probe.deinit();
+    const port_str = try u.fmt("{d}", .{port});
+    defer a.free(port_str);
+    var telemetry = try Telemetry.start(root_dir, "python.exe", port_str, "http://127.0.0.1:8765", "7.1.4", root_dir);
+    const child_pid = telemetry.process.pid;
+    try std.testing.expect((try u.processIdentity(child_pid)) != null);
+    const started_ms = c.GetTickCount64();
+    telemetry.close();
+    const elapsed_ms = c.GetTickCount64() - started_ms;
+    try std.testing.expect(!telemetry.healthy);
+    try std.testing.expect(elapsed_ms >= 4_000 and elapsed_ms < 15_000);
+    try std.testing.expect(telemetry.process.handle == null);
+    try std.testing.expect((try u.processIdentity(child_pid)) == null);
+    var rebound = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{});
+    rebound.deinit();
 }
