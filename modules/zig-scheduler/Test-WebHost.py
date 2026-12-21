@@ -677,13 +677,18 @@ def main():
                 mock_token = "mock-backend-token"
 
                 class MockBackendHandler(http.server.BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
                     def log_message(self, format, *args):
                         return
 
                     def do_POST(self):
+                        self.close_connection = True
                         auth = self.headers.get("Authorization")
                         if auth != f"Bearer {mock_token}":
                             self.send_response(403)
+                            self.send_header("Content-Length", "0")
+                            self.send_header("Connection", "close")
                             self.end_headers()
                             return
                         length = int(self.headers.get("Content-Length", "0"))
@@ -737,12 +742,15 @@ def main():
                             }
                         else:
                             self.send_response(404)
+                            self.send_header("Content-Length", "0")
+                            self.send_header("Connection", "close")
                             self.end_headers()
                             return
                         encoded_reply = json.dumps(reply).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(encoded_reply)))
+                        self.send_header("Connection", "close")
                         self.end_headers()
                         self.wfile.write(encoded_reply)
 
