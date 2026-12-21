@@ -42,7 +42,7 @@ pre-commit run --hook-stage manual --all-files
 
 ## Fast Static Checks (Linux CI: `.github/workflows/lint.yml`)
 
-Every pull request to `main` or `alpha-dev` runs these strict check-only
+Every push and pull request to `main` or `alphadev` runs these strict check-only
 commands on `ubuntu-latest`:
 
 ```bash

@@ -367,7 +367,7 @@ fn telemetryLive(port: u16) bool {
     const stream = std.net.tcpConnectToAddress(address) catch return false;
     defer stream.close();
     var io = SocketIO.init(stream, 300) catch return false;
-    io.writer().writeAll("GET /v1/routes/native-route/snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") catch return false;
+    io.writer().writeAll("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") catch return false;
     var prefix: [12]u8 = undefined;
     io.reader().readNoEof(&prefix) catch return false;
     return std.mem.eql(u8, &prefix, "HTTP/1.1 200") or std.mem.eql(u8, &prefix, "HTTP/1.0 200");
@@ -493,23 +493,96 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
         if (controller.exitRequested and (std.mem.eql(u8, controller.state, "idle") or std.mem.eql(u8, controller.state, "stopped"))) break;
         const connection = server.accept() catch |err| {
             if (err != error.WouldBlock) return err;
-            c.Sleep(50);
+            _ = try SocketIO.waitReadable(server.stream, 50);
             continue;
         };
         defer connection.stream.close();
         if (handle(&controller, connection.stream, token) catch false) break;
     }
 }
-pub fn request(home: []const u8, action: []const u8, value: anytype) ![]u8 {
-    const path = try u.join(&.{ home, "runtime.json" });
-    defer a.free(path);
-    var runtime = try u.load(path);
-    defer runtime.deinit();
-    if (!std.mem.eql(u8, u.string(u.field(runtime.value, "scheduler")) catch "", "zig")) return error.BackendIsNotZig;
-    const port: u16 = @intCast(try u.number(u.field(runtime.value, "port")));
-    const token = try u.string(u.field(runtime.value, "token"));
-    const body = try u.json(value);
-    defer a.free(body);
+const RuntimeEndpoint = struct {
+    port: u16,
+    token: []u8,
+    from_cache: bool,
+    fn deinit(self: RuntimeEndpoint) void {
+        a.free(self.token);
+    }
+};
+const RuntimeCache = struct {
+    mutex: std.Thread.Mutex = .{},
+    path: ?[]u8 = null,
+    mtime: i128 = 0,
+    port: u16 = 0,
+    token: ?[]u8 = null,
+    loads: usize = 0,
+    fn clearLocked(self: *RuntimeCache) void {
+        if (self.path) |p| a.free(p);
+        if (self.token) |t| a.free(t);
+        self.path = null;
+        self.token = null;
+        self.mtime = 0;
+        self.port = 0;
+    }
+    fn invalidate(self: *RuntimeCache, path: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.path) |cached| {
+            if (std.mem.eql(u8, cached, path)) self.clearLocked();
+        }
+    }
+    fn get(self: *RuntimeCache, path: []const u8, force_reload: bool) !RuntimeEndpoint {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const stat = std.fs.cwd().statFile(path) catch |err| {
+            self.clearLocked();
+            return err;
+        };
+        if (!force_reload) {
+            if (self.path) |cached_path| {
+                if (self.token) |cached_token| {
+                    if (std.mem.eql(u8, cached_path, path) and self.mtime == stat.mtime) {
+                        return .{ .port = self.port, .token = try a.dupe(u8, cached_token), .from_cache = true };
+                    }
+                }
+            }
+        }
+        var runtime = u.load(path) catch |err| {
+            self.clearLocked();
+            return err;
+        };
+        defer runtime.deinit();
+        if (!std.mem.eql(u8, u.string(u.field(runtime.value, "scheduler")) catch "", "zig")) {
+            self.clearLocked();
+            return error.BackendIsNotZig;
+        }
+        const port: u16 = std.math.cast(u16, u.number(u.field(runtime.value, "port")) catch |err| {
+            self.clearLocked();
+            return err;
+        }) orelse {
+            self.clearLocked();
+            return error.InvalidPort;
+        };
+        const token = u.string(u.field(runtime.value, "token")) catch |err| {
+            self.clearLocked();
+            return err;
+        };
+        const cached_path = try a.dupe(u8, path);
+        errdefer a.free(cached_path);
+        const cached_token = try a.dupe(u8, token);
+        errdefer a.free(cached_token);
+        const caller_token = try a.dupe(u8, token);
+        errdefer a.free(caller_token);
+        self.clearLocked();
+        self.path = cached_path;
+        self.mtime = stat.mtime;
+        self.port = port;
+        self.token = cached_token;
+        self.loads += 1;
+        return .{ .port = port, .token = caller_token, .from_cache = false };
+    }
+};
+var runtime_cache = RuntimeCache{};
+fn sendBackendRequest(port: u16, token: []const u8, action: []const u8, body: []const u8) ![]u8 {
     const stream = try std.net.tcpConnectToAddress(try std.net.Address.parseIp4("127.0.0.1", port));
     defer stream.close();
     var io = try SocketIO.init(stream, 2000);
@@ -518,9 +591,32 @@ pub fn request(home: []const u8, action: []const u8, value: anytype) ![]u8 {
     try io.writer().writeAll(message);
     const reply = try io.reader().readAllAlloc(a, 1024 * 1024);
     defer a.free(reply);
+    if (std.mem.startsWith(u8, reply, "HTTP/1.1 403 ") or std.mem.startsWith(u8, reply, "HTTP/1.0 403 ")) return error.BackendUnauthorized;
     if (!std.mem.startsWith(u8, reply, "HTTP/1.1 200 ")) return error.BackendRejected;
     const start = (std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.BadResponse) + 4;
     return a.dupe(u8, reply[start..]);
+}
+pub fn request(home: []const u8, action: []const u8, value: anytype) ![]u8 {
+    const path = try u.join(&.{ home, "runtime.json" });
+    defer a.free(path);
+    const body = try u.json(value);
+    defer a.free(body);
+    var retried = false;
+    while (true) {
+        const endpoint = try runtime_cache.get(path, retried);
+        defer endpoint.deinit();
+        const response = sendBackendRequest(endpoint.port, endpoint.token, action, body) catch |err| {
+            const stale_err = err == error.ConnectionRefused or err == error.BackendUnauthorized;
+            if (!retried and endpoint.from_cache and stale_err) {
+                runtime_cache.invalidate(path);
+                retried = true;
+                continue;
+            }
+            if (stale_err) runtime_cache.invalidate(path);
+            return if (err == error.BackendUnauthorized) error.BackendRejected else err;
+        };
+        return response;
+    }
 }
 
 test "replacement backend retires an orphan and repeated recovery has consistent status" {
@@ -649,4 +745,140 @@ test "replacement backend retires an orphan and repeated recovery has consistent
         try std.testing.expectEqualStrings("stopped", try u.string(u.field(disk.value, "state")));
         std.debug.print("{s} recovery + 3 adapter reads + backend read: {d} us\n", .{ mode, @divTrunc(std.time.nanoTimestamp() - before, 1000) });
     }
+}
+
+test "telemetryLive queries /v1/status and maps 200 and 404" {
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer server.deinit();
+    const port = server.listen_address.getPort();
+    var saw_status_path = std.atomic.Value(u32).init(0);
+    const MockTelemetry = struct {
+        fn run(listener: *std.net.Server, seen: *std.atomic.Value(u32)) void {
+            const replies = [_][]const u8{
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"status\":\"live\"}",
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 34\r\nConnection: close\r\n\r\n{\"error\":\"not-found-or-not-ready\"}",
+            };
+            for (replies) |reply| {
+                const connection = while (true) {
+                    const accepted = listener.accept() catch |err| {
+                        if (err != error.WouldBlock) return;
+                        _ = SocketIO.waitReadable(listener.stream, 50) catch return;
+                        continue;
+                    };
+                    break accepted;
+                };
+                defer connection.stream.close();
+                var io = SocketIO.init(connection.stream, 2000) catch return;
+                var req: [256]u8 = undefined;
+                const count = io.read(&req) catch return;
+                if (std.mem.startsWith(u8, req[0..count], "GET /v1/status HTTP/1.1\r\n")) {
+                    _ = seen.fetchAdd(1, .release);
+                }
+                io.writer().writeAll(reply) catch return;
+            }
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, MockTelemetry.run, .{ &server, &saw_status_path });
+    var thread_joined = false;
+    defer if (!thread_joined) thread.join();
+    try std.testing.expect(telemetryLive(port));
+    try std.testing.expect(!telemetryLive(port));
+    thread.join();
+    thread_joined = true;
+    try std.testing.expectEqual(@as(u32, 2), saw_status_path.load(.acquire));
+}
+
+test "runtime.json cache parses once and reloads on token or port change" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const runtime = try u.join(&.{ home, "runtime.json" });
+    defer a.free(runtime);
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0 };
+    var server1 = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    var server1_open = true;
+    defer if (server1_open) server1.deinit();
+    const tokens = [_][]const u8{ "token-1", "token-2", "token-3" };
+    var token_index = std.atomic.Value(usize).init(0);
+    var stop1 = std.atomic.Value(bool).init(false);
+    const MockBackend = struct {
+        fn run(listener: *std.net.Server, manager: *Controller, stop: *std.atomic.Value(bool), idx: *std.atomic.Value(usize), all_tokens: *const [3][]const u8) void {
+            while (!stop.load(.acquire)) {
+                const connection = listener.accept() catch |err| {
+                    if (err != error.WouldBlock) break;
+                    _ = SocketIO.waitReadable(listener.stream, 20) catch break;
+                    continue;
+                };
+                defer connection.stream.close();
+                _ = handle(manager, connection.stream, all_tokens[idx.load(.acquire)]) catch {};
+            }
+        }
+    };
+    const thread1 = try std.Thread.spawn(.{}, MockBackend.run, .{ &server1, &controller, &stop1, &token_index, &tokens });
+    var thread1_joined = false;
+    defer if (!thread1_joined) {
+        stop1.store(true, .release);
+        thread1.join();
+    };
+    try u.writeJson(runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .port = server1.listen_address.getPort(), .token = "token-1" });
+    runtime_cache.invalidate(runtime);
+    const loads_before = runtime_cache.loads;
+    for (0..3) |_| {
+        const reply = try request(home, "status", struct {}{});
+        defer a.free(reply);
+        var parsed = try u.parse(reply);
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("ready", try u.string(u.field(parsed.value, "backend")));
+    }
+    try std.testing.expectEqual(loads_before + 1, runtime_cache.loads);
+
+    // Rotate token on same port; cache reloads transparently via mtime or 403.
+    token_index.store(1, .release);
+    try u.writeJson(runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .port = server1.listen_address.getPort(), .token = "token-2" });
+    const after_token = try request(home, "status", struct {}{});
+    defer a.free(after_token);
+    try std.testing.expectEqual(loads_before + 2, runtime_cache.loads);
+
+    // Stop server1 and move backend to a new port and token.
+    stop1.store(true, .release);
+    thread1.join();
+    thread1_joined = true;
+    server1.deinit();
+    server1_open = false;
+
+    var server2 = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer server2.deinit();
+    var stop2 = std.atomic.Value(bool).init(false);
+    token_index.store(2, .release);
+    const thread2 = try std.Thread.spawn(.{}, MockBackend.run, .{ &server2, &controller, &stop2, &token_index, &tokens });
+    defer {
+        stop2.store(true, .release);
+        thread2.join();
+    }
+    try u.writeJson(runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .port = server2.listen_address.getPort(), .token = "token-3" });
+    const after_port = try request(home, "status", struct {}{});
+    defer a.free(after_port);
+    try std.testing.expectEqual(loads_before + 3, runtime_cache.loads);
+}
+
+test "SocketIO.waitReadable wakes immediately on connect and honors timeout" {
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer server.deinit();
+    try std.testing.expect(!(try SocketIO.waitReadable(server.stream, 50)));
+    const Client = struct {
+        fn connect(address: std.net.Address) void {
+            c.Sleep(5);
+            const stream = std.net.tcpConnectToAddress(address) catch return;
+            stream.close();
+        }
+    };
+    const before = std.time.nanoTimestamp();
+    const thread = try std.Thread.spawn(.{}, Client.connect, .{server.listen_address});
+    defer thread.join();
+    try std.testing.expect(try SocketIO.waitReadable(server.stream, 2000));
+    const elapsed_ms = @divTrunc(std.time.nanoTimestamp() - before, 1_000_000);
+    try std.testing.expect(elapsed_ms < 500);
+    const connection = try server.accept();
+    connection.stream.close();
 }

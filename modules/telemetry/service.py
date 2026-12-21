@@ -169,8 +169,7 @@ def run(
         def log_message(self, *args):
             pass
 
-        def reply(self, value, code=200):
-            body = encode(value)
+        def reply_bytes(self, body, code=200):
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -180,6 +179,9 @@ def run(
                 self.send_header("Vary", "Origin")
             self.end_headers()
             self.wfile.write(body)
+
+        def reply(self, value, code=200):
+            self.reply_bytes(encode(value), code)
 
         def do_GET(self):
             origin = self.headers.get("Origin")
@@ -204,9 +206,14 @@ def run(
                     self.reply(value)
                 return
             try:
+                raw_body = None
+                value = None
                 with lock:
                     if path.path == "/v1/capabilities":
                         value = engine.capabilities()
+                    elif path.path == "/v1/status":
+                        status = engine.status()
+                        value = status if status["status"] == "live" else None
                     elif path.path == "/v1/routes/native-route/layout":
                         value = engine.layout()
                     elif path.path == "/v1/routes/native-route/history":
@@ -220,16 +227,18 @@ def run(
                             args.get("band", ["all"])[0],
                         )
                     elif path.path == "/v1/routes/native-route/snapshot":
-                        value = (
+                        latest = (
                             engine.latest
                             if engine.status()["status"] == "live"
                             else None
                         )
+                        if latest is not None:
+                            raw_body = snapshot_bytes(latest)
                     elif path.path == "/internal/status" and debug:
                         value = engine.status()
-                    else:
-                        value = None
-                if value is None:
+                if raw_body is not None:
+                    self.reply_bytes(raw_body)
+                elif value is None:
                     self.reply({"error": "not-found-or-not-ready"}, 404)
                 else:
                     self.reply(value)

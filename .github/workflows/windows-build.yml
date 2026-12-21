@@ -2,9 +2,9 @@ name: Public Windows candidate
 
 on:
   push:
-    branches: [alpha-dev]
+    branches: [main, alphadev]
   pull_request:
-    branches: [main, alpha-dev]
+    branches: [main, alphadev]
   workflow_dispatch:
 
 permissions:
@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: public-windows-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   source-and-contracts:

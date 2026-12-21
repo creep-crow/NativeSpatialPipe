@@ -375,7 +375,7 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
         }
         const connection = server.accept() catch |err| {
             if (err != error.WouldBlock) return err;
-            c.Sleep(50);
+            _ = try SocketIO.waitReadable(server.stream, 50);
             continue;
         };
         defer connection.stream.close();
