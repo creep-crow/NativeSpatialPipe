@@ -2,9 +2,8 @@
 
 The Windows workflow validates the cleaned public checkout using the current
 `modules/` ownership and `tools/Build-Product.ps1` entry point. It is independent
-of downstream development builds. Push validation runs on public `alpha-dev`.
-Promoting that validated commit to `main` does not repeat the workflow. Pull
-requests to either branch and manual dispatch remain available, with read-only
+of downstream development builds. Push and pull request validation runs on
+public `main` and `alphadev`. Manual dispatch remains available, with read-only
 repository permissions.
 
 ## Jobs and inputs
