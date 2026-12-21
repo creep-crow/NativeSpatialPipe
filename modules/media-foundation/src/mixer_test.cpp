@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Differential reference deliberately retains the original sample-first loop.
+#ifdef _WIN32
 #include "decoder.h"
+#else
+#include "../include/nsp_decoder.h"
+#endif
 #include "spatial_mixer.h"
 #include "spsc_ring.h"
 #include <atomic>
@@ -8,12 +12,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <new>
 #include <thread>
 #include <vector>
+static_assert(sizeof(NspFrame) == 80, "NspFrame ABI size mismatch");
 static std::atomic<uint64_t> allocations{0};
 void *operator new(size_t n) {
   allocations++;
@@ -37,7 +43,7 @@ static uint64_t key(uint8_t label, uint32_t id) {
   return label == 23 ? 3 : label;
 }
 static std::array<double, 3> fixed(uint8_t label) {
-  return {label * .01, .5, -.25};
+  return SpatialMixer::fixedPosition(label);
 }
 struct Reference {
   using Pose = SpatialMixer::Pose;
@@ -49,6 +55,11 @@ struct Reference {
   uint32_t channels = 0;
   std::atomic<uint64_t> nonzero{0};
   uint64_t calculations = 0;
+  bool drcEnabled = false;
+  double drcFromGain = 1., drcGain = 1.;
+  int64_t drcAt = 0;
+  uint32_t drcRamp = 0;
+  uint64_t drcAppliedStart = UINT64_MAX;
   static double t(int64_t s, const Pose &p) {
     return p.ramp ? std::clamp(double(s - p.at) / p.ramp, 0., 1.) : 1.;
   }
@@ -60,6 +71,12 @@ struct Reference {
   }
   static double gainAt(const Pose &p, int64_t s) {
     return p.fromGain + (p.gain - p.fromGain) * t(s, p);
+  }
+  double drcGainAt(int64_t s) const {
+    if (!drcEnabled)
+      return 1.;
+    double b = drcRamp ? std::clamp(double(s - drcAt) / drcRamp, 0., 1.) : 1.;
+    return drcFromGain + (drcGain - drcFromGain) * b;
   }
   static std::array<float, 3> windows(const std::array<double, 3> &p) {
     return {float(p[0]), float(p[2]), float(-p[1])};
@@ -74,7 +91,7 @@ struct Reference {
       p.position = (e.flags & 1)
                        ? std::array<double, 3>{e.pos[0], e.pos[1], e.pos[2]}
                        : p.from;
-      p.gain = pow(10., e.gain_db / 20.);
+      p.gain = e.gain_db <= -128.f ? 0. : pow(10., e.gain_db / 20.);
       p.at = e.sample_pos;
       p.ramp = e.ramp;
       p.size = {e.size[0], e.size[1], e.size[2]};
@@ -132,6 +149,25 @@ struct Reference {
         }
       }
       assert(channels == f.channels);
+      if (drcEnabled && drcAppliedStart != frame.start) {
+        double current = drcGainAt(int64_t(frame.start));
+        double target = (f.drc_gain > 0.f && std::isfinite(f.drc_gain))
+                            ? double(f.drc_gain)
+                            : 1.;
+        drcFromGain = current;
+        drcGain = target;
+        drcAt = int64_t(frame.start);
+        drcRamp = f.drc_ramp_duration;
+        drcAppliedStart = frame.start;
+      }
+      bool hasLfe = false, hasLfe2 = false;
+      if (!fallbackBeds) {
+        for (uint32_t ch = 0; ch < f.channels; ch++) {
+          hasLfe |= labels[ch] == 3;
+          hasLfe2 |= labels[ch] == 23;
+        }
+      }
+      bool dualLfe = hasLfe && hasLfe2;
       for (uint32_t ch = 0; ch < f.channels; ch++) {
         auto id = key(labels[ch], ids[ch]);
         auto [it, inserted] = pcm.try_emplace(id);
@@ -145,8 +181,13 @@ struct Reference {
         }
         float value =
             f.pcm[size_t(sample - frame.start) * f.channels + ch] / 8388608.f;
-        if (labels[ch] == 24)
-          value *= gainAt(poses[ids[ch]], sample);
+        uint32_t poseId =
+            labels[ch] == 24 ? ids[ch] : (NSP_BED_EVENT_ID_FLAG | ch);
+        value *= gainAt(poses[poseId], sample);
+        if (drcEnabled)
+          value *= drcGainAt(sample);
+        if (dualLfe && (labels[ch] == 3 || labels[ch] == 23))
+          value *= 0.5f;
         it->second[k] += value;
         if (value != 0)
           nonzero++;
@@ -213,10 +254,12 @@ static void optimizedCycle(SpatialMixer &mix, Buffers &buffers,
   mix.finishCycle();
 }
 static void differential(const std::vector<Frame> &frames, uint32_t period,
-                         const char *label) {
+                         const char *label, bool drc = false) {
   auto mix = std::make_unique<SpatialMixer>();
+  mix->drcEnabled = drc;
   Buffers buffers;
   Reference reference;
+  reference.drcEnabled = drc;
   size_t oldIndex = 0, newIndex = 0;
   std::vector<uint32_t> oldEvents(frames.size()), newEvents(frames.size());
   uint64_t nonzero = 0, cycles = 0;
@@ -251,8 +294,11 @@ static void differential(const std::vector<Frame> &frames, uint32_t period,
       "true,\"kernelHeapAllocations\":0,\"referencePositionCalculations\":%llu,"
       "\"optimizedPositionCalculations\":%llu,\"routeBuilds\":%llu,"
       "\"mappingChecks\":%llu}\n",
-      label, period, cycles, reference.calculations, mix->positionCalculations,
-      mix->routeBuilds, mix->mappingChecks);
+      label, period, (unsigned long long)cycles,
+      (unsigned long long)reference.calculations,
+      (unsigned long long)mix->positionCalculations,
+      (unsigned long long)mix->routeBuilds,
+      (unsigned long long)mix->mappingChecks);
 }
 struct Synthetic {
   std::vector<std::vector<int32_t>> pcm;
@@ -314,7 +360,10 @@ struct Synthetic {
                     channels,
                     uint32_t(objects[f].size()),
                     uint32_t(events[f].size()),
-                    0};
+                    0,
+                    1.f,
+                    0,
+                    NSP_DIALOGUE_LEVEL_NONE};
       at += frameSamples;
     }
   }
@@ -348,6 +397,7 @@ static void ringTest() {
   assert(queue->producerSize() == 0);
   puts("{\"spscSequenceWrapAndBackpressurePassed\":true}");
 }
+#ifdef _WIN32
 static void fixture(const wchar_t *dll, const wchar_t *path, uint32_t codec) {
   HMODULE module = LoadLibraryExW(dll, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
   assert(module);
@@ -399,6 +449,184 @@ static void fixture(const wchar_t *dll, const wchar_t *path, uint32_t codec) {
     release(f.owner);
   FreeLibrary(module);
 }
+#endif
+static void primaryBedFallbackCoordinatesTest() {
+  struct Expected {
+    uint8_t label;
+    std::array<double, 3> adm;
+    std::array<float, 3> win;
+  };
+  const Expected table[] = {
+      {0, {-1, 1, 0}, {-1, 0, -1}},    // L
+      {1, {1, 1, 0}, {1, 0, -1}},      // R
+      {2, {0, 1, 0}, {0, 0, -1}},      // C
+      {4, {-1, 0, 0}, {-1, 0, 0}},     // Ls
+      {5, {1, 0, 0}, {1, 0, 0}},       // Rs
+      {6, {-1, 1, 1}, {-1, 1, -1}},    // Tfl
+      {7, {1, 1, 1}, {1, 1, -1}},      // Tfr
+      {10, {-1, -1, 1}, {-1, 1, 1}},   // Tbl
+      {11, {1, -1, 1}, {1, 1, 1}},     // Tbr
+      {14, {-1, -1, 0}, {-1, 0, 1}},   // Lb
+      {15, {1, -1, 0}, {1, 0, 1}},     // Rb
+      {16, {0, -1, 0}, {0, 0, 1}},     // Cb
+  };
+  for (const auto &entry : table) {
+    auto adm = SpatialMixer::fixedPosition(entry.label);
+    assert(adm == entry.adm);
+    assert(adm[0] != 0 || adm[1] != 0 || adm[2] != 0);
+    auto win = SpatialMixer::windowsPosition(adm);
+    assert(win == entry.win);
+  }
+  assert((SpatialMixer::fixedPosition(3) == std::array<double, 3>{0, 0, 0}));
+  assert((SpatialMixer::fixedPosition(23) == std::array<double, 3>{0, 0, 0}));
+
+  // Verify dynamic fallback renders every primary bed at its Windows Spatial
+  // Audio position even when gain-only bed events (flags == 0) are applied.
+  constexpr uint32_t chCount = 12, samples = 40;
+  std::vector<int32_t> pcm(size_t(chCount) * samples, 4194304);
+  std::vector<uint8_t> labels(chCount);
+  std::vector<NspEvent> evs;
+  for (uint32_t ch = 0; ch < chCount; ch++) {
+    labels[ch] = table[ch].label;
+    NspEvent e{};
+    e.id = NSP_BED_EVENT_ID_FLAG | ch;
+    e.flags = 0;
+    e.sample_pos = 0;
+    e.gain_db = -6.f;
+    e.ramp = 20;
+    evs.push_back(e);
+  }
+  Frame frame{};
+  frame.start = 0;
+  frame.view = {pcm.data(), labels.data(), nullptr, evs.data(), 0,       48000,
+                samples,    chCount,       0,       chCount,    0,       1.f,
+                0,          NSP_DIALOGUE_LEVEL_NONE};
+  std::vector<Frame> frames{frame};
+
+  fallbackBeds = true;
+  auto mix = std::make_unique<SpatialMixer>();
+  Buffers buffers;
+  size_t index = 0;
+  std::vector<uint32_t> eventCursors(1, 0);
+  uint64_t nonzero = 0;
+  uint64_t before = allocations.load();
+  optimizedCycle(*mix, buffers, frames, index, eventCursors, 0, samples,
+                 nonzero);
+  assert(allocations.load() == before);
+  assert(mix->slotCount == chCount);
+  for (uint32_t ch = 0; ch < chCount; ch++) {
+    auto &s = mix->slots[ch];
+    assert(s.dynamic && s.positioned);
+    assert(s.position == table[ch].win);
+  }
+  fallbackBeds = false;
+  puts("{\"primaryBedFallbackCoordinatesPassed\":true}");
+}
+static void bedGainAndMuteSentinelTest() {
+  constexpr uint32_t chCount = 4, samples = 40;
+  Synthetic data(chCount, samples, false, false);
+  for (size_t f = 0; f < data.frames.size(); f++) {
+    uint8_t labels[] = {0, 1, 6, 7};
+    for (uint32_t ch = 0; ch < chCount; ch++)
+      data.labels[f][ch] = labels[ch];
+    data.objects[f].clear();
+    data.events[f].clear();
+    uint64_t at = data.frames[f].start;
+    // Ramp ch 0 smoothly, mute ch 1 with -128 dB sentinel on frame 2, unmute
+    // on frame 4.
+    NspEvent e0{};
+    e0.id = NSP_BED_EVENT_ID_FLAG | 0;
+    e0.flags = 0;
+    e0.sample_pos = at;
+    e0.gain_db = -float((f % 5) * 3);
+    e0.ramp = samples;
+    data.events[f].push_back(e0);
+
+    NspEvent e1{};
+    e1.id = NSP_BED_EVENT_ID_FLAG | 1;
+    e1.flags = 0;
+    e1.sample_pos = at;
+    e1.gain_db = (f == 2 || f == 3) ? -128.f : 0.f;
+    e1.ramp = (f == 2) ? 0u : 20u;
+    data.events[f].push_back(e1);
+
+    data.frames[f].view.object_count = 0;
+    data.frames[f].view.events = data.events[f].data();
+    data.frames[f].view.event_count = uint32_t(data.events[f].size());
+  }
+  differential(data.frames, 64, "bed-gain-ramp-and-mute-static");
+  fallbackBeds = true;
+  differential(data.frames, 64, "bed-gain-ramp-and-mute-fallback");
+  fallbackBeds = false;
+
+  // Verify exact 0.0f output on -128 dB mute sentinel with zero ramp.
+  std::vector<int32_t> pcm(samples, 8388607);
+  uint8_t label = 0;
+  NspEvent mute{};
+  mute.id = NSP_BED_EVENT_ID_FLAG | 0;
+  mute.flags = 0;
+  mute.sample_pos = 0;
+  mute.gain_db = -128.f;
+  mute.ramp = 0;
+  Frame frame{};
+  frame.start = 0;
+  frame.view = {pcm.data(), &label, nullptr, &mute, 0, 48000, samples, 1,
+                0,          1,      0,       1.f,   0, NSP_DIALOGUE_LEVEL_NONE};
+  std::vector<Frame> single{frame};
+  auto mix = std::make_unique<SpatialMixer>();
+  Buffers buffers;
+  size_t index = 0;
+  std::vector<uint32_t> evs(1, 0);
+  uint64_t nonzero = 0;
+  uint64_t before = allocations.load();
+  optimizedCycle(*mix, buffers, single, index, evs, 0, samples, nonzero);
+  assert(allocations.load() == before);
+  assert(nonzero == 0);
+  for (uint32_t i = 0; i < samples; i++)
+    assert(mix->slots[0].buffer[i] == 0.f);
+  puts("{\"bedMuteSentinelExactZeroPassed\":true}");
+}
+static void dualLfeHeadroomTest() {
+  constexpr uint32_t samples = 40;
+  // Positive and negative full scale on both LFE (3) and LFE2 (23).
+  std::vector<int32_t> pcm(size_t(2) * samples);
+  for (uint32_t i = 0; i < samples; i++) {
+    int32_t v = (i % 2 == 0) ? 8388608 : -8388608;
+    pcm[size_t(i) * 2 + 0] = v;
+    pcm[size_t(i) * 2 + 1] = v;
+  }
+  uint8_t labels[2] = {3, 23};
+  Frame frame{};
+  frame.start = 0;
+  frame.view = {pcm.data(), labels, nullptr, nullptr, 0, 48000, samples, 2,
+                0,          0,      0,       1.f,     0, NSP_DIALOGUE_LEVEL_NONE};
+  std::vector<Frame> frames{frame};
+  auto mix = std::make_unique<SpatialMixer>();
+  Buffers buffers;
+  size_t index = 0;
+  std::vector<uint32_t> evs(1, 0);
+  uint64_t nonzero = 0;
+  uint64_t before = allocations.load();
+  optimizedCycle(*mix, buffers, frames, index, evs, 0, samples, nonzero);
+  assert(allocations.load() == before);
+  assert(mix->slotCount == 1);
+  for (uint32_t i = 0; i < samples; i++) {
+    float out = mix->slots[0].buffer[i];
+    assert(out >= -1.f && out <= 1.f);
+    assert(out == ((i % 2 == 0) ? 1.f : -1.f));
+  }
+  puts("{\"dualLfeHeadroomPassed\":true}");
+}
+static void drcGainRampingTest() {
+  Synthetic data(6, 40, false, false);
+  for (size_t f = 0; f < data.frames.size(); f++) {
+    data.frames[f].view.drc_gain = (f % 2 == 0) ? 0.5f : 0.85f;
+    data.frames[f].view.drc_ramp_duration = 20;
+    data.frames[f].view.dialogue_level = -27;
+  }
+  differential(data.frames, 64, "drc-disabled", false);
+  differential(data.frames, 64, "drc-enabled", true);
+}
 static void benchmark() {
   using clock = std::chrono::steady_clock;
   for (uint32_t channels : {16u, 32u, 128u}) {
@@ -436,8 +664,12 @@ static void benchmark() {
            channels, oldNs / 3e6, newNs / 3e6, double(oldNs) / newNs);
   }
 }
-int wmain(int argc, wchar_t **argv) {
+static void runAllTests() {
   ringTest();
+  primaryBedFallbackCoordinatesTest();
+  bedGainAndMuteSentinelTest();
+  dualLfeHeadroomTest();
+  drcGainRampingTest();
   for (uint32_t channels : {16u, 32u, 128u})
     for (uint32_t period : {32u, 480u, 4096u}) {
       Synthetic data(channels, 40, true, channels == 16);
@@ -457,6 +689,10 @@ int wmain(int argc, wchar_t **argv) {
   fallbackBeds = false;
   Synthetic large(16, 1536, false, true);
   differential(large.frames, 480, "joc-size-gain-boundaries");
+}
+#ifdef _WIN32
+int wmain(int argc, wchar_t **argv) {
+  runAllTests();
   if (argc == 4) {
     fixture(argv[1], argv[2], 1);
     fixture(argv[1], argv[3], 2);
@@ -465,3 +701,10 @@ int wmain(int argc, wchar_t **argv) {
   benchmark();
   return 0;
 }
+#else
+int main() {
+  runAllTests();
+  benchmark();
+  return 0;
+}
+#endif

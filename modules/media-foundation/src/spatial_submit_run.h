@@ -94,6 +94,7 @@ inline void SpatialSubmitter::run() {
       if (FAILED(hr = stream->Reset()))
         break;
       mix = SpatialMixer{};
+      mix.drcEnabled = applyDrc;
       haveOrigin = haveCursor = false;
       epoch = requested;
       if (haveActive && active.generation < epoch) {

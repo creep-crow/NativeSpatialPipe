@@ -39,13 +39,17 @@ struct SpatialSubmitter {
   Held active{};
   bool haveActive = false;
   std::shared_ptr<ProgressSignal> progress;
+  bool applyDrc = false;
   std::unique_ptr<SpatialMixer> mixer = std::make_unique<SpatialMixer>();
   std::atomic<HRESULT> error{S_OK};
   std::atomic<UINT64> submitted{0}, nonzero{0}, consumedSamples{0},
       positionUpdates{0};
   explicit SpatialSubmitter(Decoder &d,
-                            std::shared_ptr<ProgressSignal> signal = {})
-      : decoder(d), progress(std::move(signal)) {}
+                            std::shared_ptr<ProgressSignal> signal = {},
+                            bool drc = false)
+      : decoder(d), progress(std::move(signal)), applyDrc(drc) {
+    mixer->drcEnabled = applyDrc;
+  }
   ~SpatialSubmitter() { stop(); }
   void notifyCapacity() {
     if (progress)
@@ -113,6 +117,7 @@ struct SpatialSubmitter {
     credits = maxFrames;
     generation = 0;
     *mixer = SpatialMixer{};
+    mixer->drcEnabled = applyDrc;
     endpoint = device;
     clockOffset = offset;
     stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -213,40 +218,7 @@ struct SpatialSubmitter {
     }
   }
   static std::array<double, 3> fixedPosition(UINT8 label) {
-    switch (label) {
-    case 8:
-      return {-1, 0, 1};
-    case 9:
-      return {1, 0, 1};
-    case 12:
-      return {-.5, 1, 0};
-    case 13:
-      return {.5, 1, 0};
-    case 17:
-      return {0, 0, 1};
-    case 18:
-      return {-1, -.5, 0};
-    case 19:
-      return {1, -.5, 0};
-    case 20:
-      return {-1, .5, 0};
-    case 21:
-      return {1, .5, 0};
-    case 22:
-      return {0, 1, 1};
-    case 25:
-      return {-1, 1, .5};
-    case 26:
-      return {1, 1, .5};
-    case 27:
-      return {0, 1, .5};
-    case 28:
-      return {-1, -.5, .5};
-    case 29:
-      return {1, -.5, .5};
-    default:
-      return {0, 0, 0};
-    }
+    return SpatialMixer::fixedPosition(label);
   }
   static double blend(INT64 now, INT64 at, UINT32 duration) {
     return duration ? std::clamp((double)(now - at) / duration, 0., 1.) : 1.;

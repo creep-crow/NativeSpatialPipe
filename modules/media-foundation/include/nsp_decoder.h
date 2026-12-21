@@ -3,9 +3,11 @@
 #include <stdint.h>
 typedef struct NspDecoder NspDecoder;
 typedef struct NspOwnedFrame NspOwnedFrame;
+#define NSP_BED_EVENT_ID_FLAG 0x80000000u
+#define NSP_DIALOGUE_LEVEL_NONE INT32_MIN
 typedef struct {uint32_t id,channel;} NspObject;
 typedef struct {uint32_t id,flags;uint64_t sample_pos;double pos[3],size[3];float gain_db;uint32_t ramp;} NspEvent;
-typedef struct {const int32_t* pcm;const uint8_t* labels;const NspObject* objects;const NspEvent* events;int64_t pts;uint32_t rate,samples,channels,object_count,event_count,reserved;} NspFrame;
+typedef struct {const int32_t* pcm;const uint8_t* labels;const NspObject* objects;const NspEvent* events;int64_t pts;uint32_t rate,samples,channels,object_count,event_count,reserved;float drc_gain;uint32_t drc_ramp_duration;int32_t dialogue_level;} NspFrame;
 // A frame and all pointers remain valid until pop/reset/destroy. No PCM ownership crosses ABI.
 #ifdef __cplusplus
 extern "C" {

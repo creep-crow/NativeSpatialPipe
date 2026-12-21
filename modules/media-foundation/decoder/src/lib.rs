@@ -1,6 +1,6 @@
 //! Source-built Dolby decoder. PCM is borrowed until pop/reset/destroy.
 #![allow(clippy::missing_safety_doc)]
-use abi_stable::std_types::RSlice;
+use abi_stable::std_types::{ROption, RSlice};
 use bridge_api::{FormatBridge, RChannelLabel, RDecodedFrame, RInputTransport};
 use bridge_common::family::PluginBridge;
 use bridge_family_dolby::DolbyPipeline;
@@ -9,6 +9,9 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
 };
+
+pub const BED_EVENT_ID_FLAG: u32 = 0x8000_0000;
+pub const DIALOGUE_LEVEL_NONE: i32 = i32::MIN;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -40,6 +43,9 @@ pub struct View {
     pub object_count: u32,
     pub event_count: u32,
     pub reserved: u32,
+    pub drc_gain: f32,
+    pub drc_ramp_duration: u32,
+    pub dialogue_level: i32,
 }
 pub struct Frame {
     data: RDecodedFrame,
@@ -47,6 +53,29 @@ pub struct Frame {
     events: Vec<Event>,
     pts: i64,
     start: u64,
+}
+impl Frame {
+    fn view(&self) -> View {
+        View {
+            pcm: self.data.pcm.as_ptr(),
+            labels: self.data.channel_labels.as_ptr().cast(),
+            objects: self.objects.as_ptr(),
+            events: self.events.as_ptr(),
+            pts: self.pts,
+            rate: self.data.sampling_frequency,
+            samples: self.data.sample_count,
+            channels: self.data.channel_count,
+            object_count: self.objects.len() as u32,
+            event_count: self.events.len() as u32,
+            reserved: 0,
+            drc_gain: self.data.drc_gain,
+            drc_ramp_duration: self.data.drc_ramp_duration,
+            dialogue_level: match self.data.dialogue_level {
+                ROption::RSome(level) => i32::from(level),
+                ROption::RNone => DIALOGUE_LEVEL_NONE,
+            },
+        }
+    }
 }
 pub struct Decoder {
     pipe: PluginBridge<DolbyPipeline>,
@@ -57,6 +86,106 @@ pub struct Decoder {
     cursor: u64,
     rate: u32,
     error: String,
+}
+impl Decoder {
+    fn ingest_frames(&mut self, frames: impl IntoIterator<Item = RDecodedFrame>) -> i32 {
+        let mut bytes = 0usize;
+        for mut f in frames {
+            let channels = f.channel_count as usize;
+            let n = f.sample_count as usize;
+            if channels == 0
+                || channels > 160
+                || n > 65536
+                || f.sampling_frequency == 0
+                || f.pcm.len() != channels * n
+                || f.channel_labels.len() > channels
+            {
+                self.error = "invalid frame dimensions".into();
+                self.queue.clear();
+                return -3;
+            }
+            // Early TrueHD frames may precede the first channel declaration.
+            while f.channel_labels.len() < channels {
+                f.channel_labels.push(RChannelLabel::Unknown);
+            }
+            bytes += f.pcm.len() * 4;
+            if bytes > 16 * 1024 * 1024 {
+                self.error = "decoded input exceeds 16 MiB".into();
+                self.queue.clear();
+                return -3;
+            }
+            if self.rate != 0 && self.rate != f.sampling_frequency {
+                self.error = "mid-segment rate change".into();
+                self.queue.clear();
+                return -3;
+            }
+            self.rate = f.sampling_frequency;
+            let mut events = Vec::new();
+            for m in f.metadata.iter() {
+                if !m.object_channels.is_empty() {
+                    self.mapping.clear();
+                    for o in m.object_channels.iter() {
+                        if o.channel >= f.channel_count {
+                            self.error = "object channel outside PCM".into();
+                            self.queue.clear();
+                            return -3;
+                        }
+                        self.mapping.insert(o.id, o.channel);
+                    }
+                }
+                for cg in m.channel_gains.iter() {
+                    if cg.channel >= f.channel_count {
+                        self.error = "bed gain channel outside PCM".into();
+                        self.queue.clear();
+                        return -3;
+                    }
+                    events.push(Event {
+                        id: BED_EVENT_ID_FLAG | cg.channel,
+                        flags: 0,
+                        sample_pos: m.sample_pos,
+                        pos: [0.0; 3],
+                        size: [0.0; 3],
+                        gain_db: cg.gain_db as f32,
+                        ramp: m.ramp_duration,
+                    });
+                }
+                for e in m.events.iter() {
+                    if !e.pos.iter().chain(e.size.iter()).all(|x| x.is_finite()) {
+                        self.error = "nonfinite metadata".into();
+                        self.queue.clear();
+                        return -3;
+                    }
+                    events.push(Event {
+                        id: e.id,
+                        flags: u32::from(e.has_pos),
+                        sample_pos: e.sample_pos,
+                        pos: e.pos,
+                        size: e.size,
+                        gain_db: e.gain_db as f32,
+                        ramp: e.ramp_duration,
+                    });
+                }
+            }
+            events.sort_by_key(|e| e.sample_pos);
+            let objects = self
+                .mapping
+                .iter()
+                .map(|(&id, &channel)| Object { id, channel })
+                .collect();
+            let start = self.cursor;
+            let frame_pts = self.anchor.unwrap_or(0)
+                + ((self.cursor as u128 * 10_000_000) / self.rate as u128) as i64;
+            self.cursor += f.sample_count as u64;
+            self.queue.push_back(Frame {
+                data: f,
+                objects,
+                events,
+                pts: frame_pts,
+                start,
+            });
+        }
+        0
+    }
 }
 fn pipeline(codec: u32) -> PluginBridge<DolbyPipeline> {
     let mut p = PluginBridge::new(true);
@@ -149,83 +278,7 @@ pub unsafe extern "C" fn nsp_decoder_push(
             }
             return -3;
         }
-        let mut bytes = 0usize;
-        for mut f in result.frames {
-            let channels = f.channel_count as usize;
-            let n = f.sample_count as usize;
-            if channels == 0
-                || channels > 160
-                || n > 65536
-                || f.sampling_frequency == 0
-                || f.pcm.len() != channels * n
-                || f.channel_labels.len() > channels
-            {
-                d.error = "invalid frame dimensions".into();
-                d.queue.clear();
-                return -3;
-            }
-            // Early TrueHD frames may precede the first channel declaration.
-            while f.channel_labels.len() < channels {
-                f.channel_labels.push(RChannelLabel::Unknown);
-            }
-            bytes += f.pcm.len() * 4;
-            if bytes > 16 * 1024 * 1024 {
-                d.error = "decoded input exceeds 16 MiB".into();
-                d.queue.clear();
-                return -3;
-            }
-            if d.rate != 0 && d.rate != f.sampling_frequency {
-                d.error = "mid-segment rate change".into();
-                d.queue.clear();
-                return -3;
-            }
-            d.rate = f.sampling_frequency;
-            let mut events = Vec::new();
-            for m in f.metadata.iter() {
-                if !m.object_channels.is_empty() {
-                    d.mapping.clear();
-                    for o in m.object_channels.iter() {
-                        if o.channel >= f.channel_count {
-                            d.error = "object channel outside PCM".into();
-                            return -3;
-                        }
-                        d.mapping.insert(o.id, o.channel);
-                    }
-                }
-                for e in m.events.iter() {
-                    if !e.pos.iter().chain(e.size.iter()).all(|x| x.is_finite()) {
-                        d.error = "nonfinite metadata".into();
-                        return -3;
-                    }
-                    events.push(Event {
-                        id: e.id,
-                        flags: u32::from(e.has_pos),
-                        sample_pos: e.sample_pos,
-                        pos: e.pos,
-                        size: e.size,
-                        gain_db: e.gain_db as f32,
-                        ramp: e.ramp_duration,
-                    });
-                }
-            }
-            let objects = d
-                .mapping
-                .iter()
-                .map(|(&id, &channel)| Object { id, channel })
-                .collect();
-            let start = d.cursor;
-            let frame_pts =
-                d.anchor.unwrap() + ((d.cursor as u128 * 10_000_000) / d.rate as u128) as i64;
-            d.cursor += f.sample_count as u64;
-            d.queue.push_back(Frame {
-                data: f,
-                objects,
-                events,
-                pts: frame_pts,
-                start,
-            });
-        }
-        0
+        d.ingest_frames(result.frames)
     }))
     .unwrap_or(-4)
 }
@@ -240,19 +293,7 @@ pub unsafe extern "C" fn nsp_decoder_front(p: *mut Decoder, v: *mut View) -> i32
             return 0;
         };
         unsafe {
-            v.write(View {
-                pcm: f.data.pcm.as_ptr(),
-                labels: f.data.channel_labels.as_ptr().cast(),
-                objects: f.objects.as_ptr(),
-                events: f.events.as_ptr(),
-                pts: f.pts,
-                rate: f.data.sampling_frequency,
-                samples: f.data.sample_count,
-                channels: f.data.channel_count,
-                object_count: f.objects.len() as u32,
-                event_count: f.events.len() as u32,
-                reserved: 0,
-            });
+            v.write(f.view());
         }
         1
     }))
@@ -296,19 +337,7 @@ pub unsafe extern "C" fn nsp_frame_view(p: *const Frame, v: *mut View) -> i32 {
     }
     let f = unsafe { &*p };
     unsafe {
-        v.write(View {
-            pcm: f.data.pcm.as_ptr(),
-            labels: f.data.channel_labels.as_ptr().cast(),
-            objects: f.objects.as_ptr(),
-            events: f.events.as_ptr(),
-            pts: f.pts,
-            rate: f.data.sampling_frequency,
-            samples: f.data.sample_count,
-            channels: f.data.channel_count,
-            object_count: f.objects.len() as u32,
-            event_count: f.events.len() as u32,
-            reserved: 0,
-        });
+        v.write(f.view());
     }
     1
 }
@@ -339,6 +368,41 @@ pub unsafe extern "C" fn nsp_decoder_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use abi_stable::std_types::RVec;
+    use bridge_api::{RChannelGain, REvent, RMetadataFrame, RObjectChannel};
+
+    fn synthetic_frame(
+        channels: u32,
+        samples: u32,
+        metadata: RVec<RMetadataFrame>,
+        drc_gain: f32,
+        drc_ramp_duration: u32,
+        dialogue_level: ROption<i8>,
+    ) -> RDecodedFrame {
+        let mut labels = RVec::new();
+        for i in 0..channels {
+            labels.push(if i == 0 {
+                RChannelLabel::L
+            } else if i == 1 {
+                RChannelLabel::R
+            } else {
+                RChannelLabel::Object
+            });
+        }
+        RDecodedFrame {
+            sampling_frequency: 48_000,
+            sample_count: samples,
+            channel_count: channels,
+            pcm: vec![0i32; (channels * samples) as usize].into(),
+            channel_labels: labels,
+            metadata,
+            drc_gain,
+            drc_ramp_duration,
+            dialogue_level,
+            is_new_segment: false,
+        }
+    }
+
     #[test]
     fn rejects_bad_codec_and_bounds() {
         unsafe {
@@ -353,5 +417,127 @@ mod tests {
             assert_eq!(nsp_decoder_front(p, &mut v), 0);
             nsp_decoder_destroy(p);
         }
+    }
+
+    #[test]
+    fn channel_gains_emit_gain_only_events_and_expose_drc_scalars() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        let mut channel_gains = RVec::new();
+        channel_gains.push(RChannelGain {
+            channel: 0,
+            gain_db: -6,
+        });
+        channel_gains.push(RChannelGain {
+            channel: 1,
+            gain_db: i8::MIN,
+        });
+        let mut object_channels = RVec::new();
+        object_channels.push(RObjectChannel { id: 10, channel: 2 });
+        let mut obj_events = RVec::new();
+        obj_events.push(REvent {
+            id: 10,
+            sample_pos: 16,
+            has_pos: true,
+            pos: [0.5, 0.25, 0.75],
+            gain_db: -3,
+            size: [0.1, 0.2, 0.3],
+            ramp_duration: 32,
+        });
+        let mut metadata = RVec::new();
+        metadata.push(RMetadataFrame {
+            events: obj_events,
+            object_channels,
+            channel_gains,
+            name_updates: RVec::new(),
+            sample_pos: 8,
+            ramp_duration: 64,
+        });
+
+        let frame = synthetic_frame(3, 40, metadata, 0.75, 40, ROption::RSome(-27));
+        assert_eq!(d.ingest_frames([frame]), 0);
+
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(std::mem::size_of::<View>(), 80);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.event_count, 3);
+        assert_eq!(view.drc_gain, 0.75);
+        assert_eq!(view.drc_ramp_duration, 40);
+        assert_eq!(view.dialogue_level, -27);
+
+        let evs = unsafe { std::slice::from_raw_parts(view.events, view.event_count as usize) };
+        // Bed gain events at sample_pos=8 precede object event at sample_pos=16.
+        assert_eq!(evs[0].id, BED_EVENT_ID_FLAG);
+        assert_eq!(evs[0].flags, 0);
+        assert_eq!(evs[0].sample_pos, 8);
+        assert_eq!(evs[0].gain_db, -6.0);
+        assert_eq!(evs[0].ramp, 64);
+
+        assert_eq!(evs[1].id, BED_EVENT_ID_FLAG | 1);
+        assert_eq!(evs[1].flags, 0);
+        assert_eq!(evs[1].sample_pos, 8);
+        assert_eq!(evs[1].gain_db, -128.0);
+        assert_eq!(evs[1].ramp, 64);
+
+        assert_eq!(evs[2].id, 10);
+        assert_eq!(evs[2].flags, 1);
+        assert_eq!(evs[2].sample_pos, 16);
+        assert_eq!(evs[2].gain_db, -3.0);
+        assert_eq!(evs[2].ramp, 32);
+
+        // Also verify nsp_frame_view matches nsp_decoder_front and RNone dialogue_level.
+        let owned = unsafe { nsp_decoder_take(p) };
+        assert!(!owned.is_null());
+        let mut owned_view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_frame_view(owned, &mut owned_view) }, 1);
+        assert_eq!(owned_view.drc_gain, 0.75);
+        assert_eq!(owned_view.drc_ramp_duration, 40);
+        assert_eq!(owned_view.dialogue_level, -27);
+        unsafe { nsp_frame_release(owned) };
+
+        let no_dialnorm = synthetic_frame(2, 40, RVec::new(), 1.0, 0, ROption::RNone);
+        assert_eq!(d.ingest_frames([no_dialnorm]), 0);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.dialogue_level, DIALOGUE_LEVEL_NONE);
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    #[test]
+    fn out_of_range_channel_gain_returns_error_minus_three() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        let mut channel_gains = RVec::new();
+        channel_gains.push(RChannelGain {
+            channel: 2, // channel_count is 2, so index 2 is out of bounds
+            gain_db: -4,
+        });
+        let mut metadata = RVec::new();
+        metadata.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels: RVec::new(),
+            channel_gains,
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 16,
+        });
+
+        let frame = synthetic_frame(2, 40, metadata, 1.0, 0, ROption::RNone);
+        assert_eq!(d.ingest_frames([frame]), -3);
+        assert!(d.queue.is_empty());
+
+        let mut buf = [0u8; 64];
+        let len = unsafe { nsp_decoder_error(p, buf.as_mut_ptr(), buf.len()) };
+        assert!(len > 0);
+        let msg = std::str::from_utf8(&buf[..len]).unwrap();
+        assert!(msg.contains("bed gain channel"), "unexpected error: {msg}");
+
+        unsafe { nsp_decoder_destroy(p) };
     }
 }
