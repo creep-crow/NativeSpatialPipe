@@ -84,4 +84,9 @@ const toggledLira=finish({renderer:'lira',positionMapping:{mode:'scaled',referen
 assert.equal(toggledLira.mode,null);
 assert.deepEqual(toggledLira.positionMapping,{mode:'scaled',reference:2.5});
 assert.deepEqual(toggledLira.roarCustomLayout,{version:1,measurementFile:'C:/m.json'});
+const preservedWasapi=prepare({outputBackend:'wasapi',outputLayout:'7.1.4',preservedOutputLayout:'9.1.6',lsac:{enabled:true,filterFile:'C:/f.nbf'}},'playback');
+assert.equal(preservedWasapi.outputProcessing.trim.length,16);
+assert.equal(preservedWasapi.routing.physicalChannels.length,16);
+assert.equal(finish(structuredClone(preservedWasapi)).preservedOutputLayout,'9.1.6');
+assert.equal(finish({...structuredClone(preservedWasapi),outputBackend:'asio'}).preservedOutputLayout,undefined);
 console.log('PASS backend source selection, PCM disable, session endpoint following and dependent settings');

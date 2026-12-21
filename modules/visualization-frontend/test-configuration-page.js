@@ -1,5 +1,23 @@
 // DOM contract fixture only: does not drive a browser or operate the desktop.
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+function validatePlayback(config){
+ const exe=process.env.NSP_SCHEDULER_TEST_EXE;
+ if(!exe)return null;
+ const dir=mkdtempSync(join(tmpdir(),'nsp-validate-'));
+ try{
+  const file=join(dir,'playback.json');
+  writeFileSync(file,JSON.stringify(config),'utf8');
+  const parsed=JSON.parse(execFileSync(exe,['validate-playback','--playback-config',file],{encoding:'utf8'}));
+  assert.equal(parsed.valid,true);
+  return parsed;
+ }finally{
+  rmSync(dir,{recursive:true,force:true});
+ }
+}
 class Element {
  constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.listeners={};this.value='';this.checked=false;this.hidden=false;this.attrs={};}
  set value(value){this._value=String(value);}
@@ -218,6 +236,82 @@ try{
  assert.equal(playback.channelOrder,'dvs-speakers');
  assert.deepEqual(playback.lsac.trim,[0.65,1]);
  assert.deepEqual(playback.lsac.delayFrames,[0,9]);
+ // Non-7.1.4 layouts (5.1.2 and 9.1.6): preserve original layout, calibration, and routing across WASAPI save/reload roundtrip.
+ for(const [layout,count,editedIndex] of [['5.1.2',8,7],['9.1.6',16,14]]){
+  const trims=Array.from({length:count},(_,i)=>Number((0.72+i*0.015).toFixed(3)));
+  const delays=Array.from({length:count},(_,i)=>i*2+3);
+  const routing=Array.from({length:count},(_,i)=>count-1-i);
+  element('rawConfig').value=JSON.stringify({
+   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:layout,
+   bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+   channelOrder:'olr',sampleRate:48000,master:1,
+   outputProcessing:{bypass:false,trim:trims,delayFrames:delays,limiter:{enabled:false,ceiling:1,releaseMs:50,lookaheadFrames:0}},
+   routing:{physicalChannels:routing},
+   wasapi:{dllPath:'D:/NSP.WasapiOutput.dll',endpointId:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',mode:'shared',periodFrames:480},
+   lsac:{enabled:false,filterFile:'D:/filters/notebook.nbf'}
+  });
+  element('rawConfig').listeners.input();await element('fromJson').onclick();
+  assert.equal(input('outputLayout').value,layout);
+  assert.ok(input(`outputProcessing.trim.${count-1}`));
+  assert.equal(input(`outputProcessing.trim.${count}`),undefined);
+  trims[editedIndex]=0.68;
+  input(`outputProcessing.trim.${editedIndex}`).value='0.68';
+  input(`outputProcessing.trim.${editedIndex}`).listeners.input();
+  await element('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(playback.outputLayout,layout);
+  assert.equal(playback.outputProcessing.trim[editedIndex],0.68);
+  // Switch to WASAPI, edit stereo calibration, save, and reload.
+  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
+  assert.equal(input('outputLayout').value,'7.1.4');
+  assert.ok(input('lsac.trim.0'));assert.equal(input('outputProcessing.trim.0'),undefined);
+  input('lsac.trim.0').value='0.77';input('lsac.delayFrames.1').value='6';
+  await element('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(playback.outputBackend,'wasapi');
+  assert.equal(playback.outputLayout,'7.1.4');
+  assert.equal(playback.preservedOutputLayout,layout);
+  assert.deepEqual(playback.outputProcessing.trim,trims);
+  assert.deepEqual(playback.outputProcessing.delayFrames,delays);
+  assert.deepEqual(playback.routing.physicalChannels,routing);
+  const wasapiValidated=validatePlayback(playback);
+  if(wasapiValidated){
+   assert.equal(wasapiValidated.outputLayout,'7.1.4');
+   assert.equal(wasapiValidated.deviceOutputLayout,'2.0');
+   assert.equal(wasapiValidated.sourceChannels,2);
+  }
+  await element('reload').onclick();
+  assert.equal(input('lsac.trim.0').value,'0.77');assert.equal(input('lsac.delayFrames.1').value,'6');
+  // Switch back to ASIO, verify restored layout & form rows, save, reload, and run validate-playback.
+  input('outputBackend').value='asio';input('outputBackend').listeners.change();
+  assert.equal(input('outputLayout').value,layout);
+  assert.ok(input(`outputProcessing.trim.${count-1}`));
+  assert.equal(input(`outputProcessing.trim.${count}`),undefined);
+  for(let i=0;i<count;i++){
+   assert.equal(Number(input(`outputProcessing.trim.${i}`).value),trims[i]);
+   assert.equal(Number(input(`outputProcessing.delayFrames.${i}`).value),delays[i]);
+   assert.equal(Number(input(`routing.physicalChannels.${i}`).value),routing[i]+1);
+  }
+  await element('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(playback.outputBackend,'asio');
+  assert.equal(playback.outputLayout,layout);
+  assert.equal(playback.preservedOutputLayout,undefined);
+  assert.deepEqual(playback.outputProcessing.trim,trims);
+  assert.deepEqual(playback.outputProcessing.delayFrames,delays);
+  assert.deepEqual(playback.routing.physicalChannels,routing);
+  assert.deepEqual(playback.lsac.trim,[0.77,1]);
+  assert.deepEqual(playback.lsac.delayFrames,[0,6]);
+  const asioValidated=validatePlayback(playback);
+  if(asioValidated){
+   assert.equal(asioValidated.outputLayout,layout);
+   assert.equal(asioValidated.deviceOutputLayout,layout);
+   assert.equal(asioValidated.sourceChannels,count);
+   assert.deepEqual(asioValidated.effectiveOutputProcessing.trim,trims);
+   assert.deepEqual(asioValidated.effectiveOutputProcessing.delayFrames,delays);
+   assert.deepEqual(asioValidated.physicalChannelIndices,routing);
+  }
+  await element('reload').onclick();
+  assert.equal(input('outputLayout').value,layout);
+  assert.equal(Number(input(`outputProcessing.trim.${editedIndex}`).value),0.68);
+ }
  await element('backendTab').onclick();assert.ok(input('fullTiming'));assert.equal(input('master'),undefined);
  assert.equal(element('playbackTab').attrs['aria-pressed'],'false');
  assert.equal(element('backendTab').attrs['aria-pressed'],'true');

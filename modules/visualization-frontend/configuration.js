@@ -29,17 +29,23 @@ function field(container,path,label,type='number',options=null,note='',offset=0)
    let next=collect({preserveInactive:true});
    const backendChanged=path==='outputBackend'&&next.outputBackend!==working.outputBackend;
    if(backendChanged&&next.outputBackend==='wasapi'){
+    if(working.outputLayout&&working.outputLayout!=='7.1.4'&&outputLayouts.some(p=>p.id===working.outputLayout))next.preservedOutputLayout=working.outputLayout;
+    else delete next.preservedOutputLayout;
     next.outputLayout='7.1.4';next.lsac??={filterFile:''};next.lsac.enabled=true;
     next.renderer='roar';next.mode='olr';next.sampleRate=48000;
     next.wasapi??={dllPath:'',endpointId:''};
    }else if(backendChanged&&working.outputBackend==='wasapi'){
+    if(next.preservedOutputLayout&&outputLayouts.some(p=>p.id===next.preservedOutputLayout)){
+     next.outputLayout=next.preservedOutputLayout;
+    }
+    delete next.preservedOutputLayout;
     const targetCount=layoutFor(next.outputLayout).channels.length;
     if(next.outputProcessing?.trim?.length===2||next.outputProcessing?.delayFrames?.length===2||next.routing?.physicalChannels?.length===2){
      if(targetCount!==2)next=migrateLayout(next,'2.0',next.outputLayout);
     }
     if(next.lsac)next.lsac.enabled=false;
    }
-   if(path==='outputLayout')next=migrateLayout(next,working.outputLayout,next.outputLayout);
+   if(path==='outputLayout'){delete next.preservedOutputLayout;next=migrateLayout(next,working.outputLayout,next.outputLayout);}
    if(backendChanged||path==='renderer'||path==='sourcePolicy'||path==='outputLayout')updateSourceSelection(next,backendChanged);
    working=prepare(next,id);render();
   }catch(error){message(error.message,true);}

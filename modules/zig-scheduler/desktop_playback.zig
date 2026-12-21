@@ -89,6 +89,7 @@ pub const Config = struct {
     browserIdentity: ?BrowserIdentity = null,
     recording: Recording = .{},
     outputLayout: []const u8 = "7.1.4",
+    preservedOutputLayout: ?[]const u8 = null,
     roarCustomLayout: ?RoarCustomLayout = null,
     renderer: []const u8 = "roar",
     mode: ?[]const u8 = null,
@@ -268,6 +269,9 @@ pub const Config = struct {
         if (!unified and (self.unifiedSlotProfile != .standard or self.unifiedPrimaryPolicy != .legacy))
             return error.UnifiedInputRequired;
         const core = try self.preset();
+        if (self.preservedOutputLayout) |saved_layout| {
+            if (layout.presets.get(saved_layout) == null) return error.UnsupportedOutputLayout;
+        }
         const renderer = try select(self.renderer, self.mode);
         if (self.lsac != null and (self.notebookFilterFile != null or self.notebookVirtualBass != null or
             (self.outputProcessing != null and self.outputProcessing.?.loudness != null))) return error.ConflictingLsacConfig;

@@ -496,3 +496,60 @@ test "WASAPI isolates stereo LSAC calibration and preserves inactive 12-channel 
     }
     try std.testing.expectEqualSlices(u32, &reversed, try value.physical());
 }
+
+test "WASAPI preserves non-7.1.4 layout metadata across 5.1.2 and 9.1.6 roundtrips" {
+    const trims_512 = [_]f64{ 0.91, 0.92, 0.93, 0.94, 0.95, 0.96, 0.97, 0.68 };
+    const delays_512 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const routing_512 = [_]u32{ 7, 6, 5, 4, 3, 2, 1, 0 };
+    const trims_916 = [_]f64{ 0.9, 0.91, 0.92, 0.93, 0.94, 0.95, 0.96, 0.97, 0.98, 0.99, 1.0, 1.01, 1.02, 1.03, 0.68, 1.05 };
+    const delays_916 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const routing_916 = [_]u32{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+    const lsac_trim = [_]f64{ 0.77, 1.0 };
+    const lsac_delay = [_]u32{ 0, 6 };
+
+    const Case = struct {
+        layout_id: []const u8,
+        trims: []const f64,
+        delays: []const u32,
+        routing: []const u32,
+    };
+    for ([_]Case{
+        .{ .layout_id = "5.1.2", .trims = &trims_512, .delays = &delays_512, .routing = &routing_512 },
+        .{ .layout_id = "9.1.6", .trims = &trims_916, .delays = &delays_916, .routing = &routing_916 },
+    }) |item| {
+        var value = wasapi();
+        value.asioDll = "C:/fixture/asio.dll";
+        value.driver = "asio:test";
+        value.preservedOutputLayout = item.layout_id;
+        value.outputProcessing = .{ .trim = item.trims, .delayFrames = item.delays };
+        value.routing = .{ .physicalChannels = item.routing };
+        value.lsac.?.trim = &lsac_trim;
+        value.lsac.?.delayFrames = &lsac_delay;
+        try value.validate();
+        try std.testing.expectEqual(@as(u32, 714), (try value.preset()).code);
+        try std.testing.expectEqual(@as(usize, 2), value.channelCount());
+        const stereo = value.processingConfig();
+        try std.testing.expectEqual(@as(f64, 0.77), stereo.trim[0]);
+        try std.testing.expectEqual(@as(u32, 6), stereo.delay_frames[1]);
+
+        value.outputBackend = "asio";
+        value.outputLayout = value.preservedOutputLayout.?;
+        value.preservedOutputLayout = null;
+        value.lsac.?.enabled = false;
+        try value.validate();
+        try std.testing.expectEqual(item.trims.len, value.channelCount());
+        const restored = value.processingConfig();
+        try std.testing.expectEqual(@as(u32, @intCast(item.trims.len)), restored.channels);
+        for (item.trims, 0..) |trim, ch| {
+            try std.testing.expectEqual(trim, restored.trim[ch]);
+            try std.testing.expectEqual(item.delays[ch], restored.delay_frames[ch]);
+        }
+        try std.testing.expectEqualSlices(u32, item.routing, try value.physical());
+    }
+
+    var invalid = wasapi();
+    for ([_][]const u8{ "2.0", "roar-custom-6dof", "unknown" }) |bad_layout| {
+        invalid.preservedOutputLayout = bad_layout;
+        try std.testing.expectError(error.UnsupportedOutputLayout, invalid.validate());
+    }
+}
