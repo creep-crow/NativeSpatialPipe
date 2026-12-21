@@ -4052,7 +4052,7 @@
       "path": "modules/media-foundation/src/spatial_submit_run.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit_run.h",
       "sourceSha256": "6d0d6ee8724c4145e8ccfc7cb2e7ac82d372528b16c77f99500a860cbdd4f9fa",
-      "sha256": "70cf390c45e9d2356a648319731e6f8fbff8a867f99aafb9a8d9b7a17d36cf43"
+      "sha256": "9df52673c03ff961da542f41b3eab1eaf3bbd7665ae7ebf794833921cf887bee"
     },
     {
       "path": "modules/media-foundation/src/spatial_test.cpp",
