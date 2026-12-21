@@ -394,6 +394,120 @@ mod tests {
         assert_eq!(load(&meter.max_reduction).to_bits(), win2_max.to_bits());
         assert_eq!(meter.frames.load(Relaxed), 19200);
     }
+
+    #[test]
+    fn default_config_enables_limiter_for_multilane_peaks_and_preserves_unity_gain_below_ceiling() {
+        let cfg = Config::default();
+        assert_eq!(cfg.limiter, 1);
+        assert!(cfg.ceiling > 0.0 && cfg.ceiling < 1.0);
+        assert_eq!(cfg.lookahead_frames, 0);
+        assert!(!cfg.neutral());
+
+        let mut p = Processor::new(cfg).unwrap();
+        // Single-lane nominal audio below ceiling passes at exact unity gain.
+        let mut nominal = vec![0.5_f32; 480 * 12];
+        let expected_nominal = nominal.clone();
+        p.process(&mut nominal).unwrap();
+        assert_eq!(nominal, expected_nominal);
+
+        // Multi-lane linearly summed peaks exceeding 0 dBFS stay within ceiling / [-1.0, 1.0].
+        let mut multilane = vec![0.0_f32; 480 * 12];
+        for lane in 0..4 {
+            for sample in &mut multilane {
+                *sample += 0.6_f32 + lane as f32 * 0.01;
+            }
+        }
+        p.process(&mut multilane).unwrap();
+        assert!(
+            multilane.iter().all(|&s| s.is_finite()
+                && s.abs() <= (cfg.ceiling as f32) + 1e-6
+                && s.abs() <= 1.0)
+        );
+        let peak = multilane.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+        assert!(
+            (peak - cfg.ceiling as f32).abs() < 1e-5,
+            "expected peak near ceiling {}, got {peak}",
+            cfg.ceiling
+        );
+
+        // Loudness-boosted peaks under default limiter config stay within [-1.0, 1.0].
+        let endpoint_db = Arc::new(AtomicU64::new((-10.0_f64).to_bits()));
+        let points = [
+            Level {
+                spl_db: 55.0,
+                low_db: 4.0,
+                high_db: 0.5,
+            },
+            Level {
+                spl_db: 75.0,
+                low_db: 0.0,
+                high_db: 0.0,
+            },
+        ];
+        let mut loudness = Loudness::new(endpoint_db, 75.0, &points).unwrap();
+        let stereo_cfg = Config {
+            channels: 2,
+            ..Config::default()
+        };
+        let mut stereo_proc = Processor::new(stereo_cfg).unwrap();
+        let mut boosted: Vec<f32> = (0..4800)
+            .flat_map(|i| {
+                let v = (0.9 * (std::f64::consts::TAU * 315.0 * i as f64 / 48000.0).sin()) as f32;
+                [v, v]
+            })
+            .collect();
+        loudness.process(&mut boosted);
+        stereo_proc.process(&mut boosted).unwrap();
+        assert!(boosted.iter().all(|&s| s.is_finite()
+            && s.abs() <= (stereo_cfg.ceiling as f32) + 1e-6
+            && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn neutral_config_rejects_non_finite_samples_while_bypass_preserves_bits() {
+        let neutral_cfg = Config {
+            channels: 2,
+            bypass: 0,
+            limiter: 0,
+            ..Config::default()
+        };
+        assert!(neutral_cfg.neutral());
+        let mut neutral = Processor::new(neutral_cfg).unwrap();
+        let mut bad = [f32::NAN, 0.5, f32::INFINITY, -0.5];
+        let bad_bits = bad.map(f32::to_bits);
+        assert_eq!(
+            neutral.process(&mut bad),
+            Err("Invalid output sample".into())
+        );
+        assert_eq!(bad.map(f32::to_bits), bad_bits);
+        assert_eq!(neutral.frame, 0);
+        assert!(!neutral.has_input);
+
+        let mut neg_inf = [0.25, f32::NEG_INFINITY];
+        assert_eq!(
+            neutral.process(&mut neg_inf),
+            Err("Invalid output sample".into())
+        );
+
+        let mut valid = [0.25_f32, -0.5, 0.75, -0.25];
+        let valid_bits = valid.map(f32::to_bits);
+        neutral.process(&mut valid).unwrap();
+        assert_eq!(valid.map(f32::to_bits), valid_bits);
+        assert_eq!(neutral.frame, 2);
+        assert!(neutral.has_input);
+
+        let mut bypass = Processor::new(Config {
+            channels: 2,
+            bypass: 1,
+            limiter: 0,
+            ..Config::default()
+        })
+        .unwrap();
+        let mut raw = [f32::NAN, 0.5, f32::INFINITY, -0.5];
+        let raw_bits = raw.map(f32::to_bits);
+        bypass.process(&mut raw).unwrap();
+        assert_eq!(raw.map(f32::to_bits), raw_bits);
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -403,11 +517,11 @@ impl Default for Config {
             channels: 12,
             sample_rate: 48000,
             bypass: 0,
-            limiter: 0,
+            limiter: 1,
             lookahead_frames: 0,
             reserved: 0,
             master: 1.,
-            ceiling: 1.,
+            ceiling: 0.99,
             release_ms: 50.,
             trim: [1.; 32],
             delay_frames: [0; 32],
@@ -586,7 +700,15 @@ impl Processor {
         if self.frame.checked_add(frames as u64).is_none() {
             return Err("Frame overflow".into());
         }
-        if self.config.bypass != 0 || self.config.neutral() {
+        if self.config.bypass != 0 {
+            self.frame += frames as u64;
+            self.has_input |= frames > 0;
+            return Ok(());
+        }
+        if self.config.neutral() {
+            if samples.iter().any(|s| !s.is_finite()) {
+                return Err("Invalid output sample".into());
+            }
             self.frame += frames as u64;
             self.has_input |= frames > 0;
             return Ok(());
