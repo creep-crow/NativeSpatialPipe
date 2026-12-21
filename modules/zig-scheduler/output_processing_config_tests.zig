@@ -20,3 +20,18 @@ test "invalid configuration rejected before native creation" {
     config.delay_frames[1] = 48001;
     try std.testing.expectError(error.InvalidOutputConfig, config.validate());
 }
+
+test "default output config enables peak limiter below 0 dBFS and allows explicit opt-out" {
+    const default_cfg = p.Config{};
+    try default_cfg.validate();
+    try std.testing.expect(default_cfg.limiter);
+    try std.testing.expect(default_cfg.ceiling > 0 and default_cfg.ceiling < 1);
+    try std.testing.expectEqual(@as(f64, 0.99), default_cfg.ceiling);
+    try std.testing.expectEqual(@as(u32, 0), default_cfg.lookahead_frames);
+    try std.testing.expect(!default_cfg.neutral());
+
+    var opt_out = default_cfg;
+    opt_out.limiter = false;
+    try opt_out.validate();
+    try std.testing.expect(opt_out.neutral());
+}
