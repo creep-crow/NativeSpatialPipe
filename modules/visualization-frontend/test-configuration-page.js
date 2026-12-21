@@ -44,8 +44,23 @@ try{
  assert.equal(element('asioDrivers').children.length,1);
  const preview=()=>element('fields').querySelectorAll('p').find(item=>item.dataset.routePreview==='true');
  assert.equal(input('routing.physicalChannels.0').value,'1');
+ const labelSpan=path=>input(path)?.parentElement?.querySelector('span');
+ assert.equal(labelSpan('outputProcessing.trim.0').hidden,false);
+ assert.ok(String(labelSpan('outputProcessing.trim.0').className).split(/\s+/).includes('sr-only'));
+ assert.equal(labelSpan('outputProcessing.delayFrames.0').hidden,false);
+ assert.ok(String(labelSpan('outputProcessing.delayFrames.0').className).split(/\s+/).includes('sr-only'));
+ assert.equal(labelSpan('routing.physicalChannels.0').hidden,false);
+ assert.ok(String(labelSpan('routing.physicalChannels.0').className).split(/\s+/).includes('sr-only'));
+ assert.equal(element('playbackTab').attrs['aria-pressed'],'true');
+ assert.equal(element('backendTab').attrs['aria-pressed'],'false');
+ assert.equal(element('dirtyState').attrs.role,'status');
+ assert.equal(element('dirtyState').attrs['aria-live'],'polite');
+ assert.equal(element('dirtyState').textContent,'');
  assert.ok(preview().textContent.startsWith('声道排列：L → R → C → LFE'));
- input('master').value='0.75';await element('configForm').listeners.submit({preventDefault(){}});
+ input('master').value='0.75';input('master').listeners.input();
+ assert.equal(element('dirtyState').textContent,'Unsaved changes');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(element('dirtyState').textContent,'Saved. Restart the session to apply.');
  assert.equal(saves,1);assert.equal(playback.master,.75);
  assert.equal(playback.pcmCapture,undefined);
  assert.equal(playback.wasapiUpmix,undefined);
@@ -80,6 +95,13 @@ try{
   assert.ok(input(`outputProcessing.trim.${count-1}`));
   assert.equal(input(`outputProcessing.trim.${count}`),undefined);
   assert.ok(input(`routing.physicalChannels.${count-1}`));
+  for(let i=0;i<count;i++){
+   for(const path of [`outputProcessing.trim.${i}`,`outputProcessing.delayFrames.${i}`,`routing.physicalChannels.${i}`]){
+    const span=labelSpan(path);
+    assert.equal(span.hidden,false);
+    assert.ok(String(span.className).split(/\s+/).includes('sr-only'));
+   }
+  }
   await element('configForm').listeners.submit({preventDefault(){}});
   assert.equal(playback.outputLayout,layout);
   assert.equal(playback.outputProcessing.trim.length,count);
@@ -141,5 +163,7 @@ try{
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.lsac.virtualBass.enabled,true);assert.equal(playback.lsac.virtualBass.amount,0.2);assert.equal(playback.lsac.virtualBass.highpassHz,130);
  await element('backendTab').onclick();assert.ok(input('fullTiming'));assert.equal(input('master'),undefined);
+ assert.equal(element('playbackTab').attrs['aria-pressed'],'false');
+ assert.equal(element('backendTab').attrs['aria-pressed'],'true');
  console.log('PASS configuration page renders fields, submits shared JSON, switches renderer/routing, guards unsynced raw JSON and loads backend tab');
 }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
