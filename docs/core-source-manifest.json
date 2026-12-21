@@ -628,7 +628,7 @@
       "path": "modules/audio-backends/src/native_scene.cpp",
       "sourcePath": "modules/audio-backends/src/native_scene.cpp",
       "sourceSha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288",
-      "sha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288"
+      "sha256": "ccece52f5720a2214ef6e76537ca65aa79cb1e111a06d8eb99f5370dcf9e3373"
     },
     {
       "path": "modules/audio-backends/src/native_scene.h",
@@ -743,6 +743,12 @@
       "sourcePath": "modules/audio-backends/tests/asio_test_driver.h",
       "sourceSha256": "91718ec70e046d80c509339fd259e6a19a30b1767bbb00003c671643c836c939",
       "sha256": "91718ec70e046d80c509339fd259e6a19a30b1767bbb00003c671643c836c939"
+    },
+    {
+      "path": "modules/audio-backends/tests/native_scene_gain_ramp_tests.cpp",
+      "sha256": "58b29f0dcc015a3605c51eda4bc7b02c2035f20eb88de3c69d916899eedc0f96",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -973,7 +979,7 @@
       "path": "modules/croksor/Test-SpatialRenderer.py",
       "sourcePath": "modules/croksor/Test-SpatialRenderer.py",
       "sourceSha256": "75955f758d034b819c7b87ddf1813a9995289eb2ab00e6f357df154d338f01ad",
-      "sha256": "589b6ffceb6d3b307fb0342c4894b949b116499a28808f556fce8275c51e6141"
+      "sha256": "b6d42b1ca8e327ef3fd96f3d354c11055b8541ccb3ccef8f705cee8e89b2ff15"
     },
     {
       "path": "modules/croksor/Test-ZeroGain.py",
