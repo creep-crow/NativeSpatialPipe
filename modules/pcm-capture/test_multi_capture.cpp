@@ -210,5 +210,30 @@ int main() {
     capture.stats(stats, sizeof(stats));
     assert(strstr(stats, "\"capacityMisses\":1"));
     assert(strstr(stats, "\"slot\":7"));
+
+    // Verify reader retirement signals discovery wake event and wakeFlags.
+    capture.wakeFlags.store(PCM_WAKE_NONE);
+    ResetEvent(capture.wake);
+    const auto wakeLease = capture.pool.slots[0].lease;
+    capture.retire(0, wakeLease);
+    assert((capture.wakeFlags.load() & PCM_WAKE_SLOT_RETIRED) != 0);
+    assert(WaitForSingleObject(capture.wake, 0) == WAIT_OBJECT_0);
+
+    // Verify lightweight sync_and_expire expires idle slots after PCM_SOURCE_IDLE_NS.
+    const uint64_t expireBase = pcm_qpc_ns();
+    {
+        std::lock_guard guard(capture.lock);
+        for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
+            if (capture.pool.slots[i].active) {
+                capture.pool.slots[i].lastProgress = expireBase;
+                capture.transports[i].lastProgress.store(expireBase);
+            }
+        }
+    }
+    const auto stillHealthy = capture.sync_and_expire(expireBase + PCM_SOURCE_IDLE_NS - 1);
+    assert(stillHealthy.activeSlots > 0 && stillHealthy.expiredCount == 0);
+    const auto expiredAll = capture.sync_and_expire(expireBase + PCM_SOURCE_IDLE_NS);
+    assert(expiredAll.activeSlots == 0 && expiredAll.expiredCount == stillHealthy.activeSlots);
+
     puts("PCM multi capture: four prepared, eight candidates, ninth rejected, reuse and independent samples passed");
 }
