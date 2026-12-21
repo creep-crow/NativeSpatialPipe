@@ -420,3 +420,128 @@ test "orphan retirement ignores replacement runtime and requires dead session pr
     try std.testing.expect(u.yes(u.field(proof.value, "audioHostAbsent")));
     try std.testing.expect(!u.yes(u.field(proof.value, "baselineVerified")));
 }
+
+test "start with omitted module paths confines paths under root and reports raw-bytes playbackRevision" {
+    const SocketIO = @import("socket_io.zig").SocketIO;
+    const module_guard = @import("module_guard.zig");
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const home = try u.join(&.{ root, "home" });
+    defer a.free(home);
+    try std.fs.cwd().makePath(home);
+
+    const minimal_bytes = "{\n  \"outputBackend\": \"asio\",\n  \"driver\": \"asio:test\",\n  \"master\": 0.5\n}\n";
+    const expected_rev = backend.sha256Hex(minimal_bytes);
+    const cfg_path = try u.join(&.{ home, "playback.json" });
+    defer a.free(cfg_path);
+    try u.write(cfg_path, minimal_bytes);
+
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer server.deinit();
+    const runtime_path = try u.join(&.{ home, "runtime.json" });
+    defer a.free(runtime_path);
+    try u.writeJson(runtime_path, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .port = server.listen_address.getPort(), .token = "start-rev-test" });
+
+    const State = struct {
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        start_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        mutex: std.Thread.Mutex = .{},
+        start_body: ?[]u8 = null,
+
+        fn run(listener: *std.net.Server, state: *@This()) void {
+            while (!state.stop.load(.acquire)) {
+                const connection = listener.accept() catch |err| {
+                    if (err != error.WouldBlock) break;
+                    _ = SocketIO.waitReadable(listener.stream, 20) catch break;
+                    continue;
+                };
+                defer connection.stream.close();
+                var io = SocketIO.init(connection.stream, 2000) catch continue;
+                var buf: [16384]u8 = undefined;
+                var used: usize = 0;
+                var header_end: ?usize = null;
+                var content_length: usize = 0;
+                while (used < buf.len) {
+                    const nread = io.read(buf[used..]) catch break;
+                    if (nread == 0) break;
+                    used += nread;
+                    if (header_end == null) {
+                        if (std.mem.indexOf(u8, buf[0..used], "\r\n\r\n")) |idx| {
+                            header_end = idx + 4;
+                            const headers = buf[0..idx];
+                            if (std.mem.indexOf(u8, headers, "Content-Length:")) |cl_idx| {
+                                const rest = std.mem.trimLeft(u8, headers[cl_idx + "Content-Length:".len ..], " \t");
+                                const line_end = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                                content_length = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..line_end], " \t"), 10) catch 0;
+                            }
+                        }
+                    }
+                    if (header_end) |hend| {
+                        if (used >= hend + content_length) break;
+                    }
+                }
+                const hend = header_end orelse continue;
+                const req = buf[0..used];
+                const body = if (hend + content_length <= used) buf[hend .. hend + content_length] else buf[hend..used];
+                if (std.mem.startsWith(u8, req, "POST /api/backend/status ")) {
+                    const reply_body = "{\"backend\":\"ready\",\"scheduler\":\"zig\",\"sessionState\":\"idle\"}";
+                    const resp = u.fmt("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ reply_body.len, reply_body }) catch continue;
+                    defer a.free(resp);
+                    io.writer().writeAll(resp) catch {};
+                } else if (std.mem.startsWith(u8, req, "POST /api/backend/start-session ")) {
+                    state.mutex.lock();
+                    if (state.start_body) |prev| a.free(prev);
+                    state.start_body = a.dupe(u8, body) catch null;
+                    state.mutex.unlock();
+                    _ = state.start_calls.fetchAdd(1, .release);
+                    const reply_body = "{\"backend\":\"ready\",\"scheduler\":\"zig\",\"sessionState\":\"starting\"}";
+                    const resp = u.fmt("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ reply_body.len, reply_body }) catch continue;
+                    defer a.free(resp);
+                    io.writer().writeAll(resp) catch {};
+                }
+            }
+        }
+    };
+
+    var state = State{};
+    defer if (state.start_body) |body| a.free(body);
+    const thread = try std.Thread.spawn(.{}, State.run, .{ &server, &state });
+    defer {
+        state.stop.store(true, .release);
+        thread.join();
+    }
+
+    const code = try run(&.{ "scheduler", "start", "--owner-pid", "1", "--endpoint", "fixture", "--playback-config", cfg_path }, root, home);
+    try std.testing.expectEqual(@as(u8, 11), code);
+    try std.testing.expectEqual(@as(u32, 1), state.start_calls.load(.acquire));
+
+    state.mutex.lock();
+    const captured = try a.dupe(u8, state.start_body.?);
+    state.mutex.unlock();
+    defer a.free(captured);
+
+    var parsed = try u.parse(captured);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(&expected_rev, try u.string(u.field(parsed.value, "playbackRevision")));
+    const pb = u.field(parsed.value, "playback");
+    const expected_bridge = try module_guard.resolveInstallModule(a, root, .bridge_dll);
+    defer a.free(expected_bridge);
+    const expected_asio = try module_guard.resolveInstallModule(a, root, .asio_dll);
+    defer a.free(expected_asio);
+    try std.testing.expectEqualStrings(expected_bridge, try u.string(u.field(pb, "bridgeDll")));
+    try std.testing.expectEqualStrings(expected_asio, try u.string(u.field(pb, "asioDll")));
+
+    // Untrusted module path must fail before contacting start-session.
+    const untrusted_path = try u.join(&.{ home, "untrusted.json" });
+    defer a.free(untrusted_path);
+    try u.write(untrusted_path, "{\"outputBackend\":\"asio\",\"bridgeDll\":\"C:/fixture/evil.dll\",\"driver\":\"asio:test\"}");
+    try std.testing.expectEqual(@as(u8, 20), try run(&.{ "scheduler", "start", "--owner-pid", "1", "--endpoint", "fixture", "--playback-config", untrusted_path }, root, home));
+    try std.testing.expectEqual(@as(u32, 1), state.start_calls.load(.acquire));
+    const failure_path = try u.join(&.{ home, "last-error.json" });
+    defer a.free(failure_path);
+    var failure = try u.load(failure_path);
+    defer failure.deinit();
+    try std.testing.expectEqualStrings("UntrustedModulePath", try u.string(u.field(failure.value, "error")));
+}

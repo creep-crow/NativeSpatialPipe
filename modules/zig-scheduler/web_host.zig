@@ -204,7 +204,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     defer parsed.deinit();
     const encoded = try u.json(parsed.value.config);
     defer a.free(encoded);
-    var next_playback = try playback.parse(a, encoded);
+    var next_playback = try playback.parseConfined(a, encoded, ctx.root);
     defer next_playback.deinit();
     const path = try configPath(ctx, "playback");
     defer a.free(path);

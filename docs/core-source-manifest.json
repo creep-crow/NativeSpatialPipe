@@ -5127,8 +5127,9 @@
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "4661fcec7d03a22ded592531990320fc3be0b33c507722f20b47925853ba81b4",
-      "bytes": 46831
+      "sha256": "8cd04655667c485a9920237b64e5d1200a9bfe7057760e0b4f9f84d61e467713",
+      "bytes": 46831,
+      "size": 54227
     },
     {
       "path": "modules/zig-scheduler/aoip_config.zig",
@@ -5170,7 +5171,8 @@
       "path": "modules/zig-scheduler/control.zig",
       "sourcePath": "modules/zig-scheduler/control.zig",
       "sourceSha256": "dd26561f7119271ecaf4e52ce292a0f1105eb8509106c84820ec9d0671cc22c3",
-      "sha256": "f55a55dea0097d91ca73301808e5fc9dbe8631e940b05ca267985f43c42bebe1"
+      "sha256": "c48bf04d4eb8eefd99fc8883db8ec72d3d21b67c1cfa9428fa95791f76ce6ca3",
+      "size": 29617
     },
     {
       "path": "modules/zig-scheduler/desktop_playback.zig",
@@ -5443,7 +5445,8 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "fec0d36b192f8a74c1b3c64eeb21b7bcaabb9c24cdfcce6cca6672e52f1e4e77"
+      "sha256": "5725d37fe91580ebf9bb2761a30f4d8203df831d1da446f6963603660b95ab81",
+      "size": 28508
     },
     {
       "path": "ruff.toml",

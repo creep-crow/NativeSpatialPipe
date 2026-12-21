@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import http.server
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -719,11 +720,13 @@ def main():
                 # Mock running backend to verify pending, failed, consecutive, and
                 # confirmed live DSP reload + activeConfigurationRevision tracking.
                 mock_state = {
+                    "session_state": "running",
                     "active_rev": offline_apply["revision"],
                     "pending_rev": None,
                     "dsp_error": None,
                     "playback": offline_apply["config"],
                     "reloads": [],
+                    "starts": [],
                     "mode": "pending",
                 }
                 mock_token = "mock-backend-token"
@@ -750,7 +753,32 @@ def main():
                             reply = {
                                 "backend": "ready",
                                 "scheduler": "zig",
-                                "sessionState": "running",
+                                "sessionState": mock_state["session_state"],
+                                "session": {
+                                    "id": "mock-session",
+                                    "playback": mock_state["playback"],
+                                    "activeConfigurationRevision": mock_state[
+                                        "active_rev"
+                                    ],
+                                    "pendingConfigurationRevision": mock_state[
+                                        "pending_rev"
+                                    ],
+                                    "dspReloadError": mock_state["dsp_error"],
+                                },
+                            }
+                        elif self.path == "/api/backend/start-session":
+                            mock_state["starts"].append(payload_obj)
+                            mock_state["session_state"] = "starting"
+                            mock_state["playback"] = payload_obj.get("playback")
+                            mock_state["active_rev"] = payload_obj.get(
+                                "playbackRevision"
+                            )
+                            mock_state["pending_rev"] = None
+                            mock_state["dsp_error"] = None
+                            reply = {
+                                "backend": "ready",
+                                "scheduler": "zig",
+                                "sessionState": mock_state["session_state"],
                                 "session": {
                                     "id": "mock-session",
                                     "playback": mock_state["playback"],
@@ -983,6 +1011,131 @@ def main():
                         == applied["revision"]
                     )
                     checks.append("live-dsp-apply-and-active-revision-tracking")
+
+                    # Minimal config omitting module paths starts cleanly via control.zig
+                    # and reports its first activeConfigurationRevision equal to Web's raw file revision.
+                    minimal_raw = (
+                        '{\n  "outputBackend": "asio",\n'
+                        '  "driver": "asio:test",\n'
+                        '  "master": 0.5\n}\n'
+                    )
+                    saved_path.write_text(minimal_raw, encoding="utf-8")
+                    minimal_web = get("/api/web/config/playback")
+                    assert minimal_web["validationError"] is None, minimal_web
+                    minimal_web_rev = minimal_web["revision"]
+                    assert (
+                        minimal_web_rev
+                        == hashlib.sha256(saved_path.read_bytes()).hexdigest()
+                    )
+                    mock_state["session_state"] = "idle"
+                    mock_state["active_rev"] = None
+                    mock_state["pending_rev"] = None
+                    mock_state["dsp_error"] = None
+                    mock_state["playback"] = None
+                    inferred_root = Path(args.host).resolve().parents[2]
+                    start_res = subprocess.run(
+                        [
+                            str(Path(args.host).resolve()),
+                            "start",
+                            "--owner-pid",
+                            str(os.getpid()),
+                            "--endpoint",
+                            "fixture",
+                            "--playback-config",
+                            str(saved_path),
+                            "--root",
+                            str(inferred_root),
+                            "--home",
+                            str(home),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    assert start_res.returncode == 11, (
+                        start_res.returncode,
+                        start_res.stdout,
+                        start_res.stderr,
+                    )
+                    assert len(mock_state["starts"]) == 1
+                    started_payload = mock_state["starts"][0]
+                    assert started_payload["playbackRevision"] == minimal_web_rev
+                    assert (
+                        Path(started_payload["playback"]["bridgeDll"]).resolve()
+                        == (
+                            inferred_root
+                            / "build/nsp-product/runtime/release/nsp_croksor.dll"
+                        ).resolve()
+                    )
+                    assert (
+                        Path(started_payload["playback"]["asioDll"]).resolve()
+                        == (
+                            inferred_root
+                            / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
+                        ).resolve()
+                    )
+                    first_status = get("/api/web/status")
+                    assert (
+                        first_status["activeConfigurationRevision"] == minimal_web_rev
+                    )
+
+                    # Live DSP apply also supports omitted module paths and rejects untrusted paths.
+                    mock_state["session_state"] = "running"
+                    mock_state["mode"] = "apply"
+                    mock_state["playback"] = {
+                        **started_payload["playback"],
+                        "bridgeDll": str(
+                            root / "build/nsp-product/runtime/release/nsp_croksor.dll"
+                        ),
+                        "asioDll": str(
+                            root
+                            / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
+                        ),
+                    }
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": minimal_web_rev,
+                                "config": {
+                                    "outputBackend": "asio",
+                                    "driver": "asio:test",
+                                    "master": 0.65,
+                                },
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    applied_minimal = json.loads(body)
+                    assert applied_minimal["apply"] == "live-applied"
+                    assert (
+                        applied_minimal["activeConfigurationRevision"]
+                        == applied_minimal["revision"]
+                    )
+                    assert (
+                        request(
+                            "POST",
+                            "/api/web/dsp/apply",
+                            json.dumps(
+                                {
+                                    "revision": applied_minimal["revision"],
+                                    "config": {
+                                        "outputBackend": "asio",
+                                        "bridgeDll": "C:/fixture/evil.dll",
+                                        "driver": "asio:test",
+                                        "master": 0.6,
+                                    },
+                                }
+                            ),
+                            headers,
+                        )[0]
+                        == 400
+                    )
+                    checks.append(
+                        "minimal-config-start-revision-parity-and-live-dsp-confinement"
+                    )
                 finally:
                     mock_server.shutdown()
                     mock_server.server_close()
