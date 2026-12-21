@@ -314,6 +314,59 @@ def main():
                 )
                 assert code == 200, body
                 assert backup_path.read_bytes() == pre_wasapi_bytes
+                for bad_period in (127, 1921):
+                    current = get("/api/web/config/playback")
+                    invalid_period = {
+                        **current["config"],
+                        "wasapi": {
+                            **current["config"]["wasapi"],
+                            "mode": "exclusive",
+                            "periodFrames": bad_period,
+                        },
+                    }
+                    code, body, _ = request(
+                        "PUT",
+                        "/api/web/config/playback",
+                        json.dumps(
+                            {
+                                "revision": current["revision"],
+                                "config": invalid_period,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 400, (bad_period, body)
+                    detail = json.loads(body)
+                    assert detail["error"] == "InvalidWasapiPeriod", detail
+                    assert detail["field"] == "wasapi.periodFrames", detail
+                    assert detail["expected"] == "128..1920", detail
+                for good_period in (128, 143, 1920):
+                    current = get("/api/web/config/playback")
+                    valid_period = {
+                        **current["config"],
+                        "wasapi": {
+                            **current["config"]["wasapi"],
+                            "mode": "exclusive",
+                            "periodFrames": good_period,
+                        },
+                    }
+                    code, body, _ = request(
+                        "PUT",
+                        "/api/web/config/playback",
+                        json.dumps(
+                            {
+                                "revision": current["revision"],
+                                "config": valid_period,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (good_period, body)
+                    assert (
+                        json.loads(body)["config"]["wasapi"]["periodFrames"]
+                        == good_period
+                    )
+                checks.append("wasapi-period-frames-boundary-validation")
                 current = get("/api/web/config/playback")
                 asio_restored = {
                     **current["config"],

@@ -1,81 +1,67 @@
 # Native Spatial Pipe
 
-**Windows spatial audio, routed to your multichannel playback system.**
-
 English · [简体中文](README.zh-CN.md)
 
-**[Download for Windows](https://github.com/BestGreed/NativeSpatialPipe/releases/latest)** · [User guide](docs/user-guide.md) · [Build guide](docs/build.md) · [Documentation](docs/README.md)
+Native Spatial Pipe (NSP) routes Windows spatial audio to a multichannel playback system. It combines audio objects and their position metadata with PCM input, then renders the scene for ASIO, audio over IP (AoIP) or experimental stereo playback over WASAPI.
 
-Native Spatial Pipe (NSP) captures spatial audio objects and their metadata,
-combines them with PCM input, and renders the scene to your selected output.
-Final Spatial Audio (FSA) provides tray controls; a local web interface provides
-playback configuration and live visualization.
+**[Windows x64 developer preview · v0.1.0-preview.2](https://github.com/creep-crow/NativeSpatialPipe/releases/tag/v0.1.0-preview.2)** · [Build guide](docs/build.md) · [Capture compatibility](docs/capture-compatibility.md) · [Documentation](docs/README.md)
 
-![Spatial audio visualization](docs/assets/spatial-audio-preview-hd.png)
+![Spatial Audio Observatory showing objects and channel levels](docs/assets/spatial-audio-preview-hd.png)
 
-*Spatial audio visualization*
+## Downloads
 
-## Capabilities and direction
+This preview includes staged build files for developers. **There is no installer.** Installation, upgrades, device routing and audible playback have not been verified on physical hardware. Extract the archives into separate empty directories and keep existing installations intact.
 
-| Area | Current support |
+| File | Contents |
 | --- | --- |
-| Platform | Windows x64 with Windows spatial audio and a supported audio-engine layout. [Capture compatibility](docs/capture-compatibility.md). |
-| Input | Native spatial objects with metadata, alongside PCM capture and optional stereo upmix. |
-| Rendering | ROAR 1.1 with OLR; LIRA is an alternative under evaluation. OBR remains a goal. |
-| Output | ASIO and Inferno AoIP; experimental LSAC provides measurement-based 7.1.4-to-stereo output over WASAPI. |
-| PCM upmix | Joint and FreeSurround, with DirectML/OpenVINO backends and CPU fallback. |
-| Media | Optional Media Foundation adaptation for Apple Music and Films & TV. |
-| Controls and visualization | FSA tray, web configuration, spatial objects, channel levels and session telemetry. English and Chinese follow FSA's startup language. |
-| Experimental support | Lighthouse optical speaker-layout input has a connected backend; LSAC supports matched adaptation filters. |
-| Future directions | IKO, 6DoF binaural rendering with BRIR and (P)HRTF, and grid-based DSP smoothing. |
+| [Windows x64 build](https://github.com/creep-crow/NativeSpatialPipe/releases/download/v0.1.0-preview.2/NativeSpatialPipe-v0.1.0-preview.2-windows-x64.zip) | Native binaries, web assets, capture profiles, release manifest and notices |
+| [Corresponding source](https://github.com/creep-crow/NativeSpatialPipe/releases/download/v0.1.0-preview.2/NativeSpatialPipe-v0.1.0-preview.2-corresponding-source.zip) | Project source plus dependency sources including MinHook, patched ROAR and Cargo crates |
+| [SHA256SUMS](https://github.com/creep-crow/NativeSpatialPipe/releases/download/v0.1.0-preview.2/SHA256SUMS) | SHA-256 digests for both ZIP files |
 
-## Quick start
+To verify a download, run the following in PowerShell from the download directory. Compare the hash for each filename with its entry in `SHA256SUMS`.
 
-1. Download and run the [Windows installer](https://github.com/BestGreed/NativeSpatialPipe/releases/latest).
-2. Select your output path and device to generate the initial configuration. Upgrades preserve existing settings.
-3. Launch **Final Spatial Audio (NSp)** from the desktop or Start menu.
-4. Manage sessions and open the web interface (**Open Web UI** / **Configuration**) directly from the tray menu, or launch with `--web-ui` / `--config`.
+```powershell
+Get-FileHash .\NativeSpatialPipe-v0.1.0-preview.2-*.zip -Algorithm SHA256
+Get-Content .\SHA256SUMS
+```
 
-For ASIO, install the manufacturer's driver. For AoIP, prepare receiver
-subscriptions. For experimental LSAC, select a filter matched to your playback
-setup. Follow the [user guide](docs/user-guide.md) for playback and routing settings.
+## Explore the visualizer
 
-Matching shared source and `SHA256SUMS.txt` are available alongside the installer.
+You can explore the Spatial Audio Observatory with simulated objects and meters before setting up a device. From the source directory containing `modules` and `contracts`, run the read-only preview server with Python 3.
 
-## Performance reference
+```powershell
+python .\modules\visualization-frontend\serve.py
+```
 
-| Measurement | Observed result |
+Open [the demo](http://127.0.0.1:8765/#demo) in a browser. Press Ctrl+C in the terminal to stop the server. The demo uses simulated data and does not start audio capture.
+
+For a configured runtime, use **Open Web UI** or **Configuration** in the Final Spatial Audio (FSA) tray menu. The Observatory opens in live mode and shows the connection state when telemetry is unavailable. The configuration page can apply supported DSP changes during playback and shows which settings are active.
+
+## Audio paths in this preview
+
+| Path | Behavior |
 | --- | --- |
-| Native spatial capture to render, 140 slots | About **0.7 ms** in the reference workload, covering the capture and render segment. |
-| AoIP receiver packet telemetry | **0.983 ms mean** in the reference run at a 4 ms receiver setting, measuring receiver packet timing. |
+| Capture and rendering | PCM input at 44.1, 48 or 96 kHz feeds the 48 kHz renderer. Supported 14- and 16-channel layouts fold into a 7.1.4 bed. Croksor integrates the patched ROAR 1.1 renderer. LIRA is an alternative backend. |
+| ASIO | Use the device manufacturer's driver. Clock tracking accounts for underruns, and output ramps smooth transitions into and out of silence. |
+| Inferno AoIP | Configure the receiver subscriptions for your network. Adaptive resampling compensates for clock differences between endpoints. |
+| WASAPI | The experimental LSAC path renders 7.1.4 to stereo using a measurement filter matched to your setup. Exclusive mode accepts periods of 128–1920 frames. |
+| Output processing | The limiter uses true-peak detection. Integer conversion to 16-bit output applies TPDF dither. |
 
-End-to-end playback latency also depends on the source, output backend and device buffering.
+See the [routing guide](docs/user-guide.md), [LSAC requirements](docs/lsac-adapter.md) and [runtime architecture](docs/runtime-details.md) for details.
 
-## Architecture
+## Build from source
+
+Prepare the pinned dependencies in the [Windows build guide](docs/build.md). From the repository root, use an x64 Python executable on Windows.
+
+```powershell
+./tools/Build-Product.ps1 -Python (Get-Command python.exe).Source -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi
+```
+
+The build stages the scheduler and web assets under `build/nsp-product` and FSA under `build/fsa-integration/bin`. Keep the source tree and prepared dependencies available. Browser identity uses Node.js from `PATH` or `-NodeExe`. The optional `-WasapiUpmix` build requires OpenVINO. Inference models and LSAC measurement filters are supplied separately.
 
 ![Native Spatial Pipe architecture](docs/assets/architecture.svg#gh-light-mode-only)
 ![Native Spatial Pipe architecture](docs/assets/architecture-dark.svg#gh-dark-mode-only)
 
-Croksor integrates the patched ROAR 1.1 renderer and Inferno AoIP. LIRA and ASIO
-are separate backends. See [runtime architecture](docs/runtime-details.md) for
-the implementation and validation scope.
+## Credits and licensing
 
-## Development
-
-Prepare the pinned dependencies in the [build guide](docs/build.md), then run
-from the source root with an explicit Windows x64 Python executable:
-
-```powershell
-./tools/Build-Product.ps1 -Python (Get-Command python.exe).Source -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi -WasapiUpmix
-```
-
-Product files are staged under `build/nsp-product`; FSA is under
-`build/fsa-integration`. Browser identity optionally uses a user-installed
-Node.js runtime, resolved from `PATH` or supplied with `-NodeExe`.
-
-[Developer guide](docs/development.md) · [Build dependencies](docs/build.md) · [Documentation index](docs/README.md)
-
-## Licenses
-
-Original project code uses [Apache-2.0](LICENSE). See [License scope](LICENSING.md)
-and [Third-party notices](THIRD_PARTY_NOTICES.md) for component terms.
+This fork is based on [BestGreed/NativeSpatialPipe](https://github.com/BestGreed/NativeSpatialPipe). Original NSP code and documentation use [Apache-2.0](LICENSE). Components and artwork retain their respective terms. See [license scope](LICENSING.md) and [third-party notices](THIRD_PARTY_NOTICES.md).

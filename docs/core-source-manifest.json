@@ -65,13 +65,13 @@
     },
     {
       "path": "README.md",
-      "bytes": 4269,
-      "sha256": "0a089fab12c8f38de3a69b690899afd7c84d678f4bfec3d7d01c8ab819f187a3"
+      "bytes": 4944,
+      "sha256": "0aea4eedaa391f68b5a60d7cab3bb6b3b6d80a8e932993b3d65e59cec74e6a69"
     },
     {
       "path": "README.zh-CN.md",
-      "bytes": 4062,
-      "sha256": "708f6588d999e8fd0354092853b7f2a55d3cc7bf9b314f1f6a116d4d9d9cb31e"
+      "bytes": 4732,
+      "sha256": "f1bac2fc1c3f735664a5df4a1791696e5d4c91d1f37cb176efc0672883b32910"
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",
@@ -900,8 +900,8 @@
     },
     {
       "path": "modules/croksor/src/dsp/output_processing.rs",
-      "bytes": 76505,
-      "sha256": "0c574ae445576f76804678df7bea91dd7abbc5f4ef202a8c2fa68a38434707d1"
+      "bytes": 77118,
+      "sha256": "2ef4780820b1074fa5fa01c472b99a41c608499e29dcb9673539259c85dbe57a"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -3965,18 +3965,18 @@
     },
     {
       "path": "modules/visualization-frontend/configuration.css",
-      "bytes": 7353,
-      "sha256": "92d0129ba48d3e16a99dca1d1c9280e2f1b86e270714103363f8edc6a32d388c"
+      "bytes": 10528,
+      "sha256": "d8c8c3dde02e5d80327f772482a16e619dc1b11d3e490cf3ea41da1017c6121e"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
-      "bytes": 3328,
-      "sha256": "f59c6fc76437c5552cf67d355f00d1638f0883ce03b2fad42c8c9a8971eaf475"
+      "bytes": 3647,
+      "sha256": "383833a440ceb25daca243acb9917675efea5edc3aaec0928125c797b28fd08b"
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
-      "bytes": 31674,
-      "sha256": "ff6ce7e01b75cca5e86a1ba98e332b75777d0f282f839bbfc7ef25ba794883aa"
+      "bytes": 45484,
+      "sha256": "b944bad51866684a87e56f88c8851afab0bd6feea8682079368db4c1deaad4da"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -3995,8 +3995,8 @@
     },
     {
       "path": "modules/visualization-frontend/i18n-en.js",
-      "bytes": 42315,
-      "sha256": "9b65ff18a47d0140ffaae6a087cb7a9d04ca00dafa9df69705cfd6599294bd9b"
+      "bytes": 57250,
+      "sha256": "f37a5d309b94ad1403a993c6998cc3ac2ce8045281b9d2bd9ac5c2bc1176e205"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4105,8 +4105,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
-      "bytes": 29377,
-      "sha256": "96ef446022ae2a7d00e67dddbd955864b4a330ef2e43f8f998c72c98cb396245"
+      "bytes": 35892,
+      "sha256": "2b91691ea7a39b291a99a0478e9dbb4f30e0ed2adb4870d8c1c50cb638243210"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4125,8 +4125,8 @@
     },
     {
       "path": "modules/visualization-frontend/test-i18n.js",
-      "bytes": 2519,
-      "sha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370"
+      "bytes": 2783,
+      "sha256": "0bdb3725c1429641c1035b19992cb1781619cc20fbb46fa34cae6464f4f6f89a"
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
@@ -4290,8 +4290,8 @@
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
-      "bytes": 54227,
-      "sha256": "8cd04655667c485a9920237b64e5d1200a9bfe7057760e0b4f9f84d61e467713"
+      "bytes": 56599,
+      "sha256": "19c0357f22b07c7a6bfcdc4e911aea27ff919594e28bd9231d7855dbd09f282c"
     },
     {
       "path": "modules/zig-scheduler/aoip_config.zig",
@@ -4335,8 +4335,8 @@
     },
     {
       "path": "modules/zig-scheduler/desktop_playback_tests.zig",
-      "bytes": 37106,
-      "sha256": "02eb885cb50bfd602546dc6e2f49b7f32ffed123ef897b92e123e1ead47a5902"
+      "bytes": 37394,
+      "sha256": "325e91422db4fa3b0143b8025bc201fa93615ab3ec35e0b651edb8d9846ea23e"
     },
     {
       "path": "modules/zig-scheduler/dsp_probe_client.zig",
@@ -4550,8 +4550,8 @@
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",
-      "bytes": 29301,
-      "sha256": "46c92d3c93c63547c0e5396098c0416d82165455c42aadda3f65fee4af8fdb13"
+      "bytes": 49683,
+      "sha256": "883d085eb868505ee9b9857e1b778008d3be666736a67e4f6bdebd478b8c4d84"
     },
     {
       "path": "ruff.toml",
