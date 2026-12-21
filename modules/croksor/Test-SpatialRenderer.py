@@ -373,8 +373,34 @@ empty = extracted.nsp_spatial_create()
 out = C.create_string_buffer(512 * 12 * 4)
 assert extracted.nsp_spatial_flush(empty, out, 512) == 0
 extracted.nsp_spatial_destroy(empty)
-# Strict sequence/invalid input failures stay terminal; never enable legacy recovery.
-for kind in ["gap", "nonfinite", "negative-gain"]:
+# Recoverable sequence gap resyncs cleanly and continues rendering + flush.
+h = extracted.nsp_spatial_create()
+out = C.create_string_buffer(480 * 12 * 4)
+raw0 = packet([prop(1)], 0)
+assert (
+    extracted.nsp_spatial_process(
+        h, 0, 1, 480, C.c_char_p(raw0[:32]), C.c_char_p(raw0[32:]), out
+    )
+    == 0
+)
+raw2 = packet([prop(1)], 2)
+assert (
+    extracted.nsp_spatial_process(
+        h, 2, 1, 480, C.c_char_p(raw2[:32]), C.c_char_p(raw2[32:]), out
+    )
+    == 0
+)
+raw3 = packet([prop(1)], 3)
+assert (
+    extracted.nsp_spatial_process(
+        h, 3, 1, 480, C.c_char_p(raw3[:32]), C.c_char_p(raw3[32:]), out
+    )
+    == 0
+)
+assert extracted.nsp_spatial_flush(h, C.create_string_buffer(512 * 12 * 4), 512) == 512
+extracted.nsp_spatial_destroy(h)
+# Truly invalid inputs stay terminal and latch r->failed.
+for kind in ["nonfinite", "negative-gain"]:
     h = extracted.nsp_spatial_create()
     out = C.create_string_buffer(480 * 12 * 4)
     raw = packet([prop(1)], 0)
@@ -390,7 +416,7 @@ for kind in ["gap", "nonfinite", "negative-gain"]:
     assert (
         extracted.nsp_spatial_process(
             h,
-            2 if kind == "gap" else 1,
+            1,
             1,
             480,
             C.c_char_p(bad[:32]),

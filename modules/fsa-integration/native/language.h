@@ -13,6 +13,7 @@ typedef enum {
     TXT_NSP, TXT_NSP_STOP, TXT_NSP_EMERGENCY, TXT_SONIC,
     TXT_CAPTURE_LAYOUT, TXT_CAPTURE_LAYOUT_IMPORT, TXT_CAPTURE_LAYOUT_UPDATED,
     TXT_CAPTURE_LAYOUT_FAILED,
+    TXT_WEB_UI, TXT_WEB_CONFIG, TXT_WEB_START_FAILED, TXT_WEB_TIMEOUT, TXT_TRAY_WEB_HINT,
     TXT_COUNT
 } FSA_Text;
 
@@ -52,6 +53,11 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Import layout...",L"\u5bfc\u5165\u5e03\u5c40\u2026"}
         ,{L"The capture layout for this Windows build is ready.",L"\u5f53\u524d Windows \u7248\u672c\u7684\u6355\u83b7\u5e03\u5c40\u5df2\u5c31\u7eea\u3002"}
         ,{L"Capture layout update failed. See the log for details.",L"\u6355\u83b7\u5e03\u5c40\u66f4\u65b0\u5931\u8d25\u3002\u8be6\u60c5\u89c1\u65e5\u5fd7\u3002"}
+        ,{L"Open Web UI",L"\u6253\u5f00\u7f51\u9875\u754c\u9762"}
+        ,{L"Configuration",L"\u914d\u7f6e"}
+        ,{L"Unable to start the local Web UI host. Audio mode switching remains available. See the FSA log for details.",L"\u65e0\u6cd5\u542f\u52a8\u672c\u5730\u7f51\u9875\u754c\u9762\u5bbf\u4e3b\u3002\u97f3\u9891\u6a21\u5f0f\u5207\u6362\u4ecd\u53ef\u6b63\u5e38\u4f7f\u7528\uff0c\u8bf7\u67e5\u770b FSA \u65e5\u5fd7\u4e86\u89e3\u8be6\u60c5\u3002"}
+        ,{L"The local Web UI host did not respond on 127.0.0.1:8767 in time. Audio mode switching remains available. See the FSA log for details.",L"\u672c\u5730\u7f51\u9875\u754c\u9762\u5bbf\u4e3b\u672a\u5728\u89c4\u5b9a\u65f6\u95f4\u5185\u54cd\u5e94 127.0.0.1:8767\u3002\u97f3\u9891\u6a21\u5f0f\u5207\u6362\u4ecd\u53ef\u6b63\u5e38\u4f7f\u7528\uff0c\u8bf7\u67e5\u770b FSA \u65e5\u5fd7\u4e86\u89e3\u8be6\u60c5\u3002"}
+        ,{L"Web UI: 127.0.0.1:8767",L"\u7f51\u9875\u754c\u9762: 127.0.0.1:8767"}
     };
     if((unsigned)id>=TXT_COUNT) return L"";
     return strings[id][language==FSA_ZH?FSA_ZH:FSA_EN];

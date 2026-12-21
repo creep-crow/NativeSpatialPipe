@@ -168,7 +168,7 @@ struct AsioRenderer::Impl {
     WinHandle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     ASIOCallbacks callbacks{};
     long bufferFrames{}, minimum{}, preferred{}, outputLatency{};
-    std::atomic<bool> active{false}, countStarvation{false}, hold{false};
+    std::atomic<bool> active{false}, countStarvation{false}, hold{false}, primed{false};
     std::atomic<unsigned> pending{0};
     std::atomic<double> pendingRate{0};
     std::atomic<std::uint64_t> starved{0}, rendered{0};
@@ -277,6 +277,7 @@ struct AsioRenderer::Impl {
     }
     void Close() noexcept {
         active.store(false, std::memory_order_release);
+        primed.store(false, std::memory_order_release);
         if (driver) {
             if (started) driver->api->stop();
             started = false;
@@ -327,8 +328,10 @@ struct AsioRenderer::Impl {
         const auto channels = buffers.size();
         std::uint64_t missing = 0;
         double position = consumed.load(std::memory_order_relaxed);
+        const bool armed=primed.load(std::memory_order_acquire);
         const bool held=hold.load(std::memory_order_acquire);
-        const bool silence = held||(pending.load(std::memory_order_acquire) & 1) != 0;
+        const bool resetPending=(pending.load(std::memory_order_acquire) & 1) != 0;
+        const bool silence = !armed||held||resetPending;
         for (long f = 0; f < bufferFrames; ++f) {
             double nextPosition=position;
             const bool popped=!silence&&ring->Pop(callbackFrame.data(),nextPosition);
@@ -336,9 +339,9 @@ struct AsioRenderer::Impl {
             if(have)position=nextPosition;
             else if(clockSync&&config.advanceOnStarvation&&!silence&&countStarvation.load(std::memory_order_relaxed))position+=callbackStep.load(std::memory_order_relaxed);
             if (!have) ++missing;
-            const bool ramp=clockSync&&countStarvation.load(std::memory_order_relaxed)&&!silence;
-            if(ramp)gapRamp.Process(callbackFrame,have);
-            const bool activeSample = have || ramp;
+            const bool ramp=armed&&!resetPending&&(have||held||gapRamp.InGap()||(clockSync&&countStarvation.load(std::memory_order_relaxed)));
+            bool activeSample=have;
+            if(ramp)activeSample=gapRamp.Process(callbackFrame,have);
             for (std::size_t c = 0; c < channels; ++c) {
                 auto* dest = static_cast<unsigned char*>(buffers[c].buffers[index]) + static_cast<std::size_t>(f) * bytes[c];
                 WriteAsioSample(dest, types[c], activeSample ? callbackFrame[c] : 0, !config.legacyOutputClamp,
@@ -456,6 +459,7 @@ void AsioRenderer::Prime(const InterleavedPcmQueue& queue) {
     impl_->Fill(queue);
     impl_->primeRendered=impl_->rendered.load();impl_->clockServo.Reset();
     impl_->feeding=true;
+    impl_->primed.store(true, std::memory_order_release);
 }
 void AsioRenderer::Start() { impl_->Start(); }
 void AsioRenderer::SetDiagnostics(Diagnostics* diagnostics) {
@@ -505,7 +509,9 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         p.pending.store(0, std::memory_order_release);
         p.source = p.consumed.load(std::memory_order_acquire);
         p.clockServo.Reset();p.primeRendered=p.rendered.load(std::memory_order_acquire);
-        p.Open(/*adoptDriverFormat=*/true);SetDiagnostics(p.diagnostics);if(p.feeding)p.Fill(queue);if(wasStarted)p.Start();
+        p.Open(/*adoptDriverFormat=*/true);SetDiagnostics(p.diagnostics);
+        if(p.feeding){p.Fill(queue);p.primed.store(true, std::memory_order_release);}
+        if(wasStarted)p.Start();
         if(p.diagnostics)p.diagnostics->Event("{\"event\":\"asio_reset_end\"}");
     } else if (requests & 2) {
         p.pending.fetch_and(~2u, std::memory_order_acq_rel);

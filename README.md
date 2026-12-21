@@ -34,7 +34,7 @@ playback configuration and live visualization.
 1. Download and run the [Windows installer](https://github.com/BestGreed/NativeSpatialPipe/releases/latest).
 2. Select your output path and device to generate the initial configuration. Upgrades preserve existing settings.
 3. Launch **Final Spatial Audio (NSp)** from the desktop or Start menu.
-4. Manage sessions from the tray menu. Three quick left clicks on the tray icon open the web interface.
+4. Manage sessions and open the web interface (**Open Web UI** / **Configuration**) directly from the tray menu, or launch with `--web-ui` / `--config`.
 
 For ASIO, install the manufacturer's driver. For AoIP, prepare receiver
 subscriptions. For experimental LSAC, select a filter matched to your playback

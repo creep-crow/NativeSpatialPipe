@@ -5,13 +5,13 @@
 #include <uxtheme.h>
 #include <stdio.h>
 #include <stdlib.h>
-static const UINT main_commands[]={100,101,102,105,107,108,103,109,110,104,106,200,300,205};
+static const UINT main_commands[]={100,101,102,105,107,108,103,109,110,104,106,200,FSA_CMD_WEB_UI,FSA_CMD_WEB_CONFIG,300,205};
 static const wchar_t *spatial_labels[]={L"Windows Sonic",L"Dolby Atmos (Headphones)",L"Dolby Atmos (Speakers)",L"Dolby Atmos (Home Theater)",L"DTS Headphone:X",L"DTS:X Ultra",L"DTS:X (Home Theater)"};
 static const UINT spatial_commands[]={105,107,108,103,109,110,104};
 static const wchar_t *extreme_labels[]={L"HT Support"};
 /* Preserve command/config semantics: 411=headphones, 412=speakers. */
 static const UINT extreme_commands[]={414};
-enum { MAIN_NSP_ROW=10, MAIN_ADVANCED_ROW=12, ADVANCED_EXTREME_ROW=7 };
+enum { MAIN_NSP_ROW=10, MAIN_WEB_ROW=12, MAIN_ADVANCED_ROW=14, ADVANCED_EXTREME_ROW=7 };
 static const FSA_Text advanced_labels[]={TXT_CAPTURE,TXT_EDIT,TXT_RELOAD,TXT_LOG,TXT_STARTUP,TXT_NSP_EMERGENCY};
 static const UINT advanced_commands[]={206,202,203,204,207,209,311,310,FSA_CMD_CAPTURE_LAYOUT,FSA_CMD_CAPTURE_IMPORT};
 static const wchar_t *advanced_label(FSA_Language language,int i){return i==ADVANCED_EXTREME_ROW?L"NS Extreme":i==6?L"NSp Lock":i==8?fsa_text(language,TXT_CAPTURE_LAYOUT):i==9?fsa_text(language,TXT_CAPTURE_LAYOUT_IMPORT):fsa_text(language,advanced_labels[i]);}
@@ -20,7 +20,7 @@ static const wchar_t *main_label(const FSA_MenuState *state,int i){
     UINT c=main_commands[i];for(int j=0;j<7;j++)if(c==spatial_commands[j])return spatial_labels[j];
     if(c==106 && state->nsp_locked && state->selected!=6)return fsa_text(language,TXT_NSP_STOP);
     if(c==106 && (state->extreme&FSA_MENU_ROUTE_LOCK))return fsa_locked_nsp_label(state->frontend);
-    return c==310?L"NS Extreme":fsa_text(language,c==100?TXT_STEREO:c==101?TXT_51:c==102?TXT_71:c==106?TXT_NSP:c==200?TXT_AUTO:c==300?TXT_ADVANCED:TXT_EXIT);
+    return c==310?L"NS Extreme":fsa_text(language,c==100?TXT_STEREO:c==101?TXT_51:c==102?TXT_71:c==106?TXT_NSP:c==200?TXT_AUTO:c==FSA_CMD_WEB_UI?TXT_WEB_UI:c==FSA_CMD_WEB_CONFIG?TXT_WEB_CONFIG:c==300?TXT_ADVANCED:TXT_EXIT);
 }
 typedef struct {HMONITOR monitor;RECT rect;HWND hwnd;} Taskbar;
 static BOOL CALLBACK find_taskbar(HWND hwnd,LPARAM context) {
@@ -57,7 +57,13 @@ static int count(Popup *p) { return p->advanced==2?(int)(sizeof(extreme_commands
 static int top(Popup *p,int i) {
     double y=8,progress=p->removing?removal_progress(p):0;
     for(int j=0;j<i;j++)if(!(p->hidden&(1u<<j)))y+=p->stride*((p->removing&(1u<<j))?1-progress:1);
-    return (int)(y+.5)+(!p->advanced && i>=MAIN_NSP_ROW?9:0);
+    int sep=0;
+    if(!p->advanced){
+        if(i>=MAIN_NSP_ROW)sep+=9;
+        if(i>=MAIN_WEB_ROW)sep+=9;
+        if(i>=MAIN_ADVANCED_ROW)sep+=9;
+    }
+    return (int)(y+.5)+sep;
 }
 static UINT command_at(Popup *p,int i) { return p->advanced==2?extreme_commands[i]:p->advanced?advanced_commands[i]:main_commands[i]; }
 static const wchar_t *label_at(Popup *p,int i){return p->advanced==2?extreme_labels[i]:p->advanced?advanced_label(p->state.language,i):main_label(&p->state,i);}
@@ -84,7 +90,8 @@ static void measure(Popup *p){
     for(int i=0;i<count(p);i++){SIZE s={0};const wchar_t *label=label_at(p,i);GetTextExtentPoint32W(dc,label,(int)wcslen(label),&s);int width=MulDiv(s.cx,96,p->dpi)+64;if(width>p->width)p->width=width;}
     SelectObject(dc,old);ReleaseDC(p->hwnd,dc);
     int room=MulDiv(p->work.bottom-p->work.top,96,p->dpi)-32;
-    if(8+count(p)*34+9>room){p->stride=(room-17)/count(p);if(p->stride<20)p->stride=20;}
+    int sep_total=!p->advanced?27:0;
+    if(8+count(p)*34+sep_total>room){p->stride=(room-8-sep_total)/count(p);if(p->stride<20)p->stride=20;}
 }
 static void position(Popup *p) {
     int height=px(p,top(p,count(p)-1)+p->stride+6),width=px(p,p->width);
@@ -240,8 +247,10 @@ static void paint(Popup *p,HDC supplied) {
         RECT check=row;check.left=row.left+px(p,8);check.right=row.left+px(p,32);
         if(checked) text(p,dc,L"\xE73E",check,foreground,p->icon_font); /* CheckMark */
         if(submenu_row(p,i))text(p,dc,L"\xE76B",check,foreground,p->icon_font); /* ChevronLeft at every depth */
+        if(c==FSA_CMD_WEB_UI)text(p,dc,L"\xE8A7",check,color,p->icon_font); /* OpenInNewWindow */
+        if(c==FSA_CMD_WEB_CONFIG)text(p,dc,L"\xE713",check,color,p->icon_font); /* Settings */
         row.left+=px(p,36); text(p,dc,label_at(p,i),row,color,p->font);
-        if(!p->advanced && i==MAIN_NSP_ROW-1) {
+        if(!p->advanced && (i==MAIN_NSP_ROW-1 || i==MAIN_WEB_ROW-1 || i==MAIN_ADVANCED_ROW-1)) {
             RECT line={px(p,16),px(p,top(p,i)+p->stride+2),px(p,p->width-16),px(p,top(p,i)+p->stride+3)};
             HBRUSH brush=CreateSolidBrush(p->dark?RGB(70,70,70):RGB(210,210,210)); FillRect(dc,&line,brush);DeleteObject(brush);
             if(buffer) BufferedPaintSetAlpha(buffer,&line,255);
@@ -368,7 +377,7 @@ UINT fsa_popup(HWND owner,const FSA_MenuState *state) {
             else AppendMenuW(advanced,MF_STRING|(fsa_menu_checked(state,advanced_commands[i])?MF_CHECKED:0)|(!enabled(&advanced_access,i)?MF_GRAYED:0),advanced_commands[i],advanced_label(state->language,i));
         }
         for(unsigned i=0;i<sizeof(main_commands)/sizeof(*main_commands);i++) {
-            if(i==MAIN_NSP_ROW)AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+            if(i==MAIN_NSP_ROW || i==MAIN_WEB_ROW || i==MAIN_ADVANCED_ROW)AppendMenuW(menu,MF_SEPARATOR,0,NULL);
             if(i==MAIN_ADVANCED_ROW){AppendMenuW(menu,MF_POPUP,(UINT_PTR)advanced,fsa_text(state->language,TXT_ADVANCED));continue;}
             UINT c=main_commands[i];
             if(!extra_visible(state,c))continue;

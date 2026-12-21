@@ -262,6 +262,8 @@ struct Mapping {
     unknown: u64,
     max_dynamic: usize,
     max_static: usize,
+    discontinuities: u64,
+    resync_count: u64,
 }
 /// ROAR's OLR mode and its dedicated adapter; not a generic ROAR engine.
 pub struct Engine {
@@ -279,6 +281,8 @@ pub struct Engine {
     source_leases: [u64; crate::unified_input::LANES],
     active: Vec<u64>,
     last: Option<u64>,
+    discontinuities: AtomicU64,
+    resync_count: AtomicU64,
     bed_active: bool,
     signature: Option<Vec<(usize, u64)>>,
     pcm: Vec<f32>,
@@ -370,6 +374,8 @@ impl Engine {
             source_leases: [0; crate::unified_input::LANES],
             active: vec![0; slots],
             last: None,
+            discontinuities: AtomicU64::new(0),
+            resync_count: AtomicU64::new(0),
             bed_active: false,
             signature: None,
             pcm: if allocate_legacy_storage {
@@ -512,11 +518,11 @@ impl Engine {
         upmixed_bed: Option<&[f32]>,
     ) -> Result<&mut [f32], String> {
         let begin = Instant::now();
-        if self
+        let discontinuity = self
             .last
-            .is_some_and(|last| last.checked_add(1) != Some(seq))
-        {
-            return err("Sequence discontinuity: rebuild native pipeline");
+            .is_some_and(|last| last.checked_add(1) != Some(seq));
+        if discontinuity {
+            self.discontinuities.fetch_add(1, Ordering::Relaxed);
         }
         let mut compact_source = [[0u8; SLOTS]; crate::unified_input::PCM];
         if let Some((storage, prepared, budget_drops)) = &mut self.compact {
@@ -968,6 +974,17 @@ impl Engine {
         if !self.output.iter().all(|v| v.is_finite()) {
             return err("Nonfinite rendered output");
         }
+        if discontinuity {
+            let fade = self.n.min(64);
+            let channels = self.layout.labels.len();
+            for ch in 0..channels {
+                let plane = &mut self.output[ch * self.n..(ch + 1) * self.n];
+                for (i, sample) in plane[..fade].iter_mut().enumerate() {
+                    *sample *= i as f32 / fade as f32;
+                }
+            }
+            self.resync_count.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(tap) = object_tap.filter(|tap| tap.active() && count != 0) {
             if count > SLOTS {
                 self.object_tap_truncated_blocks += 1;
@@ -1290,6 +1307,7 @@ struct Pipeline {
     worker: Option<JoinHandle<Stats>>,
     enqueued: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
+    backpressure_drops: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
     capacity: usize,
     n: usize,
@@ -1434,6 +1452,7 @@ impl Pipeline {
         let writer_free_rx = Arc::clone(&out_free_rx);
         let enqueued = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
+        let backpressure_drops = Arc::new(AtomicU64::new(0));
         let failed = Arc::new(AtomicU64::new(0));
         let worker_failed = Arc::clone(&failed);
         let worker_free = free_tx.clone();
@@ -1975,6 +1994,7 @@ impl Pipeline {
             worker: Some(worker),
             enqueued,
             dropped,
+            backpressure_drops,
             failed,
             capacity,
             n: n as usize,
@@ -2004,6 +2024,7 @@ impl Pipeline {
         };
         let enqueued = self.enqueued.load(Ordering::Acquire);
         let dropped = self.dropped.load(Ordering::Acquire);
+        let backpressure_drops = self.backpressure_drops.load(Ordering::Acquire);
         let passed = enqueued > 0
             && enqueued == stats.input_packets + stats.ingress_discarded
             && stats.processed + stats.tail_packets == stats.written
@@ -2036,9 +2057,11 @@ impl Pipeline {
             )
         };
         self.report = format!(
-            "{{\"passed\":{passed},\"enqueued\":{enqueued},\"consumed\":{},\"written\":{},\"queueDropped\":{dropped},\"queueCapacity\":{},\"error\":{error},\"threadStopped\":true,\"processedFrames\":{},\"mapping\":{},\"workMs\":{},\"decodeMs\":{},\"metadataMs\":{},\"dspMs\":{},\"queueWaitMs\":{},\"scope\":\"Native packet worker; output serialization/enqueue included, live output handoff independent of optional best-effort recorder; histogram 1us, percentile ceiling 50ms; optional reliable output sink, device status reported by host\"}}",
+            "{{\"passed\":{passed},\"enqueued\":{enqueued},\"consumed\":{},\"written\":{},\"queueDropped\":{dropped},\"backpressureDrops\":{backpressure_drops},\"discontinuities\":{},\"resyncCount\":{},\"queueCapacity\":{},\"error\":{error},\"threadStopped\":true,\"processedFrames\":{},\"mapping\":{},\"workMs\":{},\"decodeMs\":{},\"metadataMs\":{},\"dspMs\":{},\"queueWaitMs\":{},\"scope\":\"Native packet worker; output serialization/enqueue included, live output handoff independent of optional best-effort recorder; histogram 1us, percentile ceiling 50ms; optional reliable output sink, device status reported by host\"}}",
             stats.processed,
             stats.written,
+            stats.mapping.discontinuities,
+            stats.mapping.resync_count,
             self.capacity,
             stats.mapping.frames,
             mapping_json,
@@ -2735,10 +2758,11 @@ pub unsafe extern "C" fn nsp_pipeline_unified_stats(
             )
         });
     let report = format!(
-        "{{\"objectTapTruncatedRecords\":{tap_truncated_records},\"objectTapTruncatedBlocks\":{tap_truncated_blocks},\"expansionDrops\":{expansion_drops},\"objectBudgetDrops\":{object_budget_drops},\"preparedSpatialSlots\":{prepared_space},\"preparedPcmSlots\":{prepared_pcm},\"spatialBlocks\":{spatial:?},\"pcmBlocks\":{pcm},\"pcmBlocksByLane\":{pcm_by_lane:?},\"spatialSealBucketsUs200300400500Over\":{windows:?},\"spatialIncompleteBatches\":{incomplete},\"spatialLateBlocks\":{late},\"spatialDuplicateBlocks\":{duplicates},\"spatialUntimedBlocks\":{untimed},\"spatialWindowClosuresUs200300400500\":{closures:?},\"spatialOver500WithLateInput\":{late_input},\"outputPoolAcquireMaxNs\":{pool_max},\"renderWake\":{wake_report},\"primarySameByLane\":{primary_same:?},\"primaryPreviousByLane\":{primary_previous:?},\"primaryDroppedByLane\":{primary_dropped:?},\"mixedBlocks\":{},\"discardedBlocks\":{},\"queueRejected\":{},\"rendererFailed\":{},\"pcmUpmixLoaded\":{},\"upmixedPcmBlocks\":{},\"upmixedWithSpatialBlocks\":{},\"pcmUpmixFallbackBlocks\":{},\"pcmUpmixWorker\":{},\"limiter\":{}}}",
+        "{{\"objectTapTruncatedRecords\":{tap_truncated_records},\"objectTapTruncatedBlocks\":{tap_truncated_blocks},\"expansionDrops\":{expansion_drops},\"objectBudgetDrops\":{object_budget_drops},\"preparedSpatialSlots\":{prepared_space},\"preparedPcmSlots\":{prepared_pcm},\"spatialBlocks\":{spatial:?},\"pcmBlocks\":{pcm},\"pcmBlocksByLane\":{pcm_by_lane:?},\"spatialSealBucketsUs200300400500Over\":{windows:?},\"spatialIncompleteBatches\":{incomplete},\"spatialLateBlocks\":{late},\"spatialDuplicateBlocks\":{duplicates},\"spatialUntimedBlocks\":{untimed},\"spatialWindowClosuresUs200300400500\":{closures:?},\"spatialOver500WithLateInput\":{late_input},\"outputPoolAcquireMaxNs\":{pool_max},\"renderWake\":{wake_report},\"primarySameByLane\":{primary_same:?},\"primaryPreviousByLane\":{primary_previous:?},\"primaryDroppedByLane\":{primary_dropped:?},\"mixedBlocks\":{},\"discardedBlocks\":{},\"queueRejected\":{},\"backpressureDrops\":{},\"rendererFailed\":{},\"pcmUpmixLoaded\":{},\"upmixedPcmBlocks\":{},\"upmixedWithSpatialBlocks\":{},\"pcmUpmixFallbackBlocks\":{},\"pcmUpmixWorker\":{},\"limiter\":{}}}",
         stats.mixed_blocks.load(Ordering::Relaxed),
         stats.discarded.load(Ordering::Relaxed),
         pipeline.dropped.load(Ordering::Relaxed),
+        pipeline.backpressure_drops.load(Ordering::Relaxed),
         pipeline.failed.load(Ordering::Relaxed) != 0,
         stats.upmix_loaded,
         stats.upmixed.load(Ordering::Relaxed),
@@ -2768,9 +2792,9 @@ unsafe fn submit_packet(
     capture_ns: u64,
     source_lease: u64,
 ) -> i32 {
-    status(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         if p.is_null() || data.is_null() {
-            return err("Null packet");
+            return -1;
         }
         let p = unsafe { &*(p as *const Pipeline) };
         if count == 0
@@ -2783,15 +2807,20 @@ unsafe fn submit_packet(
             || len != count as usize * (32 + p.n * 4)
             || p.failed.load(Ordering::Acquire) != 0
         {
-            return err("Invalid packet or worker failed");
+            return -1;
         }
         if p.expansion.as_ref().is_some_and(|e| !e.admits(lane)) {
-            return Ok(());
+            return 0;
         }
-        let mut owned = p.free.lock().unwrap().try_recv().map_err(|_| {
-            p.dropped.fetch_add(1, Ordering::Relaxed);
-            "Native input buffer pool exhausted".to_string()
-        })?;
+        let mut owned = match p.free.lock().unwrap().try_recv() {
+            Ok(buf) => buf,
+            Err(mpsc::TryRecvError::Empty) => {
+                p.dropped.fetch_add(1, Ordering::Relaxed);
+                p.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+                return -2;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return -1,
+        };
         owned.extend_from_slice(unsafe { slice::from_raw_parts(data, len) });
         let packet = Packet {
             lane,
@@ -2809,22 +2838,36 @@ unsafe fn submit_packet(
         {
             trace.mark(TraceEvent::PcmSubmit, seq, capture_ns, 0);
         }
-        match p.tx.as_ref().ok_or("Pipeline finished")?.try_send(packet) {
+        let Some(tx) = p.tx.as_ref() else {
+            let mut pkt = packet;
+            pkt.data.clear();
+            let _ = p.free_tx.try_send(pkt.data);
+            return -1;
+        };
+        match tx.try_send(packet) {
             Ok(()) => {
                 p.enqueued.fetch_add(1, Ordering::Relaxed);
                 if let Some(wake) = &p.render_wake {
                     wake.notify();
                 }
-                Ok(())
+                0
             }
-            Err(TrySendError::Full(mut pkt)) | Err(TrySendError::Disconnected(mut pkt)) => {
+            Err(TrySendError::Full(mut pkt)) => {
                 pkt.data.clear();
                 let _ = p.free_tx.try_send(pkt.data);
                 p.dropped.fetch_add(1, Ordering::Relaxed);
-                err("Native queue full or disconnected")
+                p.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+                -2
+            }
+            Err(TrySendError::Disconnected(mut pkt)) => {
+                pkt.data.clear();
+                let _ = p.free_tx.try_send(pkt.data);
+                p.dropped.fetch_add(1, Ordering::Relaxed);
+                -1
             }
         }
-    })
+    }))
+    .unwrap_or(-1000)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_finish(p: *mut c_void, out: *mut u8, len: usize) -> usize {
@@ -3473,6 +3516,250 @@ mod source_lease_tests {
         assert!(output[960..].iter().all(|&s| s == 0.0));
         assert_eq!(engine.source_leases[lane_8], 1);
         assert_eq!(engine.source_leases[lane_15], 1);
+    }
+
+    fn make_bed_packet(sample: f32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(32 + 480 * 4);
+        for field in [1u32, 480, BED_TYPES[0], 0] {
+            bytes.extend(field.to_le_bytes());
+        }
+        for field in [0.0f32, 0.0, 0.0, 1.0] {
+            bytes.extend(field.to_le_bytes());
+        }
+        for _ in 0..480 {
+            bytes.extend(sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn process_source_block_resyncs_across_single_sequence_gap_with_bounded_concealment() {
+        let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
+        let pkt = make_bed_packet(0.5);
+
+        for seq in (0u64..10).chain(11u64..=30) {
+            let output = engine
+                .process_sources(seq, &[(0, 1, &pkt, 0)], None, false, None)
+                .unwrap_or_else(|e| panic!("seq {seq} should recover cleanly: {e}"));
+            assert_eq!(output.len(), 480 * 12);
+            assert!(output.iter().all(|s| s.is_finite()));
+            if seq == 11 {
+                // Fade-in starts at 0.0 and reaches full amplitude within 64 samples (1.33 ms <= 20 ms).
+                assert_eq!(output[0], 0.0);
+                assert!((output[64] - 0.5).abs() < 1e-6);
+            } else {
+                assert!((output[0] - 0.5).abs() < 1e-6);
+                assert!((output[479] - 0.5).abs() < 1e-6);
+            }
+        }
+        assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pipeline_recovers_from_sequence_gap_and_distinguishes_backpressure_from_fatal() {
+        let mut pipeline = Pipeline::with_recording(
+            480,
+            32,
+            false,
+            1.0,
+            "unused",
+            Backend::Roar(RoarMode::Olr(
+                Engine::new(480, 48000, false, false, false, 1.0).unwrap(),
+            )),
+            false,
+            false,
+        )
+        .unwrap();
+        let ptr = std::ptr::from_mut(&mut pipeline).cast::<c_void>();
+        let pkt = make_bed_packet(0.25);
+
+        // Fatal invalid arguments return -1 (not -2).
+        assert_eq!(
+            unsafe { submit_packet(std::ptr::null_mut(), 0, 0, 1, pkt.as_ptr(), pkt.len(), 0, 0) },
+            -1
+        );
+        assert_eq!(
+            unsafe { submit_packet(ptr, 0, 0, 1, pkt.as_ptr(), pkt.len() - 4, 0, 0) },
+            -1
+        );
+
+        // Drive 48 kHz / 480-frame stream with a single dropped sequence (skip seq = 10).
+        for seq in (0u64..10).chain(11u64..=30) {
+            loop {
+                let rc = unsafe { submit_packet(ptr, 0, seq, 1, pkt.as_ptr(), pkt.len(), 0, 0) };
+                if rc == 0 {
+                    break;
+                }
+                assert_eq!(rc, -2, "only transient backpressure (-2) is expected");
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(pipeline.failed.load(Ordering::Acquire), 0);
+
+        // Exhaust input pool explicitly to verify distinct -2 backpressure return code.
+        let mut drained = Vec::new();
+        while let Ok(buf) = pipeline.free.lock().unwrap().try_recv() {
+            drained.push(buf);
+        }
+        let rc_full = unsafe { submit_packet(ptr, 0, 31, 1, pkt.as_ptr(), pkt.len(), 0, 0) };
+        assert_eq!(rc_full, -2);
+        assert!(pipeline.backpressure_drops.load(Ordering::Relaxed) >= 1);
+        for buf in drained {
+            let _ = pipeline.free_tx.try_send(buf);
+        }
+        // Submitting resumes cleanly once pool space returns.
+        let rc_ok = unsafe { submit_packet(ptr, 0, 32, 1, pkt.as_ptr(), pkt.len(), 0, 0) };
+        assert_eq!(rc_ok, 0);
+
+        pipeline.finish();
+        assert_eq!(pipeline.failed.load(Ordering::Acquire), 0);
+        assert!(pipeline.report.contains("\"error\":null"));
+        assert!(pipeline.report.contains("\"discontinuities\":2"));
+    }
+
+    #[test]
+    fn pipeline_fatal_error_sets_worker_failed_and_returns_minus_one() {
+        let mut pipeline = Pipeline::with_recording(
+            480,
+            4,
+            false,
+            1.0,
+            "unused",
+            Backend::Roar(RoarMode::Olr(
+                Engine::new(480, 48000, false, false, false, 1.0).unwrap(),
+            )),
+            false,
+            false,
+        )
+        .unwrap();
+        let ptr = std::ptr::from_mut(&mut pipeline).cast::<c_void>();
+        let bad = make_bed_packet(f32::NAN);
+
+        assert_eq!(
+            unsafe { submit_packet(ptr, 0, 0, 1, bad.as_ptr(), bad.len(), 0, 0) },
+            0
+        );
+        // Wait for render worker to observe non-finite PCM and fail closed.
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while pipeline.failed.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(pipeline.failed.load(Ordering::Acquire), 1);
+
+        // Subsequent submits must return fatal -1, not transient -2.
+        let good = make_bed_packet(0.25);
+        assert_eq!(
+            unsafe { submit_packet(ptr, 0, 1, 1, good.as_ptr(), good.len(), 0, 0) },
+            -1
+        );
+
+        pipeline.finish();
+        assert!(pipeline.report.contains("Nonfinite PCM"));
+    }
+
+    #[test]
+    fn folded_714_pcm_bed_and_subsequent_audio_render_in_unified_modes() {
+        let make_bed_packet = |types: &[u32], sample: f32| {
+            let mut bytes = Vec::with_capacity(types.len() * (32 + 480 * 4));
+            for (ident, &typ) in types.iter().enumerate() {
+                for field in [ident as u32 + 1, 480, typ, 5] {
+                    bytes.extend(field.to_le_bytes());
+                }
+                for field in [0.0f32, 0.0, 0.0, 1.0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            for ch in 0..types.len() {
+                let value = sample * (ch as f32 + 1.0) * 0.05;
+                for _ in 0..480 {
+                    bytes.extend(value.to_le_bytes());
+                }
+            }
+            bytes
+        };
+        let lane_8 = crate::unified_input::PCM;
+        let bed_714 = make_bed_packet(&BED_TYPES, 1.0);
+        let stereo = make_bed_packet(&[BED_TYPES[0], BED_TYPES[1]], 1.0);
+
+        for compact in [false, true] {
+            let mut engine = Engine::new_layout_with_storage(
+                480, 48000, false, false, false, 1.0, 714, !compact,
+            )
+            .unwrap();
+            if compact {
+                let (_expansion, prepared) = Expansion::new(480);
+                engine
+                    .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+                    .unwrap();
+            } else {
+                engine.enable_unified();
+            }
+
+            let out_folded = engine
+                .process_sources(
+                    0,
+                    &[(lane_8, BED_TYPES.len(), &bed_714, 1)],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(out_folded.len(), 480 * 12);
+            assert!(out_folded.iter().all(|s| s.is_finite()));
+            assert!(out_folded.iter().any(|&s| s.abs() > 1e-4));
+
+            // Subsequent stereo stream after a lease change continues cleanly.
+            let out_next = engine
+                .process_sources(1, &[(lane_8, 2, &stereo, 2)], None, true, None)
+                .unwrap();
+            assert_eq!(out_next.len(), 480 * 12);
+            assert!(out_next.iter().all(|s| s.is_finite()));
+            assert!(out_next[..480].iter().all(|&s| (s - 0.05).abs() < 1e-6));
+            assert!(out_next[480..960].iter().all(|&s| (s - 0.10).abs() < 1e-6));
+            assert_eq!(engine.source_leases[lane_8], 2);
+        }
+    }
+
+    #[test]
+    fn oversized_pcm_and_unsupported_static_types_are_explicitly_rejected() {
+        let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
+        engine.enable_unified();
+        let lane_8 = crate::unified_input::PCM;
+
+        let make_packet = |types: &[u32]| {
+            let mut bytes = Vec::with_capacity(types.len() * (32 + 480 * 4));
+            for (ident, &typ) in types.iter().enumerate() {
+                for field in [ident as u32 + 1, 480, typ, 5] {
+                    bytes.extend(field.to_le_bytes());
+                }
+                for field in [0.0f32, 0.0, 0.0, 1.0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            bytes.resize(types.len() * (32 + 480 * 4), 0);
+            bytes
+        };
+
+        let mut fourteen = BED_TYPES.to_vec();
+        fourteen.extend([262144, 524288]);
+        let oversized = make_packet(&fourteen);
+        let err_budget = engine
+            .process_sources(
+                0,
+                &[(lane_8, fourteen.len(), &oversized, 1)],
+                None,
+                true,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err_budget, "PCM input exceeds its 12-channel budget");
+
+        let unsupported_bed = make_packet(&[262144, 524288]);
+        let err_type = engine
+            .process_sources(0, &[(lane_8, 2, &unsupported_bed, 1)], None, true, None)
+            .unwrap_err();
+        assert_eq!(err_type, "Unsupported static type");
     }
 
     #[test]

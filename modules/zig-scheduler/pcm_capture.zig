@@ -221,7 +221,7 @@ pub const Session = struct {
         }
         const path = try u.join(&.{ out, "pcm-capture.json" });
         defer u.a.free(path);
-        try u.writeJson(path, .{ .inputEndpointId = settings.inputEndpointId, .routeToOutput = settings.routeToOutput, .sharedMemoryVersion = @as(u32, 2), .browserIdentity = if (self.identity) |identity| identity.enabled else false, .capture = cs.value, .ingress = ingress[0], .ingressSources = ingress, .ingressErrors = errors, .attachedSources = attached, .applicationWindow = self.windowLabels[0], .applicationWindows = self.windowLabels, .rendererProgress = if (self.shared) |p| p.progress() else self.pipeline.?.progress(), .mixesSpatialAndPcm = self.shared != null, .appliesWindowsSessionVolume = false });
+        try u.writeJson(path, .{ .inputEndpointId = settings.inputEndpointId, .routeToOutput = settings.routeToOutput, .sharedMemoryVersion = @as(u32, 3), .browserIdentity = if (self.identity) |identity| identity.enabled else false, .capture = cs.value, .ingress = ingress[0], .ingressSources = ingress, .ingressErrors = errors, .attachedSources = attached, .applicationWindow = self.windowLabels[0], .applicationWindows = self.windowLabels, .rendererProgress = if (self.shared) |p| p.progress() else self.pipeline.?.progress(), .mixesSpatialAndPcm = self.shared != null, .appliesWindowsSessionVolume = false });
     }
     pub fn stopAndFinish(self: *Session) void {
         if (self.stopped) return;
