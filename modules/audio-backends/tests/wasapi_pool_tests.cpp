@@ -184,6 +184,12 @@ void testSampleRateAndClockSkew(uint32_t endpointRate, uint32_t periodFrames, do
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   expect(cfg.deviceStarted.load(std::memory_order_acquire), "Device did not start after preroll");
+  const uint64_t idleAtStart = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+  const auto prerollIdleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) == idleAtStart &&
+         std::chrono::steady_clock::now() < prerollIdleDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
 
   const uint64_t simStartNs = cfg.simQpcNs.load(std::memory_order_acquire);
   const uint64_t totalPeriods = static_cast<uint64_t>(std::ceil(60.0 * endpointRate / periodFrames));
@@ -592,6 +598,22 @@ double measureDftBinDbfs(const std::vector<double>& signal, double freqHz, doubl
   return 20.0 * std::log10((std::max)(mag, 1e-15));
 }
 
+std::string formatExclusiveStats(void* ctx, const wasapi_mock::MockConfig& cfg) {
+  const std::string stats = getStatsJson(ctx);
+  return "simPeriodsCompleted=" + std::to_string(cfg.simPeriodsCompleted.load(std::memory_order_acquire)) +
+         " simPeriodBudget=" + std::to_string(cfg.simPeriodBudget.load(std::memory_order_acquire)) +
+         " resamplerIdleSeq=" + std::to_string(cfg.resamplerIdleSeq.load(std::memory_order_acquire)) +
+         " releaseBufferCalls=" + std::to_string(cfg.releaseBufferCalls.load(std::memory_order_acquire)) +
+         " deviceStarted=" + std::to_string(cfg.deviceStarted.load(std::memory_order_acquire) ? 1 : 0) +
+         " openCount=" + std::to_string(cfg.openCount.load(std::memory_order_acquire)) +
+         " state=" + std::to_string(nsp_wasapi_state(ctx)) +
+         " error=" + std::to_string(nsp_wasapi_error(ctx)) +
+         " recoveries=" + std::to_string(parseJsonUint64(stats, "recoveries")) +
+         " receivedFrames=" + std::to_string(parseJsonUint64(stats, "receivedFrames")) +
+         " writtenFrames=" + std::to_string(parseJsonUint64(stats, "writtenFrames")) +
+         " silenceFrames=" + std::to_string(parseJsonUint64(stats, "silenceFrames"));
+}
+
 // Exclusive 16-bit PCM: verify per-channel TPDF quantization on valid samples and exact-zero silence frames.
 void testInt16TpdfAndSilence() {
   auto& cfg = wasapi_mock::config();
@@ -638,24 +660,43 @@ void testInt16TpdfAndSilence() {
   while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  expect(cfg.deviceStarted.load(std::memory_order_acquire), "16-bit exclusive device did not start");
+  expect(cfg.deviceStarted.load(std::memory_order_acquire),
+         "16-bit exclusive device did not start: " + formatExclusiveStats(ctx, cfg));
+  const uint64_t idleAtStart = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+  const auto prerollIdleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) == idleAtStart &&
+         std::chrono::steady_clock::now() < prerollIdleDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) != idleAtStart,
+         "Timed out waiting for exclusive preroll resampler idle: " + formatExclusiveStats(ctx, cfg));
 
   // Render 100 periods (48000 frames = 1.0 s) of continuous -80 dBFS 997 Hz stereo tone.
   for (uint64_t p = 0; p < 100; ++p) {
     const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
     cfg.grantSimPeriods(1);
-    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1) {
+    const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1 &&
+           std::chrono::steady_clock::now() < periodDeadline) {
       std::this_thread::yield();
     }
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= p + 1,
+           "Timed out waiting for exclusive steady sim period " + std::to_string(p + 1) + ": " +
+               formatExclusiveStats(ctx, cfg));
     fillQuietTone(block, srcFrame, 480);
     expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
            "16-bit tone publish failed");
     srcFrame += 480;
     const uint64_t idleAfterPub = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
     const uint64_t waitTarget = (std::max)(prevIdle + 1, idleAfterPub + 1);
-    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < waitTarget) {
+    const auto idleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < waitTarget &&
+           std::chrono::steady_clock::now() < idleDeadline) {
       std::this_thread::yield();
     }
+    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= waitTarget,
+           "Timed out waiting for exclusive resampler idle >= " + std::to_string(waitTarget) +
+               " at period " + std::to_string(p + 1) + ": " + formatExclusiveStats(ctx, cfg));
   }
 
   const uint64_t silenceBeforeUnderrun = parseJsonUint64(getStatsJson(ctx), "silenceFrames");
@@ -666,19 +707,35 @@ void testInt16TpdfAndSilence() {
     const uint64_t target = 100 + p + 1;
     const uint64_t idleBefore = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
     cfg.grantSimPeriods(1);
-    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < target) {
+    const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < target &&
+           std::chrono::steady_clock::now() < periodDeadline) {
       std::this_thread::yield();
     }
-    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) == idleBefore) {
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= target,
+           "Timed out waiting for exclusive underrun sim period " + std::to_string(target) + ": " +
+               formatExclusiveStats(ctx, cfg));
+    const auto idleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) == idleBefore &&
+           std::chrono::steady_clock::now() < idleDeadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) != idleBefore,
+           "Timed out waiting for exclusive underrun resampler idle > " + std::to_string(idleBefore) +
+               " at period " + std::to_string(target) + ": " + formatExclusiveStats(ctx, cfg));
   }
   // Ensure the final ReleaseBuffer has completed before reading capture state.
-  while (cfg.releaseBufferCalls.load(std::memory_order_acquire) < 113) {
+  const auto releaseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (cfg.releaseBufferCalls.load(std::memory_order_acquire) < 113 &&
+         std::chrono::steady_clock::now() < releaseDeadline) {
     std::this_thread::yield();
   }
+  expect(cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 113,
+         "Timed out waiting for exclusive ReleaseBuffer >= 113: " + formatExclusiveStats(ctx, cfg));
 
-  const uint64_t silenceAfterUnderrun = parseJsonUint64(getStatsJson(ctx), "silenceFrames");
+  const std::string finalStats = getStatsJson(ctx);
+  const uint64_t silenceAfterUnderrun = parseJsonUint64(finalStats, "silenceFrames");
+  const uint64_t recoveries = parseJsonUint64(finalStats, "recoveries");
   std::vector<int16_t> captured16;
   std::vector<std::pair<size_t, size_t>> blocks16;
   {
@@ -688,6 +745,7 @@ void testInt16TpdfAndSilence() {
   }
   nsp_wasapi_close(ctx);
 
+  expect(recoveries == 0, "Unexpected recovery during steady 16-bit exclusive playback");
   expect(silenceBeforeUnderrun == 0, "Expected 0 silence frames during steady 16-bit playback");
   expect(silenceAfterUnderrun > 480, "Expected silence frames after stopping 16-bit publisher");
   expect(captured16.size() / 2 >= 48000 + 480, "Insufficient captured 16-bit frames");
@@ -763,7 +821,8 @@ void testInt16PostRecoveryPartialBlockBoundary(bool validZeroSignal) {
   while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  expect(cfg.deviceStarted.load(std::memory_order_acquire), "16-bit device did not start before recovery");
+  expect(cfg.deviceStarted.load(std::memory_order_acquire),
+         "16-bit device did not start before recovery: " + formatExclusiveStats(ctx, cfg));
 
   const uint64_t opensBefore = cfg.openCount.load(std::memory_order_acquire);
   cfg.injectGetBufferError.store(AUDCLNT_E_DEVICE_INVALIDATED, std::memory_order_release);
@@ -780,7 +839,8 @@ void testInt16PostRecoveryPartialBlockBoundary(bool validZeroSignal) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  expect(recovered, "16-bit exclusive endpoint did not recover into preroll wait");
+  expect(recovered,
+         "16-bit exclusive endpoint did not recover into preroll wait: " + formatExclusiveStats(ctx, cfg));
 
   // Publish a single partially-valid block (128 frames < 480-frame device period) and drain immediately.
   const uint32_t partialFrames = 128;
@@ -887,6 +947,71 @@ void testInt16PostRecoveryPartialBlockBoundary(bool validZeroSignal) {
   }
 }
 
+// Exclusive mode: verify fastSimMode respects caller timeoutMs (no spurious 10 ms timeout)
+// while explicit timeout injection (forceExclusiveTimeout) still triggers in-pool recovery.
+void testExclusiveTimeoutInjectionRecovery() {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 480;
+  cfg.exclusiveBits = 16;
+  cfg.exclusiveFloat = false;
+  cfg.fastSimMode = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 1, 480);
+  expect(ctx != nullptr, "open_v2 failed for exclusive timeout injection test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t frame = 0;
+  for (int i = 0; i < 4; ++i) {
+    fillSineBlock(block, frame, 480);
+    expect(nsp_wasapi_publish(ctx, frame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "exclusive timeout test preroll publish failed");
+    frame += 480;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire),
+         "Exclusive device did not start before timeout injection: " + formatExclusiveStats(ctx, cfg));
+
+  // Sleep longer than the old hardcoded 10 ms fastSimMode wait (but well below exclusive 1000 ms timeout)
+  // to confirm no spurious timeout recovery occurs.
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  expect(parseJsonUint64(getStatsJson(ctx), "recoveries") == 0 && cfg.deviceStarted.load(std::memory_order_acquire),
+         "Unexpected spurious timeout recovery during exclusive 1000 ms wait: " + formatExclusiveStats(ctx, cfg));
+
+  // Now explicitly inject a WAIT_TIMEOUT and verify in-pool recovery completes.
+  const uint64_t opensBefore = cfg.openCount.load(std::memory_order_acquire);
+  cfg.injectExclusiveTimeout();
+
+  const auto recDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+  bool recovered = false;
+  while (std::chrono::steady_clock::now() < recDeadline) {
+    if (cfg.openCount.load(std::memory_order_acquire) > opensBefore && nsp_wasapi_state(ctx) == 1) {
+      recovered = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(recovered, "Explicit exclusive timeout injection did not trigger recovery: " + formatExclusiveStats(ctx, cfg));
+
+  const std::string stats = getStatsJson(ctx);
+  const uint64_t recoveries = parseJsonUint64(stats, "recoveries");
+  const HRESULT finalErr = nsp_wasapi_error(ctx);
+  const UINT32 finalState = nsp_wasapi_state(ctx);
+  nsp_wasapi_close(ctx);
+
+  std::cout << "[Exclusive Timeout Injection] recoveries=" << recoveries << " finalState=" << finalState << "\n";
+  expect(recoveries >= 1, "Expected recoveries >= 1 after explicit exclusive timeout injection");
+  expect(finalErr == S_OK && finalState == 1, "Expected healthy running state after exclusive timeout recovery");
+}
+
 }  // namespace
 
 int main() {
@@ -902,6 +1027,7 @@ int main() {
   testInt16TpdfAndSilence();
   testInt16PostRecoveryPartialBlockBoundary(true);
   testInt16PostRecoveryPartialBlockBoundary(false);
+  testExclusiveTimeoutInjectionRecovery();
 
   // 60 simulated seconds across 44.1/48 kHz, 128/480 periods, +100/-100 ppm skew.
   for (uint32_t rate : {44100u, 48000u}) {

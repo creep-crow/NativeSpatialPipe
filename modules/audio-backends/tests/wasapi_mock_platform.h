@@ -274,6 +274,14 @@ struct MockConfig {
     }
     simCv.notify_all();
   }
+
+  void injectExclusiveTimeout() {
+    {
+      std::lock_guard<std::mutex> lock(simMu);
+      forceExclusiveTimeout.store(true, std::memory_order_release);
+    }
+    simCv.notify_all();
+  }
 };
 
 inline MockConfig& config() {
@@ -521,6 +529,13 @@ inline BOOL SetEvent(HANDLE h) {
     ev->signaled = true;
   }
   ev->cv.notify_all();
+  auto& cfg = wasapi_mock::config();
+  if (ev->manualReset && cfg.fastSimMode) {
+    {
+      std::lock_guard<std::mutex> simLock(cfg.simMu);
+    }
+    cfg.simCv.notify_all();
+  }
   return TRUE;
 }
 
@@ -554,7 +569,7 @@ inline DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL, DW
   if (otherEv && otherEv->isDeviceEvent) {
     auto& cfg = wasapi_mock::config();
     if (WaitForSingleObject(handles[0], 0) == WAIT_OBJECT_0) return WAIT_OBJECT_0;
-    if (cfg.forceExclusiveTimeout.exchange(false)) return WAIT_TIMEOUT;
+    if (cfg.forceExclusiveTimeout.exchange(false, std::memory_order_acq_rel)) return WAIT_TIMEOUT;
 
     const double effectiveRate = static_cast<double>(cfg.sampleRate) * (1.0 + cfg.skewPpm * 1e-6);
     const double periodNsDouble = static_cast<double>(cfg.periodFrames) * 1e9 / effectiveRate;
@@ -562,12 +577,21 @@ inline DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL, DW
 
     if (cfg.fastSimMode) {
       std::unique_lock<std::mutex> lock(cfg.simMu);
-      cfg.simCv.wait_for(lock, std::chrono::milliseconds(10), [&] {
+      auto waitPred = [&] {
         return WaitForSingleObject(handles[0], 0) == WAIT_OBJECT_0 ||
-               cfg.simPeriodsCompleted.load(std::memory_order_acquire) < cfg.simPeriodBudget.load(std::memory_order_acquire);
-      });
+               cfg.forceExclusiveTimeout.load(std::memory_order_acquire) ||
+               cfg.simPeriodsCompleted.load(std::memory_order_acquire) <
+                   cfg.simPeriodBudget.load(std::memory_order_acquire);
+      };
+      if (timeoutMs == 0xFFFFFFFFu) {
+        cfg.simCv.wait(lock, waitPred);
+      } else {
+        cfg.simCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), waitPred);
+      }
       if (WaitForSingleObject(handles[0], 0) == WAIT_OBJECT_0) return WAIT_OBJECT_0;
-      if (cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= cfg.simPeriodBudget.load(std::memory_order_acquire)) {
+      if (cfg.forceExclusiveTimeout.exchange(false, std::memory_order_acq_rel)) return WAIT_TIMEOUT;
+      if (cfg.simPeriodsCompleted.load(std::memory_order_acquire) >=
+          cfg.simPeriodBudget.load(std::memory_order_acquire)) {
         return WAIT_TIMEOUT;
       }
       cfg.simQpcNs.fetch_add(periodNs, std::memory_order_release);
