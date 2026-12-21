@@ -72,4 +72,3 @@
 .configuration .config-channels select{min-width:100px}
 .configuration .config-channels td label{margin:0}
 @media(max-width:720px){.config-fields{grid-template-columns:1fr}.configuration main{padding:16px}.configuration header{padding:16px;gap:14px}.config-status,.config-editor{padding:16px}.config-actions{flex-direction:column;align-items:flex-start}}
-

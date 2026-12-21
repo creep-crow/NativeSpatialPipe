@@ -117,4 +117,3 @@ export function hasStructuralChanges(savedConfig,nextConfig){
  if(!savedConfig||!nextConfig)return false;
  return JSON.stringify(stripLiveDspFields(savedConfig))!==JSON.stringify(stripLiveDspFields(nextConfig));
 }
-
