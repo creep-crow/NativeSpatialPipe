@@ -46,7 +46,7 @@
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
       "bytes": 5303,
-      "sha256": "e990f57e3204eee99f904d8259bb91c62e1d2e2808d41e0be545a272c7eeab0d"
+      "sha256": "a5b6fc9791fbcc0f4346d62471b433bdc444399dd30c0b2d67f263ba2b0d18f9"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -1147,7 +1147,7 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "6a865351a9861bec3c44105a4133cdbc35808f5f97bdfaece8479106a537f0b5"
+      "sha256": "3cb8b104235bc2159547dad7229045b6f7cc9460b1708f83acda58b4e53f5efb"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
@@ -5555,7 +5555,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "93338882c4a383a3388b6fb8f0d84d85e670cadc2957349a034e4edf29d87963",
+      "sha256": "e1246466d1fecadc5e679349138c5d72ef56050761a94809f63f588ded9477cb",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

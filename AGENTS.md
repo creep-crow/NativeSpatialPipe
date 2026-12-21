@@ -106,6 +106,7 @@ Windows CI builds the product and runs isolated contracts with:
 Individual contract suites:
 
 ```powershell
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --lib --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml
 ./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product
 $env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/nsp-scheduler.exe"
 $env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"

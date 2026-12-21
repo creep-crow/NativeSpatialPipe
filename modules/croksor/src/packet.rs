@@ -630,8 +630,7 @@ impl Engine {
                 return err("PCM input exceeds its 12-channel budget");
             }
             lane_counts[lane] = Some(objects);
-            for (local_slot, &compact_slot) in compact_source[lane].iter().enumerate().take(objects)
-            {
+            for local_slot in 0..objects {
                 let prop = input.property(local_slot).map_err(str::to_string)?;
                 if prop.typ != 1 && !BED_TYPES.contains(&prop.typ) {
                     return err("Unsupported static type");
@@ -641,7 +640,11 @@ impl Engine {
                         if lane >= crate::unified_input::PCM {
                             continue;
                         }
-                        let Some(slot) = compact_slot.checked_sub(1) else {
+                        let Some(slot) = compact_source[lane]
+                            .get(local_slot)
+                            .copied()
+                            .and_then(|slot| slot.checked_sub(1))
+                        else {
                             continue;
                         };
                         usize::from(slot)
@@ -3386,5 +3389,46 @@ mod source_lease_tests {
             .unwrap();
         assert_eq!(engine.active[0], 2);
         assert_eq!(engine.active[SLOTS], 1);
+    }
+
+    #[test]
+    fn non_compact_pcm_lanes_render_without_compact_source_indexing() {
+        let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
+        engine.enable_unified();
+        let make_pcm_bed = |typ: u32, sample: f32| {
+            let mut bytes = Vec::with_capacity(32 + 480 * 4);
+            for field in [0u32, 480, typ, 0] {
+                bytes.extend(field.to_le_bytes());
+            }
+            for field in [0.0f32, 0.0, 0.0, 1.0] {
+                bytes.extend(field.to_le_bytes());
+            }
+            for _ in 0..480 {
+                bytes.extend(sample.to_le_bytes());
+            }
+            bytes
+        };
+        let lane_8 = crate::unified_input::PCM;
+        let lane_15 = crate::unified_input::LANES - 1;
+        assert_eq!(lane_8, 8);
+        assert_eq!(lane_15, 15);
+        let pcm_fl = make_pcm_bed(BED_TYPES[0], 0.25);
+        let pcm_fr = make_pcm_bed(BED_TYPES[1], 0.5);
+        let output = engine
+            .process_sources(
+                0,
+                &[(lane_8, 1, &pcm_fl, 1), (lane_15, 1, &pcm_fr, 1)],
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(output.len(), 480 * 12);
+        assert!(output.iter().all(|s| s.is_finite()));
+        assert!(output[..480].iter().all(|&s| (s - 0.25).abs() < 1e-6));
+        assert!(output[480..960].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+        assert!(output[960..].iter().all(|&s| s == 0.0));
+        assert_eq!(engine.source_leases[lane_8], 1);
+        assert_eq!(engine.source_leases[lane_15], 1);
     }
 }
