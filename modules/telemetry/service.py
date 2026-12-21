@@ -21,6 +21,10 @@ def encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
 
 
+def _new_lock():
+    return threading.Lock()
+
+
 def signal_path(directory):
     def read(path, max_age=3):
         try:
@@ -102,7 +106,7 @@ def run(
 ):
     engine = SoundscapeEngine(output_layout=output_layout)
     reassembler = Reassembler()
-    lock = threading.Lock()
+    lock = _new_lock()
     slots = threading.BoundedSemaphore(8)
     origins = set(allowed_origins)
     encoded_key = encoded_body = None

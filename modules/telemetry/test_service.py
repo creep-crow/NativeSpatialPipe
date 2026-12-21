@@ -720,14 +720,7 @@ class ServiceTests(unittest.TestCase):
     def test_flush_validates_and_encodes_snapshot_outside_global_lock(self):
         parent, child = multiprocessing.Pipe()
         secret = b"L" * 32
-        real_lock_cls = threading.Lock
-        created_locks = []
-
-        def tracked_lock():
-            lk = real_lock_cls()
-            created_locks.append(lk)
-            return lk
-
+        service_lock = threading.Lock()
         validate_lock_states = []
         encode_lock_states = []
         real_validate = contract.validate
@@ -735,18 +728,18 @@ class ServiceTests(unittest.TestCase):
 
         def spy_validate(message):
             if isinstance(message, dict) and message.get("messageType") == "snapshot":
-                validate_lock_states.append(created_locks[0].locked())
+                validate_lock_states.append(service_lock.locked())
             return real_validate(message)
 
         def spy_encode(value):
             if isinstance(value, dict) and value.get("messageType") == "snapshot":
-                encode_lock_states.append(created_locks[0].locked())
+                encode_lock_states.append(service_lock.locked())
             return real_encode(value)
 
         with (
             mock.patch.object(
-                telemetry_service.threading, "Lock", side_effect=tracked_lock
-            ),
+                telemetry_service, "_new_lock", return_value=service_lock
+            ) as lock_factory,
             mock.patch.object(contract, "validate", side_effect=spy_validate),
             mock.patch.object(telemetry_service, "encode", side_effect=spy_encode),
         ):
@@ -775,6 +768,7 @@ class ServiceTests(unittest.TestCase):
                         break
                     time.sleep(0.01)
                 self.assertIsNotNone(snapshot, "Snapshot was not flushed")
+                lock_factory.assert_called_once_with()
                 self.assertEqual(validate_lock_states, [False])
                 self.assertEqual(encode_lock_states, [False])
             finally:
