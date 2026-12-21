@@ -1,5 +1,6 @@
 #pragma once
 #include "queue_probe.h"
+#include "pcm_scan_gate.h"
 #include <appmodel.h>
 #include <algorithm>
 #include <vector>
@@ -139,7 +140,8 @@ public:
                 !(region.Protect & (PAGE_READWRITE | PAGE_WRITECOPY))) continue;
             for (size_t offset = 0; offset < region.RegionSize && scanned < serviceScanBudget; offset += bytes.size()) {
                 if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return;
-                const auto size = (std::min)(bytes.size(), region.RegionSize - offset);
+                const auto size = pcm_scan_chunk_size(bytes.size(), region.RegionSize - offset, serviceScanBudget, scanned);
+                if (size == 0) break;
                 const auto address = base + offset;
                 scanned += size;
                 if (!read(address, bytes.data(), size)) continue;
