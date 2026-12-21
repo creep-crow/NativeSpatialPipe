@@ -36,11 +36,11 @@
 #saveApply.btn-primary{border-color:#61f3d0;background:#3dd6b5;color:#00382d;font-weight:600}
 #saveApply.btn-primary:hover:not(:disabled){background:#61f3d0}
 .configuration button:disabled{opacity:.42;cursor:not-allowed}
-.apply-status{font:12px/1.5 Consolas,'JetBrains Mono',monospace;color:#bbcac3}
-.apply-status[data-tone=live]{color:#61f3d0}
-.apply-status[data-tone=warn]{color:#f6c96b}
-.apply-status[data-tone=pending]{color:#8cd3ff}
-.apply-status[data-tone=saved]{color:#bbcac3}
+#dirtyState{font:12px/1.5 Consolas,'JetBrains Mono',monospace;color:#bbcac3}
+#dirtyState[data-tone=live]{color:#61f3d0}
+#dirtyState[data-tone=warn]{color:#f6c96b}
+#dirtyState[data-tone=pending]{color:#8cd3ff}
+#dirtyState[data-tone=saved]{color:#bbcac3}
 .configuration fieldset{min-width:0;border:1px solid #2f3e3b;border-radius:10px;background:#1a2024;padding:18px 20px;margin:18px 0}
 .configuration fieldset[data-live-apply=true]{border-color:#35524b}
 .configuration legend{padding:0 10px;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:#bbcac3;display:inline-flex;align-items:center;gap:8px}

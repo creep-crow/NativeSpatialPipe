@@ -69,7 +69,7 @@ int32_t nsp_asio_open(const nsp_asio_config* c,nsp_asio_handle* out){
         *out=nullptr;
         if(!c||c->struct_size!=sizeof(*c)||c->abi_version!=NSP_ASIO_ABI_VERSION||
            !c->source_channels||c->source_channels>32||!c->output_channels||c->output_channels>32||
-           !c->source_channel_indices||!c->driver_id_utf8||(c->flags&~NSP_ASIO_CLOCK_SYNC)||
+           !c->source_channel_indices||!c->driver_id_utf8||(c->flags&~(NSP_ASIO_CLOCK_SYNC|NSP_ASIO_REOPEN_ON_RESET))||
            c->device_buffer_frames<0||!std::isfinite(c->device_sample_rate)||
            (c->device_sample_rate!=0&&(c->device_sample_rate<8000||c->device_sample_rate>384000)))
             return Fail(NSP_ASIO_INVALID,"Invalid ASIO config size, version or fields");
@@ -89,7 +89,7 @@ int32_t nsp_asio_open(const nsp_asio_config* c,nsp_asio_handle* out){
             }
         }
         config.asioBufferFrames=c->device_buffer_frames;config.asioSampleRate=c->device_sample_rate;
-        config.reopenOnReset=false;
+        config.reopenOnReset=(c->flags&NSP_ASIO_REOPEN_ON_RESET)!=0;
         config.legacyOutputClamp=false;
         config.advanceOnStarvation=false;
         *out=new nsp_asio_context(config,(c->flags&NSP_ASIO_CLOCK_SYNC)!=0);
