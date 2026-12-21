@@ -1,8 +1,9 @@
 import copy
 import random
+import sys
 import unittest
 from contract import SCHEMA, _compile_shape, _validate_shape_interpreted, validate_shape
-from fixtures import examples
+from fixtures import examples, object_item, snapshot
 
 
 def paths(value, prefix=()):
@@ -73,6 +74,51 @@ class CompiledShapeTests(unittest.TestCase):
         schema["minimum"] = 2
         with self.assertRaises(ValueError):
             validate_shape(1, schema)
+
+    def test_valid_128_object_snapshot_raises_zero_value_errors(self):
+        fast = _compile_shape(SCHEMA)
+        steady = snapshot()
+        steady["taps"]["decoded-input"]["objects"] = [
+            object_item(slot=i, generation=1, raw=[float(i + 1), 0.5, -1.0])
+            for i in range(128)
+        ]
+        burst = copy.deepcopy(steady)
+        burst["events"] = [
+            dict(
+                eventId=f"0:{i}:1:onset",
+                objectKey=dict(
+                    sessionId="fixture-session",
+                    streamEpoch=0,
+                    slot=i,
+                    generation=1,
+                ),
+                kind="onset",
+                sourceTimeUs=50000,
+                expiresTimeUs=550000,
+                spatial=obj["spatial"],
+                strength=0.25,
+                risePerSecond=None,
+                endReason=None,
+                exactEosSample=None,
+            )
+            for i, obj in enumerate(burst["taps"]["decoded-input"]["objects"])
+        ]
+        cases = [*examples().values(), steady, burst]
+        for value in cases:
+            caught = 0
+
+            def tracer(frame, event, arg):
+                nonlocal caught
+                if event == "exception" and issubclass(arg[0], ValueError):
+                    caught += 1
+                return tracer
+
+            sys.settrace(tracer)
+            try:
+                fast(value)
+            finally:
+                sys.settrace(None)
+            self.assertEqual(caught, 0)
 
 
 if __name__ == "__main__":
