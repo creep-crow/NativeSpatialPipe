@@ -12,8 +12,12 @@ import time
 import unittest
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
+import multiprocessing
+import threading
+from unittest import mock
 from client import TelemetryService as _TelemetryService
 from engine import contract
+import service as telemetry_service
 from test_engine import block
 from test_soundscape import objects
 from transport import fragments
@@ -331,6 +335,121 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(svc.query('status')['receivedBlocks'],1)
             finally:
                 for sock in clients:sock.close()
+
+    def test_v1_status_liveness_probe_is_lightweight_and_tracks_live_state(self):
+        with TelemetryService() as svc:
+            url = svc.info['url'] + '/v1/status'
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(url, timeout=2)
+            self.assertEqual(caught.exception.code, 404)
+            self.assertEqual(caught.exception.headers.get('Cache-Control'), 'no-store')
+            self.assertLess(len(caught.exception.read()), 512)
+
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(Request(url, headers={'Origin': 'https://untrusted.invalid'}), timeout=2)
+            self.assertEqual(caught.exception.code, 403)
+
+            svc.socket.sendto(svc.secret + block(), svc.info['udp'])
+            deadline = time.monotonic() + 1.0
+            body = None
+            headers = None
+            while time.monotonic() < deadline:
+                try:
+                    with urlopen(Request(url, headers={'Origin': 'http://127.0.0.1:8765'}), timeout=2) as reply:
+                        self.assertEqual(reply.status, 200)
+                        body = reply.read()
+                        headers = reply.headers
+                        break
+                except HTTPError:
+                    time.sleep(0.01)
+            self.assertIsNotNone(body, '/v1/status did not become live')
+            self.assertLess(len(body), 512)
+            self.assertEqual(headers.get('Cache-Control'), 'no-store')
+            self.assertEqual(headers.get('Access-Control-Allow-Origin'), 'http://127.0.0.1:8765')
+            self.assertEqual(headers.get('Vary'), 'Origin')
+            payload = json.loads(body)
+            self.assertEqual(payload['status'], 'live')
+
+            time.sleep(0.35)
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(url, timeout=2)
+            self.assertEqual(caught.exception.code, 404)
+
+    def test_http_snapshot_caches_bytes_and_status_probe_never_encodes_snapshot(self):
+        parent, child = multiprocessing.Pipe()
+        secret = b'S' * 32
+        encoded_messages = []
+        real_encode = telemetry_service.encode
+
+        def spy_encode(value):
+            if isinstance(value, dict):
+                encoded_messages.append(value.get('messageType'))
+            return real_encode(value)
+
+        with mock.patch.object(telemetry_service, 'encode', side_effect=spy_encode):
+            worker = threading.Thread(
+                target=telemetry_service.run,
+                args=(child, secret, ('http://127.0.0.1:8765',), False, 0),
+                daemon=True,
+            )
+            worker.start()
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.assertTrue(parent.poll(5), 'Telemetry thread startup timeout')
+                info = parent.recv()
+                self.assertNotIn('error', info)
+
+                udp.sendto(secret + block(seq=0), info['udp'])
+                for part in fragments(objects(count=140), 1):
+                    udp.sendto(secret + part, info['udp'])
+                deadline = time.monotonic() + 2.0
+                snapshot = None
+                while time.monotonic() < deadline:
+                    parent.send('snapshot')
+                    self.assertTrue(parent.poll(2))
+                    snapshot = parent.recv()
+                    if snapshot is not None:
+                        break
+                    time.sleep(0.01)
+                self.assertIsNotNone(snapshot, 'Snapshot was not flushed')
+
+                encoded_messages.clear()
+
+                # /v1/status must return 200 with <512 bytes and never encode engine.latest
+                with urlopen(info['url'] + '/v1/status', timeout=2) as reply:
+                    self.assertEqual(reply.status, 200)
+                    status_body = reply.read()
+                    self.assertEqual(reply.headers.get('Cache-Control'), 'no-store')
+                self.assertLess(len(status_body), 512)
+                self.assertEqual(json.loads(status_body)['status'], 'live')
+                self.assertNotIn('snapshot', encoded_messages)
+
+                # Two consecutive GET /v1/routes/native-route/snapshot calls must return
+                # identical bytes and invoke encode() only once for the snapshot.
+                snap_url = info['url'] + '/v1/routes/native-route/snapshot'
+                with urlopen(Request(snap_url, headers={'Origin': 'http://127.0.0.1:8765'}), timeout=2) as first:
+                    self.assertEqual(first.status, 200)
+                    first_bytes = first.read()
+                    self.assertEqual(first.headers.get('Cache-Control'), 'no-store')
+                    self.assertEqual(first.headers.get('Access-Control-Allow-Origin'), 'http://127.0.0.1:8765')
+                with urlopen(snap_url, timeout=2) as second:
+                    self.assertEqual(second.status, 200)
+                    second_bytes = second.read()
+                    self.assertEqual(second.headers.get('Cache-Control'), 'no-store')
+                self.assertEqual(first_bytes, second_bytes)
+                contract.validate(json.loads(first_bytes))
+                self.assertEqual(encoded_messages.count('snapshot'), 1)
+            finally:
+                udp.close()
+                try:
+                    parent.send('stop')
+                    if parent.poll(2):
+                        parent.recv()
+                except OSError:
+                    pass
+                parent.close()
+                child.close()
+                worker.join(timeout=5)
 
 
 if __name__=='__main__':unittest.main()

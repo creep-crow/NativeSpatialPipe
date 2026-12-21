@@ -2,13 +2,12 @@
 use std::{ffi::{c_void,c_char,CStr},sync::{Arc,Mutex,OnceLock,Weak,atomic::{AtomicBool,Ordering::Relaxed}}};
 #[link(name="kernel32")]
 unsafe extern "system"{fn LoadLibraryExW(path:*const u16,file:*mut c_void,flags:u32)->*mut c_void;fn GetProcAddress(module:*mut c_void,name:*const c_char)->*mut c_void;fn FreeLibrary(module:*mut c_void)->i32;}
-type Process=unsafe extern "C" fn(*mut c_void,*const f32,*mut f32,u32,u32)->i32;
 type Submit = unsafe extern "C" fn(*mut c_void, *const f32, u32, u32) -> u64;
 type Faulted = unsafe extern "C" fn(*mut c_void) -> i32;
 type Read = unsafe extern "C" fn(*mut c_void, u64, u32, *mut f32, u32) -> i32;
 type Ready = unsafe extern "C" fn(*mut c_void, u64, u32) -> i32;
 type SetReadyEvent = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
-struct Session{backend:&'static str,libraries:Vec<*mut c_void>,handle:*mut c_void,process:Process,split:Option<(Submit, Read)>,readiness:Option<(Ready, SetReadyEvent)>,faulted:Option<Faulted>,stats:unsafe extern "C" fn(*mut c_void,*mut c_char,u32),close:unsafe extern "C" fn(*mut c_void)}
+struct Session{backend:&'static str,libraries:Vec<*mut c_void>,handle:*mut c_void,split:(Submit, Read),readiness:Option<(Ready, SetReadyEvent)>,faulted:Option<Faulted>,stats:unsafe extern "C" fn(*mut c_void,*mut c_char,u32),close:unsafe extern "C" fn(*mut c_void)}
 unsafe impl Send for Session{} unsafe impl Sync for Session{}
 impl Drop for Session{fn drop(&mut self){unsafe{if !self.handle.is_null(){(self.close)(self.handle);}while let Some(h)=self.libraries.pop(){FreeLibrary(h);}}}}
 struct Live {
@@ -17,9 +16,6 @@ struct Live {
  using_fallback: Arc<AtomicBool>,
 }
 static LIVE: OnceLock<Mutex<Option<Live>>> = OnceLock::new();
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-pub fn active() -> bool { ACTIVE.load(Relaxed) }
-pub fn set_active(value: bool) { ACTIVE.store(value, Relaxed); }
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 pub fn status() -> String {
  let Some((session, standby, switched)) = LIVE.get().and_then(|m| {
@@ -41,37 +37,22 @@ pub fn status() -> String {
 }
 pub struct Joint{
  session:Arc<Session>, fallback:Option<Arc<Session>>, using_fallback:Arc<AtomicBool>,
- delay:Vec<f32>,at:usize,epoch:u32,last:Option<(u64,u32)>,input:Vec<f32>,pub output:Vec<f32>,pub available:bool
+ epoch:u32,input:Vec<f32>,output:Vec<f32>
 }
-impl Drop for Joint{fn drop(&mut self){set_active(false);}}
 impl Joint{
- pub fn configured(source:&str,n:usize)->Result<Option<Self>,String>{
-  if n!=480||!source.replace('\\',"/").ends_with("/pcm-stream/renderer.f32"){return Ok(None);}
-  Self::load("joint-config.txt", n, false)
- }
- pub fn configured_unified() -> Result<Option<Self>, String> {
-  Self::load("joint-unified-config.txt", 480, true)
- }
- fn load(name: &str, n: usize, split: bool) -> Result<Option<Self>, String> {
-  let Some(local)=std::env::var_os("LOCALAPPDATA")else{return Ok(None)};let folder=std::path::PathBuf::from(local).join("NativeSpatialPipe/dsp-ab");let config=folder.join(name);
-  if !folder.join("enabled").is_file()||!config.is_file(){return Ok(None)}
-  let text=std::fs::read_to_string(config).map_err(|e|e.to_string())?;let lines:Vec<_>=text.lines().collect();
-  if lines.len()!=4||lines[3]!="960"||lines[..3].iter().any(|s|!std::path::Path::new(s).is_absolute()){return Err("Joint candidate configuration".into());}
-  Self::open(lines[0], lines[1], lines[2], n, split, "npu").map(|joint| { joint.register(); Some(joint) })
- }
  pub fn open_unified(primary: &str, fallback: Option<&str>, model: &str, fs: &str) -> Result<Self, String> {
-  let mut joint = match Self::open(primary, model, fs, 480, true, "npu") {
+  let mut joint = match Self::open(primary, model, fs, "npu") {
    Ok(joint) => joint,
    Err(error) => {
     let Some(cpu) = fallback else { return Err(error); };
     eprintln!("Joint primary unavailable, selecting CPU: {error}");
-    let joint = Self::open(cpu, model, fs, 480, true, "cpu")?;
+    let joint = Self::open(cpu, model, fs, "cpu")?;
     joint.register();
     return Ok(joint);
    }
   };
   if let Some(cpu) = fallback {
-   match Self::open(cpu, model, fs, 480, true, "cpu") {
+   match Self::open(cpu, model, fs, "cpu") {
     Ok(cpu) => joint.fallback = Some(cpu.session.clone()),
     Err(error) => eprintln!("Joint CPU standby unavailable: {error}"),
    }
@@ -86,7 +67,7 @@ impl Joint{
    using_fallback: self.using_fallback.clone(),
   });
  }
- fn open(dll: &str, model: &str, fs: &str, n: usize, split: bool, backend: &'static str) -> Result<Self, String> {
+ fn open(dll: &str, model: &str, fs: &str, backend: &'static str) -> Result<Self, String> {
   if [dll, model, fs].iter().any(|p| !std::path::Path::new(p).is_absolute()) {
    return Err("Joint component paths must be absolute".into());
   }
@@ -113,12 +94,8 @@ impl Joint{
     "npu"
    };
    macro_rules! symbol{($name:literal,$ty:ty)=>{{let p=GetProcAddress(module,concat!($name,"\0").as_ptr().cast());if p.is_null(){return Err(concat!("Missing ",$name).into());}std::mem::transmute::<*mut c_void,$ty>(p)}};}
-   let open=symbol!("nsp_joint_open",unsafe extern "C" fn(*const u16,*const u16,u32)->*mut c_void);let close=symbol!("nsp_joint_close",unsafe extern "C" fn(*mut c_void));let process=symbol!("nsp_joint_process",Process);let stats=symbol!("nsp_joint_stats",unsafe extern "C" fn(*mut c_void,*mut c_char,u32));let error=symbol!("nsp_joint_error",unsafe extern "C" fn()->*const c_char);
-   let split = if split {
-    Some((symbol!("nsp_joint_submit", Submit), symbol!("nsp_joint_read", Read)))
-   } else {
-    None
-   };
+   let open=symbol!("nsp_joint_open",unsafe extern "C" fn(*const u16,*const u16,u32)->*mut c_void);let close=symbol!("nsp_joint_close",unsafe extern "C" fn(*mut c_void));let stats=symbol!("nsp_joint_stats",unsafe extern "C" fn(*mut c_void,*mut c_char,u32));let error=symbol!("nsp_joint_error",unsafe extern "C" fn()->*const c_char);
+   let split = (symbol!("nsp_joint_submit", Submit), symbol!("nsp_joint_read", Read));
    let handle=open(wide(model).as_ptr(),wide(fs).as_ptr(),960);if handle.is_null(){return Err(CStr::from_ptr(error()).to_string_lossy().into_owned());}
    let actual=GetProcAddress(module,c"nsp_joint_backend".as_ptr());
    let backend=if actual.is_null(){backend}else{
@@ -134,13 +111,11 @@ impl Joint{
        std::mem::transmute::<*mut c_void, Ready>(ready),
        std::mem::transmute::<*mut c_void, SetReadyEvent>(set_event),
    ));
-   let session=Arc::new(Session{backend,libraries:std::mem::take(&mut libraries.0),handle,process,split,readiness,faulted,stats,close});
-   Ok(Self{session,fallback:None,using_fallback:Arc::new(AtomicBool::new(false)),delay:if split.is_some(){Vec::new()}else{vec![0.;960*12]},at:0,epoch:1,last:None,input:vec![0.;n*2],output:vec![0.;n*12],available:false})
+   let session=Arc::new(Session{backend,libraries:std::mem::take(&mut libraries.0),handle,split,readiness,faulted,stats,close});
+   Ok(Self{session,fallback:None,using_fallback:Arc::new(AtomicBool::new(false)),epoch:1,input:vec![0.;480*2],output:vec![0.;480*12]})
   }
  }
- pub fn reset(&mut self){self.epoch=self.epoch%0xfffffd+1;self.delay.fill(0.);self.output.fill(0.);self.at=0;self.available=false;}
- pub fn observe(&mut self,sequence:u64,identity:u32)->bool{let changed=self.last.is_some_and(|(s,i)|sequence!=s+1||identity!=i);if changed{self.reset();}self.last=Some((sequence,identity));changed}
- pub fn process(&mut self,bus:&mut[f32],n:usize){for i in 0..n{self.input[i]=bus[12*i];self.input[n+i]=bus[12*i+1];}self.available=unsafe{(self.session.process)(self.session.handle,self.input.as_ptr(),self.output.as_mut_ptr(),n as u32,self.epoch)==1};for(i,v)in bus.iter_mut().enumerate(){std::mem::swap(v,&mut self.delay[self.at+i]);}self.at=(self.at+bus.len())%self.delay.len();}
+ pub fn reset(&mut self){self.epoch=self.epoch%0xfffffd+1;self.output.fill(0.);}
 
  pub(crate) fn set_ready_event(&self, wake: &crate::render_wake::RenderWake) {
   for session in std::iter::once(&self.session).chain(self.fallback.iter()) {
@@ -166,7 +141,7 @@ impl Joint{
   }
   let using_fallback = self.using_fallback.load(Relaxed);
   let session = if using_fallback { self.fallback.as_ref()? } else { &self.session };
-  let (submit, _) = session.split?;
+  let (submit, _) = session.split;
   for (sample, bytes) in self.input.iter_mut().zip(left.chunks_exact(4).chain(right.chunks_exact(4))) {
    *sample = f32::from_le_bytes(bytes.try_into().unwrap());
   }
@@ -176,7 +151,7 @@ impl Joint{
 
  pub fn read_planar(&mut self, (ticket, epoch): (u64, u32)) -> Option<&[f32]> {
   let session = if epoch >> 31 == 1 { self.fallback.as_ref()? } else { &self.session };
-  let (_, read) = session.split?;
+  let (_, read) = session.split;
   let result = unsafe { read(session.handle, ticket, epoch & 0x00ff_ffff, self.output.as_mut_ptr(), 480) };
   (result == 1).then_some(self.output.as_slice())
  }

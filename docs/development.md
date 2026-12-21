@@ -38,7 +38,10 @@ Preserve bounded input/output queues, block dimensions and lease ownership.
 Stop and join receiver/bridge readers before releasing pipelines they may still
 reference. Startup errors before Hook activation must release initialized
 resources. Changes to native exports must update both consumers and build-time
-ABI checks.
+ABI checks. For `nsp_croksor.dll` (crate `0.2.0`, ABI v2), keep
+`modules/croksor/abi-exports.json` and `modules/croksor/README.md` aligned with
+the exported `extern "C"` surface; `tools/Build-Product.ps1` verifies the full
+COFF export table via `modules/croksor/Check-AbiExports.py`.
 
 The current controller owns `owner.lock`. A newly started manager in
 `runtime.json` is not an old-session process that must exit before orphan

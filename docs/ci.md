@@ -2,9 +2,8 @@
 
 The Windows workflow validates the cleaned public checkout using the current
 `modules/` ownership and `tools/Build-Product.ps1` entry point. It is independent
-of downstream development builds. Push validation runs on public `alpha-dev`.
-Promoting that validated commit to `main` does not repeat the workflow. Pull
-requests to either branch and manual dispatch remain available, with read-only
+of downstream development builds. Push and pull request validation runs on
+public `main` and `alphadev`. Manual dispatch remains available, with read-only
 repository permissions.
 
 ## Jobs and inputs
@@ -18,7 +17,34 @@ The job builds the core product, MFT, PCM, browser backend and WASAPI, then
 FreeSurround 480/240. It runs the source/boundary and Markdown checks, FSA
 build-time tests, Zig units, scheduler and web contracts, endpoint-preparation
 and telemetry tests, synthetic profile extraction and frontend contracts.
-Results and logs are retained; no runnable release is automatically published.
+In `.github/workflows/windows-build.yml`, results and logs are retained with
+read-only permissions and no release is published.
+
+## Tag-triggered release workflow
+
+`.github/workflows/windows-release.yml` runs on `push` tags matching `v*` and
+manual `workflow_dispatch` (with an optional `dry_run` boolean input, defaulting
+to `true`). It keeps top-level permissions read-only (`contents: read`) and
+splits work into two least-privilege jobs with all actions pinned to full
+40-character commit SHAs:
+
+- `build-and-package` (`windows-2022`, `id-token: write`, `attestations: write`):
+  runs the same source verification, pinned bootstrap, product and FreeSurround
+  build, isolated contracts, and post-build manifest verification, then runs
+  `tools/ci/Package-Release.py` to produce deterministic binary and
+  corresponding-source ZIP archives plus `SHA256SUMS`, attests them with
+  `actions/attest-build-provenance`, uploads them under a run-scoped artifact
+  name (`release-bundle-<run_id>-<run_attempt>`), and exports the uploaded
+  artifact name and ID as job outputs.
+- `publish-release` (`ubuntu-latest`, `contents: write`): downloads the staged
+  artifact using the name exported by `build-and-package` (so re-running only a
+  failed `publish-release` job still fetches the original bundle), verifies
+  `SHA256SUMS` via `sha256sum -c SHA256SUMS`, and on `v*` tag pushes (when not
+  a dry run) creates a draft GitHub Release attaching both ZIP archives and
+  `SHA256SUMS`.
+
+Installer creation and audio hardware playback verification remain manual steps
+outside hosted CI; see [release preparation](release.md).
 
 Joint CPU/OpenVINO and inference models are outside this hosted job. The local
 candidate full build additionally covered `-WasapiUpmix` using a prepared SDK.
