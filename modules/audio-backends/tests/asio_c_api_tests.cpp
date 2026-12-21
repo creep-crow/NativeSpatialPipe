@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <thread>
 #include <limits>
+#include <chrono>
 extern "C" uint32_t nsp_asio_c_config_size(void);
 extern "C" uint32_t nsp_asio_c_stats_size(void);
 extern "C" int32_t nsp_asio_c_open(const nsp_asio_config*,nsp_asio_handle*);
@@ -21,7 +22,7 @@ int main(){
         nsp_asio_handle h=nullptr;
         auto invalid=config;invalid.abi_version=2;
         Expect(nsp_asio_c_open(&invalid,&h)==NSP_ASIO_INVALID&&!h&&opens==0,"Version rejection opened driver");
-        invalid=config;invalid.flags=2;
+        invalid=config;invalid.flags=4;
         Expect(nsp_asio_c_open(&invalid,&h)==NSP_ASIO_INVALID&&!h,"Unknown config flags accepted");
         int32_t mtaResult=0;
         std::thread mta([&]{
@@ -123,6 +124,121 @@ int main(){
         }
         Expect(drained,"714 EOF did not drain");
         Expect(nsp_asio_stop(h)==0&&nsp_asio_close(&h)==0&&!h&&opens==releases,"714 lifecycle leaked");
+        // Format transition test: 12-channel 7.1.4 with NSP_ASIO_REOPEN_ON_RESET
+        // transitioning from 48 kHz / 128 frames to 96 kHz / 256 frames.
+        {
+            driverRate=48000;preferred=128;failStop=0;
+            auto resetConfig=config;
+            resetConfig.device_sample_rate=48000;
+            resetConfig.device_buffer_frames=128;
+            resetConfig.flags=NSP_ASIO_REOPEN_ON_RESET;
+            Expect(nsp_asio_open(&resetConfig,&h)==NSP_ASIO_OK&&h,"Reset recovery open failed");
+            Expect(nsp_asio_start(h)==NSP_ASIO_OK,"Reset recovery start failed");
+            constexpr double kTwoPi=6.28318530717958647692;
+            uint64_t nextFrame=0;
+            auto submitSineBlocks=[&](uint32_t count){
+                std::vector<float> sine(480*12);
+                for(uint32_t b=0;b<count;++b){
+                    for(uint32_t f=0;f<480;++f){
+                        const float sample=static_cast<float>(0.5*std::sin(kTwoPi*1000.0*static_cast<double>(nextFrame+f)/48000.0));
+                        for(uint32_t c=0;c<12;++c)sine[f*12+c]=sample;
+                    }
+                    Expect(nsp_asio_submit(h,nextFrame,sine.data(),480)==NSP_ASIO_OK,"Sine submit failed");
+                    nextFrame+=480;
+                }
+            };
+            submitSineBlocks(12);
+            Expect(nsp_asio_prime(h)==NSP_ASIO_OK,"Reset recovery prime failed");
+            for(unsigned tick=0;tick<4;++tick){
+                Expect(nsp_asio_service(h)==NSP_ASIO_OK,"Pre-reset service failed");
+                current->Tick();
+            }
+            Expect(nsp_asio_get_stats(h,&stats)==NSP_ASIO_OK,"Pre-reset stats failed");
+            const double sourceBeforeReset=stats.source_frame;
+            const int opensBeforeReset=opens;
+            preferred=256;
+            driverRate=96000;
+            Expect(current->callbacks.asioMessage(kAsioBufferSizeChange,256,nullptr,nullptr)==1,"Buffer size change rejected");
+            current->callbacks.sampleRateDidChange(96000);
+            Expect(current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr)==1,"Reset request rejected");
+            // Callback while pending bit 1 is set must output silence.
+            current->Tick();
+            for(unsigned c=0;c<12;++c)for(float v:current->memory[c*2])Expect(v==0.f,"Callback during pending reset was not silent");
+            const auto recoveryStart=std::chrono::steady_clock::now();
+            Expect(nsp_asio_service(h)==NSP_ASIO_OK,"Format transition service failed");
+            const auto recoveryMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-recoveryStart).count();
+            Expect(recoveryMs<200,"Format transition recovery exceeded 200 ms");
+            Expect(opens==opensBeforeReset+1,"Format transition did not reopen driver");
+            Expect(nsp_asio_get_stats(h,&stats)==NSP_ASIO_OK,"Post-reset stats failed");
+            Expect(stats.device_sample_rate==96000.0&&stats.device_buffer_frames==256,"New format not adopted");
+            Expect(std::isfinite(stats.source_frame)&&stats.source_frame>=sourceBeforeReset,"Source frame regressed after reset");
+            double prevSource=stats.source_frame;
+            bool resumedAudio=false;
+            for(unsigned tick=0;tick<4;++tick){
+                Expect(nsp_asio_service(h)==NSP_ASIO_OK,"Post-reset service failed");
+                current->Tick();
+                Expect(current->memory[0].size()==256,"Reopened buffer size mismatch");
+                for(unsigned c=0;c<12;++c){
+                    for(float v:current->memory[c*2]){
+                        Expect(std::isfinite(v)&&std::abs(v)<=1.0f,"Post-reset sample NaN or clipped");
+                        if(std::abs(v)>1e-3f)resumedAudio=true;
+                    }
+                }
+                Expect(nsp_asio_get_stats(h,&stats)==NSP_ASIO_OK,"Post-reset tick stats failed");
+                Expect(std::isfinite(stats.source_frame)&&stats.source_frame>=prevSource,"Source frame non-monotonic after reset");
+                prevSource=stats.source_frame;
+            }
+            Expect(resumedAudio,"Audio did not resume after format transition");
+            // Verify bounded consecutive automatic resets (3 allowed within 5s, 4th fails).
+            for(int r=0;r<2;++r){
+                current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr);
+                Expect(nsp_asio_service(h)==NSP_ASIO_OK,"Reset within bound failed");
+            }
+            current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr);
+            Expect(nsp_asio_service(h)==NSP_ASIO_DEVICE_ERROR,"Reset loop bound did not trip on 4th reset");
+            Expect(nsp_asio_stop(h)==NSP_ASIO_OK&&nsp_asio_close(&h)==NSP_ASIO_OK&&!h&&opens==releases,"Reset recovery cleanup leaked");
+            driverRate=48000;preferred=128;
+        }
+        // Faulted stop and reopen test: IASIO::stop() returns ASE_HWMalfunction.
+        {
+            driverRate=48000;preferred=128;failStop=0;
+            auto faultConfig=config;
+            faultConfig.device_sample_rate=48000;
+            faultConfig.device_buffer_frames=128;
+            faultConfig.flags=NSP_ASIO_REOPEN_ON_RESET;
+            Expect(nsp_asio_open(&faultConfig,&h)==NSP_ASIO_OK&&h,"Faulted stop test open failed");
+            Expect(nsp_asio_start(h)==NSP_ASIO_OK,"Faulted stop test start failed");
+            constexpr double kTwoPi=6.28318530717958647692;
+            std::vector<float> sine(480*12);
+            for(uint32_t f=0;f<480;++f){
+                const float sample=static_cast<float>(0.5*std::sin(kTwoPi*1000.0*static_cast<double>(f)/48000.0));
+                for(uint32_t c=0;c<12;++c)sine[f*12+c]=sample;
+            }
+            Expect(nsp_asio_submit(h,0,sine.data(),480)==NSP_ASIO_OK,"Faulted stop test submit failed");
+            Expect(nsp_asio_prime(h)==NSP_ASIO_OK,"Faulted stop test prime failed");
+            for(unsigned tick=0;tick<2;++tick){
+                Expect(nsp_asio_service(h)==NSP_ASIO_OK,"Faulted stop test service failed");
+                current->Tick();
+            }
+            // Drain ring before enabling failStop so Stop() does not wait for callbacks.
+            for(unsigned tick=0;tick<4;++tick)current->Tick();
+            failStop=1;
+            Expect(nsp_asio_stop(h)==NSP_ASIO_DEVICE_ERROR,"Faulted stop did not report device error");
+            Expect(nsp_asio_get_stats(h,&stats)==NSP_ASIO_OK&&stats.faulted&&stats.stopped&&!stats.started,"Faulted stop did not clear started state");
+            Expect(nsp_asio_close(&h)==NSP_ASIO_OK&&!h&&opens==releases,"Faulted close leaked handle or singleton");
+            failStop=0;
+            // Fresh open and playback cycle must succeed immediately.
+            Expect(nsp_asio_open(&faultConfig,&h)==NSP_ASIO_OK&&h,"Reopen after faulted close failed");
+            Expect(nsp_asio_start(h)==NSP_ASIO_OK,"Restart after faulted close failed");
+            Expect(nsp_asio_submit(h,0,sine.data(),480)==NSP_ASIO_OK,"Resubmit after faulted close failed");
+            Expect(nsp_asio_prime(h)==NSP_ASIO_OK,"Reprime after faulted close failed");
+            Expect(nsp_asio_service(h)==NSP_ASIO_OK,"Reservice after faulted close failed");
+            current->Tick();
+            bool freshAudio=false;
+            for(float v:current->memory[0])if(std::abs(v)>1e-3f)freshAudio=true;
+            Expect(freshAudio,"Fresh session after faulted close did not produce audio");
+            Expect(nsp_asio_stop(h)==NSP_ASIO_OK&&nsp_asio_close(&h)==NSP_ASIO_OK&&!h&&opens==releases,"Fresh session cleanup leaked");
+        }
         // Injected stop error must clear started state, reset scheduling, allow close and reopen.
         Expect(nsp_asio_open(&config,&h)==0&&h,"Stop-fault open failed");
         Expect(nsp_asio_start(h)==0,"Stop-fault start failed");
@@ -136,6 +252,7 @@ int main(){
         Expect(nsp_asio_test_has_scheduling(h)==0,"Scheduling leaked after failed stop");
         Expect(nsp_asio_stop(h)==0&&stops==stopsBeforeFault+1,"Repeated stop after fault not idempotent");
         Expect(nsp_asio_close(&h)==0&&!h&&opens==releases,"Close failed or leaked after stop error");
+        Expect(nsp_asio_close(&h)==0&&!h,"Repeated close after fault was not idempotent");
         failStop=0;
         Expect(nsp_asio_open(&config,&h)==0&&h&&nsp_asio_start(h)==0,"Reopen after stop error failed");
         current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr);
