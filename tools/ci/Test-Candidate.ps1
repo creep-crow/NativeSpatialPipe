@@ -20,6 +20,8 @@ try {
  }
  & $Python tools/capture-profile/test_extract.py
  if($LASTEXITCODE){throw 'Synthetic capture-profile extraction failed'}
+ & node modules/visualization-frontend/test-contrast.js
+ if($LASTEXITCODE){throw 'Frontend contrast contract failed'}
  Push-Location modules/visualization-frontend
  try {
   $env:NPM_CONFIG_UPDATE_NOTIFIER='false'
