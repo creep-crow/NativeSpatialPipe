@@ -11,6 +11,12 @@ pub const SocketIO = struct {
         if (c.ioctlsocket(@intFromPtr(stream.handle), @as(c_long, @bitCast(@as(u32, 0x8004667e))), &enabled) != 0) return error.SocketSetup;
         return .{ .stream = stream, .deadline = c.GetTickCount64() + milliseconds };
     }
+    pub fn waitReadable(stream: std.net.Stream, timeout_ms: c_int) Error!bool {
+        var descriptor = c.WSAPOLLFD{ .fd = @intFromPtr(stream.handle), .events = c.POLLRDNORM, .revents = 0 };
+        const result = c.WSAPoll(&descriptor, 1, timeout_ms);
+        if (result < 0) return error.SocketWait;
+        return result > 0;
+    }
     fn wait(self: *SocketIO, events: c_short) Error!void {
         const now = c.GetTickCount64();
         if (now >= self.deadline) return error.SocketTimeout;

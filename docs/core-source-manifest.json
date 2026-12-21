@@ -4546,7 +4546,7 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e"
+      "sha256": "7419d52c3c609df4fbb0c0cef8fb178ab082816ff86485a72a805d821fabca78"
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -4588,7 +4588,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "187d19efb88cce5551d3f21f26a4b116601851eda53320577a01dddc7fa6d982",
+      "sha256": "2e50c1ff1f6ee60f834c3c9e5f393e94e42b3cb494da69643e429403e83c3d6e",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -5074,7 +5074,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6"
+      "sha256": "692bf3d3145195f83424d1fbe5bf3b1f3a6b145b000770f006c917957c98f505"
     },
     {
       "path": "modules/zig-scheduler/common.zig",
@@ -5329,7 +5329,7 @@
       "path": "modules/zig-scheduler/socket_io.zig",
       "sourcePath": "modules/zig-scheduler/socket_io.zig",
       "sourceSha256": "f264588a85924fce1b68b4890285d8dc0a2079f021a257b47217d916ebd3dc36",
-      "sha256": "f264588a85924fce1b68b4890285d8dc0a2079f021a257b47217d916ebd3dc36"
+      "sha256": "f5e9ccfde95a2c79003bb8900c714aab95b1abf987eb2eaa81330b49b03bf0c6"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",
@@ -5347,7 +5347,7 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb"
+      "sha256": "5da7a1113bdd192472576518cf6960e9114eb6507389145933e8695a60183c5e"
     },
     {
       "path": "tools/Build-Product.ps1",
