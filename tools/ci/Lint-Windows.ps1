@@ -32,7 +32,8 @@ $crates = @(
 
 foreach ($crate in $crates) {
     Write-Output "Checking Rust formatting: $($crate.Manifest)"
-    & $cargoBin $toolchain fmt --manifest-path $crate.Manifest -- --check
+    $fmtArgs = @($toolchain, 'fmt', '--manifest-path', $crate.Manifest, '--', '--check')
+    & $cargoBin @fmtArgs
     if ($LASTEXITCODE) { throw "Rust format check failed: $($crate.Manifest)" }
 
     $savedEnv = @{}
@@ -43,7 +44,14 @@ foreach ($crate in $crates) {
     try {
         Write-Output "Running Clippy: $($crate.Manifest)"
         $targetDir = Join-Path $lintTargetRoot $crate.Name
-        & $cargoBin $toolchain @($crate.Config) clippy --no-deps --locked --offline --target $target --manifest-path $crate.Manifest --target-dir $targetDir -- -D warnings
+        $clippyArgs = @($toolchain) + @($crate.Config) + @(
+            'clippy', '--no-deps', '--locked', '--offline',
+            '--target', $target,
+            '--manifest-path', $crate.Manifest,
+            '--target-dir', $targetDir,
+            '--', '-D', 'warnings'
+        )
+        & $cargoBin @clippyArgs
         if ($LASTEXITCODE) { throw "Cargo clippy failed: $($crate.Manifest)" }
     } finally {
         foreach ($entry in $savedEnv.GetEnumerator()) {
@@ -79,8 +87,9 @@ foreach ($relPath in $psFiles) {
     }
     if ($skip) { continue }
     $fullPath = Join-Path $root $relPath
+    $tokens = $null
     $parseErrors = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile($fullPath, [ref]$null, [ref]$parseErrors)
+    [void][System.Management.Automation.Language.Parser]::ParseFile($fullPath, [ref]$tokens, [ref]$parseErrors)
     if ($parseErrors -and $parseErrors.Count -gt 0) {
         foreach ($err in $parseErrors) {
             $syntaxFailures += "${relPath}:$($err.Extent.StartLineNumber): $($err.Message)"

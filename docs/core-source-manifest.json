@@ -5,7 +5,7 @@
   "files": [
     {
       "path": ".gitattributes",
-      "sha256": "107168c8c71e0d87c80dc864284f3850b7267a6bce0a73f3d51993d9d40be68b",
+      "sha256": "4a79c34c5af6a6c24cc545be9912428e83961830f798c5aac83511c7fbb3a920",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -33,7 +33,7 @@
     },
     {
       "path": "AGENTS.md",
-      "sha256": "3c457ec7a2e0076852baa236809f6b5b02cae0313c6417a814dbcfac2b46074f",
+      "sha256": "e4b028b51be2d25e48f3cc399f0c3c2b8e535a2cb2fabc65764c0ef59f5a57f0",
       "origin": "public-maintained"
     },
     {
@@ -5506,7 +5506,7 @@
     },
     {
       "path": "tools/ci/Lint-Windows.ps1",
-      "sha256": "e884f39d9557d113331ea4f22c49293a29cb004d011dbf82f7f270501aa78766",
+      "sha256": "7f0f3841f9e49143c2d73bed44f776150227d8d1663ecd68226c1f587c5240eb",
       "origin": "public-maintained"
     },
     {
