@@ -158,8 +158,8 @@ struct AsioRenderer::Impl {
     ClockRateServo clockServo;
     AudioGapRamp gapRamp;
     bool clockSync=false,inputComplete=false;
-    std::uint64_t primeRendered{},seenClockSequence{};
-    std::atomic<std::uint64_t> clockSequence{0},clockNs{0};
+    std::uint64_t primeRendered{},seenClockSequence{},seenClockGapEpoch{};
+    std::atomic<std::uint64_t> clockSequence{0},clockNs{0},clockGapEpoch{0};
     std::atomic<double> clockConsumed{0};
     std::atomic<double> callbackStep{1};
     std::unique_ptr<AsioPcmRing> ring;
@@ -322,13 +322,19 @@ struct AsioRenderer::Impl {
         CaptureAsioOutput(index);
 #endif
         consumed.store(position, std::memory_order_release);
-        clockSequence.fetch_add(1,std::memory_order_acq_rel);
-        auto clockStamp=begin;
+        const bool skipClock = silence || (missing > 0 && !config.advanceOnStarvation);
+        if (skipClock) {
+            if (clockSync && !silence && !config.advanceOnStarvation && missing > 0)
+                clockGapEpoch.fetch_add(1, std::memory_order_release);
+        } else {
+            clockSequence.fetch_add(1,std::memory_order_acq_rel);
+            auto clockStamp=begin;
 #ifdef SPATIAL_AUDIO_ASIO_TESTING
-        if(const auto simulated=TestAsioClockNs())clockStamp=simulated;
+            if(const auto simulated=TestAsioClockNs())clockStamp=simulated;
 #endif
-        clockNs.store(clockStamp,std::memory_order_relaxed);clockConsumed.store(position,std::memory_order_relaxed);
-        clockSequence.fetch_add(1,std::memory_order_release);
+            clockNs.store(clockStamp,std::memory_order_relaxed);clockConsumed.store(position,std::memory_order_relaxed);
+            clockSequence.fetch_add(1,std::memory_order_release);
+        }
         if (!held&&countStarvation.load(std::memory_order_relaxed)) starved.fetch_add(missing, std::memory_order_relaxed);
         rendered.fetch_add(bufferFrames, std::memory_order_relaxed);
         if (outputReady) driver->api->outputReady();
@@ -355,13 +361,20 @@ struct AsioRenderer::Impl {
         if (queue.Channels() != config.sourceChannels)
             throw std::invalid_argument("ASIO PCM queue channel count mismatch");
         const auto& route = config;
-        if(clockSync&&feeding&&!hold.load()&&rendered.load(std::memory_order_acquire)>primeRendered){
-            for(unsigned attempt=0;attempt<3;++attempt){
-                const auto sequence=clockSequence.load(std::memory_order_acquire);
-                if(sequence&1)continue;
-                const auto stamp=clockNs.load(std::memory_order_relaxed);const auto frame=clockConsumed.load(std::memory_order_relaxed);
-                if(sequence!=clockSequence.load(std::memory_order_acquire))continue;
-                if(sequence!=seenClockSequence){clockServo.Observe(stamp,frame);seenClockSequence=sequence;}break;
+        if(clockSync&&feeding&&!hold.load(std::memory_order_acquire)&&rendered.load(std::memory_order_acquire)>primeRendered){
+            const auto gapEpoch=clockGapEpoch.load(std::memory_order_acquire);
+            if(gapEpoch!=seenClockGapEpoch){
+                clockServo.MarkDiscontinuity();
+                seenClockGapEpoch=gapEpoch;
+                seenClockSequence=clockSequence.load(std::memory_order_acquire);
+            } else {
+                for(unsigned attempt=0;attempt<3;++attempt){
+                    const auto sequence=clockSequence.load(std::memory_order_acquire);
+                    if(sequence&1)continue;
+                    const auto stamp=clockNs.load(std::memory_order_relaxed);const auto frame=clockConsumed.load(std::memory_order_relaxed);
+                    if(sequence!=clockSequence.load(std::memory_order_acquire))continue;
+                    if(sequence!=seenClockSequence){clockServo.Observe(stamp,frame);seenClockSequence=sequence;}break;
+                }
             }
         }
         const double step=48000./rate*(clockSync?clockServo.Ratio():1.);
@@ -424,6 +437,8 @@ void AsioRenderer::Prime(const InterleavedPcmQueue& queue) {
     if (impl_->feeding) throw std::runtime_error("ASIO: playback is already primed.");
     impl_->Fill(queue);
     impl_->primeRendered=impl_->rendered.load();impl_->clockServo.Reset();
+    impl_->seenClockGapEpoch=impl_->clockGapEpoch.load(std::memory_order_acquire);
+    impl_->seenClockSequence=impl_->clockSequence.load(std::memory_order_acquire);
     impl_->feeding=true;
 }
 void AsioRenderer::Start() { impl_->Start(); }
@@ -457,6 +472,8 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         p.Close();
         p.source = p.consumed.load();
         p.clockServo.Reset();p.primeRendered=p.rendered.load();
+        p.seenClockGapEpoch=p.clockGapEpoch.load(std::memory_order_acquire);
+        p.seenClockSequence=p.clockSequence.load(std::memory_order_acquire);
         p.Open();SetDiagnostics(p.diagnostics);if(p.feeding)p.Fill(queue);p.Start();
         if(p.diagnostics)p.diagnostics->Event("{\"event\":\"asio_reset_end\"}");
     } else if (requests & 2) {
@@ -492,7 +509,11 @@ void AsioRenderer::Pause() {
 }
 void AsioRenderer::Hold(bool enabled) {
     if(!impl_->started||!impl_->feeding)throw std::runtime_error("Hold requires active primed playback");
-    if(!enabled){impl_->clockServo.Reset();impl_->primeRendered=impl_->rendered.load();}
+    if(!enabled){
+        impl_->clockServo.Reset();impl_->primeRendered=impl_->rendered.load();
+        impl_->seenClockGapEpoch=impl_->clockGapEpoch.load(std::memory_order_acquire);
+        impl_->seenClockSequence=impl_->clockSequence.load(std::memory_order_acquire);
+    }
     impl_->hold.store(enabled,std::memory_order_release);
 }
 void AsioRenderer::Stop() {

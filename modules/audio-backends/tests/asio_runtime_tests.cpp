@@ -5,6 +5,7 @@
 #include "diagnostics.h"
 #include "output_deadline.h"
 #include "audio_gap_ramp.h"
+#include "clock_sync.h"
 #include "iasiodrv.h"
 #include <array>
 #include <cmath>
@@ -252,6 +253,202 @@ int main() {
             driver.Stop();
         }
         Expect(opens==releases,"Legacy calibration leaked driver");
+        // Direct ClockRateServo verification: steady drift tracking, stalled
+        // frame-count detection, and MarkDiscontinuity idempotency.
+        {
+            ClockRateServo driftServo;
+            std::uint64_t t=1'000'000'000ULL;
+            double consumed=0;
+            const double periodNs=128.0*1e9/48000.0;
+            for(unsigned i=0;i<1500;++i){
+                t+=static_cast<std::uint64_t>(std::llround(periodNs));
+                consumed+=128.0*0.9995; // +500 ppm QPC vs consumed
+                driftServo.Observe(t,consumed);
+            }
+            Expect(driftServo.Resets()==0,"Steady oscillator drift caused a false clock reset");
+            Expect(driftServo.Ppm()>200.0&&driftServo.Ppm()<=2000.0,"Servo did not track steady oscillator drift");
+
+            ClockRateServo stallServo;
+            t=1'000'000'000ULL;
+            consumed=0;
+            for(unsigned i=0;i<200;++i){
+                t+=static_cast<std::uint64_t>(std::llround(periodNs));
+                consumed+=128.0;
+                stallServo.Observe(t,consumed);
+            }
+            Expect(stallServo.Resets()==0,"Healthy warmup triggered a reset");
+            for(unsigned i=0;i<19;++i){
+                t+=static_cast<std::uint64_t>(std::llround(periodNs));
+                stallServo.Observe(t,consumed); // Frozen consumed across 50.67 ms
+            }
+            Expect(stallServo.Resets()==1,"Consecutive stalled observations counted multiple resets");
+            double maxAbsPpm=std::abs(stallServo.Ppm());
+            const unsigned fiveSecCallbacks=static_cast<unsigned>(std::lround(5.0*48000.0/128.0));
+            for(unsigned i=0;i<fiveSecCallbacks;++i){
+                t+=static_cast<std::uint64_t>(std::llround(periodNs));
+                consumed+=128.0;
+                stallServo.Observe(t,consumed);
+                maxAbsPpm=std::max(maxAbsPpm,std::abs(stallServo.Ppm()));
+            }
+            Expect(stallServo.Resets()>=1,"Stall did not re-anchor ClockRateServo");
+            Expect(maxAbsPpm<=50.0,"Stall recovery exceeded 50 ppm bound");
+            Expect(std::abs(stallServo.Ppm())<=10.0,"Stall recovery end ppm exceeded 10 ppm");
+            Expect(std::abs(stallServo.PhaseMs())<=1.0,"Stall recovery end phase exceeded 1 ms");
+
+            ClockRateServo gapServo;
+            t=1'000'000'000ULL;
+            consumed=0;
+            for(unsigned i=0;i<200;++i){
+                t+=static_cast<std::uint64_t>(std::llround(periodNs));
+                consumed+=128.0;
+                gapServo.Observe(t,consumed);
+            }
+            for(unsigned i=0;i<19;++i)gapServo.MarkDiscontinuity();
+            Expect(gapServo.Resets()==1,"Repeated MarkDiscontinuity counted multiple resets");
+            maxAbsPpm=std::abs(gapServo.Ppm());
+            t+=static_cast<std::uint64_t>(std::llround(19.0*periodNs));
+            for(unsigned i=0;i<fiveSecCallbacks;++i){
+                t+=static_cast<std::uint64_t>(std::llround(periodNs));
+                consumed+=128.0;
+                gapServo.Observe(t,consumed);
+                maxAbsPpm=std::max(maxAbsPpm,std::abs(gapServo.Ppm()));
+            }
+            Expect(gapServo.Resets()==1,"Healthy playback after MarkDiscontinuity triggered extra resets");
+            Expect(maxAbsPpm<=50.0,"MarkDiscontinuity recovery exceeded 50 ppm bound");
+            Expect(std::abs(gapServo.Ppm())<=10.0,"MarkDiscontinuity end ppm exceeded 10 ppm");
+            Expect(std::abs(gapServo.PhaseMs())<=1.0,"MarkDiscontinuity end phase exceeded 1 ms");
+        }
+        // Synthetic-signal AsioRenderer matrix: 1 kHz sine and linear ramp,
+        // 48 kHz and 96 kHz, 64/128/256 buffer frames, full (50.67 ms) and
+        // partial (half-buffer) underruns with advanceOnStarvation = false.
+        {
+            constexpr double kTwoPi=6.28318530717958647692;
+            const auto runCell=[&](int signalKind,double rate,long bufFrames,bool partialFault){
+                preferred=bufFrames;driverRate=rate;testClockNs=0;
+                AsioDeviceConfig cfg;
+                cfg.name=L"Starvation recovery";cfg.endpointFilter=L"asio:test";
+                cfg.sourceChannels=2;cfg.sourceChannelIndices={0,1};cfg.physicalChannels={0,1};
+                cfg.asioBufferFrames=bufFrames;cfg.asioSampleRate=rate;
+                cfg.reopenOnReset=false;cfg.legacyOutputClamp=false;cfg.advanceOnStarvation=false;
+                AsioRenderer driver(cfg);driver.EnableClockSync(true);
+                InterleavedPcmQueue pcm(2);
+                const auto sampleValue=[&](double framePos)->double{
+                    return signalKind==0?0.5*std::sin(kTwoPi*1000.0*framePos/48000.0):framePos/400000.0;
+                };
+                const auto appendTo=[&](std::uint64_t targetEnd){
+                    const auto first=pcm.EndFrame();
+                    if(targetEnd<=first)return;
+                    std::vector<float> block;
+                    block.reserve(static_cast<std::size_t>(targetEnd-first)*2);
+                    for(auto f=first;f<targetEnd;++f){
+                        const float v=static_cast<float>(sampleValue(double(f)));
+                        block.push_back(v);block.push_back(-v);
+                    }
+                    pcm.AppendFloat(std::move(block));
+                };
+                const double nominalStep=48000.0/rate;
+                const std::uint64_t sincRadius=143;
+                std::uint64_t cbIndex=0;
+                const auto tick=[&](){
+                    ++cbIndex;
+                    testClockNs=1'000'000'000ULL+static_cast<std::uint64_t>(double(cbIndex)*double(bufFrames)*1e9/rate);
+                    current->Tick();
+                };
+                appendTo(static_cast<std::uint64_t>(std::ceil(double(bufFrames)*3.0*nominalStep))+sincRadius);
+                driver.Prime(pcm);driver.Start();
+                const unsigned warmupTicks=static_cast<unsigned>(std::lround(0.25*rate/double(bufFrames)));
+                for(unsigned i=0;i<warmupTicks;++i){
+                    tick();
+                    const auto s=driver.Stats()[0];
+                    appendTo(static_cast<std::uint64_t>(std::ceil(s.sourceFrame+double(bufFrames)*nominalStep))+sincRadius);
+                    driver.Service(pcm,true,0);
+                    driver.DiscardConsumed(pcm);
+                }
+                Expect(driver.Stats()[0].starvationFrames==0,"Warmup unexpectedly starved");
+                // Drain remaining ring buffers cleanly without starving.
+                for(unsigned guard=0;guard<16&&driver.Stats()[0].asioRingFrames>=static_cast<std::uint32_t>(bufFrames);++guard){
+                    driver.Service(pcm,true,0);
+                    tick();
+                }
+                Expect(driver.Stats()[0].starvationFrames==0,"Clean drain before fault starved");
+                const double sourceBeforeFault=driver.Stats()[0].sourceFrame;
+                if(partialFault){
+                    const auto ringBefore=driver.Stats()[0].asioRingFrames;
+                    const long half=bufFrames/2;
+                    if(ringBefore<static_cast<std::uint32_t>(half)){
+                        const std::uint64_t partialEnd=static_cast<std::uint64_t>(std::ceil(sourceBeforeFault+double(half-static_cast<long>(ringBefore))*nominalStep+143.0));
+                        appendTo(partialEnd);
+                        driver.Service(pcm,true,0);
+                    }
+                    const auto queued=driver.Stats()[0].asioRingFrames;
+                    const auto added=queued-ringBefore;
+                    Expect(queued>0&&queued<static_cast<std::uint32_t>(bufFrames),"Partial underrun setup did not produce a half-filled ring");
+                    tick();
+                    const auto st=driver.Stats()[0];
+                    Expect(st.starvationFrames>0&&st.starvationFrames<static_cast<std::uint64_t>(bufFrames),"Partial underrun did not record partial-buffer starvation");
+                    Expect(std::abs(st.sourceFrame-(sourceBeforeFault+double(added)*nominalStep))<1.5,"Partial underrun skipped source frames");
+                } else {
+                    const unsigned faultTicks=static_cast<unsigned>(std::max<long>(1,std::lround(0.0506666667*rate/double(bufFrames))));
+                    double frozenSource=0;
+                    for(unsigned i=0;i<faultTicks;++i){
+                        driver.Service(pcm,true,0);
+                        tick();
+                        if(i==0)frozenSource=driver.Stats()[0].sourceFrame;
+                    }
+                    const auto st=driver.Stats()[0];
+                    const auto expectedFull=static_cast<std::uint64_t>(faultTicks)*static_cast<std::uint64_t>(bufFrames);
+                    Expect(st.starvationFrames+static_cast<std::uint64_t>(bufFrames)>=expectedFull&&st.starvationFrames<=expectedFull,"Full underrun starvation count mismatch");
+                    Expect(std::abs(st.sourceFrame-frozenSource)<1e-6,"Full underrun advanced or skipped source frames");
+                }
+                const auto faultStats=driver.Stats()[0];
+                const double sourceAtRecovery=faultStats.sourceFrame;
+                const std::uint64_t starvedAfterFault=faultStats.starvationFrames;
+                Expect(starvedAfterFault>0,"Fault did not record starvation_frames > 0");
+                // Restore healthy PCM supply and run 5 seconds of healthy playback.
+                const unsigned healthyTicks=static_cast<unsigned>(std::lround(5.0*rate/double(bufFrames)));
+                const std::uint64_t rampFrames=static_cast<std::uint64_t>(std::lround(rate*0.003));
+                std::uint64_t recoveredOutFrames=0;
+                bool verifiedWave=false;
+                double maxAbsPpm=std::abs(faultStats.resampleAdjustmentPpm);
+                for(unsigned i=0;i<healthyTicks;++i){
+                    appendTo(driver.RequiredWriteFrame()+1024);
+                    driver.Service(pcm,true,0);
+                    tick();
+                    driver.DiscardConsumed(pcm);
+                    const auto st=driver.Stats()[0];
+                    maxAbsPpm=std::max(maxAbsPpm,std::abs(st.resampleAdjustmentPpm));
+                    Expect(st.starvationFrames==starvedAfterFault,"Starvation continued during healthy recovery");
+                    if(!verifiedWave&&recoveredOutFrames>=rampFrames){
+                        for(long f=0;f<bufFrames;++f){
+                            const double expectedPos=sourceAtRecovery+double(recoveredOutFrames+static_cast<std::uint64_t>(f))*nominalStep;
+                            const double expectedVal=sampleValue(expectedPos);
+                            const double actualL=current->memory[0][static_cast<std::size_t>(f)];
+                            const double actualR=current->memory[2][static_cast<std::size_t>(f)];
+                            const double tol=signalKind==0?0.02:1e-3;
+                            Expect(std::abs(actualL-expectedVal)<tol&&std::abs(actualR+expectedVal)<tol,"Recovered waveform skipped or shifted source frames");
+                        }
+                        verifiedWave=true;
+                    }
+                    recoveredOutFrames+=static_cast<std::uint64_t>(bufFrames);
+                }
+                Expect(verifiedWave,"Did not verify post-recovery waveform");
+                const auto endStats=driver.Stats()[0];
+                Expect(endStats.clockDiscontinuities>=1,"Starvation recovery did not record resets >= 1");
+                Expect(maxAbsPpm<=50.0,"Starvation recovery max(|ppm|) exceeded 50 ppm");
+                Expect(std::abs(endStats.resampleAdjustmentPpm)<=10.0,"Starvation recovery |end_ppm| exceeded 10 ppm");
+                Expect(std::abs(endStats.phaseErrorMilliseconds)<=1.0,"Starvation recovery |end_phase_ms| exceeded 1.0 ms");
+                driver.Pause();
+                testClockNs=0;
+            };
+            for(int signalKind:{0,1})
+                for(double rate:{48000.,96000.})
+                    for(long bufFrames:{64L,128L,256L})
+                        for(bool partialFault:{false,true})
+                            runCell(signalKind,rate,bufFrames,partialFault);
+            preferred=128;driverRate=48000;testClockNs=0;
+            Expect(opens==releases,"Starvation recovery matrix leaked driver");
+            std::cout<<"ASIO starvation clock-servo matrix (24 cells: sine/ramp x 48/96 kHz x 64/128/256 x full/partial) passed\n";
+        }
         std::cout<<"ASIO 16-channel callback mapping, silence, underrun, reset, stop and failure cleanup passed\n";
         return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n';return 1; }
