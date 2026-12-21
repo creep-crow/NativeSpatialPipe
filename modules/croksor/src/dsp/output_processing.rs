@@ -1155,6 +1155,87 @@ impl LiveControl {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LiveBufferLimits {
+    tp_history_len: usize,
+    peaks_len: usize,
+    smooth_buf_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct DerivedOutputParams {
+    max_delay: u32,
+    limiter_active: bool,
+    lookahead: u32,
+    use_true_peak: bool,
+    peak_window: u32,
+    smooth_len: usize,
+    release: f64,
+}
+
+impl DerivedOutputParams {
+    fn from_config(config: &Config, limits: Option<LiveBufferLimits>) -> Self {
+        let channels = config.channels as usize;
+        let bypassed = config.bypass != 0;
+        let max_delay = if bypassed {
+            0
+        } else {
+            config.delay_frames[..channels]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+        };
+        let limiter_active = config.limiter != 0 && !bypassed;
+        let lookahead = if limiter_active {
+            config.lookahead_frames
+        } else {
+            0
+        };
+        let has_tp_capacity = limits
+            .map(|l| l.tp_history_len >= channels * TRUE_PEAK_TAPS_PER_PHASE)
+            .unwrap_or(true);
+        let use_true_peak = limiter_active && lookahead >= TRUE_PEAK_GROUP_DELAY && has_tp_capacity;
+        let effective_lookahead = if use_true_peak {
+            lookahead - TRUE_PEAK_GROUP_DELAY
+        } else {
+            0
+        };
+        let raw_peak_window = if use_true_peak {
+            effective_lookahead
+        } else {
+            lookahead
+        };
+        let peak_window = match limits {
+            Some(l) => raw_peak_window.min(l.peaks_len.saturating_sub(1) as u32),
+            None => raw_peak_window,
+        };
+        let smooth_len = if limiter_active && effective_lookahead > 0 {
+            let raw_smooth_len = effective_lookahead as usize + 1;
+            match limits {
+                Some(l) => raw_smooth_len.min(l.smooth_buf_len),
+                None => raw_smooth_len,
+            }
+        } else {
+            0
+        };
+        let release = if config.release_ms == 0. {
+            0.
+        } else {
+            (-1.0 / (config.release_ms * 0.001 * 48000.)).exp()
+        };
+        Self {
+            max_delay,
+            limiter_active,
+            lookahead,
+            use_true_peak,
+            peak_window,
+            smooth_len,
+            release,
+        }
+    }
+}
+
 pub struct Processor {
     meter: Option<std::sync::Arc<crate::limiter_control::Meter>>,
     live: Option<std::sync::Arc<LiveControl>>,
@@ -1209,34 +1290,8 @@ impl Processor {
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
         let channels = config.channels as usize;
-        let max_delay = if config.bypass != 0 {
-            0
-        } else {
-            *config.delay_frames[..channels].iter().max().unwrap()
-        };
-        let limiter_active = config.limiter != 0 && config.bypass == 0;
-        let lookahead = if limiter_active {
-            config.lookahead_frames
-        } else {
-            0
-        };
+        let derived = DerivedOutputParams::from_config(&config, None);
         let bypass_mix = if config.bypass != 0 { 1.0 } else { 0.0 };
-        let use_true_peak = limiter_active && lookahead >= TRUE_PEAK_GROUP_DELAY;
-        let effective_lookahead = if use_true_peak {
-            lookahead - TRUE_PEAK_GROUP_DELAY
-        } else {
-            0
-        };
-        let peak_window = if use_true_peak {
-            effective_lookahead
-        } else {
-            lookahead
-        };
-        let smooth_len = if limiter_active && effective_lookahead > 0 {
-            effective_lookahead as usize + 1
-        } else {
-            0
-        };
         Ok(Self {
             meter: None,
             live: None,
@@ -1252,7 +1307,7 @@ impl Processor {
             prev_delay_frames: config.delay_frames,
             delay_xfade_left: 0,
             delay_valid_frames: 0,
-            prev_lookahead: lookahead,
+            prev_lookahead: derived.lookahead,
             lookahead_xfade_left: 0,
             pending_valid_frames: 0,
             limit_threshold: 10f64.powf(-0.1 / 20.),
@@ -1266,54 +1321,50 @@ impl Processor {
             config,
             delay: vec![
                 0.;
-                if max_delay == 0 {
+                if derived.max_delay == 0 {
                     0
                 } else {
-                    (max_delay as usize + 1) * channels
+                    (derived.max_delay as usize + 1) * channels
                 }
             ],
             pending: vec![
                 0.;
-                if lookahead == 0 {
+                if derived.lookahead == 0 {
                     0
                 } else {
-                    (lookahead as usize + 1) * channels
+                    (derived.lookahead as usize + 1) * channels
                 }
             ],
             peaks: vec![
                 Peak::default();
-                if limiter_active {
-                    peak_window as usize + 1
+                if derived.limiter_active {
+                    derived.peak_window as usize + 1
                 } else {
                     0
                 }
             ],
             tp_history: vec![
                 0.;
-                if use_true_peak {
+                if derived.use_true_peak {
                     channels * TRUE_PEAK_TAPS_PER_PHASE
                 } else {
                     0
                 }
             ],
-            smooth_buf: vec![1.; smooth_len],
-            smooth_len,
+            smooth_buf: vec![1.; derived.smooth_len],
+            smooth_len: derived.smooth_len,
             smooth_pos: 0,
-            smooth_sum: smooth_len as f64,
-            use_true_peak,
-            peak_window,
-            max_delay,
-            lookahead,
+            smooth_sum: derived.smooth_len as f64,
+            use_true_peak: derived.use_true_peak,
+            peak_window: derived.peak_window,
+            max_delay: derived.max_delay,
+            lookahead: derived.lookahead,
             frame: 0,
             peak_head: 0,
             peak_count: 0,
             release_gain: 1.,
             envelope: 1.,
-            release: if config.release_ms == 0. {
-                0.
-            } else {
-                (-1.0 / (config.release_ms * 0.001 * 48000.)).exp()
-            },
+            release: derived.release,
             finishing: false,
             tail_left: 0,
             has_input: false,
@@ -1378,6 +1429,22 @@ impl Processor {
         self.apply_live_config(next);
     }
 
+    fn reset_limiter_state(&mut self, smooth_len: usize, preserve_release_gain: bool) {
+        self.peak_head = 0;
+        self.peak_count = 0;
+        self.tp_history.fill(0.0);
+        let smooth_seed = if preserve_release_gain {
+            self.release_gain.clamp(0.0, 1.0)
+        } else {
+            self.release_gain = 1.0;
+            self.envelope = 1.0;
+            1.0
+        };
+        self.smooth_buf[..smooth_len].fill(smooth_seed);
+        self.smooth_pos = 0;
+        self.smooth_sum = smooth_seed * smooth_len as f64;
+    }
+
     fn apply_live_config(&mut self, mut next: Config) {
         let channels = self.channels();
         let delay_cap = if self.delay.is_empty() {
@@ -1397,46 +1464,22 @@ impl Processor {
 
         let was_bypassed = self.config.bypass != 0;
         let now_bypassed = next.bypass != 0;
-        let limiter_active = next.limiter != 0 && !now_bypassed;
-        let new_lookahead = if limiter_active {
-            next.lookahead_frames
-        } else {
-            0
-        };
-        let new_use_true_peak = limiter_active
-            && new_lookahead >= TRUE_PEAK_GROUP_DELAY
-            && self.tp_history.len() >= channels * TRUE_PEAK_TAPS_PER_PHASE;
-        let new_effective_lookahead = if new_use_true_peak {
-            new_lookahead - TRUE_PEAK_GROUP_DELAY
-        } else {
-            0
-        };
-        let new_peak_window = if new_use_true_peak {
-            new_effective_lookahead
-        } else {
-            new_lookahead
-        }
-        .min(self.peaks.len().saturating_sub(1) as u32);
-        let new_smooth_len = if limiter_active && new_effective_lookahead > 0 {
-            (new_effective_lookahead as usize + 1).min(self.smooth_buf.len())
-        } else {
-            0
-        };
         let was_limiter_active = self.config.limiter != 0 && !was_bypassed;
+        let derived = DerivedOutputParams::from_config(
+            &next,
+            Some(LiveBufferLimits {
+                tp_history_len: self.tp_history.len(),
+                peaks_len: self.peaks.len(),
+                smooth_buf_len: self.smooth_buf.len(),
+            }),
+        );
         if was_bypassed != now_bypassed {
             self.target_bypass_mix = if now_bypassed { 1.0 } else { 0.0 };
             if was_bypassed && !now_bypassed {
                 // Entering active DSP from full bypass: zero-bound delay/lookahead history.
                 self.delay_valid_frames = 0;
                 self.pending_valid_frames = 0;
-                self.peak_head = 0;
-                self.peak_count = 0;
-                self.tp_history.fill(0.0);
-                self.smooth_buf[..new_smooth_len].fill(1.0);
-                self.smooth_pos = 0;
-                self.smooth_sum = new_smooth_len as f64;
-                self.release_gain = 1.0;
-                self.envelope = 1.0;
+                self.reset_limiter_state(derived.smooth_len, false);
             }
         }
 
@@ -1464,44 +1507,26 @@ impl Processor {
             self.delay_xfade_left = XFADE_FRAMES;
         }
 
-        let new_max_delay = if now_bypassed {
-            0
-        } else {
-            *next.delay_frames[..channels].iter().max().unwrap_or(&0)
-        };
-        if new_lookahead != self.lookahead
+        if derived.lookahead != self.lookahead
             || next.limiter != self.config.limiter
-            || new_use_true_peak != self.use_true_peak
-            || new_peak_window != self.peak_window
-            || new_smooth_len != self.smooth_len
+            || derived.use_true_peak != self.use_true_peak
+            || derived.peak_window != self.peak_window
+            || derived.smooth_len != self.smooth_len
         {
             self.prev_lookahead = self.lookahead;
             self.lookahead_xfade_left = XFADE_FRAMES;
-            self.peak_head = 0;
-            self.peak_count = 0;
-            self.tp_history.fill(0.0);
-            let smooth_seed = if limiter_active && was_limiter_active {
-                self.release_gain.clamp(0.0, 1.0)
-            } else {
-                self.release_gain = 1.0;
-                self.envelope = 1.0;
-                1.0
-            };
-            self.smooth_buf[..new_smooth_len].fill(smooth_seed);
-            self.smooth_pos = 0;
-            self.smooth_sum = smooth_seed * new_smooth_len as f64;
+            self.reset_limiter_state(
+                derived.smooth_len,
+                derived.limiter_active && was_limiter_active,
+            );
         }
 
-        self.max_delay = new_max_delay;
-        self.lookahead = new_lookahead;
-        self.use_true_peak = new_use_true_peak;
-        self.peak_window = new_peak_window;
-        self.smooth_len = new_smooth_len;
-        self.release = if next.release_ms == 0. {
-            0.
-        } else {
-            (-1.0 / (next.release_ms * 0.001 * 48000.)).exp()
-        };
+        self.max_delay = derived.max_delay;
+        self.lookahead = derived.lookahead;
+        self.use_true_peak = derived.use_true_peak;
+        self.peak_window = derived.peak_window;
+        self.smooth_len = derived.smooth_len;
+        self.release = derived.release;
         self.config = next;
         if let Some(m) = self.meter.as_ref() {
             m.update_config(

@@ -12,6 +12,8 @@ assert.equal(translate('配置与状态','zh'),'配置与状态');
 assert.equal(translate('输出槽 3 的设备输出通道','en'),'Output slot 3 device output channel');
 assert.equal(translate('asio:{1234} 48000 7.1.4','en'),'asio:{1234} 48000 7.1.4');
 assert.equal(translate('C → 第 2 路','en'),'C → channel 2');
+assert.equal(translate('范围 128–1920 帧，默认 480。','en'),'Range: 128–1920 frames. Default: 480.');
+assert.equal(translate('WASAPI 独占周期必须在 128 至 1920 帧之间。','en'),'WASAPI exclusive period must be between 128 and 1920 frames.');
 for(const name of ['index.html','configuration.html']){
   const html=readFileSync(new URL(name,import.meta.url),'utf8');
   assert.ok(html.indexOf('/ui-language.js')<html.indexOf('<body'));

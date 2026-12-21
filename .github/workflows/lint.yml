@@ -39,11 +39,16 @@ jobs:
         run: |
           ruff check tools modules
           ruff format --check tools modules
-      - name: Syntax check frontend JavaScript
+      - name: Syntax check first-party JavaScript
         run: |
-          for file in modules/visualization-frontend/*.js; do
+          while IFS= read -r -d '' file; do
+            case "$file" in
+              modules/inferno-windows/*|modules/media-foundation/decoder/vendor/*|modules/audio-backends/third_party/*|modules/freesurround/vendor/*)
+                continue
+                ;;
+            esac
             node --check "$file"
-          done
+          done < <(git ls-files -z '*.js' '*.mjs')
       - name: Check Markdown encoding
         run: python tools/Check-MarkdownEncoding.py .
       - name: Run release packaging unit tests
