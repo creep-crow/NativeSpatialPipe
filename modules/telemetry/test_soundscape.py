@@ -1,6 +1,7 @@
 import math
 import struct
 import unittest
+from unittest import mock
 from engine import HEADER, contract
 from soundscape import SoundscapeEngine, ROW
 from transport import Reassembler, fragments
@@ -108,6 +109,42 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(message["events"]), 256)
         self.assertEqual(message["eventOverflow"], 64)
         self.assertEqual(message["taps"]["decoded-input"]["objects"], [])
+
+    def test_flush_validates_snapshot_once_per_publish(self):
+        self.feed(seq=0, count=128)
+        with mock.patch.object(
+            contract, "validate", wraps=contract.validate
+        ) as validate_spy:
+            self.e.flush(True)
+        self.assertEqual(validate_spy.call_count, 1)
+        self.assertIsNotNone(self.e.latest)
+        self.assertEqual(len(self.e.latest["taps"]["decoded-input"]["objects"]), 128)
+
+    def test_split_flush_discards_stale_epoch_and_rejects_invalid_publish(self):
+        self.feed(seq=0, epoch=1, count=4)
+        pending = self.e.claim_flush(force=True)
+        self.assertIsNotNone(pending)
+        message = self.e.build_snapshot(pending)
+        contract.validate(message)
+        # Epoch reset occurs before publication: stale snapshot must be discarded.
+        self.feed(seq=0, epoch=3, count=2)
+        self.assertFalse(self.e.publish_snapshot(pending, message))
+        self.assertIsNone(self.e.latest)
+        self.assertEqual(self.e.telemetry_seq, 0)
+        # Validating and publishing the new epoch succeeds normally.
+        self.e.flush(True)
+        self.assertEqual(self.e.latest["streamEpoch"], 3)
+        self.assertEqual(self.e.latest["telemetrySeq"], 0)
+        self.assertEqual(self.e.telemetry_seq, 1)
+
+        # If validation fails, engine.latest must remain untouched.
+        previous_latest = self.e.latest
+        self.feed(seq=1, epoch=3, count=2)
+        with mock.patch.object(contract, "validate", side_effect=ValueError("forced")):
+            with self.assertRaises(ValueError):
+                self.e.flush(True)
+        self.assertIs(self.e.latest, previous_latest)
+        self.assertEqual(self.e.telemetry_seq, 1)
 
 
 if __name__ == "__main__":
