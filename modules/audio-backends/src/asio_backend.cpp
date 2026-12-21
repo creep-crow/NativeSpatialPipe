@@ -170,12 +170,17 @@ struct AsioRenderer::Impl {
     long bufferFrames{}, minimum{}, preferred{}, outputLatency{};
     std::atomic<bool> active{false}, countStarvation{false}, hold{false}, primed{false};
     std::atomic<unsigned> pending{0};
+    std::atomic<double> pendingRate{0};
     std::atomic<std::uint64_t> starved{0}, rendered{0};
     std::atomic<double> consumed{0};
     Diagnostics* diagnostics{};
     std::atomic<std::uint64_t> callbackCount{0},maxGapNs{0},maxWorkNs{0},resets{0},resyncs{0},rateChanges{0},latencyChanges{0};
     std::uint64_t previousBeginNs{},clippedOutputSamples{};
     bool started = false, created = false, outputReady = false, feeding = false;
+    static constexpr std::size_t kMaxResetsInWindow = 3;
+    static constexpr auto kResetWindow = std::chrono::seconds(5);
+    std::array<std::chrono::steady_clock::time_point, kMaxResetsInWindow> recentResets{};
+    std::size_t recentResetCount = 0;
     std::chrono::steady_clock::time_point lastCallback = std::chrono::steady_clock::now();
     std::uint64_t previousRendered = 0;
     // ASIO callbacks have no context argument. Exactly one driver per process.
@@ -201,7 +206,7 @@ struct AsioRenderer::Impl {
         try { Open(); } catch (...) { Close(); instance.store(nullptr); throw; }
     }
     ~Impl() { Close(); instance.store(nullptr, std::memory_order_release); }
-    void Open() {
+    void Open(bool adoptDriverFormat = false) {
         const auto& route = config;
         driver = std::make_unique<Driver>(route.endpointFilter);
         long inputs{}, outputs{}, maximum{}, granularity{};
@@ -226,23 +231,35 @@ struct AsioRenderer::Impl {
             types[i] = info.type; bytes[i] = AsioSampleBytes(info.type);
         }
         Check(driver->api->getSampleRate(&rate), "getSampleRate");
-        const double requested = route.asioSampleRate;
-        if (requested > 0) {
-            if (!ValidRate(requested)) throw std::runtime_error("ASIO：请求的采样率无效。");
-            Check(driver->api->canSampleRate(requested), "canSampleRate");
-            if (std::abs(rate - requested) > .1) Check(driver->api->setSampleRate(requested), "setSampleRate");
-            Check(driver->api->getSampleRate(&rate), "getSampleRate");
-            if (std::abs(rate - requested) > .1) throw std::runtime_error("ASIO：驱动未接受请求的采样率。");
-        } else if (std::abs(rate - 48000) > .1 && driver->api->canSampleRate(48000) == ASE_OK) {
-            Check(driver->api->setSampleRate(48000), "setSampleRate 48000");
-            Check(driver->api->getSampleRate(&rate), "getSampleRate");
+        const double signaledRate = pendingRate.exchange(0.0, std::memory_order_acq_rel);
+        if (adoptDriverFormat) {
+            if (ValidRate(signaledRate) && std::abs(rate - signaledRate) > .1 &&
+                driver->api->canSampleRate(signaledRate) == ASE_OK) {
+                Check(driver->api->setSampleRate(signaledRate), "setSampleRate");
+                Check(driver->api->getSampleRate(&rate), "getSampleRate");
+            }
+        } else {
+            const double requested = route.asioSampleRate;
+            if (requested > 0) {
+                if (!ValidRate(requested)) throw std::runtime_error("ASIO：请求的采样率无效。");
+                Check(driver->api->canSampleRate(requested), "canSampleRate");
+                if (std::abs(rate - requested) > .1) Check(driver->api->setSampleRate(requested), "setSampleRate");
+                Check(driver->api->getSampleRate(&rate), "getSampleRate");
+                if (std::abs(rate - requested) > .1) throw std::runtime_error("ASIO：驱动未接受请求的采样率。");
+            } else if (std::abs(rate - 48000) > .1 && driver->api->canSampleRate(48000) == ASE_OK) {
+                Check(driver->api->setSampleRate(48000), "setSampleRate 48000");
+                Check(driver->api->getSampleRate(&rate), "getSampleRate");
+            }
         }
         if (!ValidRate(rate)) throw std::runtime_error("ASIO：驱动返回的采样率无效。");
         Check(driver->api->getBufferSize(&minimum, &maximum, &preferred, &granularity), "getBufferSize");
-        bufferFrames = SelectAsioBuffer(minimum, maximum, preferred, granularity, route.asioBufferFrames);
+        bufferFrames = SelectAsioBuffer(minimum, maximum, preferred, granularity,
+            adoptDriverFormat ? 0 : route.asioBufferFrames);
         gapRamp.Reset(rate);
         // A zero size follows the driver's control panel; explicit sizes are validated.
         ring = std::make_unique<AsioPcmRing>(static_cast<std::size_t>(bufferFrames) * 4, channels);
+        pending.store(0, std::memory_order_release);
+        pendingRate.store(0.0, std::memory_order_release);
         callbacks = {BufferSwitch, RateChanged, Message, TimeSwitch};
 #ifdef NSP_ASIO_NETWORK_RETURN_TEST
         Check(CreateAsioReturnBuffers(driver->api.Get(), buffers, bufferFrames, &callbacks), "createBuffers duplex test");
@@ -257,7 +274,6 @@ struct AsioRenderer::Impl {
         long inputLatency{};
         Check(driver->api->getLatencies(&inputLatency, &outputLatency), "getLatencies");
         outputReady = driver->api->outputReady() == ASE_OK;
-        pending.store(0);
     }
     void Close() noexcept {
         active.store(false, std::memory_order_release);
@@ -279,8 +295,13 @@ struct AsioRenderer::Impl {
         if(auto* self=instance.load(std::memory_order_acquire))self->Render(index,time);
         return time;
     }
-    static void RateChanged(ASIOSampleRate) noexcept {
-        if (auto* self = instance.load(std::memory_order_acquire)) { ++self->rateChanges;self->pending.fetch_or(1); SetEvent(self->wake.Get()); }
+    static void RateChanged(ASIOSampleRate newRate) noexcept {
+        if (auto* self = instance.load(std::memory_order_acquire)) {
+            ++self->rateChanges;
+            if (ValidRate(newRate)) self->pendingRate.store(newRate, std::memory_order_relaxed);
+            self->pending.fetch_or(1, std::memory_order_acq_rel);
+            SetEvent(self->wake.Get());
+        }
     }
     static long Message(long selector, long value, void*, double*) noexcept {
         if (selector == kAsioSelectorSupported) return value == kAsioResetRequest ||
@@ -292,9 +313,9 @@ struct AsioRenderer::Impl {
         if (!self) return 0;
         if (selector == kAsioResetRequest || selector == kAsioBufferSizeChange || selector == kAsioResyncRequest) {
             if(selector==kAsioResyncRequest)++self->resyncs;else ++self->resets;
-            self->pending.fetch_or(1); SetEvent(self->wake.Get()); return 1;
+            self->pending.fetch_or(1, std::memory_order_acq_rel); SetEvent(self->wake.Get()); return 1;
         }
-        if (selector == kAsioLatenciesChanged) { ++self->latencyChanges;self->pending.fetch_or(2); return 1; }
+        if (selector == kAsioLatenciesChanged) { ++self->latencyChanges;self->pending.fetch_or(2, std::memory_order_acq_rel); return 1; }
         return 0;
     }
     void Render(long index,ASIOTime* time=nullptr) noexcept {
@@ -309,14 +330,14 @@ struct AsioRenderer::Impl {
         double position = consumed.load(std::memory_order_relaxed);
         const bool armed=primed.load(std::memory_order_acquire);
         const bool held=hold.load(std::memory_order_acquire);
-        const bool resetPending=(pending.load(std::memory_order_relaxed) & 1) != 0;
+        const bool resetPending=(pending.load(std::memory_order_acquire) & 1) != 0;
         const bool silence = !armed||held||resetPending;
         for (long f = 0; f < bufferFrames; ++f) {
             double nextPosition=position;
             const bool popped=!silence&&ring->Pop(callbackFrame.data(),nextPosition);
             const bool have=popped&&(!clockSync||nextPosition>position);
             if(have)position=nextPosition;
-            else if(armed&&clockSync&&config.advanceOnStarvation&&!held&&!resetPending&&countStarvation.load(std::memory_order_relaxed))position+=callbackStep.load(std::memory_order_relaxed);
+            else if(clockSync&&config.advanceOnStarvation&&!silence&&countStarvation.load(std::memory_order_relaxed))position+=callbackStep.load(std::memory_order_relaxed);
             if (!have) ++missing;
             const bool ramp=armed&&!resetPending&&(have||held||gapRamp.InGap()||(clockSync&&countStarvation.load(std::memory_order_relaxed)));
             bool activeSample=have;
@@ -338,7 +359,7 @@ struct AsioRenderer::Impl {
 #endif
         clockNs.store(clockStamp,std::memory_order_relaxed);clockConsumed.store(position,std::memory_order_relaxed);
         clockSequence.fetch_add(1,std::memory_order_release);
-        if (armed&&!held&&countStarvation.load(std::memory_order_relaxed)) starved.fetch_add(missing, std::memory_order_relaxed);
+        if (!silence&&countStarvation.load(std::memory_order_relaxed)) starved.fetch_add(missing, std::memory_order_relaxed);
         rendered.fetch_add(bufferFrames, std::memory_order_relaxed);
         if (outputReady) driver->api->outputReady();
         const auto end=Diagnostics::NowNs();
@@ -458,20 +479,38 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         TranslateMessage(&message); DispatchMessageW(&message);
     }
     p.countStarvation.store(count);
-    const unsigned requests = p.pending.exchange(0);
+    const unsigned requests = p.pending.load(std::memory_order_acquire);
     if (requests & 1) {
-        if (!p.config.reopenOnReset)
+        if (!p.config.reopenOnReset) {
+            p.pending.fetch_and(~1u, std::memory_order_acq_rel);
             throw std::runtime_error("ASIO device reset requested; stop and restart explicitly");
+        }
+        const auto now = std::chrono::steady_clock::now();
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < p.recentResetCount; ++i) {
+            if (now - p.recentResets[i] <= Impl::kResetWindow) {
+                p.recentResets[kept++] = p.recentResets[i];
+            }
+        }
+        p.recentResetCount = kept;
+        if (p.recentResetCount >= Impl::kMaxResetsInWindow) {
+            p.pending.fetch_and(~1u, std::memory_order_acq_rel);
+            throw std::runtime_error("ASIO device reset loop detected; exceeded maximum automatic resets");
+        }
+        p.recentResets[p.recentResetCount++] = now;
         if(p.diagnostics)p.diagnostics->Event("{\"event\":\"asio_reset_begin\"}");
+        const bool wasStarted = p.started;
         // Stop joins the callback before replacing any callback-owned storage.
         p.Close();
-        p.source = p.consumed.load();
-        p.clockServo.Reset();p.primeRendered=p.rendered.load();
-        p.Open();SetDiagnostics(p.diagnostics);
+        p.pending.store(0, std::memory_order_release);
+        p.source = p.consumed.load(std::memory_order_acquire);
+        p.clockServo.Reset();p.primeRendered=p.rendered.load(std::memory_order_acquire);
+        p.Open(/*adoptDriverFormat=*/true);SetDiagnostics(p.diagnostics);
         if(p.feeding){p.Fill(queue);p.primed.store(true, std::memory_order_release);}
-        p.Start();
+        if(wasStarted)p.Start();
         if(p.diagnostics)p.diagnostics->Event("{\"event\":\"asio_reset_end\"}");
     } else if (requests & 2) {
+        p.pending.fetch_and(~2u, std::memory_order_acq_rel);
         long input{};
         Check(p.driver->api->getLatencies(&input, &p.outputLatency), "getLatencies");
     }
@@ -493,14 +532,21 @@ std::uint64_t AsioRenderer::RequiredWriteFrame() const {
     if(!impl_->started||!impl_->feeding)return 0;
     return static_cast<std::uint64_t>(std::max(0.,std::ceil(impl_->consumed.load(std::memory_order_acquire))))+MaximumBufferFrames();
 }
-bool AsioRenderer::IsDrained(const InterleavedPcmQueue& queue) const { return queue.FramesAvailable(impl_->source) == 0 && impl_->ring->Available() == 0; }
+bool AsioRenderer::IsDrained(const InterleavedPcmQueue& queue) const { return queue.FramesAvailable(impl_->source) == 0 && (!impl_->ring || impl_->ring->Available() == 0); }
 bool AsioRenderer::IsStarted() const { return impl_->started; }
 void AsioRenderer::Pause() {
     auto& p=*impl_;
     if (!p.started) return;
+    struct StopStateGuard {
+        std::atomic<bool>& active;
+        bool& started;
+        ~StopStateGuard() noexcept {
+            active.store(false, std::memory_order_release);
+            started = false;
+        }
+    } guard{p.active, p.started};
     p.active.store(false,std::memory_order_release);
-    Check(p.driver->api->stop(),"pause");
-    p.started=false;
+    if (p.driver) Check(p.driver->api->stop(),"pause");
 }
 void AsioRenderer::Hold(bool enabled) {
     if(!impl_->started||!impl_->feeding)throw std::runtime_error("Hold requires active primed playback");
@@ -510,20 +556,26 @@ void AsioRenderer::Hold(bool enabled) {
 void AsioRenderer::Stop() {
     auto& p = *impl_;
     if (!p.started) return;
+    struct StopStateGuard {
+        std::atomic<bool>& active;
+        bool& started;
+        ~StopStateGuard() noexcept {
+            active.store(false, std::memory_order_release);
+            started = false;
+        }
+    } guard{p.active, p.started};
     p.countStarvation.store(false);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (p.ring->Available() && std::chrono::steady_clock::now() < deadline) WaitForSingleObject(p.wake.Get(), 10);
+    while (p.ring && p.ring->Available() && !(p.pending.load(std::memory_order_acquire) & 1) && std::chrono::steady_clock::now() < deadline) WaitForSingleObject(p.wake.Get(), 10);
     Sleep(static_cast<DWORD>(std::clamp(p.outputLatency * 1000.0 / p.rate, 0.0, 1000.0)));
     p.active.store(false, std::memory_order_release);
-    const auto result = p.driver->api->stop();
-    p.started = false;
-    Check(result, "stop");
+    if (p.driver) Check(p.driver->api->stop(), "stop");
 }
 std::vector<EndpointRenderStats> AsioRenderer::Stats() const {
     const auto& p = *impl_;
     EndpointRenderStats stats;
     stats.routeName = p.config.name;
-    stats.endpointName = L"ASIO: " + p.driver->name + L" (" + std::to_wstring(static_cast<int>(p.rate)) + L" Hz)";
+    stats.endpointName = L"ASIO: " + (p.driver ? p.driver->name : L"") + L" (" + std::to_wstring(static_cast<int>(p.rate)) + L" Hz)";
     stats.isMaster = true;
     stats.bufferFrames = p.bufferFrames;
     stats.bufferMilliseconds = p.bufferFrames * 1000.0 / p.rate;
@@ -533,7 +585,7 @@ std::vector<EndpointRenderStats> AsioRenderer::Stats() const {
     stats.starvationFrames = p.starved.load(); stats.clockSeconds = p.rendered.load() / p.rate;
     stats.callbacks=p.callbackCount.load();stats.callbackMaxGapNs=p.maxGapNs.load();stats.callbackMaxWorkNs=p.maxWorkNs.load();
     stats.resets=p.resets.load();stats.resyncs=p.resyncs.load();stats.rateChanges=p.rateChanges.load();stats.latencyChanges=p.latencyChanges.load();stats.clippedOutputSamples=p.clippedOutputSamples;
-    stats.asioRingFrames=static_cast<std::uint32_t>(p.ring->Available());stats.sourceFrame=p.source;stats.sampleRate=p.rate;
+    stats.asioRingFrames=p.ring ? static_cast<std::uint32_t>(p.ring->Available()) : 0U;stats.sourceFrame=p.source;stats.sampleRate=p.rate;
     if(p.clockSync){stats.resampleAdjustmentPpm=p.clockServo.Ppm();stats.phaseErrorMilliseconds=p.clockServo.PhaseMs();stats.clockDiscontinuities=p.clockServo.Resets();stats.resamplerLookaheadMilliseconds=HighQualitySinc::Radius(48000./p.rate*1.002)/48.;}
     return {stats};
 }

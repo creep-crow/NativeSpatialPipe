@@ -16,7 +16,8 @@ void Expect(bool value, const char* text) { if (!value) throw std::runtime_error
 long preferred=128, failCreate=0, failStop=0, driverSampleType=ASIOSTFloat32LSB;
 double driverRate=48000;
 std::uint64_t testClockNs=0;
-bool slowStart=false;
+bool slowStart=false, earlyResetOnCreate=false;
+double earlyResetRate=96000;
 int opens=0, releases=0, disposes=0, stops=0;
 class FakeDriver : public IASIO {
 public:
@@ -52,7 +53,14 @@ public:
         if (failCreate) return ASE_InvalidMode;
         callbacks=*cb; memory.assign(n*2,std::vector<float>(size,123));
         for(long c=0;c<n;++c) for(int half=0;half<2;++half) out[c].buffers[half]=memory[c*2+half].data();
-        buffers.assign(out,out+n); return ASE_OK;
+        buffers.assign(out,out+n);
+        if (earlyResetOnCreate) {
+            earlyResetOnCreate=false;
+            driverRate=earlyResetRate;
+            callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr);
+            callbacks.sampleRateDidChange(earlyResetRate);
+        }
+        return ASE_OK;
     }
     ASIOError disposeBuffers() override { Expect(!running,"dispose while started"); ++disposes; return ASE_OK; }
     ASIOError controlPanel() override { return ASE_OK; }

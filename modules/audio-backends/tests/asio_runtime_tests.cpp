@@ -425,6 +425,104 @@ int main() {
                     }
                 }
             }
+            // 4. Reset during priming must not advance source frames before first audio
+            //    and must only restart the device if it was previously started.
+            {
+                const long bufFrames = 128;
+                const double rate = 48000.;
+                preferred = bufFrames;
+                driverRate = rate;
+                AsioDeviceConfig cfg;
+                cfg.name = L"ResetDuringPrimeTest";
+                cfg.endpointFilter = L"asio:test";
+                cfg.sourceChannels = 2;
+                cfg.sourceChannelIndices = {0, 1};
+                cfg.physicalChannels = {0, 1};
+                cfg.asioSampleRate = rate;
+                cfg.asioBufferFrames = bufFrames;
+                cfg.reopenOnReset = true;
+                cfg.advanceOnStarvation = true;
+                // 4a. Started device with clockSync + advanceOnStarvation: reset raised during Prime.
+                {
+                    AsioRenderer dev(cfg);
+                    dev.EnableClockSync(true);
+                    auto pcm = makeSinePcm(8192);
+                    dev.Start();
+                    dev.Service(pcm, true, 0);
+                    std::atomic<bool> resetSent{false};
+                    std::atomic<bool> primeDone{false};
+                    std::atomic<bool> nonZeroDuringReset{false};
+                    std::thread cbThread([&] {
+                        current->callbacks.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+                        resetSent.store(true, std::memory_order_release);
+                        while (!primeDone.load(std::memory_order_acquire)) {
+                            current->Tick(0);
+                            for (long f = 0; f < bufFrames; ++f) {
+                                if (current->memory[0][f] != 0.f || current->memory[2][f] != 0.f) {
+                                    nonZeroDuringReset.store(true, std::memory_order_relaxed);
+                                }
+                            }
+                        }
+                    });
+                    while (!resetSent.load(std::memory_order_acquire)) std::this_thread::yield();
+                    dev.Prime(pcm);
+                    primeDone.store(true, std::memory_order_release);
+                    cbThread.join();
+                    Expect(!nonZeroDuringReset.load(std::memory_order_relaxed),
+                           "Reset during prime emitted non-zero audio before recovery");
+                    // Additional callbacks while primed && resetPending before Service handles reset.
+                    for (unsigned tick = 0; tick < 3; ++tick) {
+                        current->Tick(tick & 1);
+                        for (long f = 0; f < bufFrames; ++f) {
+                            Expect(current->memory[tick & 1][f] == 0.f && current->memory[2 + (tick & 1)][f] == 0.f,
+                                   "Pending reset callback emitted non-zero audio");
+                        }
+                    }
+                    Expect(dev.BufferedFrames(pcm) == pcm.EndFrame(),
+                           "Source frame advanced before first audio during prime reset");
+                    Expect(dev.Stats()[0].starvationFrames == 0,
+                           "Reset during prime counted starvation before recovery");
+                    dev.Service(pcm, true, 0);
+                    Expect(dev.IsStarted(), "Reset recovery did not restart previously started device");
+                    Expect(dev.Stats()[0].resets >= 1, "Reset counter did not increment");
+                    Expect(dev.BufferedFrames(pcm) == pcm.EndFrame(),
+                           "Source frame advanced during reset recovery before first audio");
+                    current->Tick(0);
+                    bool anyAudio = false;
+                    for (long f = 0; f < bufFrames; ++f) {
+                        if (std::abs(current->memory[0][f]) > 1e-3f) { anyAudio = true; break; }
+                    }
+                    Expect(anyAudio, "First callback after reset recovery did not emit audio");
+                    Expect(dev.BufferedFrames(pcm) == pcm.EndFrame() - static_cast<std::uint64_t>(bufFrames),
+                           "First audio after prime reset did not start from frame 0");
+                    Expect(dev.Stats()[0].starvationFrames == 0,
+                           "Starvation counted on first audio after prime reset");
+                    dev.Pause();
+                }
+                // 4b. Unstarted pre-primed device: reset recovery must not auto-start device.
+                {
+                    AsioRenderer dev(cfg);
+                    auto pcm = makeSinePcm(8192);
+                    dev.Prime(pcm);
+                    current->callbacks.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+                    dev.Service(pcm, true, 0);
+                    Expect(!dev.IsStarted(), "Reset recovery auto-started an unstarted device");
+                    Expect(dev.Stats()[0].resets >= 1, "Pre-start reset counter did not increment");
+                    Expect(dev.BufferedFrames(pcm) == pcm.EndFrame(),
+                           "Pre-start reset recovery advanced source frame before start");
+                    dev.Start();
+                    current->Tick(0);
+                    for (long f = 0; f < bufFrames; ++f) {
+                        const float exp = expectedSine(static_cast<std::uint64_t>(f), rate);
+                        Expect(std::abs(current->memory[0][f] - exp) < 1e-5f &&
+                               std::abs(current->memory[2][f] + exp) < 1e-5f,
+                               "Pre-start reset recovery did not begin cleanly at frame 0");
+                    }
+                    Expect(dev.BufferedFrames(pcm) == pcm.EndFrame() - static_cast<std::uint64_t>(bufFrames),
+                           "Pre-start reset recovery drifted source frame");
+                    dev.Pause();
+                }
+            }
             preferred = 128;
             driverRate = 48000;
             Expect(opens == releases, "Prime/hold signal tests leaked driver");
