@@ -4,20 +4,18 @@ pub(super) enum RoarMode { Olr(Engine) }
 pub(super) enum Backend {
     Roar(RoarMode),
     Lira(crate::spatial_input::Spatial, Mapping),
-    Notebook(Box<Backend>, crate::notebook::Post),
     Lsac(Box<Backend>, nsp_lsac_adapter::Stage, Vec<f32>, Vec<f32>),
 }
 impl Backend {
-    pub(super) fn has_semantic(&self)->bool{matches!(self,Self::Notebook(_,post) if post.has_semantic())}
     pub(super) fn layout(&self) -> OutputLayout {
         let preset = match self {
             Self::Roar(RoarMode::Olr(e)) => e.layout,
             Self::Lira(e, _) => crate::layouts::get(e.layout_code).unwrap(),
-            Self::Notebook(..) | Self::Lsac(..) => return OutputLayout { id: "2.0", channels: 2 },
+            Self::Lsac(..) => return OutputLayout { id: "2.0", channels: 2 },
         };
         OutputLayout { id: preset.id, channels: preset.labels.len() }
     }
-    pub(super) fn is_lira(&self)->bool{match self{Self::Lira(_,_)=>true,Self::Notebook(core,_) | Self::Lsac(core,..)=>core.is_lira(),_=>false}}
+    pub(super) fn is_lira(&self)->bool{match self{Self::Lira(_,_)=>true,Self::Lsac(core,..)=>core.is_lira(),_=>false}}
     pub(super) fn channels(&self)->usize{self.layout().channels}
     pub(super) fn process_into<'a>(&'a mut self,seq:u64,count:usize,data:&[u8],object_tap:&mut telemetry::Producer,out:&mut [f32])->Result<Option<&'a [f32]>,String>{
         let channels=self.channels();
@@ -51,22 +49,16 @@ impl Backend {
                 }
                 Ok(Some(pcm))
             }
-            Self::Notebook(core,post)=>{
-                let input=crate::capture_input::CaptureInput::new(data,count,out.len()/2).map_err(str::to_string)?;
-                post.observe(seq,input.property(0).map_err(str::to_string)?.ident);
-                core.process_into(seq,count,data,object_tap,&mut post.interleaved)?;
-                let pcm=post.process();let n=out.len()/2;for i in 0..n{for c in 0..2{out[i*2+c]=pcm[c*n+i];}}Ok(Some(pcm))
-            }
         }
     }
     pub(super) fn object_tap_truncation(&self) -> (u64, u64) {
         match self {
             Self::Roar(RoarMode::Olr(engine)) => (engine.object_tap_truncated_records, engine.object_tap_truncated_blocks),
-            Self::Notebook(core, _) | Self::Lsac(core, ..) => core.object_tap_truncation(),
+            Self::Lsac(core, ..) => core.object_tap_truncation(),
             _ => (0, 0),
         }
     }
-    pub(super) fn timing(&self)->(u64,u64,u64){match self{Self::Roar(RoarMode::Olr(e))=>(e.decode_ns,e.metadata_ns,e.dsp_ns),Self::Notebook(core,_) | Self::Lsac(core,..)=>core.timing(),_ =>(0,0,0)}}
+    pub(super) fn timing(&self)->(u64,u64,u64){match self{Self::Roar(RoarMode::Olr(e))=>(e.decode_ns,e.metadata_ns,e.dsp_ns),Self::Lsac(core,..)=>core.timing(),_ =>(0,0,0)}}
     pub(super) fn process_unified<'a>(
         &'a mut self,
         seq: u64,
@@ -109,8 +101,28 @@ impl Backend {
             _ => err("Unified input requires ROAR OLR"),
         }
     }
-    pub(super) fn finish(&mut self)->Result<Vec<f32>,String>{match self{Self::Roar(_)=>Ok(Vec::new()),Self::Lira(e,_)=>e.finish(),Self::Notebook(core,post)=>Ok(post.finish(&core.finish()?)),Self::Lsac(core, stage, _, planar)=>Ok(crate::notebook::finish_stage(stage, planar, &core.finish()?))}}
-    pub(super) fn mapping(self)->Mapping{match self{Self::Roar(RoarMode::Olr(mut e))=>{e.mapping.retires+=e.states.iter().filter(|s|s.present).count() as u64;e.mapping},Self::Lira(_,m)=>m,Self::Notebook(core,_) | Self::Lsac(core,..)=>core.mapping()}}
+    pub(super) fn finish(&mut self)->Result<Vec<f32>,String>{match self{Self::Roar(_)=>Ok(Vec::new()),Self::Lira(e,_)=>e.finish(),Self::Lsac(core, stage, _, planar)=>Ok(finish_stage(stage, planar, &core.finish()?))}}
+    pub(super) fn mapping(self)->Mapping{match self{Self::Roar(RoarMode::Olr(mut e))=>{e.mapping.retires+=e.states.iter().filter(|s|s.present).count() as u64;e.mapping},Self::Lira(_,m)=>m,Self::Lsac(core,..)=>core.mapping()}}
 }
+
+fn finish_stage(stage: &mut nsp_lsac_adapter::Stage, planar: &mut [f32], source: &[f32]) -> Vec<f32> {
+    let n = planar.len() / 12;
+    let target = source.len() / 12 + stage.tail_frames();
+    let mut out = Vec::with_capacity(target * 2);
+    for chunk in source.chunks(n * 12) {
+        planar.fill(0.);
+        for (frame, row) in chunk.chunks_exact(12).enumerate() {
+            for (channel, sample) in row.iter().enumerate() {
+                planar[channel * n + frame] = *sample;
+            }
+        }
+        let pcm = stage.process(planar);
+        for i in 0..n { out.extend([pcm[i], pcm[n+i]]); }
+    }
+    out.extend(stage.tail());
+    out.truncate(target * 2);
+    out
+}
+
 pub(super) struct OutputLayout { pub(super) id: &'static str, pub(super) channels: usize }
 

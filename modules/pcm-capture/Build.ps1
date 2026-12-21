@@ -22,4 +22,8 @@ if($Test){
  if($LASTEXITCODE){throw 'PCM profile test build failed'}
  & "$out/profile-select-test.exe"
  if($LASTEXITCODE){throw 'PCM profile test failed'}
+ & "$llvm/clang++.exe" -std=c++20 -O2 "$PSScriptRoot/scan_gate_test.cpp" -static-libstdc++ -static-libgcc -o "$out/scan-gate-test.exe"
+ if($LASTEXITCODE){throw 'PCM scan gate test build failed'}
+ & "$out/scan-gate-test.exe"
+ if($LASTEXITCODE){throw 'PCM scan gate test failed'}
 }
