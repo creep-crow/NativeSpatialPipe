@@ -4409,13 +4409,13 @@
       "path": "modules/semantic-separator/Build-DeadlineProbe.ps1",
       "sourcePath": "modules/semantic-separator/Build-DeadlineProbe.ps1",
       "sourceSha256": "14a09e03ba5e3a212846cb7aab822ff89dbe29384cc87478ff78f14fd219ca9b",
-      "sha256": "933886e0fa1931922fca4aecfa934b26480bb7802df8ed4b463fc3e4fa25bd2b"
+      "sha256": "7891e0b8d2370d3b13b1177a0536ef47b6728a4d6778769b1c31053e8bf3b45b"
     },
     {
       "path": "modules/semantic-separator/Build-JointLive.ps1",
       "sourcePath": "modules/semantic-separator/Build-JointLive.ps1",
       "sourceSha256": "5f81fca32f81e9eb436f72858fde215da240b14fc9230430b368c0042c64bb7b",
-      "sha256": "cb9ec5b2aae7a9e784d2691843b5a21c08205182ffad31dde11a70367262190d"
+      "sha256": "1b75ed996414927735326e79d4d80d743c046573c3df8279485fd3f3d204a3b2"
     },
     {
       "path": "modules/semantic-separator/Build-Npu.ps1",
@@ -4451,13 +4451,13 @@
       "path": "modules/semantic-separator/joint_live.cpp",
       "sourcePath": "modules/semantic-separator/joint_live.cpp",
       "sourceSha256": "7699a5c9cf0859e524a5259cae6d15716a79160e85c22a89b1c181b608f0b04e",
-      "sha256": "7699a5c9cf0859e524a5259cae6d15716a79160e85c22a89b1c181b608f0b04e"
+      "sha256": "662ba0b68037d0409a4e98dcb1a5d3c1b230a3752c186551e0ce73b36cda01d6"
     },
     {
       "path": "modules/semantic-separator/joint_pipeline.h",
       "sourcePath": "modules/semantic-separator/joint_pipeline.h",
       "sourceSha256": "c1d61364f0b9dacfe09167f618b1fb49d6620a9dd2fb407a33c3edc2dfaccffe",
-      "sha256": "c1d61364f0b9dacfe09167f618b1fb49d6620a9dd2fb407a33c3edc2dfaccffe"
+      "sha256": "1e1ce9398e68f92a20248d6c871c4158e76f51af7669f489bbbb96d4d4783ef4"
     },
     {
       "path": "modules/semantic-separator/model_probe.cpp",

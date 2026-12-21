@@ -70,7 +70,10 @@ struct Output {std::atomic<uint64_t> stamp{0};std::array<std::atomic<float>,12> 
 struct PublishedRange {uint64_t first=0;unsigned frames=0;int64_t readyNs=0;};
 struct HopTrace {uint64_t id=0,inputFirst=0;int64_t submitted=0,workerBegin=0,inferBegin=0,inferEnd=0;};
 struct PublicationTrace {uint64_t first=0,hop=0;unsigned frames=0;int64_t fsBegin=0,fsEnd=0,ready=0;};
-struct VocalJob {std::atomic<bool>ready{false};uint64_t first=0;unsigned epoch=0,frames=0;int64_t queuedNs=0;bool steady=false;const float*sharedL=nullptr,*sharedR=nullptr;int lease=-1;std::array<float,512>l{},r{};};
+#if defined(NSP_VOCAL_SHARED_OUTPUT) && !defined(NSP_JOINT_DUAL_WORKER)
+#error "NSP_VOCAL_SHARED_OUTPUT requires NSP_JOINT_DUAL_WORKER"
+#endif
+struct VocalJob {std::atomic<bool>ready{false};uint64_t origin=0,first=0;unsigned epoch=0,frames=0;int64_t queuedNs=0;bool steady=false;const float*sharedL=nullptr,*sharedR=nullptr;int lease=-1;std::array<float,512>l{},r{};};
 static uint64_t tag(unsigned epoch,uint64_t f){return (uint64_t(epoch)<<48)|(f+1);}
 static int64_t nowNs(){return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();}
 static uint64_t cpuTicks(bool thread=false){FILETIME created{},exited{},kernel{},user{};BOOL ok=thread?GetThreadTimes(GetCurrentThread(),&created,&exited,&kernel,&user):GetProcessTimes(GetCurrentProcess(),&created,&exited,&kernel,&user);if(!ok)throw std::runtime_error("CPU accounting failed");return (uint64_t(kernel.dwHighDateTime)<<32)+kernel.dwLowDateTime+(uint64_t(user.dwHighDateTime)<<32)+user.dwLowDateTime;}
@@ -95,8 +98,8 @@ struct Joint {
  std::atomic<HANDLE> resultEvent{nullptr};
  std::atomic<uint64_t>postRead{0},postHighWater{0},postDrops{0};uint64_t postWrite=0;
  std::atomic<uint64_t> handoffCopiedBytes{0};
- unsigned postEpoch=0;uint64_t postExpected=0;std::mutex failureMutex;
- struct Scratch {std::array<float,1024>residual{};std::array<float,6144>decoded{},referenceDecoded{};}scratch;
+ unsigned postEpoch=0;uint64_t postExpected=0,postExpectedHop=0,postUpIndex=0;std::mutex failureMutex;
+ struct Scratch {std::array<float,512>ul{},ur{};std::array<float,1024>residual{};std::array<float,6144>decoded{},referenceDecoded{};}scratch;
  std::vector<PublishedRange> publications;uint64_t nextMatureFrame=0,postOrigin=0;
  bool traceEnabled=false;uint64_t activeTraceHop=0;std::vector<HopTrace>hopTraces;std::vector<PublicationTrace>publicationTraces;
  HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);std::thread worker;
@@ -118,10 +121,13 @@ struct Joint {
   // isolates the timing opportunity; it is NOT a native-48 quality claim.
   srcDelay=0;
 #else
-  down.prepare(48000,44100,2);up.prepare(44100,48000,2);
+  if(!down.prepare(48000,44100,2)||!up.prepare(44100,48000,2))throw std::runtime_error("SRC prepare");
   double delay=down.filterGroupDelayInputSamples()+up.filterGroupDelayOutputSamples();
-  up.prepare(44100,48000,2,std::ceil(delay)-delay);
-  srcDelay=llround(down.filterGroupDelayInputSamples()+up.filterGroupDelayOutputSamples());
+  double extra=std::ceil(delay)-delay;
+  if(extra>1e-8&&!up.prepare(44100,48000,2,extra))throw std::runtime_error("SRC fractional alignment");
+  double alignedDelay=down.filterGroupDelayInputSamples()+up.filterGroupDelayOutputSamples();
+  srcDelay=llround(alignedDelay);
+  if(std::abs(alignedDelay-srcDelay)>1e-5)throw std::runtime_error("SRC alignment contract");
 #endif
   fsModule=LoadLibraryExW(fsPath,nullptr,0x1100);if(!fsModule)throw std::runtime_error("FS load");
 #ifdef NSP_JOINT_MATURE_FS
@@ -150,7 +156,7 @@ struct Joint {
   worker=std::thread([this]{run();});
  }
  void publish(int64_t first,const float*decoded,unsigned count,unsigned epoch,int64_t fsBegin,int64_t ready){
-  unsigned skipped=first<0?(unsigned)std::min<int64_t>(count,-first):0;uint64_t rangeFirst=(uint64_t)(first+skipped);
+  unsigned skipped=first<(int64_t)postOrigin?(unsigned)std::min<int64_t>(count,(int64_t)postOrigin-first):0;uint64_t rangeFirst=(uint64_t)(first+skipped);
   for(unsigned i=skipped;i<count;i++){uint64_t source=first+i;auto&r=raw[source%R];if(r.stamp.load(std::memory_order_acquire)!=tag(epoch,source))throw std::runtime_error("vocal timestamp mismatch");
    auto&o=result[source%R];o.stamp=0;for(unsigned c=0;c<12;c++)o.pcm[c]=decoded[c*count+i]+(c==0?r.v.load():(c==1?r.w.load():0.f));auto published=nowNs();o.readyNs=published;o.stamp.store(tag(epoch,source),std::memory_order_release);
    // Split trace intervals on consumer boundaries: a request ending at239
@@ -170,21 +176,43 @@ struct Joint {
  void finishWorkers(){stop=true;SetEvent(event);if(worker.joinable())worker.join();postStop=true;SetEvent(postEvent);if(postWorker.joinable())postWorker.join();}
  ~Joint(){finishWorkers();if(auto ready=resultEvent.load())CloseHandle(ready);if(referenceFs)referenceClose(referenceFs);if(fs)fsClose(fs);if(fsModule)FreeLibrary(fsModule);CloseHandle(event);CloseHandle(postEvent);}
  void recordFailure(const std::exception&e){std::lock_guard<std::mutex>lock(failureMutex);failure=e.what();errors++;}
- void enqueueVocal(uint64_t first,const float*l,const float*r,unsigned frames,unsigned epoch,bool steady){
+ void enqueueVocal(uint64_t origin,uint64_t firstUp,const float*l,const float*r,unsigned frames,unsigned epoch,bool steady){
   if(frames>512)throw std::runtime_error("Vocal handoff capacity");auto&job=postQueue[postWrite%postQueue.size()];if(job.ready.load(std::memory_order_acquire)){postDrops++;throw std::runtime_error("Vocal handoff queue full");}
-  job.first=first;job.frames=frames;job.epoch=epoch;job.steady=steady;job.sharedL=job.sharedR=nullptr;job.lease=-1;std::copy_n(l,frames,job.l.begin());std::copy_n(r,frames,job.r.begin());handoffCopiedBytes+=frames*2*sizeof(float);job.queuedNs=nowNs();job.ready.store(true,std::memory_order_release);postWrite++;
+  job.origin=origin;job.first=firstUp;job.frames=frames;job.epoch=epoch;job.steady=steady;job.sharedL=job.sharedR=nullptr;job.lease=-1;std::copy_n(l,frames,job.l.begin());std::copy_n(r,frames,job.r.begin());handoffCopiedBytes+=frames*2*sizeof(float);job.queuedNs=nowNs();job.ready.store(true,std::memory_order_release);postWrite++;
   auto depth=postWrite-postRead.load(std::memory_order_acquire),old=postHighWater.load();while(depth>old&&!postHighWater.compare_exchange_weak(old,depth)){}SetEvent(postEvent);
  }
 #ifdef NSP_VOCAL_SHARED_OUTPUT
- void enqueueSharedVocal(uint64_t first,const float*pcm,unsigned epoch,bool steady){unsigned lease=model.leaseLastOutput();auto&job=postQueue[postWrite%postQueue.size()];if(job.ready.load(std::memory_order_acquire)){model.releaseOutput(lease);postDrops++;throw std::runtime_error("Shared output handoff queue full");}
-  job.first=first;job.frames=128;job.epoch=epoch;job.steady=steady;job.sharedL=pcm;job.sharedR=pcm+128;job.lease=int(lease);job.queuedNs=nowNs();job.ready.store(true,std::memory_order_release);postWrite++;
+ void enqueueSharedVocal(uint64_t origin,uint64_t hopIndex,const float*pcm,unsigned epoch,bool steady){unsigned lease=model.leaseLastOutput();auto&job=postQueue[postWrite%postQueue.size()];if(job.ready.load(std::memory_order_acquire)){model.releaseOutput(lease);postDrops++;throw std::runtime_error("Shared output handoff queue full");}
+  job.origin=origin;job.first=hopIndex;job.frames=128;job.epoch=epoch;job.steady=steady;job.sharedL=pcm;job.sharedR=pcm+128;job.lease=int(lease);job.queuedNs=nowNs();job.ready.store(true,std::memory_order_release);postWrite++;
   auto depth=postWrite-postRead.load(std::memory_order_acquire),old=postHighWater.load();while(depth>old&&!postHighWater.compare_exchange_weak(old,depth)){}SetEvent(postEvent);
  }
 #endif
  void runPost(){SetThreadDescription(GetCurrentThread(),L"NSp residual FS pipeline");if(LiveJoint)postEfficientCore=prefer_efficient_core(1);DWORD index=0;HANDLE task=AvSetMmThreadCharacteristicsW(L"Pro Audio",&index);postMmcss=task!=nullptr;if(task)AvSetMmThreadPriority(task,AVRT_PRIORITY_NORMAL);
   auto cpuBegin=cpuTicks(true);
   uint64_t read=0;while(true){auto&job=postQueue[read%postQueue.size()];if(!job.ready.load(std::memory_order_acquire)){if(postStop.load())break;WaitForSingleObject(postEvent,5);continue;}
-   try{if(job.steady)postDispatchUs.add((nowNs()-job.queuedNs)*1e-3);consumeVocal(job.first,job.sharedL?job.sharedL:job.l.data(),job.sharedR?job.sharedR:job.r.data(),job.frames,job.epoch,job.steady);}catch(const std::exception&e){
+   try{if(job.steady)postDispatchUs.add((nowNs()-job.queuedNs)*1e-3);
+#ifdef NSP_VOCAL_SHARED_OUTPUT
+    if(job.sharedL){
+     if(postEpoch!=job.epoch||postOrigin!=job.origin||postExpectedHop!=job.first){
+      up.reset();fsReset(fs);if(referenceFs)referenceReset(referenceFs);
+      nextMatureFrame=postOrigin=job.origin;postEpoch=job.epoch;postUpIndex=0;postExpected=0;postExpectedHop=job.first;
+     }
+     postExpectedHop=job.first+1;
+#ifdef NSP_EXPERIMENTAL_DIRECT48
+     consumeVocal(job.origin,postUpIndex,job.sharedL,job.sharedR,job.frames,job.epoch,job.steady);
+     postUpIndex+=job.frames;
+#else
+     const float*vi[]={job.sharedL,job.sharedR};float*vo[]={scratch.ul.data(),scratch.ur.data()};auto upBegin=nowNs();
+     auto u=up.process(vi,job.frames,vo,scratch.ul.size());
+     if(job.steady)upUs.add((nowNs()-upBegin)*1e-3);
+     if(!u.ok)throw std::runtime_error("upsample contract");
+     consumeVocal(job.origin,postUpIndex,scratch.ul.data(),scratch.ur.data(),(unsigned)u.outputProduced,job.epoch,job.steady);
+     postUpIndex+=u.outputProduced;
+#endif
+    }else
+#endif
+    consumeVocal(job.origin,job.first,job.l.data(),job.r.data(),job.frames,job.epoch,job.steady);
+   }catch(const std::exception&e){
     recordFailure(e);
     // The current job may have advanced FS only partway. Reset on the next job.
     postEpoch=0;
@@ -200,13 +228,13 @@ struct Joint {
   for(unsigned i=0;i<B;i++){auto& r=raw[(frame+i)%R];r.stamp=0;r.l=pcm[i];r.r=pcm[B+i];r.submittedNs=s.submittedNs;r.stamp.store(tag(epoch,frame+i),std::memory_order_release);}
   s.frame=frame;s.epoch=epoch;std::copy_n(pcm,2*B,s.pcm.begin());s.ready.store(true,std::memory_order_release);write++;SetEvent(event);return true;
  }
- void consumeVocal(uint64_t firstUp,const float*ul,const float*ur,unsigned samples,unsigned epoch,bool steady){
-  if(postEpoch!=epoch||postExpected!=firstUp){fsReset(fs);if(referenceFs)referenceReset(referenceFs);nextMatureFrame=postOrigin=firstUp;postEpoch=epoch;}postExpected=firstUp+samples;
+ void consumeVocal(uint64_t epochOrigin,uint64_t firstUp,const float*ul,const float*ur,unsigned samples,unsigned epoch,bool steady){
+  if(postEpoch!=epoch||postOrigin!=epochOrigin||postExpected!=firstUp){fsReset(fs);if(referenceFs)referenceReset(referenceFs);nextMatureFrame=postOrigin=epochOrigin;postEpoch=epoch;}postExpected=firstUp+samples;
   auto&residual=scratch.residual;auto&decoded=scratch.decoded;auto&referenceDecoded=scratch.referenceDecoded;uint64_t upIndex=firstUp;
      auto residualBegin=nowNs();
      unsigned count=0;uint64_t first=0;
      for(unsigned i=0;i<samples;i++,upIndex++){
-      int64_t frame=(int64_t)upIndex-srcDelay;if(frame<0)continue;if(!count)first=frame;
+      int64_t local=(int64_t)upIndex-srcDelay;if(local<0)continue;uint64_t frame=epochOrigin+(uint64_t)local;if(!count)first=frame;
       auto&r=raw[frame%R];if(r.stamp.load(std::memory_order_acquire)!=tag(epoch,frame))throw std::runtime_error("raw timestamp mismatch");
       r.v=ul[i];r.w=ur[i];float x=r.l.load(),y=r.r.load(),a=x-ul[i],b=y-ur[i];residual[count]=a;residual[512+count]=b;
       double err=std::max(std::abs(double(a+ul[i])-x),std::abs(double(b+ur[i])-y));auto prior=reconstruction.load();while(err>prior&&!reconstruction.compare_exchange_weak(prior,err)){}count++;
@@ -232,20 +260,24 @@ struct Joint {
      if(steady)publishUs.add((nowNs()-ready)*1e-3);
      if(referenceFs){
       if(referenceProcess(referenceFs,residual.data(),referenceDecoded.data(),count)!=1)throw std::runtime_error("Reference FS contract");
-      for(unsigned i=0;i<count;i++){int64_t source=(int64_t)first+i-fsDelay;if(source<0)continue;auto&r=raw[source%R];auto&o=result[source%R];if(o.stamp.load(std::memory_order_acquire)!=tag(epoch,source))throw std::runtime_error("Reference source not yet published");
+      for(unsigned i=0;i<count;i++){int64_t source=(int64_t)first+i-fsDelay;if(source<(int64_t)postOrigin)continue;auto&r=raw[source%R];auto&o=result[source%R];if(o.stamp.load(std::memory_order_acquire)!=tag(epoch,source))throw std::runtime_error("Reference source not yet published");
        for(unsigned c=0;c<12;c++){float expected=referenceDecoded[c*count+i]+(c==0?r.v.load():(c==1?r.w.load():0.f));parityMaxError=std::max(parityMaxError,std::abs(double(expected)-o.pcm[c].load()));}parityFrames++;
       }
      }
  }
  void run(){SetThreadDescription(GetCurrentThread(),L"NSp joint inference");if(LiveJoint)inferenceEfficientCore=prefer_efficient_core(0);DWORD index=0;HANDLE task=AvSetMmThreadCharacteristicsW(L"Audio",&index);inferenceMmcss=task!=nullptr;if(task)AvSetMmThreadPriority(task,AVRT_PRIORITY_HIGH);
   auto cpuBegin=cpuTicks(true);
-  uint64_t read=0,upIndex=0,expected=0;unsigned epoch=0,fill=0;bool valid=false;
+  uint64_t read=0,epochOrigin=0,upIndex=0,hopIndex=0,expected=0;unsigned epoch=0,fill=0;bool valid=false;
   std::array<float,512>dl{},dr{},ul{},ur{};std::array<float,256>chunk{};
   while(!stop){auto&s=queue[read%Q];if(!s.ready.load(std::memory_order_acquire)){WaitForSingleObject(event,5);continue;}
    const auto workerBegin=nowNs();
    const bool steady=s.frame>=48000;if(steady)queueUs.add((nowNs()-s.submittedNs)*1e-3);
    try{
-    if(epoch!=s.epoch||expected!=s.frame){epoch=s.epoch;model.reset();down.reset();up.reset();upIndex=s.frame;fill=0;valid=false;}
+    if(epoch!=s.epoch||expected!=s.frame){epoch=s.epoch;epochOrigin=s.frame;model.reset();down.reset();
+#ifndef NSP_VOCAL_SHARED_OUTPUT
+     up.reset();
+#endif
+     upIndex=0;hopIndex=0;fill=0;valid=false;}
     expected=s.frame+B;const float*in[]={s.pcm.data(),s.pcm.data()+B};float*out[]={dl.data(),dr.data()};auto downBegin=nowNs();
 #ifdef NSP_EXPERIMENTAL_DIRECT48
     std::copy_n(in[0],B,dl.data());std::copy_n(in[1],B,dr.data());audio_plugin::StreamingSampleRateAdapter::ProcessResult d{B,B,true};
@@ -261,7 +293,7 @@ struct Joint {
      if(traceEnabled){activeTraceHop=hops.load();hopTraces.push_back({activeTraceHop,s.frame,s.submittedNs,workerBegin,std::chrono::duration_cast<std::chrono::nanoseconds>(begin.time_since_epoch()).count(),previousHopEnd});}
      if(!valid){valid=true;continue;}
 #ifdef NSP_VOCAL_SHARED_OUTPUT
-     enqueueSharedVocal(upIndex,v,epoch,steady);upIndex+=128;continue;
+     enqueueSharedVocal(epochOrigin,hopIndex,v,epoch,steady);hopIndex++;continue;
 #endif
      const float*vi[]={v,v+128};float*vo[]={ul.data(),ur.data()};auto upBegin=nowNs();
 #ifdef NSP_EXPERIMENTAL_DIRECT48
@@ -271,9 +303,9 @@ struct Joint {
 #endif
      if(steady)upUs.add((nowNs()-upBegin)*1e-3);if(!u.ok)throw std::runtime_error("upsample contract");
 #ifdef NSP_JOINT_DUAL_WORKER
-     enqueueVocal(upIndex,ul.data(),ur.data(),(unsigned)u.outputProduced,epoch,steady);
+     enqueueVocal(epochOrigin,upIndex,ul.data(),ur.data(),(unsigned)u.outputProduced,epoch,steady);
 #else
-     consumeVocal(upIndex,ul.data(),ur.data(),(unsigned)u.outputProduced,epoch,steady);
+     consumeVocal(epochOrigin,upIndex,ul.data(),ur.data(),(unsigned)u.outputProduced,epoch,steady);
 #endif
      upIndex+=u.outputProduced;
     }
