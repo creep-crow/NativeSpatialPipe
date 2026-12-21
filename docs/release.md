@@ -29,6 +29,38 @@ is explicitly selected, in which case it keeps a backup. Uninstall retains
 user settings. A user-triggered ASIO channel test can verify audible routing;
 it is not played automatically.
 
+## Tag-triggered staged release workflow
+
+Pushing a version tag matching `v*` triggers `.github/workflows/windows-release.yml`
+to produce a draft GitHub Release containing three verifiable staging assets:
+
+- `NativeSpatialPipe-<version>-windows-x64.zip`: deterministic binary staging
+  archive with verified production DLLs and EXEs, `build/nsp-product/web`
+  runtime assets, `build/nsp-product/profiles`, `RELEASE-MANIFEST.json`, and
+  required runtime/third-party notices (excluding compiler intermediates, test
+  fixtures, and developer logs).
+- `NativeSpatialPipe-<version>-corresponding-source.zip`: deterministic
+  corresponding source archive containing tracked repository source, pinned
+  `work/minhook`, patched `work/roar-product-1.1`, resolved Cargo registry
+  sources, and third-party license texts.
+- `SHA256SUMS`: standard SHA-256 digest list for both ZIP archives.
+
+Both ZIP archives and `SHA256SUMS` are attested with GitHub build provenance
+(`actions/attest-build-provenance`). Before attaching an installer or
+distributing a downloaded bundle, verify both the digest and provenance:
+
+```bash
+sha256sum -c SHA256SUMS
+gh attestation verify NativeSpatialPipe-<version>-windows-x64.zip --repo <owner>/<repo>
+gh attestation verify NativeSpatialPipe-<version>-corresponding-source.zip --repo <owner>/<repo>
+```
+
+The workflow creates a **draft** GitHub Release only; maintainers attach the
+separately built formal installer and complete hardware playback checks before
+publishing. A manual `workflow_dispatch` run with `dry_run=true` executes the
+full build, test, packaging, hashing, and attestation pipeline without creating
+a GitHub Release.
+
 ## Version and source correspondence
 
 Record the private implementation revision, public core correspondence,
@@ -44,6 +76,8 @@ paths, runtime dependencies and uninstall behavior. Also record actual output
 checks for the hardware paths being claimed. A configuration parser result or
 no-device fixture is not audible-output evidence.
 
-The public CI validates the cleaned source candidate; it does not publish a
-formal installer automatically. See the [user guide](user-guide.md) for the
-installed workflow and [CI scope](ci.md) for source validation.
+The public PR/`alpha-dev` CI validates the cleaned source candidate read-only,
+and the tag-triggered release workflow publishes only a draft staged release
+bundle; neither publishes a formal installer automatically. See the
+[user guide](user-guide.md) for the installed workflow and [CI scope](ci.md)
+for validation and release workflows.

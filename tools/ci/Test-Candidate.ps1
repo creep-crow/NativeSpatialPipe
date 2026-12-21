@@ -14,12 +14,14 @@ try {
  if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}
  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-WebHostUser.ps1 -Python $Python -HostExecutable $env:NSP_SCHEDULER_TEST_EXE
  if($LASTEXITCODE){throw 'Web host contracts failed'}
- foreach($directory in @('modules/pipeline-init','modules/telemetry')){
+ foreach($directory in @('modules/pipeline-init','modules/telemetry','modules/croksor')){
   & $Python -m unittest discover -s $directory -p 'test_*.py'
   if($LASTEXITCODE){throw "Python contracts failed: $directory"}
  }
  & $Python tools/capture-profile/test_extract.py
  if($LASTEXITCODE){throw 'Synthetic capture-profile extraction failed'}
+ & node modules/visualization-frontend/test-contrast.js
+ if($LASTEXITCODE){throw 'Frontend contrast contract failed'}
  Push-Location modules/visualization-frontend
  try {
   foreach($script in @('test-data.js','test-configuration.js','test-configuration-page.js','test-i18n.js')){

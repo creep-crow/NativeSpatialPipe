@@ -17,6 +17,7 @@ import {projectViewPoint,namedView,dragView,keyboardOrbitView,keyboardZoomView} 
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
 import {FrontendDiagnostics} from './diagnostics.js';
 import {uiReady} from './i18n.js';
+import {syncToggleButton,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
 import {meterOnset,selectVisibleOnsets} from './transient-visual.js';
 let diagnosticStorage=null;try{diagnosticStorage=localStorage;}catch{}
@@ -50,7 +51,7 @@ const state = {mode:'navigation', source:'demo', paused:false, reduced:matchMedi
 let schema, validate, seed, demoStart=performance.now(), lastDemo=0, lastDraw=0, lastStatus=0, socket=null, socketGeneration=0, historyGeneration=0, negotiated=false, selectorSignature='';
 let replay=null,replayGeneration=0,replayManifest=null,hiddenReplayPlaying=false;
 let replayScrubbing=false,replayResumeAfterScrub=false;
-const notice = text => { $('notice').textContent=text; };
+const notice = text => { announceStatus($('notice'), text); };
 window.addEventListener('error',e=>diagnostic('runtime-error',e.message,{file:e.filename,line:e.lineno,stack:e.error?.stack}));
 window.addEventListener('unhandledrejection',e=>diagnostic('unhandled-rejection',e.reason?.message||String(e.reason),{stack:e.reason?.stack}));
 diagnostic('page-open','Frontend loaded');
@@ -200,7 +201,7 @@ function updateUI(){
   for(const c of channels){const node=document.querySelector(`[data-channel="${c.channelId}"]`);if(!node)continue;const meter=c.meter;
     node.querySelector('.meter-fill').style.height=`${meter.rmsDbfs==null?0:clamp((meter.rmsDbfs+60)/60)*100}%`;
     node.querySelector('.value').textContent=meter.sampleCount===0?'无数据':meter.silent?'静音':`${dbText(meter.rmsDbfs)} dB`;
-    node.classList.toggle('selected',state.selected===c.channelId);
+    syncToggleButton(node,state.selected===c.channelId,'selected');
   }
   $('historyNote').textContent=state.window?(state.history?`窗口覆盖 ${(state.history.coverage.ratio*100).toFixed(2)}% · 线性累计 / 边界精度 1 秒`:'正在读取历史…'):'RMS · 幅值 1 为满刻度，满幅正弦约 −3.01 dBFS';
   updateInspector();
@@ -220,7 +221,7 @@ function updateInspector(){
 }
 function buildChannelButtons(ids){
  channelIds=[...ids];$('channels').replaceChildren();
-for(const name of channelIds){const b=document.createElement('button');b.className='channel'+(name==='LFE'?' lfe':'');b.dataset.channel=name;b.title=`选择 ${name} 声道`;
+for(const name of channelIds){const b=document.createElement('button');b.className='channel'+(name==='LFE'?' lfe':'');b.dataset.channel=name;b.title=`选择 ${name} 声道`;syncToggleButton(b,state.selected===name,'selected');
   const head=document.createElement('div');head.className='channel-name';head.textContent=name;const label=document.createElement('span');label.textContent=name==='LFE'?'LOW':name.startsWith('T')?'TOP':'BED';head.append(label);
   const track=document.createElement('div');track.className='meter-track';const fill=document.createElement('div');fill.className='meter-fill';track.append(fill);const value=document.createElement('div');value.className='value';value.textContent='—';b.append(head,track,value);b.onclick=()=>{state.selected=name;updateUI();};$('channels').append(b);}
 
@@ -516,9 +517,7 @@ function draw(now){
   if(stats.cpu.length%30===0){const report={};for(const [name,values]of Object.entries(stats)){const sorted=[...values].sort((a,b)=>a-b);report[name]={n:sorted.length,p50:sorted[Math.floor(sorted.length*.5)]??null,p95:sorted[Math.floor(sorted.length*.95)]??null};}canvas.dataset.performance=JSON.stringify(report);}
 }
 let drag=null;
-function markView(name){document.querySelectorAll('[data-view]').forEach(button=>{
-  const active=button.dataset.view===name;button.classList.toggle('active',active);button.setAttribute('aria-pressed',active);
-});}
+function markView(name){syncToggleGroup(document.querySelectorAll('[data-view]'),button=>button.dataset.view===name,'active');}
 function viewFitPoints(now){
   const points=[[0,0,0]];
   for(const {channelId} of displayedUpmix()){
@@ -548,7 +547,7 @@ function syncSceneFullscreen(){
   const active=document.fullscreenElement===scenePanel;
   fullscreenButton.textContent=active?'退出全屏':'⛶ 全屏';
   fullscreenButton.setAttribute('aria-label',active?'退出三维视图全屏':'三维视图全屏');
-  fullscreenButton.setAttribute('aria-pressed',active);
+  syncToggleButton(fullscreenButton,active);
 }
 fullscreenButton.onclick=async()=>{
   try{
@@ -594,7 +593,7 @@ canvas.addEventListener('keydown',e=>{
   if(e.code==='Space'||e.key===' '){e.preventDefault();$('pause').click();return;}
   if(e.key==='0'||e.key.toLowerCase()==='r'){e.preventDefault();$('reset').click();}
 });
-function setMode(mode){state.mode=mode;$('viewSwitch').hidden=mode!=='navigation';document.querySelectorAll('[data-mode]').forEach(b=>{const selected=b.dataset.mode===mode;b.classList.toggle('active',selected);b.setAttribute('aria-pressed',selected);});
+function setMode(mode){state.mode=mode;$('viewSwitch').hidden=mode!=='navigation';syncToggleGroup(document.querySelectorAll('[data-mode]'),b=>b.dataset.mode===mode,'active');
   $('title').replaceChildren(document.createTextNode(mode==='navigation'?'感受声场的流动':'观察声道的分布'));const tag=document.createElement('span');tag.textContent=mode==='navigation'?'声航':'声谱';$('title').append(tag);
   $('subtitle').textContent=mode==='navigation'?'开放空间中的声音向量、能量云雾与局部瞬态。':'理想扬声器布局上的声道能量示意，固定色标，支持时间窗口。';
   $('headingPanel').hidden=mode!=='navigation';$('navigationControls').hidden=mode!=='navigation'||state.source!=='demo';$('sceneContext').textContent=mode==='navigation'?'监听者相对方位':'声道能量示意';$('meaning').textContent=mode==='navigation'?'开放声场 · 原始向量压缩映射；云雾为能量意象，不代表真实距离或声压。':'热区是声道能量示意，不代表真实声压、房间反射或测得声束。';updateUI();}
@@ -603,7 +602,7 @@ $('reset').onclick=()=>setNamedView('oblique');
 $('saveView').onclick=()=>{defaultView={yaw:state.yaw,tilt:state.tilt,zoom:state.zoom,toiletHeight:state.toiletHeight};
   try{localStorage.setItem('nsp.defaultView',JSON.stringify(defaultView));}catch{}
   markView('oblique');$('saveView').textContent='已保存斜侧';setTimeout(()=>$('saveView').textContent='保存斜侧视角',1800);};
-$('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'▶ 继续画面':'Ⅱ 暂停画面';$('pause').setAttribute('aria-pressed',state.paused);$('pausedBadge').hidden=!state.paused;if(!state.paused)updateUI();};
+$('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'▶ 继续画面':'Ⅱ 暂停画面';syncToggleButton($('pause'),state.paused);announceStatus($('pausedBadge'),state.paused?'画面已暂停 · 数据继续接收':'');if(!state.paused)updateUI();};
 $('motion').checked=state.reduced;$('motion').onchange=e=>state.reduced=e.target.checked;
 $('canvasShortcuts').checked=state.canvasShortcuts;$('canvasShortcuts').onchange=e=>{state.canvasShortcuts=e.target.checked;try{localStorage.setItem('nsp.canvasShortcuts',String(state.canvasShortcuts));}catch{}};
 $('clearSelection').onclick=()=>{state.selected=null;$('selectionTitle').textContent='选中对象';updateUI();};
@@ -615,20 +614,21 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape')$('clearSelection').click();
 });
 function disconnect(){socketGeneration++;clearInterval(signalPathTimer);$('signalPath').hidden=true;if(socket){socket.close();socket=null;}negotiated=false;$('connect').textContent='连接';}
-function resetSource(source){disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;navigation.reset();heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.error='';selectorSignature='reset';document.querySelectorAll('[data-window]').forEach(b=>b.classList.toggle('active',b.dataset.window==='0'));}
+function syncHistoryWindow(seconds){syncToggleGroup(document.querySelectorAll('[data-window]'),b=>Number(b.dataset.window)===seconds,'active');}
+function resetSource(source){disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;navigation.reset();heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.error='';selectorSignature='reset';syncHistoryWindow(0);}
 for(const [value,label]of Object.entries(scenarios)){const option=document.createElement('option');option.value=value;option.textContent=label;$('scenario').append(option);}
 $('scenario').onchange=()=>{scenario=$('scenario').value;$('demo').click();};
 $('demo').onclick=async()=>{resetSource('demo');state.layout=await fetchJSON('fixtures/layout.json');demoStart=performance.now();demoTick=0;lastDemo=0;simulate(demoStart);};
 async function fetchJSON(path){const r=await fetch(fixtureRoot+path);assert(r.ok,`读取失败 ${r.status}`);return r.json();}
 async function getHistory(seconds){const request=++historyGeneration;
-  if(!seconds){state.window=0;state.history=null;updateUI();return;}
+  if(!seconds){state.window=0;state.history=null;syncHistoryWindow(0);updateUI();return;}
   try{let data;
     if(state.source==='demo')data=await fetchJSON(seconds===600?'fixtures/history-partial-600.json':'fixtures/history-silent-3600.json');
     else if(state.source==='replay'){const r=await fetch(`/replay/history-${seconds}.json`);assert(r.ok,'录制历史读取失败');data=await r.json();}
     else if(state.source==='socket'){const url=new URL($('endpoint').value);url.protocol=url.protocol==='wss:'?'https:':'http:';url.pathname=`/v1/routes/${encodeURIComponent(state.snapshot.routeId)}/history`;url.search=`?window=${seconds}&band=all`;const r=await fetch(url,{signal:AbortSignal.timeout(5000)});assert(r.ok,`历史请求失败 ${r.status}`);data=await r.json();}
     else throw Error('请先导入对应窗口的 history JSON');
     validate(data);assert(data.messageType==='history'&&data.requestedWindowSeconds===seconds,'历史窗口不匹配');if(state.source==='socket')assert(['routeId','sessionId','streamEpoch','layoutRevision','meterRevision'].every(k=>data[k]===state.snapshot[k]),'历史与当前配置不同，请重新读取');if(request!==historyGeneration)return;state.window=seconds;state.history=data;
-    document.querySelectorAll('[data-window]').forEach(b=>b.classList.toggle('active',Number(b.dataset.window)===seconds));updateUI();if(state.source==='demo')notice('模拟历史样例 · 独立固定记录，不是演示动画的累计结果');
+    syncHistoryWindow(seconds);updateUI();if(state.source==='demo')notice('模拟历史样例 · 独立固定记录，不是演示动画的累计结果');
   }catch(e){state.error=e.message;notice(e.message);}
 }
 document.querySelectorAll('[data-window]').forEach(b=>b.onclick=()=>getHistory(Number(b.dataset.window)));
@@ -642,7 +642,7 @@ function replayStatus(status,position,error){
 }
 async function loadReplay(){
   resetSource('replay');const generation=replayGeneration;
-  state.paused=false;$('pause').textContent='Ⅱ 暂停画面';$('pause').setAttribute('aria-pressed','false');$('pausedBadge').hidden=true;
+  state.paused=false;$('pause').textContent='Ⅱ 暂停画面';syncToggleButton($('pause'),false);announceStatus($('pausedBadge'),'');
   notice('正在加载 Wwise 一分钟录制记录…');
   try{
     const response=await fetch('/replay/manifest.json');assert(response.ok,'尚未生成回放数据，请先运行 prepare-replay.py');const manifest=await response.json();if(generation!==replayGeneration)return;
@@ -800,7 +800,7 @@ $('file').onchange=async e=>{try{
   const messages=[];for(const file of e.target.files){assert(file.size<=2*1024*1024,'文件超过 2 MiB');messages.push(validate(JSON.parse(await file.text())));}
   assert(messages.every(m=>['layout','snapshot','history'].includes(m.messageType)),'仅支持 layout、snapshot 或 history 文件');
     if(messages.some(m=>m.messageType!=='layout'))resetSource('import');for(const type of ['layout','snapshot','history'])for(const m of messages.filter(x=>x.messageType===type)){if(type==='history'){state.window=m.requestedWindowSeconds;state.history=m;}else accept(m);}
-  document.querySelectorAll('[data-window]').forEach(b=>b.classList.toggle('active',Number(b.dataset.window)===state.window));updateUI();
+  syncHistoryWindow(state.window);updateUI();
 }catch(err){notice(`导入失败：${err.message}`);}finally{e.target.value='';}};
 async function init(){try{schema=await fetchJSON('schema.json');validate=createValidator(schema);seed=await fetchJSON('fixtures/silence.json');state.layout=validate(await fetchJSON('fixtures/layout.json'));simulate(performance.now());}catch(e){notice(`启动失败：${e.message}`);return;}
   const query = new URLSearchParams(location.search);
