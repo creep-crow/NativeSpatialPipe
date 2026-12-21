@@ -628,7 +628,7 @@
       "path": "modules/audio-backends/src/native_scene.cpp",
       "sourcePath": "modules/audio-backends/src/native_scene.cpp",
       "sourceSha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288",
-      "sha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288"
+      "sha256": "ccece52f5720a2214ef6e76537ca65aa79cb1e111a06d8eb99f5370dcf9e3373"
     },
     {
       "path": "modules/audio-backends/src/native_scene.h",
@@ -743,6 +743,12 @@
       "sourcePath": "modules/audio-backends/tests/asio_test_driver.h",
       "sourceSha256": "91718ec70e046d80c509339fd259e6a19a30b1767bbb00003c671643c836c939",
       "sha256": "91718ec70e046d80c509339fd259e6a19a30b1767bbb00003c671643c836c939"
+    },
+    {
+      "path": "modules/audio-backends/tests/native_scene_gain_ramp_tests.cpp",
+      "sha256": "58b29f0dcc015a3605c51eda4bc7b02c2035f20eb88de3c69d916899eedc0f96",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -973,7 +979,7 @@
       "path": "modules/croksor/Test-SpatialRenderer.py",
       "sourcePath": "modules/croksor/Test-SpatialRenderer.py",
       "sourceSha256": "75955f758d034b819c7b87ddf1813a9995289eb2ab00e6f357df154d338f01ad",
-      "sha256": "589b6ffceb6d3b307fb0342c4894b949b116499a28808f556fce8275c51e6141"
+      "sha256": "b6d42b1ca8e327ef3fd96f3d354c11055b8541ccb3ccef8f705cee8e89b2ff15"
     },
     {
       "path": "modules/croksor/Test-ZeroGain.py",
@@ -2044,7 +2050,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/arc_server.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/device_server/arc_server.rs",
       "sourceSha256": "30c7817368cf8b8e7ce5643eccfa97f86f73fca999e0b6301caafa6dbdc90fea",
-      "sha256": "30c7817368cf8b8e7ce5643eccfa97f86f73fca999e0b6301caafa6dbdc90fea"
+      "sha256": "2a13c56b586abfefc877d11531b82ab86224a9387dcafbc54cd2b63e5f6c98f2"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/channels_subscriber.rs",
@@ -2062,7 +2068,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/flows_control_server.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/device_server/flows_control_server.rs",
       "sourceSha256": "633a13486528ab5ee8b994eb727daefb9ba0e93f1b4d7031a7936062221696ef",
-      "sha256": "633a13486528ab5ee8b994eb727daefb9ba0e93f1b4d7031a7936062221696ef"
+      "sha256": "12193686b94d1eb08ce7074812da832b34bdcf70e36136f28ae1baa02b84d194"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/flows_rx.rs",
@@ -2176,7 +2182,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/protocol/proto_arc.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/protocol/proto_arc.rs",
       "sourceSha256": "2d3e9748c205d967336159f725e6fd258bb0e3eefb1f17b0befaa60ff6f24344",
-      "sha256": "2d3e9748c205d967336159f725e6fd258bb0e3eefb1f17b0befaa60ff6f24344"
+      "sha256": "15ab4cc1b0cadc2b763009fb2626cb1fb504f877bf74e7b8deede5dbc2aec1b7"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/protocol/proto_cmc.rs",
@@ -2206,7 +2212,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/util/bytes.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/util/bytes.rs",
       "sourceSha256": "a10e21826de9ecdf2862a5f0933e9cfbba609cfb0a0081353f88d6163564e339",
-      "sha256": "a10e21826de9ecdf2862a5f0933e9cfbba609cfb0a0081353f88d6163564e339"
+      "sha256": "e1d18d186e3e036de1e8bbf7dee26a3218aa2abc726be2408cc9b2252a9b9949"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/util/mod.rs",
@@ -2249,6 +2255,12 @@
       "sourcePath": "modules/inferno-windows/inferno_aoip/tests/loopback_trx.rs",
       "sourceSha256": "eadfdc2d377beafa7e28c19070303dcf1e73d5a623f66dd99df76a337551957f",
       "sha256": "eadfdc2d377beafa7e28c19070303dcf1e73d5a623f66dd99df76a337551957f"
+    },
+    {
+      "path": "modules/inferno-windows/inferno_aoip/tests/udp_bounds.rs",
+      "sha256": "9ad388cf6b8761f26a0fefa36a5b54476f3f89fcbaeb0e7bf52602bd95cad895",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/inferno-windows/os_integration/systemd_allow_clock.conf",
@@ -4295,7 +4307,7 @@
       "path": "modules/pipeline-init/edid.py",
       "sourcePath": "modules/pipeline-init/edid.py",
       "sourceSha256": "3246c57e30349cfa058ea0f3438d91e41ff5b253ae73f0c36aefde53fb6e0904",
-      "sha256": "c9b14056317d1acc6edfbee3aca05fd5b5499b087ed70568b9c85c9bae319bad"
+      "sha256": "422f9e93a310a2e6e9bacba5584518a4c1afcf17e43a50e21a69ecaf15c5bf5b"
     },
     {
       "path": "modules/pipeline-init/edid_menu.py",
@@ -4373,7 +4385,7 @@
       "path": "modules/pipeline-init/test_edid_transactions.py",
       "sourcePath": "modules/pipeline-init/test_edid_transactions.py",
       "sourceSha256": "a6ae7bb90c87658f6b762acb97d0aad7db47050932fb4159e44ec742fb624f9b",
-      "sha256": "5f2586c0f192070af881227219021fcd3d40f822b662b61f9bc609589bb07660"
+      "sha256": "0de04893fdc2b6682b6df6fc4082a774b04a79514182dc86a62371e39fed3b74"
     },
     {
       "path": "modules/pipeline-init/test_pipeline.py",
@@ -4391,7 +4403,7 @@
       "path": "modules/pipeline-init/windows.py",
       "sourcePath": "modules/pipeline-init/windows.py",
       "sourceSha256": "115615f7e1d470afa64678085958a87689edad2d716524a50977330331b1c99a",
-      "sha256": "cb052914b080e7219b4938b4c13f4f6e0831122c9af3caeaa4c5dad689b58faa"
+      "sha256": "5aa3791c9da53416c7991e5e259c15d8df87331017e6ea9e4fa04ede56f2c594"
     },
     {
       "path": "modules/semantic-separator/Build-DeadlineProbe.ps1",
@@ -4682,7 +4694,7 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "465d7ad1deddbb08ebcd3c2c38404e43ffc192ea7cac38f839e569c3b0ac7aaa"
+      "sha256": "a98de2f800317624472100c0f0deb7f5acc2091313669771652813a5dfb3e6d4"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4742,7 +4754,7 @@
       "path": "modules/visualization-frontend/data.js",
       "sourcePath": "modules/visualization-frontend/data.js",
       "sourceSha256": "6d8ccb5e4313eabcb92c92cdb4091a5003e11afd0e71183d0a02a9c95e2ad211",
-      "sha256": "6d8ccb5e4313eabcb92c92cdb4091a5003e11afd0e71183d0a02a9c95e2ad211"
+      "sha256": "1d1f2ce8e1ceaf8418910b2205b1d1589a1d52d5446008bb7ea902b898dccef5"
     },
     {
       "path": "modules/visualization-frontend/diagnostics.js",
@@ -4784,7 +4796,7 @@
       "path": "modules/visualization-frontend/navigation-core.js",
       "sourcePath": "modules/visualization-frontend/navigation-core.js",
       "sourceSha256": "aeb91d6f571fc821a7abefc2ee45a3cec927c1aed7898ad82fa9e0d001c02cee",
-      "sha256": "aeb91d6f571fc821a7abefc2ee45a3cec927c1aed7898ad82fa9e0d001c02cee"
+      "sha256": "2e75a224486677db466574d222ff4cec9837dc88acaf64036c85113492fc4e70"
     },
     {
       "path": "modules/visualization-frontend/navigation-forecast.js",
@@ -4899,7 +4911,7 @@
       "path": "modules/visualization-frontend/test-data.js",
       "sourcePath": "modules/visualization-frontend/test-data.js",
       "sourceSha256": "89d4d2e024ab5c1f487982e3346ddde812c558bb84d6f4cf30fed774bc986e3d",
-      "sha256": "89d4d2e024ab5c1f487982e3346ddde812c558bb84d6f4cf30fed774bc986e3d"
+      "sha256": "bf5183e2a12a45185d3f954c123c1f4ea0b2ffab55e8b19ddeb81d47e1106430"
     },
     {
       "path": "modules/visualization-frontend/test-i18n.js",
@@ -4941,7 +4953,7 @@
       "path": "modules/visualization-frontend/test-registration.js",
       "sourcePath": "modules/visualization-frontend/test-registration.js",
       "sourceSha256": "e6b0df6fc99931629ccdea317c8fa91c51d6bee310b222144e00d2105f24bbf6",
-      "sha256": "e6b0df6fc99931629ccdea317c8fa91c51d6bee310b222144e00d2105f24bbf6"
+      "sha256": "4ef398f294a2bbee404dc007857688f008c0d6a2644c64164ef677bd7f55fe71"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -5061,7 +5073,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "14fcd68db69a210a86875ed34269323ae2586a305e2700a3bfe34078da9580f1"
+      "sha256": "cba233d23eb1e32de11567a0957552070ef896f44dd9b99cb83eff5b6776c8e2"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -5175,7 +5187,13 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "42c0a8617aae8db2381fba97d9596c596d8b1c64956cd6ab8c9966ef0b782b27"
+      "sha256": "214f52353a2151658c8999d7feb9155645342e64816cd0dd75f6aa1abc9869bf"
+    },
+    {
+      "path": "modules/zig-scheduler/host_teardown.zig",
+      "sha256": "bf90ee4c0cd50c44047901845e493da4ebd766d1ab2b6695df57f8f792709d54",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/zig-scheduler/json_processing_probe.zig",

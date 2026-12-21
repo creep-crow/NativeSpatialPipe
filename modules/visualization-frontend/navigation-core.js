@@ -1,11 +1,7 @@
 // Robust weighted rigid registration. All arrays are row-major; no audio thread work.
-const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-const norm=a=>Math.hypot(...a);
-const sub=(a,b)=>a.map((x,i)=>x-b[i]);
-const add=(a,b)=>a.map((x,i)=>x+b[i]);
-const scale=(a,s)=>a.map(x=>x*s);
-const unit=a=>scale(a,1/(norm(a)||1));
-const apply=(r,p)=>[dot(r.slice(0,3),p),dot(r.slice(3,6),p),dot(r.slice(6,9),p)];
+const UNIT_WEIGHTS=[1,1,1];
+const norm=a=>Math.hypot(a[0],a[1],a[2]);
+const apply=(r,p)=>[r[0]*p[0]+r[1]*p[1]+r[2]*p[2],r[3]*p[0]+r[4]*p[1]+r[5]*p[2],r[6]*p[0]+r[7]*p[1]+r[8]*p[2]];
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 const median=a=>{const v=[...a].sort((x,y)=>x-y);return v[Math.floor(v.length/2)]||0;};
 function largestEigen4(matrix){
@@ -23,36 +19,86 @@ function largestEigen4(matrix){
 }
 function quatMatrix([w,x,y,z]){return [1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w),2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w),2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y)];}
 export function weightedProcrustes(pairs,weights,metric=false){
-  let weight=0,ca=[0,0,0],cb=[0,0,0];for(let i=0;i<pairs.length;i++){const w=weights[i];if(w<=0)continue;weight+=w;ca=add(ca,scale(pairs[i].a,w));cb=add(cb,scale(pairs[i].b,w));}
-  if(weight<=0)return null;ca=metric?scale(ca,1/weight):[0,0,0];cb=metric?scale(cb,1/weight):[0,0,0];
-  const h=Array.from({length:3},()=>[0,0,0]);let variance=0;
-  for(let i=0;i<pairs.length;i++){const w=weights[i];if(w<=0)continue;const a=sub(pairs[i].a,ca),b=sub(pairs[i].b,cb);variance+=w*dot(a,a);for(let j=0;j<3;j++)for(let k=0;k<3;k++)h[j][k]+=w*a[j]*b[k];}
+  let weight=0,cax=0,cay=0,caz=0,cbx=0,cby=0,cbz=0;
+  for(let i=0;i<pairs.length;i++){
+    const w=weights[i];if(w<=0)continue;
+    const a=pairs[i].a,b=pairs[i].b;
+    weight+=w;cax+=a[0]*w;cay+=a[1]*w;caz+=a[2]*w;cbx+=b[0]*w;cby+=b[1]*w;cbz+=b[2]*w;
+  }
+  if(weight<=0)return null;
+  if(metric){const inv=1/weight;cax*=inv;cay*=inv;caz*=inv;cbx*=inv;cby*=inv;cbz*=inv;}
+  else{cax=cay=caz=cbx=cby=cbz=0;}
+  let xx=0,xy=0,xz=0,yx=0,yy=0,yz=0,zx=0,zy=0,zz=0,variance=0;
+  for(let i=0;i<pairs.length;i++){
+    const w=weights[i];if(w<=0)continue;
+    const a=pairs[i].a,b=pairs[i].b;
+    const ax=a[0]-cax,ay=a[1]-cay,az=a[2]-caz;
+    const bx=b[0]-cbx,by=b[1]-cby,bz=b[2]-cbz;
+    variance+=w*(ax*ax+ay*ay+az*az);
+    const wax=w*ax,way=w*ay,waz=w*az;
+    xx+=wax*bx;xy+=wax*by;xz+=wax*bz;
+    yx+=way*bx;yy+=way*by;yz+=way*bz;
+    zx+=waz*bx;zy+=waz*by;zz+=waz*bz;
+  }
   if(variance/weight<1e-9)return null;
-  const [[xx,xy,xz],[yx,yy,yz],[zx,zy,zz]]=h;
   const n=[[xx+yy+zz,yz-zy,zx-xz,xy-yx],[yz-zy,xx-yy-zz,xy+yx,zx+xz],[zx-xz,xy+yx,-xx+yy-zz,yz+zy],[xy-yx,zx+xz,yz+zy,-xx-yy+zz]];
-  const r=quatMatrix(largestEigen4(n)),t=metric?sub(cb,apply(r,ca)):[0,0,0];
+  const r=quatMatrix(largestEigen4(n));
+  const t=metric?[cbx-(r[0]*cax+r[1]*cay+r[2]*caz),cby-(r[3]*cax+r[4]*cay+r[5]*caz),cbz-(r[6]*cax+r[7]*cay+r[8]*caz)]:[0,0,0];
   return {r,t};
 }
 function geometry(pairs,weights,metric){
-  let total=0,center=[0,0,0];for(let i=0;i<pairs.length;i++){total+=weights[i];center=add(center,scale(pairs[i].a,weights[i]));}center=metric?scale(center,1/(total||1)):[0,0,0];
-  const matrix=Array.from({length:3},()=>[0,0,0]);for(let i=0;i<pairs.length;i++){const a=sub(pairs[i].a,center),w=weights[i];for(let j=0;j<3;j++)for(let k=0;k<3;k++)matrix[j][k]+=w*a[j]*a[k]/(total||1);}
-  const trace=matrix[0][0]+matrix[1][1]+matrix[2][2];if(trace<1e-6)return 0;
+  let total=0,cx=0,cy=0,cz=0;
+  for(let i=0;i<pairs.length;i++){
+    const w=weights[i];if(w<=0)continue;
+    const a=pairs[i].a;
+    total+=w;cx+=a[0]*w;cy+=a[1]*w;cz+=a[2]*w;
+  }
+  if(total<=0)return 0;
+  const invTotal=1/total;
+  if(metric){cx*=invTotal;cy*=invTotal;cz*=invTotal;}else{cx=cy=cz=0;}
+  let m00=0,m01=0,m02=0,m10=0,m11=0,m12=0,m20=0,m21=0,m22=0;
+  for(let i=0;i<pairs.length;i++){
+    const w=weights[i];if(w<=0)continue;
+    const a=pairs[i].a,ax=a[0]-cx,ay=a[1]-cy,az=a[2]-cz;
+    const f=w*invTotal,fx=f*ax,fy=f*ay,fz=f*az;
+    m00+=fx*ax;m01+=fx*ay;m02+=fx*az;
+    m10+=fy*ax;m11+=fy*ay;m12+=fy*az;
+    m20+=fz*ax;m21+=fz*ay;m22+=fz*az;
+  }
+  const trace=m00+m11+m22;if(trace<1e-6)return 0;
   // Directional constraint requires two well-separated axes; SE(3) also needs spatial spread.
-  let v=unit([1,.37,.11]);for(let i=0;i<12;i++)v=unit(matrix.map(row=>dot(row,v)));
-  const dominant=dot(v,matrix.map(row=>dot(row,v)));
+  let v0=1,v1=.37,v2=.11,vl=Math.hypot(v0,v1,v2)||1;v0/=vl;v1/=vl;v2/=vl;
+  for(let i=0;i<12;i++){
+    const n0=m00*v0+m01*v1+m02*v2,n1=m10*v0+m11*v1+m12*v2,n2=m20*v0+m21*v1+m22*v2;
+    const l=Math.hypot(n0,n1,n2)||1;v0=n0/l;v1=n1/l;v2=n2/l;
+  }
+  const dominant=v0*(m00*v0+m01*v1+m02*v2)+v1*(m10*v0+m11*v1+m12*v2)+v2*(m20*v0+m21*v1+m22*v2);
   return clamp((trace-dominant)/(trace*.3),0,1);
 }
-const residual=(pair,fit)=>norm(sub(pair.b,add(apply(fit.r,pair.a),fit.t)));
+function residual(pair,fit){
+  const a=pair.a,b=pair.b,r=fit.r,t=fit.t,ax=a[0],ay=a[1],az=a[2];
+  return Math.hypot(
+    b[0]-(r[0]*ax+r[1]*ay+r[2]*az+t[0]),
+    b[1]-(r[3]*ax+r[4]*ay+r[5]*az+t[1]),
+    b[2]-(r[6]*ax+r[7]*ay+r[8]*az+t[2]),
+  );
+}
 export function robustRegister(pairs,{metric=false,iterations=64,threshold}={}){
   if(pairs.length<6)return null;
   const scaleValue=median(pairs.map(p=>norm(p.a)))||1,gate=threshold??(metric?Math.max(.012,scaleValue*.008):.025);
   let seed=0x9e3779b9,best=null;
   const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed%pairs.length;};
+  const subset=[null,null,null];
   for(let n=0;n<iterations;n++){
-    const ids=new Set();while(ids.size<3)ids.add(random());
-    const w=pairs.map((_,i)=>ids.has(i)?1:0),fit=weightedProcrustes(pairs,w,metric);if(!fit||geometry(pairs,w,metric)<.08)continue;
-    const errors=pairs.map(p=>residual(p,fit));let support=0,score=0;
-    for(let i=0;i<errors.length;i++)if(errors[i]<gate){support++;score+=(pairs[i].prior??1)*(1-errors[i]/gate);}
+    let i0=random(),i1=random();while(i1===i0)i1=random();
+    let i2=random();while(i2===i0||i2===i1)i2=random();
+    if(i0>i1){const t=i0;i0=i1;i1=t;}
+    if(i1>i2){const t=i1;i1=i2;i2=t;}
+    if(i0>i1){const t=i0;i0=i1;i1=t;}
+    subset[0]=pairs[i0];subset[1]=pairs[i1];subset[2]=pairs[i2];
+    const fit=weightedProcrustes(subset,UNIT_WEIGHTS,metric);if(!fit||geometry(subset,UNIT_WEIGHTS,metric)<.08)continue;
+    let support=0,score=0;
+    for(let i=0;i<pairs.length;i++){const p=pairs[i],e=residual(p,fit);if(e<gate){support++;score+=(p.prior??1)*(1-e/gate);}}
     if(!best||score>best.score)best={fit,score,support};
     if(support/pairs.length>.92&&score>pairs.length*.82)break;
   }
