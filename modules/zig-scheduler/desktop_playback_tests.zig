@@ -427,3 +427,72 @@ test "Unified PCM follows the current session and validates the resolved sink" {
     try std.testing.expectError(error.PcmInputEqualsOutput, value.resolvePcmInput(arena.allocator(), value.wasapi.?.endpointId));
     try std.testing.expectError(error.InvalidPcmInputEndpoint, value.resolvePcmInput(arena.allocator(), "bad"));
 }
+
+test "legacy 2-element WASAPI calibration remains compatible without lsac trim or delay" {
+    var value = wasapi();
+    const stereo_trim = [_]f64{ 0.75, 0.85 };
+    const stereo_delay = [_]u32{ 4, 9 };
+    value.outputProcessing = .{ .trim = &stereo_trim, .delayFrames = &stereo_delay };
+    try value.validate();
+    const dsp = value.processingConfig();
+    try std.testing.expectEqual(@as(u32, 2), dsp.channels);
+    try std.testing.expectEqual(@as(f64, 0.75), dsp.trim[0]);
+    try std.testing.expectEqual(@as(f64, 0.85), dsp.trim[1]);
+    try std.testing.expectEqual(@as(u32, 4), dsp.delay_frames[0]);
+    try std.testing.expectEqual(@as(u32, 9), dsp.delay_frames[1]);
+}
+
+test "WASAPI isolates stereo LSAC calibration and preserves inactive 12-channel ASIO settings" {
+    var value = wasapi();
+    const asio_trim = [_]f64{ 0.91, 0.92, 0.93, 0.94, 0.95, 0.96, 0.97, 0.98, 0.99, 1.01, 1.02, 1.03 };
+    const asio_delay = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const reversed = [_]u32{ 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+    value.asioDll = "C:/fixture/asio.dll";
+    value.driver = "asio:test";
+    value.channelOrder = "dvs-speakers";
+    value.outputProcessing = .{ .trim = &asio_trim, .delayFrames = &asio_delay };
+    value.routing = .{ .physicalChannels = &reversed };
+    try value.validate();
+    const neutral = value.processingConfig();
+    try std.testing.expectEqual(@as(u32, 2), neutral.channels);
+    try std.testing.expectEqual(@as(f64, 1), neutral.trim[0]);
+    try std.testing.expectEqual(@as(f64, 1), neutral.trim[1]);
+    try std.testing.expectEqual(@as(u32, 0), neutral.delay_frames[0]);
+    try std.testing.expectEqual(@as(u32, 0), neutral.delay_frames[1]);
+    const sources = try value.sources();
+    const physical = try value.physical();
+    const labels = try value.labels();
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, sources);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, physical);
+    try std.testing.expectEqualStrings("L", labels[0]);
+    try std.testing.expectEqualStrings("R", labels[1]);
+
+    const lsac_trim = [_]f64{ 0.6, 0.8 };
+    const lsac_delay = [_]u32{ 3, 7 };
+    value.lsac.?.trim = &lsac_trim;
+    value.lsac.?.delayFrames = &lsac_delay;
+    try value.validate();
+    const stereo = value.processingConfig();
+    try std.testing.expectEqual(@as(f64, 0.6), stereo.trim[0]);
+    try std.testing.expectEqual(@as(f64, 0.8), stereo.trim[1]);
+    try std.testing.expectEqual(@as(u32, 3), stereo.delay_frames[0]);
+    try std.testing.expectEqual(@as(u32, 7), stereo.delay_frames[1]);
+
+    value.lsac.?.trim = &.{0.5};
+    try std.testing.expectError(error.InvalidCalibrationChannelCount, value.validate());
+    value.lsac.?.trim = &lsac_trim;
+    value.lsac.?.delayFrames = &.{ 1, 2, 3 };
+    try std.testing.expectError(error.InvalidCalibrationChannelCount, value.validate());
+    value.lsac.?.delayFrames = &lsac_delay;
+
+    value.outputBackend = "asio";
+    value.lsac.?.enabled = false;
+    try value.validate();
+    const restored = value.processingConfig();
+    try std.testing.expectEqual(@as(u32, 12), restored.channels);
+    for (0..12) |ch| {
+        try std.testing.expectEqual(asio_trim[ch], restored.trim[ch]);
+        try std.testing.expectEqual(asio_delay[ch], restored.delay_frames[ch]);
+    }
+    try std.testing.expectEqualSlices(u32, &reversed, try value.physical());
+}

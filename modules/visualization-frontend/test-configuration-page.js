@@ -155,13 +155,69 @@ try{
  input('lsac.filterFile').value='D:/filters/notebook.nbf';
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.outputBackend,'wasapi');assert.equal(playback.sourcePolicy,'unified');
- assert.equal(playback.outputProcessing.trim.length,2);assert.equal(playback.sampleRate,48000);
- element('rawConfig').value=JSON.stringify({...playback,outputLayout:'2.0',lsac:null,notebookFilterFile:'D:/filters/notebook.nbf'});
+ assert.equal(playback.outputProcessing.trim.length,12);assert.equal(playback.lsac.trim.length,2);assert.equal(playback.sampleRate,48000);
+ assert.ok(input('lsac.trim.0'));assert.ok(input('lsac.delayFrames.1'));assert.equal(input('outputProcessing.trim.0'),undefined);
+ element('rawConfig').value=JSON.stringify({...playback,outputLayout:'2.0',lsac:null,notebookFilterFile:'D:/filters/notebook.nbf',outputProcessing:{trim:[0.82,0.91],delayFrames:[4,7]}});
  element('rawConfig').listeners.input();await element('fromJson').onclick();
+ assert.equal(input('lsac.trim.0').value,'0.82');assert.equal(input('lsac.trim.1').value,'0.91');
+ assert.equal(input('lsac.delayFrames.0').value,'4');assert.equal(input('lsac.delayFrames.1').value,'7');
  assert.ok(input('lsac.virtualBass.enabled'));assert.equal(input('lsac.virtualBass.amount').value,'0.18');
  input('lsac.virtualBass.enabled').checked=true;input('lsac.virtualBass.amount').value='0.2';
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.lsac.virtualBass.enabled,true);assert.equal(playback.lsac.virtualBass.amount,0.2);assert.equal(playback.lsac.virtualBass.highpassHz,130);
+ // Disposable 7.1.4 ASIO calibration + reversed routing: in-memory toggle and save/reload roundtrip.
+ const trims12=Array.from({length:12},(_,i)=>Number((0.75+i*0.02).toFixed(2)));
+ const delays12=Array.from({length:12},(_,i)=>i*3+1);
+ const reversed12=Array.from({length:12},(_,i)=>11-i);
+ element('rawConfig').value=JSON.stringify({
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  channelOrder:'dvs-speakers',sampleRate:48000,master:1,
+  outputProcessing:{bypass:false,trim:trims12,delayFrames:delays12,limiter:{enabled:false,ceiling:1,releaseMs:50,lookaheadFrames:0}},
+  routing:{physicalChannels:reversed12},
+  positionMapping:{mode:'scaled',reference:2.5},
+  roarCustomLayout:{version:1,measurementFile:'D:/measure.json'},
+  wasapi:{dllPath:'D:/NSP.WasapiOutput.dll',endpointId:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',mode:'shared',periodFrames:480},
+  lsac:{enabled:false,filterFile:'D:/filters/notebook.nbf'}
+ });
+ element('rawConfig').listeners.input();await element('fromJson').onclick();
+ // In-memory toggle: asio -> wasapi -> asio without saving.
+ input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
+ assert.ok(input('lsac.trim.0'));assert.equal(input('lsac.trim.0').value,'1');
+ assert.equal(input('outputProcessing.trim.0'),undefined);
+ input('outputBackend').value='asio';input('outputBackend').listeners.change();
+ for(let i=0;i<12;i++){
+  assert.equal(Number(input(`outputProcessing.trim.${i}`).value),trims12[i]);
+  assert.equal(Number(input(`outputProcessing.delayFrames.${i}`).value),delays12[i]);
+  assert.equal(Number(input(`routing.physicalChannels.${i}`).value),reversed12[i]+1);
+ }
+ assert.equal(input('channelOrder').value,'dvs-speakers');
+ // Renderer toggle: roar -> lira -> roar without saving preserves positionMapping and roarCustomLayout.
+ input('renderer').value='lira';input('renderer').listeners.change();
+ assert.equal(input('positionMapping.reference'),undefined);
+ assert.equal(input('roarCustomLayout.measurementFile'),undefined);
+ input('renderer').value='roar';input('renderer').listeners.change();
+ assert.equal(input('positionMapping.reference').value,'2.5');
+ assert.equal(input('roarCustomLayout.measurementFile').value,'D:/measure.json');
+ // Save + reload roundtrip: asio -> wasapi (save + reload) -> asio (save + reload).
+ await element('configForm').listeners.submit({preventDefault(){}});
+ input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
+ input('lsac.trim.0').value='0.65';input('lsac.delayFrames.1').value='9';
+ await element('configForm').listeners.submit({preventDefault(){}});
+ await element('reload').onclick();
+ assert.equal(input('lsac.trim.0').value,'0.65');assert.equal(input('lsac.delayFrames.1').value,'9');
+ assert.deepEqual(playback.outputProcessing.trim,trims12);
+ assert.deepEqual(playback.outputProcessing.delayFrames,delays12);
+ assert.deepEqual(playback.routing.physicalChannels,reversed12);
+ input('outputBackend').value='asio';input('outputBackend').listeners.change();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ await element('reload').onclick();
+ assert.deepEqual(playback.outputProcessing.trim,trims12);
+ assert.deepEqual(playback.outputProcessing.delayFrames,delays12);
+ assert.deepEqual(playback.routing.physicalChannels,reversed12);
+ assert.equal(playback.channelOrder,'dvs-speakers');
+ assert.deepEqual(playback.lsac.trim,[0.65,1]);
+ assert.deepEqual(playback.lsac.delayFrames,[0,9]);
  await element('backendTab').onclick();assert.ok(input('fullTiming'));assert.equal(input('master'),undefined);
  assert.equal(element('playbackTab').attrs['aria-pressed'],'false');
  assert.equal(element('backendTab').attrs['aria-pressed'],'true');
