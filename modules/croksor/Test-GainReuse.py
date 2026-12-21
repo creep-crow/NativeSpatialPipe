@@ -1,23 +1,32 @@
 """Compile actual reuse/interpreter code; check bounds, opt-in, GC and output history."""
+
 import os
 import argparse
 from pathlib import Path
 import re
 import subprocess
 
-ROOT=Path(__file__).resolve().parents[2]
-parser=argparse.ArgumentParser()
-parser.add_argument('--source-root',type=Path,default=ROOT/'work/roar')
-parser.add_argument('--output',type=Path,default=ROOT/'build/roar-candidates-20261022/reuse-tests')
-args=parser.parse_args();OUT=args.output.resolve();OUT.mkdir(parents=True,exist_ok=True)
-SOURCE=args.source_root/'src/renderer/olr'
-for name in ['processing_block','gain_calculator','interpret_object_metadata']:
-    s=(SOURCE/(name+'.rs')).read_text('utf-8');body=s.split('// ===== Tests =====')[0]
-    if name=='processing_block':body+='\n'+s[s.index('// Exact zero only, checked'):]
-    if name=='interpret_object_metadata':body+='\n'+s[s.index('const REUSE_CAPACITY'):]
-    body=re.sub(r'crate::candidate_metrics::add\(\d+\);','',body)
-    (OUT/(name+'.rs')).write_text(body,encoding='utf-8')
-with (OUT/'interpret_object_metadata.rs').open('a',encoding='utf-8') as f:f.write('''
+ROOT = Path(__file__).resolve().parents[2]
+parser = argparse.ArgumentParser()
+parser.add_argument("--source-root", type=Path, default=ROOT / "work/roar")
+parser.add_argument(
+    "--output", type=Path, default=ROOT / "build/roar-candidates-20261022/reuse-tests"
+)
+args = parser.parse_args()
+OUT = args.output.resolve()
+OUT.mkdir(parents=True, exist_ok=True)
+SOURCE = args.source_root / "src/renderer/olr"
+for name in ["processing_block", "gain_calculator", "interpret_object_metadata"]:
+    s = (SOURCE / (name + ".rs")).read_text("utf-8")
+    body = s.split("// ===== Tests =====")[0]
+    if name == "processing_block":
+        body += "\n" + s[s.index("// Exact zero only, checked") :]
+    if name == "interpret_object_metadata":
+        body += "\n" + s[s.index("const REUSE_CAPACITY") :]
+    body = re.sub(r"crate::candidate_metrics::add\(\d+\);", "", body)
+    (OUT / (name + ".rs")).write_text(body, encoding="utf-8")
+with (OUT / "interpret_object_metadata.rs").open("a", encoding="utf-8") as f:
+    f.write("""
 #[cfg(test)] mod focused {
 use super::*;
 use std::sync::atomic::{AtomicUsize,Ordering};
@@ -61,8 +70,8 @@ fn render(safe:bool,coords:&[[f32;3]])->(Vec<u32>,usize){
  let fresh=InterpretObjectMetadata::new(Arc::new(Fake{calls:AtomicUsize::new(0),safe:true,offset:1.}));assert!(fresh.reuse_pool.unwrap().entries.iter().all(|e|e.key.is_none()));
 }
 }
-''')
-source='''
+""")
+source = """
 mod common {pub mod definitions {
  #[derive(Debug,PartialEq,Copy,Clone)]pub enum OarError{InvalidParameter}
  pub const MAX_OUTPUT_CHANNEL_COUNT:usize=25;
@@ -78,10 +87,30 @@ mod renderer{pub mod olr{
  #[path="GAIN"]pub mod gain_calculator;
  #[path="INTERP"]pub mod interpret_object_metadata;
 }}
-'''
-for token,name in [('BLOCK','processing_block'),('GAIN','gain_calculator'),('INTERP','interpret_object_metadata')]:source=source.replace(token,(OUT/(name+'.rs')).as_posix())
-(OUT/'reuse-test.rs').write_text(source,encoding='utf-8')
-llvm=ROOT/'work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin';env=dict(os.environ,PATH=str(llvm)+os.pathsep+os.environ['PATH'])
-rust=ROOT/'work/rust/rustup/toolchains/1.97.1-x86_64-pc-windows-gnullvm/bin/rustc.exe'
-subprocess.run([str(rust),'--edition=2024','--test','-O',str(OUT/'reuse-test.rs'),'-o',str(OUT/'reuse-test.exe')],env=env,check=True)
-subprocess.run([str(OUT/'reuse-test.exe'),'--nocapture'],env=env,check=True)
+"""
+for token, name in [
+    ("BLOCK", "processing_block"),
+    ("GAIN", "gain_calculator"),
+    ("INTERP", "interpret_object_metadata"),
+]:
+    source = source.replace(token, (OUT / (name + ".rs")).as_posix())
+(OUT / "reuse-test.rs").write_text(source, encoding="utf-8")
+llvm = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
+env = dict(os.environ, PATH=str(llvm) + os.pathsep + os.environ["PATH"])
+rust = (
+    ROOT / "work/rust/rustup/toolchains/1.97.1-x86_64-pc-windows-gnullvm/bin/rustc.exe"
+)
+subprocess.run(
+    [
+        str(rust),
+        "--edition=2024",
+        "--test",
+        "-O",
+        str(OUT / "reuse-test.rs"),
+        "-o",
+        str(OUT / "reuse-test.exe"),
+    ],
+    env=env,
+    check=True,
+)
+subprocess.run([str(OUT / "reuse-test.exe"), "--nocapture"], env=env, check=True)

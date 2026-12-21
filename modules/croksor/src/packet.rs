@@ -1,8 +1,8 @@
 //! Owned native packet consumption; the caller remains responsible for stream routing.
-use aom_roar::*;
-use crate::raw_tap as telemetry;
-use crate::capture_input::{CaptureInput, Property, MAX_OBJECTS};
+use crate::capture_input::{CaptureInput, MAX_OBJECTS, Property};
 use crate::olr_input::{State, coordinates};
+use crate::raw_tap as telemetry;
+use aom_roar::*;
 use std::{
     ffi::{CStr, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -40,7 +40,9 @@ struct Expansion {
 impl Expansion {
     fn new(frames: usize) -> (Self, Receiver<PreparedLane>) {
         let initial = (1 << crate::compact_storage::INITIAL_LANES) - 1;
-        let ready = Arc::new(AtomicUsize::new(initial | initial << crate::unified_input::PCM));
+        let ready = Arc::new(AtomicUsize::new(
+            initial | initial << crate::unified_input::PCM,
+        ));
         let published = ready.clone();
         let (request, requests) = mpsc::sync_channel(crate::unified_input::LANES);
         let (prepared, prepared_rx) = mpsc::sync_channel(crate::unified_input::LANES);
@@ -54,14 +56,17 @@ impl Expansion {
                 published.fetch_or(1 << lane, Ordering::Release);
             }
         });
-        (Self {
-            requested: AtomicUsize::new(0),
-            ready,
-            skipped: AtomicU64::new(0),
-            object_budget_drops: Arc::new(AtomicU64::new(0)),
-            request: Some(request),
-            worker: Some(worker),
-        }, prepared_rx)
+        (
+            Self {
+                requested: AtomicUsize::new(0),
+                ready,
+                skipped: AtomicU64::new(0),
+                object_budget_drops: Arc::new(AtomicU64::new(0)),
+                request: Some(request),
+                worker: Some(worker),
+            },
+            prepared_rx,
+        )
     }
 
     fn admits(&self, lane: usize) -> bool {
@@ -69,10 +74,10 @@ impl Expansion {
         if self.ready.load(Ordering::Acquire) & bit != 0 {
             return true;
         }
-        if self.requested.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-            if self.request.as_ref().unwrap().try_send(lane).is_err() {
-                self.requested.fetch_and(!bit, Ordering::Relaxed);
-            }
+        if self.requested.fetch_or(bit, Ordering::Relaxed) & bit == 0
+            && self.request.as_ref().unwrap().try_send(lane).is_err()
+        {
+            self.requested.fetch_and(!bit, Ordering::Relaxed);
         }
         self.skipped.fetch_add(1, Ordering::Relaxed);
         false
@@ -106,7 +111,10 @@ fn slot_source(slot: usize) -> (usize, usize) {
         (slot / SLOTS, slot % SLOTS)
     } else {
         let pcm_slot = slot - SPATIAL_SLOTS;
-        (crate::unified_input::PCM + pcm_slot / PCM_CHANNELS, pcm_slot % PCM_CHANNELS)
+        (
+            crate::unified_input::PCM + pcm_slot / PCM_CHANNELS,
+            pcm_slot % PCM_CHANNELS,
+        )
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -124,7 +132,9 @@ struct UnifiedTapIds {
 impl UnifiedTapIds {
     fn assign(&mut self, occupied: &[usize], states: &[State]) {
         let mut present = [false; RENDER_SLOTS];
-        for &source in occupied { present[source] = true; }
+        for &source in occupied {
+            present[source] = true;
+        }
         for entry in &mut self.slots {
             if let Some(source) = entry.source.filter(|&source| !present[source]) {
                 self.lookup[source] = None;
@@ -150,7 +160,8 @@ impl UnifiedTapIds {
                 }
             };
             let entry = &mut self.slots[slot];
-            if entry.source != Some(source) || entry.source_generation != states[source].generation {
+            if entry.source != Some(source) || entry.source_generation != states[source].generation
+            {
                 entry.generation += 1;
                 entry.source = Some(source);
                 entry.source_generation = states[source].generation;
@@ -164,9 +175,17 @@ unsafe extern "system" {
     fn AvSetMmThreadPriority(handle: *mut c_void, priority: i32) -> i32;
     fn AvRevertMmThreadCharacteristics(handle: *mut c_void) -> i32;
 }
-struct RenderTask { handle: *mut c_void }
+struct RenderTask {
+    handle: *mut c_void,
+}
 impl Drop for RenderTask {
-    fn drop(&mut self) { if !self.handle.is_null() { unsafe { AvRevertMmThreadCharacteristics(self.handle); } } }
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                AvRevertMmThreadCharacteristics(self.handle);
+            }
+        }
+    }
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -179,22 +198,40 @@ unsafe extern "system" {
 type TraceMark = unsafe extern "C" fn(*mut c_void, u32, u64, u64, u64);
 #[repr(u32)]
 pub(crate) enum TraceEvent {
-    PcmSubmit = 1, RenderBegin = 2, RenderEnd = 3, WriterBegin = 4, DspEnd = 5,
-    IngressDrop = 9, RenderTick = 10, Scheduling = 11,
+    PcmSubmit = 1,
+    RenderBegin = 2,
+    RenderEnd = 3,
+    WriterBegin = 4,
+    DspEnd = 5,
+    IngressDrop = 9,
+    RenderTick = 10,
+    Scheduling = 11,
 }
 #[derive(Clone, Copy)]
-pub(crate) struct PcmTrace { callback: TraceMark, context: usize }
+pub(crate) struct PcmTrace {
+    callback: TraceMark,
+    context: usize,
+}
 impl PcmTrace {
     fn from_sink(publish: crate::output_pool::Publish, context: *mut c_void) -> Option<Self> {
-        if context.is_null() { return None; }
+        if context.is_null() {
+            return None;
+        }
         let mut module = std::ptr::null_mut();
         // FROM_ADDRESS | UNCHANGED_REFCOUNT. The host keeps the sink DLL loaded
         // until both pipeline workers have joined, as with the publish pointer.
-        if unsafe { GetModuleHandleExW(0x6, publish as *const c_void, &mut module) } == 0 { return None; }
+        if unsafe { GetModuleHandleExW(0x6, publish as *const c_void, &mut module) } == 0 {
+            return None;
+        }
         let mark = unsafe { GetProcAddress(module, c"nsp_wasapi_trace_mark".as_ptr()) };
-        if mark.is_null() { return None; }
+        if mark.is_null() {
+            return None;
+        }
         let callback = unsafe { std::mem::transmute::<*mut c_void, TraceMark>(mark) };
-        Some(Self { callback, context: context as usize })
+        Some(Self {
+            callback,
+            context: context as usize,
+        })
     }
     pub(crate) fn mark(self, event: TraceEvent, sequence: u64, a: u64, b: u64) {
         unsafe { (self.callback)(self.context as *mut c_void, event as u32, sequence, a, b) }
@@ -202,7 +239,12 @@ impl PcmTrace {
 }
 fn qpc_ns() -> u64 {
     static HZ: OnceLock<u64> = OnceLock::new();
-    let hz = *HZ.get_or_init(|| { let mut n = 0; assert_ne!(unsafe { QueryPerformanceFrequency(&mut n) }, 0); assert!(n > 0); n as u64 });
+    let hz = *HZ.get_or_init(|| {
+        let mut n = 0;
+        assert_ne!(unsafe { QueryPerformanceFrequency(&mut n) }, 0);
+        assert!(n > 0);
+        n as u64
+    });
     let mut n = 0;
     assert_ne!(unsafe { QueryPerformanceCounter(&mut n) }, 0);
     ((n as u128 * 1_000_000_000) / hz as u128) as u64
@@ -267,17 +309,35 @@ impl Engine {
         scaled: bool,
         reference: f64,
     ) -> Result<Self, String> {
-        Self::new_layout(n,rate,grouped,apply_gain,scaled,reference,714)
+        Self::new_layout(n, rate, grouped, apply_gain, scaled, reference, 714)
     }
-    fn new_layout(n:u32,rate:u32,grouped:bool,apply_gain:bool,scaled:bool,reference:f64,code:u32)->Result<Self,String>{
+    fn new_layout(
+        n: u32,
+        rate: u32,
+        grouped: bool,
+        apply_gain: bool,
+        scaled: bool,
+        reference: f64,
+        code: u32,
+    ) -> Result<Self, String> {
         Self::new_layout_with_storage(n, rate, grouped, apply_gain, scaled, reference, code, true)
     }
     fn new_layout_with_storage(
-        n: u32, rate: u32, grouped: bool, apply_gain: bool, scaled: bool,
-        reference: f64, code: u32, allocate_legacy_storage: bool,
+        n: u32,
+        rate: u32,
+        grouped: bool,
+        apply_gain: bool,
+        scaled: bool,
+        reference: f64,
+        code: u32,
+        allocate_legacy_storage: bool,
     ) -> Result<Self, String> {
-        let slots = if allocate_legacy_storage { SLOTS } else { COMPACT_SLOTS };
-        let layout=crate::layouts::get(code)?;
+        let slots = if allocate_legacy_storage {
+            SLOTS
+        } else {
+            COMPACT_SLOTS
+        };
+        let layout = crate::layouts::get(code)?;
         if !(1..=4096).contains(&n) || rate != 48000 || !reference.is_finite() || reference <= 0. {
             return err("Invalid native packet configuration");
         }
@@ -312,10 +372,22 @@ impl Engine {
             last: None,
             bed_active: false,
             signature: None,
-            pcm: if allocate_legacy_storage { vec![0.; SLOTS * n as usize] } else { Vec::new() },
-            bed: if allocate_legacy_storage { vec![0.; 12 * n as usize] } else { Vec::new() },
+            pcm: if allocate_legacy_storage {
+                vec![0.; SLOTS * n as usize]
+            } else {
+                Vec::new()
+            },
+            bed: if allocate_legacy_storage {
+                vec![0.; 12 * n as usize]
+            } else {
+                Vec::new()
+            },
             output: vec![0.; layout.labels.len() * n as usize],
-            positions: ObjectPosition::Cartesian(Vec::with_capacity(if allocate_legacy_storage { SLOTS } else { COMPACT_OBJECTS })),
+            positions: ObjectPosition::Cartesian(Vec::with_capacity(if allocate_legacy_storage {
+                SLOTS
+            } else {
+                COMPACT_OBJECTS
+            })),
             one_position: ObjectPosition::Cartesian(Vec::with_capacity(1)),
             mapping: Mapping::default(),
             decode_ns: 0,
@@ -329,7 +401,13 @@ impl Engine {
     fn process(&mut self, seq: u64, count: usize, data: &[u8]) -> Result<&[f32], String> {
         self.process_tapped(seq, count, data, None)
     }
-    fn process_tapped(&mut self, seq: u64, count: usize, data: &[u8], object_tap: Option<&mut telemetry::Producer>) -> Result<&[f32], String> {
+    fn process_tapped(
+        &mut self,
+        seq: u64,
+        count: usize,
+        data: &[u8],
+        object_tap: Option<&mut telemetry::Producer>,
+    ) -> Result<&[f32], String> {
         self.process_sources(seq, &[(0, count, data, 0)], object_tap, false, None)
             .map(|pcm| &*pcm)
     }
@@ -347,17 +425,29 @@ impl Engine {
         }
     }
 
-    fn enable_compact(&mut self, prepared: Receiver<PreparedLane>, object_budget_drops: Arc<AtomicU64>) -> Result<(), String> {
+    fn enable_compact(
+        &mut self,
+        prepared: Receiver<PreparedLane>,
+        object_budget_drops: Arc<AtomicU64>,
+    ) -> Result<(), String> {
         // Prepare each independent renderer before the render worker starts.
         // Future source generations reset these instances in place.
         for slot in 0..COMPACT_OBJECTS {
-            oar(self.rdr.add_element(self.group, slot as u32 + 1,
-                &AudioElementConfig::ObjectBased(oar(ObjectBasedConfig::new(1, None))?)))?;
+            oar(self.rdr.add_element(
+                self.group,
+                slot as u32 + 1,
+                &AudioElementConfig::ObjectBased(oar(ObjectBasedConfig::new(1, None))?),
+            ))?;
         }
-        oar(self.rdr.add_element(self.group, BED_ID,
+        oar(self.rdr.add_element(
+            self.group,
+            BED_ID,
             &AudioElementConfig::ChannelBased(ChannelBasedConfig {
-                layout: InputLayout::Layout714, downmix_info: None, rendering_config: None,
-            })))?;
+                layout: InputLayout::Layout714,
+                downmix_info: None,
+                rendering_config: None,
+            }),
+        ))?;
         self.bed_active = true;
         self.compact = Some((CompactStorage::new(self.n), prepared, object_budget_drops));
         self.unified_tap_ids = Some(Box::new(UnifiedTapIds {
@@ -367,16 +457,21 @@ impl Engine {
         Ok(())
     }
 
-    fn block<'a>(compact: Option<&'a CompactStorage>, pcm: &'a [f32], n: usize, slot: usize) -> &'a [f32] {
+    fn block<'a>(
+        compact: Option<&'a CompactStorage>,
+        pcm: &'a [f32],
+        n: usize,
+        slot: usize,
+    ) -> &'a [f32] {
         if let Some(storage) = compact {
             if slot < COMPACT_OBJECTS {
                 return storage.dynamic_pcm(slot);
             }
             let (lane, channel) = ((slot - COMPACT_OBJECTS) / 12, (slot - COMPACT_OBJECTS) % 12);
             let (kind, index) = compact_lane(lane);
-            return storage.lane(kind, index).map_or(&[], |samples| {
-                &samples[channel * n..(channel + 1) * n]
-            });
+            return storage
+                .lane(kind, index)
+                .map_or(&[], |samples| &samples[channel * n..(channel + 1) * n]);
         }
         &pcm[slot * n..(slot + 1) * n]
     }
@@ -390,9 +485,21 @@ impl Engine {
         upmixed_bed: Option<&[f32]>,
     ) -> Result<&mut [f32], String> {
         if self.compact.is_some() {
-            self.process_source_block::<COMPACT_SLOTS, { COMPACT_OBJECTS + 1 }>(seq, sources, object_tap, unified, upmixed_bed)
+            self.process_source_block::<COMPACT_SLOTS, { COMPACT_OBJECTS + 1 }>(
+                seq,
+                sources,
+                object_tap,
+                unified,
+                upmixed_bed,
+            )
         } else {
-            self.process_source_block::<RENDER_SLOTS, { RENDER_SLOTS + 1 }>(seq, sources, object_tap, unified, upmixed_bed)
+            self.process_source_block::<RENDER_SLOTS, { RENDER_SLOTS + 1 }>(
+                seq,
+                sources,
+                object_tap,
+                unified,
+                upmixed_bed,
+            )
         }
     }
 
@@ -405,15 +512,24 @@ impl Engine {
         upmixed_bed: Option<&[f32]>,
     ) -> Result<&mut [f32], String> {
         let begin = Instant::now();
-        if self.last.is_some_and(|last| last.checked_add(1) != Some(seq)) {
+        if self
+            .last
+            .is_some_and(|last| last.checked_add(1) != Some(seq))
+        {
             return err("Sequence discontinuity: rebuild native pipeline");
         }
         let mut compact_source = [[0u8; SLOTS]; crate::unified_input::PCM];
         if let Some((storage, prepared, budget_drops)) = &mut self.compact {
             for buffer in prepared.try_iter() {
-                storage.install_lane(buffer).map_err(|_| "Invalid prepared slot")?;
+                storage
+                    .install_lane(buffer)
+                    .map_err(|_| "Invalid prepared slot")?;
             }
-            const EMPTY: ObjectKey = ObjectKey { lane: 0, source_slot: 0, generation: 0 };
+            const EMPTY: ObjectKey = ObjectKey {
+                lane: 0,
+                source_slot: 0,
+                generation: 0,
+            };
             let mut keys = [EMPTY; COMPACT_OBJECTS];
             let mut newcomers = [EMPTY; COMPACT_OBJECTS];
             let mut surviving = 0;
@@ -428,8 +544,14 @@ impl Engine {
                 let input = CaptureInput::new(data, objects, self.n).map_err(str::to_string)?;
                 for local_slot in 0..objects {
                     let prop = input.property(local_slot).map_err(str::to_string)?;
-                    if prop.typ != 1 { continue; }
-                    let key = ObjectKey { lane, source_slot: local_slot, generation: source_lease };
+                    if prop.typ != 1 {
+                        continue;
+                    }
+                    let key = ObjectKey {
+                        lane,
+                        source_slot: local_slot,
+                        generation: source_lease,
+                    };
                     if storage.slot(key).is_some() {
                         keys[surviving] = key;
                         surviving += 1;
@@ -452,12 +574,17 @@ impl Engine {
             // Preserve metadata for a lane missing this block when space permits.
             for key in previous.iter().flatten() {
                 let slot = storage.slot(*key).unwrap();
-                if seen_lanes & (1 << key.lane) == 0 && self.states[slot].present && count < COMPACT_OBJECTS {
+                if seen_lanes & (1 << key.lane) == 0
+                    && self.states[slot].present
+                    && count < COMPACT_OBJECTS
+                {
                     keys[count] = *key;
                     count += 1;
                 }
             }
-            storage.reconcile_objects(&keys[..count], &mut assignments).map_err(|e| format!("{e:?}"))?;
+            storage
+                .reconcile_objects(&keys[..count], &mut assignments)
+                .map_err(|e| format!("{e:?}"))?;
             for (key, slot) in keys[..supplied].iter().zip(assignments) {
                 compact_source[key.lane][key.source_slot] = (slot + 1) as u8;
             }
@@ -482,7 +609,14 @@ impl Engine {
                 let (start, slots) = if self.compact.is_some() {
                     (COMPACT_OBJECTS + 12 * lane, 12)
                 } else {
-                    (source_slot(lane, 0), if lane < crate::unified_input::PCM { SLOTS } else { PCM_CHANNELS })
+                    (
+                        source_slot(lane, 0),
+                        if lane < crate::unified_input::PCM {
+                            SLOTS
+                        } else {
+                            PCM_CHANNELS
+                        },
+                    )
                 };
                 for state in &mut self.states[start..start + slots] {
                     self.mapping.retires += u64::from(state.present);
@@ -496,6 +630,7 @@ impl Engine {
                 return err("PCM input exceeds its 12-channel budget");
             }
             lane_counts[lane] = Some(objects);
+            #[allow(clippy::needless_range_loop)]
             for local_slot in 0..objects {
                 let prop = input.property(local_slot).map_err(str::to_string)?;
                 if prop.typ != 1 && !BED_TYPES.contains(&prop.typ) {
@@ -503,8 +638,12 @@ impl Engine {
                 }
                 let slot = if self.compact.is_some() {
                     if prop.typ == 1 {
-                        if lane >= crate::unified_input::PCM { continue; }
-                        let Some(slot) = compact_source[lane][local_slot].checked_sub(1) else { continue; };
+                        if lane >= crate::unified_input::PCM {
+                            continue;
+                        }
+                        let Some(slot) = compact_source[lane][local_slot].checked_sub(1) else {
+                            continue;
+                        };
                         usize::from(slot)
                     } else {
                         let channel = BED_TYPES.iter().position(|&t| t == prop.typ).unwrap();
@@ -525,17 +664,27 @@ impl Engine {
                     } else {
                         let channel = (slot - COMPACT_OBJECTS) % 12;
                         let (kind, index) = compact_lane(lane);
-                        let buffer = storage.lane_mut(kind, index).ok_or("Compact lane is not prepared")?;
+                        let buffer = storage
+                            .lane_mut(kind, index)
+                            .ok_or("Compact lane is not prepared")?;
                         &mut buffer[channel * self.n..(channel + 1) * self.n]
                     }
                 } else {
                     &mut self.pcm[slot * self.n..(slot + 1) * self.n]
                 };
-                for (dst, bytes) in dest.iter_mut().zip(input.pcm_bytes(local_slot).chunks_exact(4))
+                for (dst, bytes) in dest
+                    .iter_mut()
+                    .zip(input.pcm_bytes(local_slot).as_chunks::<4>().0.iter())
                 {
-                    let sample = f32::from_le_bytes(bytes.try_into().unwrap());
-                    *dst = if self.apply_gain { sample * prop.gain } else { sample };
-                    if !dst.is_finite() { return err("Nonfinite PCM"); }
+                    let sample = f32::from_le_bytes(*bytes);
+                    *dst = if self.apply_gain {
+                        sample * prop.gain
+                    } else {
+                        sample
+                    };
+                    if !dst.is_finite() {
+                        return err("Nonfinite PCM");
+                    }
                 }
             }
         }
@@ -551,7 +700,9 @@ impl Engine {
         } else {
             self.bed.fill(0.);
         }
-        if let ObjectPosition::Cartesian(p) = &mut self.positions { p.clear(); }
+        if let ObjectPosition::Cartesian(p) = &mut self.positions {
+            p.clear();
+        }
         for &slot in &occupied[..count] {
             let prop = props[slot];
             let Property { typ, .. } = prop;
@@ -571,28 +722,45 @@ impl Engine {
                     num_dynamic += 1;
                 } else {
                     self.mapping.unknown += 1;
-                    if !unified && self.pcm[slot * self.n..(slot + 1) * self.n].iter().any(|&v| v != 0.) {
+                    if !unified
+                        && self.pcm[slot * self.n..(slot + 1) * self.n]
+                            .iter()
+                            .any(|&v| v != 0.)
+                    {
                         return err("Unknown position with nonzero PCM");
                     }
                 }
             } else {
-                let lane = if self.compact.is_some() { (slot - COMPACT_OBJECTS) / 12 } else { slot_source(slot).0 };
+                let lane = if self.compact.is_some() {
+                    (slot - COMPACT_OBJECTS) / 12
+                } else {
+                    slot_source(slot).0
+                };
                 if lane == crate::unified_input::PCM && upmixed_bed.is_some() {
                     continue;
                 }
                 let index = BED_TYPES.iter().position(|&t| t == typ).unwrap();
-                if lane_bed[lane][index] { return err("Duplicate static type"); }
+                if lane_bed[lane][index] {
+                    return err("Duplicate static type");
+                }
                 lane_bed[lane][index] = true;
                 let range = index * self.n..(index + 1) * self.n;
                 let (src, dst) = if let Some((storage, _, _)) = &mut self.compact {
                     let (kind, lane) = compact_lane(lane);
-                    let (source, mix) = storage.lane_and_mix_mut(kind, lane).ok_or("Compact lane is not prepared")?;
+                    let (source, mix) = storage
+                        .lane_and_mix_mut(kind, lane)
+                        .ok_or("Compact lane is not prepared")?;
                     (&source[range.clone()], &mut mix[range])
                 } else {
-                    (&self.pcm[slot * self.n..(slot + 1) * self.n], &mut self.bed[range])
+                    (
+                        &self.pcm[slot * self.n..(slot + 1) * self.n],
+                        &mut self.bed[range],
+                    )
                 };
                 if seen_bed[index] {
-                    for (a, b) in dst.iter_mut().zip(src) { *a += b; }
+                    for (a, b) in dst.iter_mut().zip(src) {
+                        *a += b;
+                    }
                 } else {
                     dst.copy_from_slice(src);
                     seen_bed[index] = true;
@@ -603,9 +771,15 @@ impl Engine {
             // The native joint output is already planar in BED_TYPES order.
             // Sum it directly into the ROAR bed buffer, without making a packet.
             for (index, channel) in bed.chunks_exact(self.n).enumerate().take(8) {
-                let bed = if let Some((storage, _, _)) = &mut self.compact { storage.bed_mix_mut() } else { &mut self.bed };
+                let bed = if let Some((storage, _, _)) = &mut self.compact {
+                    storage.bed_mix_mut()
+                } else {
+                    &mut self.bed
+                };
                 let dest = &mut bed[index * self.n..(index + 1) * self.n];
-                for (sample, value) in dest.iter_mut().zip(channel) { *sample += value; }
+                for (sample, value) in dest.iter_mut().zip(channel) {
+                    *sample += value;
+                }
                 seen_bed[index] = true;
             }
         }
@@ -630,7 +804,9 @@ impl Engine {
                     oar(self.rdr.add_element(
                         self.group,
                         1,
-                        &AudioElementConfig::ObjectBased(oar(ObjectBasedConfig::new_nsp_olr_batch(num_dynamic))?),
+                        &AudioElementConfig::ObjectBased(oar(
+                            ObjectBasedConfig::new_nsp_olr_batch(num_dynamic),
+                        )?),
                     ))?;
                 }
                 self.signature = Some(
@@ -649,15 +825,15 @@ impl Engine {
             for slot in 0..self.active.len() {
                 let state = self.states[slot];
                 let missing_source = if let Some((storage, _, _)) = &self.compact {
-                    slot < COMPACT_OBJECTS && storage.object(slot)
-                        .is_some_and(|key| lane_counts[key.lane].is_none())
+                    slot < COMPACT_OBJECTS
+                        && storage
+                            .object(slot)
+                            .is_some_and(|key| lane_counts[key.lane].is_none())
                 } else {
                     lane_counts[slot_source(slot).0].is_none()
                 };
                 let retain = desired[slot] || (unified && missing_source && state.present);
-                if self.active[slot] != 0
-                    && (!retain || self.active[slot] != state.generation)
-                {
+                if self.active[slot] != 0 && (!retain || self.active[slot] != state.generation) {
                     if self.compact.is_some() {
                         oar(self.rdr.reset_olr_element(slot as u32 + 1))?;
                     } else {
@@ -716,9 +892,16 @@ impl Engine {
         if num_dynamic > 0 || bed_present {
             let compact = self.compact.as_ref().map(|(storage, _, _)| storage);
             let mono: [&[f32]; SLOT_CAPACITY] = std::array::from_fn(|i| {
-                if i < self.states.len() { Self::block(compact, &self.pcm, self.n, i) } else { &[] }
+                if i < self.states.len() {
+                    Self::block(compact, &self.pcm, self.n, i)
+                } else {
+                    &[]
+                }
             });
-            let bed_samples = self.compact.as_ref().map_or(self.bed.as_slice(), |(storage, _, _)| storage.bed_mix());
+            let bed_samples = self
+                .compact
+                .as_ref()
+                .map_or(self.bed.as_slice(), |(storage, _, _)| storage.bed_mix());
             let bed: [&[f32]; 12] =
                 std::array::from_fn(|i| &bed_samples[i * self.n..(i + 1) * self.n]);
             let mut grouped_channels = [&[][..]; RENDER_INPUTS];
@@ -755,10 +938,16 @@ impl Engine {
                 len += 1;
             }
             let mut chunks = self.output.chunks_exact_mut(self.n);
-            let channels=self.layout.labels.len();
+            let channels = self.layout.labels.len();
             let mut out: [&mut [f32]; 16] = std::array::from_fn(|_| &mut [][..]);
-            for slot in out.iter_mut().take(channels) { *slot=chunks.next().unwrap(); }
-            let mut output = oar(PlanarBufferMut::new(&mut out[..channels], channels, self.frames))?;
+            for slot in out.iter_mut().take(channels) {
+                *slot = chunks.next().unwrap();
+            }
+            let mut output = oar(PlanarBufferMut::new(
+                &mut out[..channels],
+                channels,
+                self.frames,
+            ))?;
             if unified && !self.grouped {
                 oar(self.rdr.render_olr_sparse(&inputs[..len], &mut output))?;
             } else {
@@ -781,25 +970,39 @@ impl Engine {
             tap.publish_custom(|epoch, wire| {
                 telemetry::header(wire, b"NSPO", count as u16, epoch, seq);
                 for (wire_slot, &slot) in occupied[..count].iter().enumerate() {
-                    let s = self.states[slot]; let at = 32 + wire_slot * (48 + 480 * 4);
-                    let meta = &mut wire[at..at+48];
-                    let (id, generation) = self.unified_tap_ids.as_ref().map_or((slot, s.generation), |ids| {
-                        let id = ids.lookup[slot].unwrap();
-                        (id, ids.slots[id].generation)
-                    });
-                    for (index, value) in [id as u32, s.ident, s.typ, props[slot].flags].iter().enumerate() {
-                        meta[index*4..index*4+4].copy_from_slice(&value.to_le_bytes());
+                    let s = self.states[slot];
+                    let at = 32 + wire_slot * (48 + 480 * 4);
+                    let meta = &mut wire[at..at + 48];
+                    let (id, generation) =
+                        self.unified_tap_ids
+                            .as_ref()
+                            .map_or((slot, s.generation), |ids| {
+                                let id = ids.lookup[slot].unwrap();
+                                (id, ids.slots[id].generation)
+                            });
+                    for (index, value) in [id as u32, s.ident, s.typ, props[slot].flags]
+                        .iter()
+                        .enumerate()
+                    {
+                        meta[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
                     }
                     meta[16..24].copy_from_slice(&generation.to_le_bytes());
-                    for (i,value) in s.position.unwrap_or([0.;3]).iter().enumerate() {
-                        meta[24+i*4..28+i*4].copy_from_slice(&(*value as f32).to_le_bytes());
+                    for (i, value) in s.position.unwrap_or([0.; 3]).iter().enumerate() {
+                        meta[24 + i * 4..28 + i * 4]
+                            .copy_from_slice(&(*value as f32).to_le_bytes());
                     }
                     meta[36..40].copy_from_slice(&(s.position.is_some() as u32).to_le_bytes());
                     meta[40..44].copy_from_slice(&props[slot].gain.to_le_bytes());
                     meta[44..48].copy_from_slice(&(self.apply_gain as u32).to_le_bytes());
-                    let pcm = Self::block(self.compact.as_ref().map(|(storage, _, _)| storage), &self.pcm, self.n, slot);
-                    let bytes = unsafe { slice::from_raw_parts(pcm.as_ptr() as *const u8, 480*4) };
-                    wire[at+48..at+48+480*4].copy_from_slice(bytes);
+                    let pcm = Self::block(
+                        self.compact.as_ref().map(|(storage, _, _)| storage),
+                        &self.pcm,
+                        self.n,
+                        slot,
+                    );
+                    let bytes =
+                        unsafe { slice::from_raw_parts(pcm.as_ptr() as *const u8, 480 * 4) };
+                    wire[at + 48..at + 48 + 480 * 4].copy_from_slice(bytes);
                 }
                 32 + count * (48 + 480 * 4)
             });
@@ -906,7 +1109,13 @@ impl Packet {
         let _ = pool.try_send(self.data);
     }
 }
-struct OutputPacket { data: Box<crate::output_pool::Block>, sequence: u64, capture_ns: u64, render_ns: u64, queued: Instant }
+struct OutputPacket {
+    data: Box<crate::output_pool::Block>,
+    sequence: u64,
+    capture_ns: u64,
+    render_ns: u64,
+    queued: Instant,
+}
 struct Timing {
     hist: Vec<u64>,
     count: u64,
@@ -948,7 +1157,10 @@ impl Timing {
             self.percentile(0.5),
             self.percentile(0.95),
             self.percentile(0.99),
-            self.max as f64 / 1e6, self.count, self.over5, self.over10
+            self.max as f64 / 1e6,
+            self.count,
+            self.over5,
+            self.over10
         )
     }
 }
@@ -978,16 +1190,50 @@ struct Stats {
     mmcss_reverted: bool,
     thread_id: u32,
 }
-struct WriterStats { written: u64, frames: u64, queue: Timing, write: Timing, capture_write: Timing, flush_ns: u64, tails: Vec<String>, overflow: u64, thread_id: u32, mmcss_requested: bool, mmcss_registered: bool, mmcss_priority: bool, mmcss_reverted: bool }
+struct WriterStats {
+    written: u64,
+    frames: u64,
+    queue: Timing,
+    write: Timing,
+    capture_write: Timing,
+    flush_ns: u64,
+    tails: Vec<String>,
+    overflow: u64,
+    thread_id: u32,
+    mmcss_requested: bool,
+    mmcss_registered: bool,
+    mmcss_priority: bool,
+    mmcss_reverted: bool,
+}
 impl WriterStats {
-    fn new() -> Self { Self { written: 0, frames: 0, queue: Timing::new(), write: Timing::new(), capture_write: Timing::new(), flush_ns: 0, tails: Vec::with_capacity(256), overflow: 0, thread_id: 0, mmcss_requested: false, mmcss_registered: false, mmcss_priority: false, mmcss_reverted: false } }
+    fn new() -> Self {
+        Self {
+            written: 0,
+            frames: 0,
+            queue: Timing::new(),
+            write: Timing::new(),
+            capture_write: Timing::new(),
+            flush_ns: 0,
+            tails: Vec::with_capacity(256),
+            overflow: 0,
+            thread_id: 0,
+            mmcss_requested: false,
+            mmcss_registered: false,
+            mmcss_priority: false,
+            mmcss_reverted: false,
+        }
+    }
 }
 impl Stats {
     fn new() -> Self {
-        Self { input_packets: 0, ingress_discarded: 0, spatial_boundary_timing: None,
+        Self {
+            input_packets: 0,
+            ingress_discarded: 0,
+            spatial_boundary_timing: None,
             processed: 0,
             written: 0,
-            tail_packets: 0, tail_frames: 0,
+            tail_packets: 0,
+            tail_frames: 0,
             error: None,
             mapping: Mapping::default(),
             work: Timing::new(),
@@ -1000,7 +1246,11 @@ impl Stats {
             telemetry_publish: Timing::new(),
             capture_publish: Timing::new(),
             writer: WriterStats::new(),
-            mmcss_requested: false, mmcss_registered: false, mmcss_priority: false, mmcss_reverted: false, thread_id: 0,
+            mmcss_requested: false,
+            mmcss_registered: false,
+            mmcss_priority: false,
+            mmcss_reverted: false,
+            thread_id: 0,
         }
     }
 }
@@ -1019,7 +1269,7 @@ struct Pipeline {
     reference: f64,
     sink: Arc<Mutex<Option<OutputSink>>>,
     pool_sink: Arc<Mutex<Option<crate::output_pool::Sink>>>,
-    #[cfg(feature="aoip-output")]
+    #[cfg(feature = "aoip-output")]
     aoip: Option<Arc<crate::output_pool::aoip_source::Metrics>>,
     telemetry: Arc<telemetry::Control>,
     object_telemetry: Arc<telemetry::Control>,
@@ -1042,7 +1292,10 @@ struct Pipeline {
     render_wake: Option<Arc<crate::render_wake::RenderWake>>,
     primary_request: Arc<AtomicUsize>,
 }
-struct InputHandle { pipeline: usize, lane: usize }
+struct InputHandle {
+    pipeline: usize,
+    lane: usize,
+}
 
 #[derive(Default)]
 struct UnifiedStats {
@@ -1069,30 +1322,85 @@ struct UnifiedStats {
 }
 type SinkCallback = unsafe extern "C" fn(*mut c_void, u64, *const f32, u32, u32) -> i32;
 #[derive(Clone, Copy)]
-struct OutputSink { callback: SinkCallback, context: usize }
+struct OutputSink {
+    callback: SinkCallback,
+    context: usize,
+}
 impl Pipeline {
     fn new(n: u32, capacity: usize, grouped: bool, gain: bool, path: &str) -> Result<Self, String> {
         Self::with_position_mapping(n, capacity, grouped, gain, false, 1., path)
     }
-    fn with_position_mapping(n: u32, capacity: usize, grouped: bool, gain: bool, scaled: bool, reference: f64, path: &str) -> Result<Self, String> {
-        let engine=Backend::Roar(RoarMode::Olr(Engine::new(n,48000,grouped,gain,scaled,reference)?));
-        Self::with_backend(n,capacity,scaled,reference,path,engine)
+    fn with_position_mapping(
+        n: u32,
+        capacity: usize,
+        grouped: bool,
+        gain: bool,
+        scaled: bool,
+        reference: f64,
+        path: &str,
+    ) -> Result<Self, String> {
+        let engine = Backend::Roar(RoarMode::Olr(Engine::new(
+            n, 48000, grouped, gain, scaled, reference,
+        )?));
+        Self::with_backend(n, capacity, scaled, reference, path, engine)
     }
-    fn with_backend(n:u32,capacity:usize,scaled:bool,reference:f64,path:&str,engine:Backend)->Result<Self,String>{
-        Self::with_recording(n,capacity,scaled,reference,path,engine,true,true)
+    fn with_backend(
+        n: u32,
+        capacity: usize,
+        scaled: bool,
+        reference: f64,
+        path: &str,
+        engine: Backend,
+    ) -> Result<Self, String> {
+        Self::with_recording(n, capacity, scaled, reference, path, engine, true, true)
     }
-    fn with_recording(n:u32,capacity:usize,scaled:bool,reference:f64,path:&str,engine:Backend,record:bool,reliable:bool)->Result<Self,String>{
-        Self::with_ingress(n,capacity,scaled,reference,path,engine,record,reliable,false,None)
+    fn with_recording(
+        n: u32,
+        capacity: usize,
+        scaled: bool,
+        reference: f64,
+        path: &str,
+        engine: Backend,
+        record: bool,
+        reliable: bool,
+    ) -> Result<Self, String> {
+        Self::with_ingress(
+            n, capacity, scaled, reference, path, engine, record, reliable, false, None,
+        )
     }
-    fn with_ingress(n:u32,capacity:usize,scaled:bool,reference:f64,path:&str,mut engine:Backend,record:bool,reliable:bool,unified:bool,joint:Option<crate::joint::Joint>)->Result<Self,String>{
-        if !(1..=256).contains(&capacity) {return err("Queue capacity");}
-        let lira=engine.is_lira();
-        let notebook_post=matches!(&engine,Backend::Notebook(..)|Backend::Lsac(..));
-        let layout=engine.layout();let channels=engine.channels();
+    fn with_ingress(
+        n: u32,
+        capacity: usize,
+        scaled: bool,
+        reference: f64,
+        path: &str,
+        mut engine: Backend,
+        record: bool,
+        reliable: bool,
+        unified: bool,
+        joint: Option<crate::joint::Joint>,
+    ) -> Result<Self, String> {
+        if !(1..=256).contains(&capacity) {
+            return err("Queue capacity");
+        }
+        let lira = engine.is_lira();
+        let notebook_post = matches!(&engine, Backend::Notebook(..) | Backend::Lsac(..));
+        let layout = engine.layout();
+        let channels = engine.channels();
         let _ = qpc_ns(); // Initialize frequency before either worker starts.
-        let mut recording = if record {match crate::recording::Capture::file(path,n as usize*channels,channels,reliable){Ok(v)=>v,Err(e) if reliable=>return Err(e),Err(e)=>crate::recording::Capture::failed(e)}} else {crate::recording::Capture::disabled()};
-        let recording_report=Arc::new(Mutex::new(recording.json()));let recording_result=recording_report.clone();
-        let progress=Arc::new(AtomicU64::new(0));let worker_progress=progress.clone();
+        let mut recording = if record {
+            match crate::recording::Capture::file(path, n as usize * channels, channels, reliable) {
+                Ok(v) => v,
+                Err(e) if reliable => return Err(e),
+                Err(e) => crate::recording::Capture::failed(e),
+            }
+        } else {
+            crate::recording::Capture::disabled()
+        };
+        let recording_report = Arc::new(Mutex::new(recording.json()));
+        let recording_result = recording_report.clone();
+        let progress = Arc::new(AtomicU64::new(0));
+        let worker_progress = progress.clone();
         let (tx, rx) = mpsc::sync_channel::<Packet>(capacity);
         let (free_tx, free_rx) = mpsc::sync_channel(capacity + 1);
         for _ in 0..capacity + 1 {
@@ -1103,7 +1411,13 @@ impl Pipeline {
         let (out_tx, out_rx) = mpsc::sync_channel::<OutputPacket>(capacity);
         let (out_free_tx, out_free_rx) = mpsc::sync_channel(capacity + 1);
         for _ in 0..capacity + 1 {
-            out_free_tx.send(Box::new(crate::output_pool::Block { channels, data: vec![0f32; n as usize * channels], recycle: out_free_tx.clone() })).unwrap();
+            out_free_tx
+                .send(Box::new(crate::output_pool::Block {
+                    channels,
+                    data: vec![0f32; n as usize * channels],
+                    recycle: out_free_tx.clone(),
+                }))
+                .unwrap();
         }
         let out_free_rx = Arc::new(Mutex::new(out_free_rx));
         let writer_free_rx = Arc::clone(&out_free_rx);
@@ -1120,12 +1434,27 @@ impl Pipeline {
         let mut tap = telemetry.producer();
         let object_telemetry = telemetry::Control::objects(n == 480);
         let mut object_tap = object_telemetry.producer();
-        if std::env::var("NSP_TELEMETRY").is_ok_and(|s| s == "1") { telemetry.enable(true); object_telemetry.enable(true); }
-        let renderer_mmcss = unified||engine.has_semantic()||std::env::var("NSP_RENDER_MMCSS").map(|s| s == "1").unwrap_or(false);
-        let unified_stats = Arc::new(UnifiedStats { upmix_loaded: joint.is_some(), ..UnifiedStats::default() });
+        if std::env::var("NSP_TELEMETRY").is_ok_and(|s| s == "1") {
+            telemetry.enable(true);
+            object_telemetry.enable(true);
+        }
+        let renderer_mmcss = unified
+            || engine.has_semantic()
+            || std::env::var("NSP_RENDER_MMCSS")
+                .map(|s| s == "1")
+                .unwrap_or(false);
+        let unified_stats = Arc::new(UnifiedStats {
+            upmix_loaded: joint.is_some(),
+            ..UnifiedStats::default()
+        });
         let worker_unified_stats = unified_stats.clone();
-        let render_wake = unified.then(crate::render_wake::RenderWake::new).transpose()?.map(Arc::new);
-        if let (Some(joint), Some(wake)) = (&joint, &render_wake) { joint.set_ready_event(wake); }
+        let render_wake = unified
+            .then(crate::render_wake::RenderWake::new)
+            .transpose()?
+            .map(Arc::new);
+        if let (Some(joint), Some(wake)) = (&joint, &render_wake) {
+            joint.set_ready_event(wake);
+        }
         let worker_wake = render_wake.clone();
         let primary_request = Arc::new(AtomicUsize::new(crate::unified_input::PRIMARY_NO_REQUEST));
         let worker_primary_request = primary_request.clone();
@@ -1135,18 +1464,26 @@ impl Pipeline {
         let writer = thread::spawn(move || -> Result<WriterStats, String> {
             let mut stats = WriterStats::new();
             stats.thread_id = unsafe { GetCurrentThreadId() };
-            let mut task = RenderTask { handle: std::ptr::null_mut() };
+            let mut task = RenderTask {
+                handle: std::ptr::null_mut(),
+            };
             let mut pool_sink = None::<crate::output_pool::Sink>;
             while let Ok(packet) = out_rx.recv() {
                 let begin = Instant::now();
-                if let Some(trace) = writer_trace.get() { trace.mark(TraceEvent::WriterBegin, packet.sequence, 0, 0); }
-                if packet.capture_ns != 0 { stats.queue.add(packet.queued.elapsed().as_nanos() as u64); }
+                if let Some(trace) = writer_trace.get() {
+                    trace.mark(TraceEvent::WriterBegin, packet.sequence, 0, 0);
+                }
+                if packet.capture_ns != 0 {
+                    stats.queue.add(packet.queued.elapsed().as_nanos() as u64);
+                }
                 let mut block = packet.data;
                 let buf = &block.data;
                 // Reliable output boundary, not a diagnostic tap. Legacy sinks
                 // borrow synchronously; pool sinks transfer a releasable lease.
                 let legacy_sink = *writer_sink.lock().unwrap();
-                if pool_sink.is_none() {pool_sink=writer_pool_sink.lock().unwrap().take();}
+                if pool_sink.is_none() {
+                    pool_sink = writer_pool_sink.lock().unwrap().take();
+                }
                 if legacy_sink.is_some() || pool_sink.is_some() {
                     // This writer is also the reliable realtime PCM handoff.
                     // Register on its own thread only for live output, not for
@@ -1155,55 +1492,88 @@ impl Pipeline {
                         stats.mmcss_requested = true;
                         let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
                         let mut index = 0;
-                        task.handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) };
+                        task.handle =
+                            unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) };
                         stats.mmcss_registered = !task.handle.is_null();
-                        stats.mmcss_priority = stats.mmcss_registered && unsafe { AvSetMmThreadPriority(task.handle, 0) } != 0;
+                        stats.mmcss_priority = stats.mmcss_registered
+                            && unsafe { AvSetMmThreadPriority(task.handle, 0) } != 0;
                         if let Some(trace) = writer_trace.get() {
-                            trace.mark(TraceEvent::Scheduling, 2, stats.mmcss_registered.into(), stats.mmcss_priority.into());
+                            trace.mark(
+                                TraceEvent::Scheduling,
+                                2,
+                                stats.mmcss_registered.into(),
+                                stats.mmcss_priority.into(),
+                            );
                         }
-                        if !stats.mmcss_priority { return Err("Output handoff MMCSS registration/priority failed".into()); }
+                        if !stats.mmcss_priority {
+                            return Err("Output handoff MMCSS registration/priority failed".into());
+                        }
                     }
                     if let Some(sink) = legacy_sink {
-                        let rc = unsafe { (sink.callback)(sink.context as *mut c_void,
-                            stats.frames, buf.as_ptr(), (buf.len()/channels) as u32, channels as u32) };
-                        if rc != 0 { return Err(format!("Output sink rejected PCM: {rc}")); }
+                        let rc = unsafe {
+                            (sink.callback)(
+                                sink.context as *mut c_void,
+                                stats.frames,
+                                buf.as_ptr(),
+                                (buf.len() / channels) as u32,
+                                channels as u32,
+                            )
+                        };
+                        if rc != 0 {
+                            return Err(format!("Output sink rejected PCM: {rc}"));
+                        }
                     }
                 }
                 // Copy only when explicitly recording. Never retain playback leases
                 // or wait for the recorder in a live session. Preserve pre-DSP PCM.
                 recording.submit(buf);
                 stats.written += 1;
-                stats.frames += (buf.len()/channels) as u64;
+                stats.frames += (buf.len() / channels) as u64;
                 if packet.capture_ns != 0 {
                     let end = qpc_ns();
                     stats.write.add(begin.elapsed().as_nanos() as u64);
-                    stats.capture_write.add(end.saturating_sub(packet.capture_ns));
+                    stats
+                        .capture_write
+                        .add(end.saturating_sub(packet.capture_ns));
                     if end.saturating_sub(packet.capture_ns) >= 5_000_000 {
                         if stats.tails.len() < 256 {
                             stats.tails.push(format!("{{\"sequence\":{},\"captureQpcNs\":{},\"renderQpcNs\":{},\"writeQpcNs\":{}}}", packet.sequence, packet.capture_ns, packet.render_ns, end));
-                        } else { stats.overflow += 1; }
+                        } else {
+                            stats.overflow += 1;
+                        }
                     }
                 }
                 // Keep raw renderer recording/telemetry semantics unchanged.
                 // DSP then mutates the exclusive pool block before publication.
                 if let Some(sink) = pool_sink.as_mut() {
                     let frames = sink.process(&mut block, false)?;
-                    if let Some(trace) = writer_trace.get() { trace.mark(TraceEvent::DspEnd, packet.sequence, frames as u64, 0); }
+                    if let Some(trace) = writer_trace.get() {
+                        trace.mark(TraceEvent::DspEnd, packet.sequence, frames as u64, 0);
+                    }
                     sink.publish(block, stats.frames - frames as u64, frames, false)?;
                 } else {
                     let _ = out_free_tx.send(block);
                 }
             }
-            if pool_sink.is_none(){pool_sink=writer_pool_sink.lock().unwrap().take();}
+            if pool_sink.is_none() {
+                pool_sink = writer_pool_sink.lock().unwrap().take();
+            }
             if let Some(sink) = pool_sink.as_mut() {
                 let mut first = stats.frames;
                 loop {
                     // EOF only: bounded pool, no new tail allocation. A failed
                     // output consumer returns outstanding leases before joining.
-                    let mut block = writer_free_rx.lock().unwrap().recv().map_err(|_| "Output pool closed during DSP tail".to_string())?;
+                    let mut block = writer_free_rx
+                        .lock()
+                        .unwrap()
+                        .recv()
+                        .map_err(|_| "Output pool closed during DSP tail".to_string())?;
                     block.data.resize(n as usize * channels, 0.);
                     let frames = sink.process(&mut block, true)?;
-                    if frames == 0 { let _ = out_free_tx.send(block); break; }
+                    if frames == 0 {
+                        let _ = out_free_tx.send(block);
+                        break;
+                    }
                     sink.publish(block, first, frames, true)?;
                     first += frames as u64;
                 }
@@ -1212,76 +1582,111 @@ impl Pipeline {
             // Final disk flush is outside the realtime handoff lifetime.
             if !task.handle.is_null() {
                 stats.mmcss_reverted = unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0;
-                if !stats.mmcss_reverted { return Err("Output handoff MMCSS revert failed".into()); }
+                if !stats.mmcss_reverted {
+                    return Err("Output handoff MMCSS revert failed".into());
+                }
                 task.handle = std::ptr::null_mut();
             }
             // Audio handoff and all DSP tails are complete before recorder drain.
             recording.finish();
-            *recording_result.lock().unwrap()=recording.json();
-            if reliable && recording.incomplete(){return Err("Offline recording incomplete; inspect pcmRecording".into());}
+            *recording_result.lock().unwrap() = recording.json();
+            if reliable && recording.incomplete() {
+                return Err("Offline recording incomplete; inspect pcmRecording".into());
+            }
             Ok(stats)
         });
         let worker = thread::spawn(move || {
             let mut stats = Stats::new();
             stats.thread_id = unsafe { GetCurrentThreadId() };
             stats.mmcss_requested = renderer_mmcss;
-            let mut task = RenderTask { handle: std::ptr::null_mut() };
+            let mut task = RenderTask {
+                handle: std::ptr::null_mut(),
+            };
             if renderer_mmcss {
                 let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
                 let mut index = 0;
                 task.handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) };
                 stats.mmcss_registered = !task.handle.is_null();
-                stats.mmcss_priority = stats.mmcss_registered && unsafe { AvSetMmThreadPriority(task.handle, 0) } != 0;
-                if !stats.mmcss_priority { stats.error = Some("Renderer MMCSS registration/priority failed".into()); worker_failed.store(1, Ordering::Release); }
+                stats.mmcss_priority =
+                    stats.mmcss_registered && unsafe { AvSetMmThreadPriority(task.handle, 0) } != 0;
+                if !stats.mmcss_priority {
+                    stats.error = Some("Renderer MMCSS registration/priority failed".into());
+                    worker_failed.store(1, Ordering::Release);
+                }
             }
             let mut ingress = unified.then(|| crate::unified_input::Ingress::new(joint));
             stats.spatial_boundary_timing = unified.then(|| std::array::from_fn(|_| Timing::new()));
             let mut reported_scheduling = false;
             while stats.error.is_none() {
                 let packets = if let Some(ingress) = &mut ingress {
-                    let batch = match ingress.next_with_primary_control(&rx, &worker_free, worker_wake.as_ref().unwrap(), &render_trace, &worker_primary_request) {
+                    match ingress.next_with_primary_control(
+                        &rx,
+                        &worker_free,
+                        worker_wake.as_ref().unwrap(),
+                        &render_trace,
+                        &worker_primary_request,
+                    ) {
                         Ok(Some(batch)) => batch,
                         Ok(None) => break,
                         Err(code) => {
-                            stats.error = Some(format!("Render ingress failed with Win32 error {code}"));
+                            stats.error =
+                                Some(format!("Render ingress failed with Win32 error {code}"));
                             worker_failed.store(1, Ordering::Release);
                             break;
                         }
-                    };
-                    batch
+                    }
                 } else {
                     let Ok(packet) = rx.recv() else { break };
                     let mut batch = std::array::from_fn(|_| None);
                     batch[0] = Some(packet);
                     batch
                 };
-                let first = ingress.as_ref().and_then(|i| i.primary_lane)
+                let first = ingress
+                    .as_ref()
+                    .and_then(|i| i.primary_lane)
                     .and_then(|lane| packets[lane].as_ref())
-                    .or_else(|| packets.iter().flatten().next()).unwrap();
+                    .or_else(|| packets.iter().flatten().next())
+                    .unwrap();
                 let sequence = if unified { stats.processed } else { first.seq };
                 let trace = render_trace.get().copied();
                 if let Some(trace) = trace {
                     if !reported_scheduling {
-                        trace.mark(TraceEvent::Scheduling, 1, stats.mmcss_registered.into(), stats.mmcss_priority.into());
+                        trace.mark(
+                            TraceEvent::Scheduling,
+                            1,
+                            stats.mmcss_registered.into(),
+                            stats.mmcss_priority.into(),
+                        );
                         reported_scheduling = true;
                     }
-                    let pcm = packets[crate::unified_input::PCM].as_ref().map_or(u64::MAX, |p| p.seq);
+                    let pcm = packets[crate::unified_input::PCM]
+                        .as_ref()
+                        .map_or(u64::MAX, |p| p.seq);
                     trace.mark(TraceEvent::RenderBegin, sequence, pcm, 0);
                 }
                 let capture_ns = if ingress.as_ref().is_some_and(|i| i.primary_lane.is_some()) {
                     first.capture_ns
                 } else {
-                    packets.iter().flatten().map(|p| p.capture_ns).filter(|&t| t != 0).min().unwrap_or(0)
+                    packets
+                        .iter()
+                        .flatten()
+                        .map(|p| p.capture_ns)
+                        .filter(|&t| t != 0)
+                        .min()
+                        .unwrap_or(0)
                 };
                 let begin = Instant::now();
                 stats.queue.add(first.received.elapsed().as_nanos() as u64);
-                if let Some((first, sealed, gate)) = ingress.as_ref().and_then(|i| i.render_boundary) {
-                    if let Some([to_seal, after_seal, gate_wait, after_gate]) = &mut stats.spatial_boundary_timing {
-                        to_seal.add(sealed.saturating_duration_since(first).as_nanos() as u64);
-                        after_seal.add(begin.saturating_duration_since(sealed).as_nanos() as u64);
-                        gate_wait.add(gate.saturating_duration_since(sealed).as_nanos() as u64);
-                        after_gate.add(begin.saturating_duration_since(gate.max(sealed)).as_nanos() as u64);
-                    }
+                if let Some((first, sealed, gate)) =
+                    ingress.as_ref().and_then(|i| i.render_boundary)
+                    && let Some([to_seal, after_seal, gate_wait, after_gate]) =
+                        &mut stats.spatial_boundary_timing
+                {
+                    to_seal.add(sealed.saturating_duration_since(first).as_nanos() as u64);
+                    after_seal.add(begin.saturating_duration_since(sealed).as_nanos() as u64);
+                    gate_wait.add(gate.saturating_duration_since(sealed).as_nanos() as u64);
+                    after_gate
+                        .add(begin.saturating_duration_since(gate.max(sealed)).as_nanos() as u64);
                 }
                 stats.input_packets += packets.iter().flatten().count() as u64;
                 let result = (|| -> Result<(), String> {
@@ -1299,79 +1704,166 @@ impl Pipeline {
                             Ordering::Relaxed,
                         );
                     }
-                    out.data.resize(n as usize*channels,0.);
+                    out.data.resize(n as usize * channels, 0.);
                     let mut upmixed_bed = None;
                     let planar = if let Some(ingress) = &mut ingress {
                         let pcm = packets[crate::unified_input::PCM].as_ref();
                         upmixed_bed = pcm.and_then(|packet| ingress.upmixed_bed(packet));
-                        let result = engine.process_unified(sequence, &packets, &mut object_tap, &mut out.data, upmixed_bed)?;
+                        let result = engine.process_unified(
+                            sequence,
+                            &packets,
+                            &mut object_tap,
+                            &mut out.data,
+                            upmixed_bed,
+                        )?;
                         if upmixed_bed.is_some() {
                             worker_unified_stats.upmixed.fetch_add(1, Ordering::Relaxed);
-                            if packets[..crate::unified_input::PCM].iter().any(Option::is_some) {
-                                worker_unified_stats.upmixed_with_spatial.fetch_add(1, Ordering::Relaxed);
+                            if packets[..crate::unified_input::PCM]
+                                .iter()
+                                .any(Option::is_some)
+                            {
+                                worker_unified_stats
+                                    .upmixed_with_spatial
+                                    .fetch_add(1, Ordering::Relaxed);
                             }
                         } else if pcm.is_some_and(|packet| packet.upmix_eligible) {
-                            worker_unified_stats.upmix_fallback.fetch_add(1, Ordering::Relaxed);
+                            worker_unified_stats
+                                .upmix_fallback
+                                .fetch_add(1, Ordering::Relaxed);
                         }
                         result
                     } else {
-                        engine.process_into(sequence, first.count, &first.data, &mut object_tap, &mut out.data)?
+                        engine.process_into(
+                            sequence,
+                            first.count,
+                            &first.data,
+                            &mut object_tap,
+                            &mut out.data,
+                        )?
                     };
-                    stats.render_execution.add(begin.elapsed().as_nanos() as u64);
-                    if let Some(trace) = trace { trace.mark(TraceEvent::RenderEnd, sequence, upmixed_bed.is_some().into(), 0); }
+                    stats
+                        .render_execution
+                        .add(begin.elapsed().as_nanos() as u64);
+                    if let Some(trace) = trace {
+                        trace.mark(
+                            TraceEvent::RenderEnd,
+                            sequence,
+                            upmixed_bed.is_some().into(),
+                            0,
+                        );
+                    }
                     let render_ns = if capture_ns != 0 { qpc_ns() } else { 0 };
-                    worker_progress.fetch_add(out.data.len() as u64*4,Ordering::Release);
-                    if capture_ns != 0 { stats.capture_render.add(render_ns.saturating_sub(capture_ns)); }
+                    worker_progress.fetch_add(out.data.len() as u64 * 4, Ordering::Release);
+                    if capture_ns != 0 {
+                        stats
+                            .capture_render
+                            .add(render_ns.saturating_sub(capture_ns));
+                    }
                     // Telemetry is a separate bounded diagnostic copy. LIRA's
                     // reliable PCM already lives in the writer's output pool.
                     if tap.active() {
                         let publish_begin = Instant::now();
-                        if let Some(pcm)=planar {tap.publish_with_upmix(sequence,pcm,upmixed_bed);} else {tap.publish_interleaved(sequence,&out.data);}
-                        stats.telemetry_publish.add(publish_begin.elapsed().as_nanos() as u64);
-                        if capture_ns != 0 { stats.capture_publish.add(qpc_ns().saturating_sub(capture_ns)); }
+                        if let Some(pcm) = planar {
+                            tap.publish_with_upmix(sequence, pcm, upmixed_bed);
+                        } else {
+                            tap.publish_interleaved(sequence, &out.data);
+                        }
+                        stats
+                            .telemetry_publish
+                            .add(publish_begin.elapsed().as_nanos() as u64);
+                        if capture_ns != 0 {
+                            stats
+                                .capture_publish
+                                .add(qpc_ns().saturating_sub(capture_ns));
+                        }
                     }
                     out_tx
-                        .try_send(OutputPacket { data: out, sequence, capture_ns, render_ns, queued: Instant::now() })
+                        .try_send(OutputPacket {
+                            data: out,
+                            sequence,
+                            capture_ns,
+                            render_ns,
+                            queued: Instant::now(),
+                        })
                         .map_err(|_| "Writer queue full or failed".to_string())?;
                     Ok(())
                 })();
                 let (truncated_records, truncated_blocks) = engine.object_tap_truncation();
-                worker_unified_stats.object_tap_truncated_records.store(truncated_records, Ordering::Relaxed);
-                worker_unified_stats.object_tap_truncated_blocks.store(truncated_blocks, Ordering::Relaxed);
+                worker_unified_stats
+                    .object_tap_truncated_records
+                    .store(truncated_records, Ordering::Relaxed);
+                worker_unified_stats
+                    .object_tap_truncated_blocks
+                    .store(truncated_blocks, Ordering::Relaxed);
                 if let Some(ingress) = &ingress {
                     if result.is_ok() {
                         for packet in packets.iter().flatten() {
-                            worker_unified_stats.source_blocks[packet.lane].fetch_add(1, Ordering::Relaxed);
+                            worker_unified_stats.source_blocks[packet.lane]
+                                .fetch_add(1, Ordering::Relaxed);
                         }
-                        if packets[crate::unified_input::PCM..].iter().any(Option::is_some)
-                            && packets[..crate::unified_input::PCM].iter().any(Option::is_some)
+                        if packets[crate::unified_input::PCM..]
+                            .iter()
+                            .any(Option::is_some)
+                            && packets[..crate::unified_input::PCM]
+                                .iter()
+                                .any(Option::is_some)
                         {
-                            worker_unified_stats.mixed_blocks.fetch_add(1, Ordering::Relaxed);
+                            worker_unified_stats
+                                .mixed_blocks
+                                .fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    worker_unified_stats.discarded.store(ingress.discarded, Ordering::Relaxed);
-                    for (counter, count) in worker_unified_stats.spatial_windows.iter().zip(ingress.spatial_windows) {
+                    worker_unified_stats
+                        .discarded
+                        .store(ingress.discarded, Ordering::Relaxed);
+                    for (counter, count) in worker_unified_stats
+                        .spatial_windows
+                        .iter()
+                        .zip(ingress.spatial_windows)
+                    {
                         counter.store(count, Ordering::Relaxed);
                     }
-                    worker_unified_stats.spatial_incomplete.store(ingress.spatial_incomplete, Ordering::Relaxed);
+                    worker_unified_stats
+                        .spatial_incomplete
+                        .store(ingress.spatial_incomplete, Ordering::Relaxed);
                     for (counters, values) in [
                         (&worker_unified_stats.primary_same, ingress.primary_same),
-                        (&worker_unified_stats.primary_previous, ingress.primary_previous),
-                        (&worker_unified_stats.primary_dropped, ingress.primary_dropped),
+                        (
+                            &worker_unified_stats.primary_previous,
+                            ingress.primary_previous,
+                        ),
+                        (
+                            &worker_unified_stats.primary_dropped,
+                            ingress.primary_dropped,
+                        ),
                     ] {
                         for (counter, count) in counters.iter().zip(values) {
                             counter.store(count, Ordering::Relaxed);
                         }
                     }
-                    worker_unified_stats.spatial_late.store(ingress.spatial_late, Ordering::Relaxed);
-                    worker_unified_stats.spatial_duplicates.store(ingress.spatial_duplicates, Ordering::Relaxed);
-                    worker_unified_stats.spatial_untimed.store(ingress.spatial_untimed, Ordering::Relaxed);
-                    for (counter, count) in worker_unified_stats.spatial_window_closures.iter().zip(ingress.spatial_window_closures) {
+                    worker_unified_stats
+                        .spatial_late
+                        .store(ingress.spatial_late, Ordering::Relaxed);
+                    worker_unified_stats
+                        .spatial_duplicates
+                        .store(ingress.spatial_duplicates, Ordering::Relaxed);
+                    worker_unified_stats
+                        .spatial_untimed
+                        .store(ingress.spatial_untimed, Ordering::Relaxed);
+                    for (counter, count) in worker_unified_stats
+                        .spatial_window_closures
+                        .iter()
+                        .zip(ingress.spatial_window_closures)
+                    {
                         counter.store(count, Ordering::Relaxed);
                     }
-                    worker_unified_stats.spatial_over_with_late_input.store(ingress.spatial_over_with_late_input, Ordering::Relaxed);
+                    worker_unified_stats
+                        .spatial_over_with_late_input
+                        .store(ingress.spatial_over_with_late_input, Ordering::Relaxed);
                 }
-                for packet in packets.into_iter().flatten() { packet.recycle(&worker_free); }
+                for packet in packets.into_iter().flatten() {
+                    packet.recycle(&worker_free);
+                }
                 if let Err(error) = result {
                     stats.error = Some(error);
                     worker_failed.store(1, Ordering::Release);
@@ -1379,49 +1871,82 @@ impl Pipeline {
                 }
                 stats.processed += 1;
                 stats.work.add(begin.elapsed().as_nanos() as u64);
-                let (decode,metadata,dsp)=engine.timing();
-                stats.decode.add(decode);stats.metadata.add(metadata);stats.dsp.add(dsp);
+                let (decode, metadata, dsp) = engine.timing();
+                stats.decode.add(decode);
+                stats.metadata.add(metadata);
+                stats.dsp.add(dsp);
             }
             if stats.error.is_none() {
-                let result=(||->Result<(),String>{
-                    let tail=engine.finish()?;
-                    for chunk in tail.chunks(n as usize*channels){
+                let result = (|| -> Result<(), String> {
+                    let tail = engine.finish()?;
+                    for chunk in tail.chunks(n as usize * channels) {
                         // EOS is non-realtime. Bound memory as before and let the
                         // writer drain; never truncate the renderer's 512-frame tail.
-                        let mut out=out_free_rx.lock().unwrap().recv().map_err(|_|"Writer failed during tail".to_string())?;
-                        out.data.resize(chunk.len(),0.);out.data.copy_from_slice(chunk);
-                        let frames=(chunk.len()/channels) as u64;
-                        out_tx.send(OutputPacket{data:out,sequence:0,capture_ns:0,render_ns:0,queued:Instant::now()}).map_err(|_|"Writer failed during tail".to_string())?;
-                        stats.tail_packets+=1;stats.tail_frames+=frames;
+                        let mut out = out_free_rx
+                            .lock()
+                            .unwrap()
+                            .recv()
+                            .map_err(|_| "Writer failed during tail".to_string())?;
+                        out.data.resize(chunk.len(), 0.);
+                        out.data.copy_from_slice(chunk);
+                        let frames = (chunk.len() / channels) as u64;
+                        out_tx
+                            .send(OutputPacket {
+                                data: out,
+                                sequence: 0,
+                                capture_ns: 0,
+                                render_ns: 0,
+                                queued: Instant::now(),
+                            })
+                            .map_err(|_| "Writer failed during tail".to_string())?;
+                        stats.tail_packets += 1;
+                        stats.tail_frames += frames;
                     }
                     Ok(())
                 })();
-                if let Err(e)=result{stats.error=Some(e);worker_failed.store(1,Ordering::Release);}
+                if let Err(e) = result {
+                    stats.error = Some(e);
+                    worker_failed.store(1, Ordering::Release);
+                }
             }
             if !task.handle.is_null() {
                 stats.mmcss_reverted = unsafe { AvRevertMmThreadCharacteristics(task.handle) } != 0;
-                if stats.mmcss_reverted { task.handle = std::ptr::null_mut(); }
-                else { stats.error = Some("Renderer MMCSS revert failed".into()); worker_failed.store(1, Ordering::Release); }
+                if stats.mmcss_reverted {
+                    task.handle = std::ptr::null_mut();
+                } else {
+                    stats.error = Some("Renderer MMCSS revert failed".into());
+                    worker_failed.store(1, Ordering::Release);
+                }
             }
             drop(out_tx);
             match writer.join() {
-                Ok(Ok(w)) => { stats.written = w.written; stats.writer = w; },
+                Ok(Ok(w)) => {
+                    stats.written = w.written;
+                    stats.writer = w;
+                }
                 Ok(Err(e)) => stats.error = Some(e),
                 Err(_) => stats.error = Some("Writer panic".to_string()),
             }
             drop(out_free_rx);
             if let Some(ingress) = &ingress {
-                for (counter, count) in worker_unified_stats.primary_dropped.iter().zip(ingress.primary_dropped) {
+                for (counter, count) in worker_unified_stats
+                    .primary_dropped
+                    .iter()
+                    .zip(ingress.primary_dropped)
+                {
                     counter.store(count, Ordering::Relaxed);
                 }
-                worker_unified_stats.discarded.store(ingress.discarded, Ordering::Relaxed);
+                worker_unified_stats
+                    .discarded
+                    .store(ingress.discarded, Ordering::Relaxed);
             }
             stats.ingress_discarded = ingress.map_or(0, |i| i.discarded);
             stats.mapping = engine.mapping();
             stats
         });
         Ok(Self {
-            progress,recording:recording_report,
+            progress,
+            recording: recording_report,
             layout,
             lira,
             notebook_post,
@@ -1429,8 +1954,8 @@ impl Pipeline {
             reference,
             sink,
             pool_sink,
-            #[cfg(feature="aoip-output")]
-            aoip:None,
+            #[cfg(feature = "aoip-output")]
+            aoip: None,
             telemetry,
             object_telemetry,
             tx: Some(tx),
@@ -1455,7 +1980,9 @@ impl Pipeline {
     }
     fn finish(&mut self) {
         self.tx.take();
-        if let Some(wake) = &self.render_wake { wake.notify(); }
+        if let Some(wake) = &self.render_wake {
+            wake.notify();
+        }
         let stats = match self.worker.take().unwrap().join() {
             Ok(s) => s,
             Err(_) => {
@@ -1484,7 +2011,19 @@ impl Pipeline {
                 )
             })
             .unwrap_or("null".into());
-        let mapping_json=if self.lira {"null".into()} else {format!("{{\"creates\":{},\"retires\":{},\"positionUpdates\":{},\"unknownPositionBlocks\":{},\"maxDynamic\":{},\"maxStatic\":{}}}",stats.mapping.creates,stats.mapping.retires,stats.mapping.updates,stats.mapping.unknown,stats.mapping.max_dynamic,stats.mapping.max_static)};
+        let mapping_json = if self.lira {
+            "null".into()
+        } else {
+            format!(
+                "{{\"creates\":{},\"retires\":{},\"positionUpdates\":{},\"unknownPositionBlocks\":{},\"maxDynamic\":{},\"maxStatic\":{}}}",
+                stats.mapping.creates,
+                stats.mapping.retires,
+                stats.mapping.updates,
+                stats.mapping.unknown,
+                stats.mapping.max_dynamic,
+                stats.mapping.max_static
+            )
+        };
         self.report = format!(
             "{{\"passed\":{passed},\"enqueued\":{enqueued},\"consumed\":{},\"written\":{},\"queueDropped\":{dropped},\"queueCapacity\":{},\"error\":{error},\"threadStopped\":true,\"processedFrames\":{},\"mapping\":{},\"workMs\":{},\"decodeMs\":{},\"metadataMs\":{},\"dspMs\":{},\"queueWaitMs\":{},\"scope\":\"Native packet worker; output serialization/enqueue included, live output handoff independent of optional best-effort recorder; histogram 1us, percentile ceiling 50ms; optional reliable output sink, device status reported by host\"}}",
             stats.processed,
@@ -1493,30 +2032,68 @@ impl Pipeline {
             stats.mapping.frames,
             mapping_json,
             stats.work.json(),
-            if self.lira {"null".into()} else {stats.decode.json()},
-            if self.lira {"null".into()} else {stats.metadata.json()},
-            if self.lira {"null".into()} else {stats.dsp.json()},
+            if self.lira {
+                "null".into()
+            } else {
+                stats.decode.json()
+            },
+            if self.lira {
+                "null".into()
+            } else {
+                stats.metadata.json()
+            },
+            if self.lira {
+                "null".into()
+            } else {
+                stats.dsp.json()
+            },
             stats.queue.json()
         );
         self.report.pop();
-        self.report.push_str(&format!(",\"pcmRecording\":{}",self.recording.lock().unwrap()));
-        self.report.push_str(&format!(",\"renderStartToReadyMs\":{}", stats.render_execution.json()));
+        self.report.push_str(&format!(
+            ",\"pcmRecording\":{}",
+            self.recording.lock().unwrap()
+        ));
+        self.report.push_str(&format!(
+            ",\"renderStartToReadyMs\":{}",
+            stats.render_execution.json()
+        ));
         if let Some([to_seal, after_seal, gate_wait, after_gate]) = &stats.spatial_boundary_timing {
             self.report.push_str(&format!(",\"spatialBoundaryMs\":{{\"firstIngressToSeal\":{},\"sealToRenderStart\":{},\"gateAfterSeal\":{},\"eligibleToRenderStart\":{}}}", to_seal.json(), after_seal.json(), gate_wait.json(), after_gate.json()));
         }
-        if self.unified { self.report.push_str(&format!(",\"unifiedInput\":true,\"inputPacketsConsumed\":{},\"ingressDiscarded\":{}",stats.input_packets,stats.ingress_discarded)); }
-        #[cfg(feature="aoip-output")]
-        if let Some(m)=&self.aoip {
+        if self.unified {
+            self.report.push_str(&format!(
+                ",\"unifiedInput\":true,\"inputPacketsConsumed\":{},\"ingressDiscarded\":{}",
+                stats.input_packets, stats.ingress_discarded
+            ));
+        }
+        #[cfg(feature = "aoip-output")]
+        if let Some(m) = &self.aoip {
             self.report.push_str(&format!(",\"aoipOutput\":{{\"mode\":\"native-pool\",\"fault\":{},\"acceptedBlocks\":{},\"recycledBlocks\":{},\"sentPackets\":{},\"drained\":{},\"txLatencyNs\":4000000,\"clockMatching\":\"not-yet-implemented\"}}",
                 m.fault.load(Ordering::Acquire),m.accepted.load(Ordering::Relaxed),m.recycled.load(Ordering::Relaxed),m.sent.load(Ordering::Relaxed),m.drained.load(Ordering::Acquire)));
         }
-        self.report.push_str(&format!(",\"outputLayout\":\"{}\",\"outputChannels\":{}",self.layout.id,self.layout.channels));
+        self.report.push_str(&format!(
+            ",\"outputLayout\":\"{}\",\"outputChannels\":{}",
+            self.layout.id, self.layout.channels
+        ));
         self.report.push_str(&format!(",\"renderer\":\"{}\",\"rendererMode\":{},\"rendererDelayFrames\":{},\"rendererTailFrames\":{},\"outputFrames\":{}",if self.lira {"lira"} else {"roar"},if self.lira {"null"} else {"\"olr\""},if self.lira {512} else {0},stats.tail_frames,stats.writer.frames));
-        self.report.push_str(&format!(",\"rendererOutputLayout\":\"{}\",\"notebookPostProcessing\":{}",if self.notebook_post{"7.1.4"}else{self.layout.id},if self.notebook_post{"{\"placement\":\"lsac-adapter\",\"inputChannels\":12,\"outputChannels\":2}"}else{"null"}));
+        self.report.push_str(&format!(
+            ",\"rendererOutputLayout\":\"{}\",\"notebookPostProcessing\":{}",
+            if self.notebook_post {
+                "7.1.4"
+            } else {
+                self.layout.id
+            },
+            if self.notebook_post {
+                "{\"placement\":\"lsac-adapter\",\"inputChannels\":12,\"outputChannels\":2}"
+            } else {
+                "null"
+            }
+        ));
         if self.lira {
             self.report.push_str(",\"positionMapping\":{\"mode\":\"backend-room-projection\",\"negativeHeight\":\"floor\",\"outsideRoom\":\"uniform-extent-projection\"}");
         } else {
-        self.report.push_str(&format!(",\"positionMapping\":{{\"mode\":\"{}\",\"reference\":{},\"units\":\"source-coordinate-units-per-OLR-unit\",\"physicalCalibration\":false}}", if self.scaled { "scaled" } else { "direction" }, self.reference));
+            self.report.push_str(&format!(",\"positionMapping\":{{\"mode\":\"{}\",\"reference\":{},\"units\":\"source-coordinate-units-per-OLR-unit\",\"physicalCalibration\":false}}", if self.scaled { "scaled" } else { "direction" }, self.reference));
         }
         self.report.push_str(&format!(",\"rendererScheduling\":{{\"threadId\":{},\"requested\":{},\"registered\":{},\"prioritySet\":{},\"reverted\":{}}}", stats.thread_id, stats.mmcss_requested, stats.mmcss_registered, stats.mmcss_priority, stats.mmcss_reverted));
         self.report.push_str(&format!(",\"outputHandoffScheduling\":{{\"threadId\":{},\"requested\":{},\"registered\":{},\"prioritySet\":{},\"reverted\":{}}}", stats.writer.thread_id, stats.writer.mmcss_requested, stats.writer.mmcss_registered, stats.writer.mmcss_priority, stats.writer.mmcss_reverted));
@@ -1530,15 +2107,26 @@ impl Pipeline {
 /// Callback PCM is borrowed only until return. Nonzero fails the output writer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_set_output_sink(
-    p: *mut c_void, callback: Option<SinkCallback>, context: *mut c_void,
+    p: *mut c_void,
+    callback: Option<SinkCallback>,
+    context: *mut c_void,
 ) -> i32 {
     status(|| {
-        if p.is_null() { return err("Null pipeline"); }
+        if p.is_null() {
+            return err("Null pipeline");
+        }
         let p = unsafe { &*(p as *const Pipeline) };
-        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 { return err("Set sink before submitting PCM"); }
+        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
+            return err("Set sink before submitting PCM");
+        }
         let mut sink = p.sink.lock().unwrap();
-        if sink.is_some() || callback.is_none() || p.pool_sink.lock().unwrap().is_some() { return err("Output sink already set or null"); }
-        *sink = Some(OutputSink { callback: callback.unwrap(), context: context as usize });
+        if sink.is_some() || callback.is_none() || p.pool_sink.lock().unwrap().is_some() {
+            return err("Output sink already set or null");
+        }
+        *sink = Some(OutputSink {
+            callback: callback.unwrap(),
+            context: context as usize,
+        });
         Ok(())
     })
 }
@@ -1549,17 +2137,34 @@ pub unsafe extern "C" fn nsp_pipeline_set_output_sink(
 /// Rejected publish retains ownership here. Configure before any input submit.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_set_pool_output(
-    p: *mut c_void, process: Option<crate::output_pool::Process>,
-    publish: Option<crate::output_pool::Publish>, context: *mut c_void,
+    p: *mut c_void,
+    process: Option<crate::output_pool::Process>,
+    publish: Option<crate::output_pool::Publish>,
+    context: *mut c_void,
 ) -> i32 {
     status(|| {
-        if p.is_null() { return err("Null pipeline"); }
+        if p.is_null() {
+            return err("Null pipeline");
+        }
         let p = unsafe { &*(p as *const Pipeline) };
-        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 { return err("Set pool before submitting PCM"); }
+        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
+            return err("Set pool before submitting PCM");
+        }
         let legacy = p.sink.lock().unwrap();
         let mut pool = p.pool_sink.lock().unwrap();
-        if legacy.is_some() || pool.is_some() || process.is_none() || publish.is_none() { return err("Pool output already set or null"); }
-        *pool = Some(crate::output_pool::Sink { lsac_eq:None, process, native:None, destination:crate::output_pool::Destination::Device{publish:publish.unwrap(),context:context as usize}, context: context as usize });
+        if legacy.is_some() || pool.is_some() || process.is_none() || publish.is_none() {
+            return err("Pool output already set or null");
+        }
+        *pool = Some(crate::output_pool::Sink {
+            lsac_eq: None,
+            process,
+            native: None,
+            destination: crate::output_pool::Destination::Device {
+                publish: publish.unwrap(),
+                context: context as usize,
+            },
+            context: context as usize,
+        });
         Ok(())
     })
 }
@@ -1567,41 +2172,72 @@ pub unsafe extern "C" fn nsp_pipeline_set_pool_output(
 /// Rust output writer. Only the device publication callback crosses the ABI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output(
-    p:*mut c_void, config:*const crate::output_processing::Config,
-    publish:Option<crate::output_pool::Publish>, context:*mut c_void,
-)->i32 {
-    unsafe { nsp_pipeline_set_native_pool_output_v2(p, config, publish, context, 0., std::ptr::null(), 0) }
+    p: *mut c_void,
+    config: *const crate::output_processing::Config,
+    publish: Option<crate::output_pool::Publish>,
+    context: *mut c_void,
+) -> i32 {
+    unsafe {
+        nsp_pipeline_set_native_pool_output_v2(p, config, publish, context, 0., std::ptr::null(), 0)
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
-    p: *mut c_void, config: *const crate::output_processing::Config,
-    publish: Option<crate::output_pool::Publish>, context: *mut c_void,
-    reference_spl: f64, levels: *const nsp_lsac_adapter::loudness::Level, level_count: usize,
+    p: *mut c_void,
+    config: *const crate::output_processing::Config,
+    publish: Option<crate::output_pool::Publish>,
+    context: *mut c_void,
+    reference_spl: f64,
+    levels: *const nsp_lsac_adapter::loudness::Level,
+    level_count: usize,
 ) -> i32 {
     status(|| {
-        if p.is_null() || config.is_null() || publish.is_none(){return err("Null native output configuration");}
-        let p=unsafe{&*(p as *const Pipeline)};
-        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire)!=0 {return err("Configure native DSP before PCM");}
-        let legacy=p.sink.lock().unwrap();let mut pool=p.pool_sink.lock().unwrap();
-        if legacy.is_some() || pool.is_some(){return err("Output already configured");}
+        if p.is_null() || config.is_null() || publish.is_none() {
+            return err("Null native output configuration");
+        }
+        let p = unsafe { &*(p as *const Pipeline) };
+        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
+            return err("Configure native DSP before PCM");
+        }
+        let legacy = p.sink.lock().unwrap();
+        let mut pool = p.pool_sink.lock().unwrap();
+        if legacy.is_some() || pool.is_some() {
+            return err("Output already configured");
+        }
         let config = unsafe { *config };
-        if config.channels as usize != p.layout.channels { return err("Native DSP/output channel mismatch"); }
-        let mut processor=crate::output_processing::Processor::new(config)?;
+        if config.channels as usize != p.layout.channels {
+            return err("Native DSP/output channel mismatch");
+        }
+        let mut processor = crate::output_processing::Processor::new(config)?;
         let mut lsac_eq = None;
         if level_count != 0 {
-            if levels.is_null() || !(2..=16).contains(&level_count) || !p.notebook_post
-            {
+            if levels.is_null() || !(2..=16).contains(&level_count) || !p.notebook_post {
                 return err("LSAC equal-loudness requires stereo");
             }
             let levels = unsafe { slice::from_raw_parts(levels, level_count) };
-            lsac_eq = Some(nsp_lsac_adapter::loudness::Loudness::new(p.hardware_volume_db.clone(), reference_spl, levels)?);
+            lsac_eq = Some(nsp_lsac_adapter::loudness::Loudness::new(
+                p.hardware_volume_db.clone(),
+                reference_spl,
+                levels,
+            )?);
         }
         processor.enable_live_control(p.unified);
-        if p.unified {
-            if let Some(trace) = PcmTrace::from_sink(publish.unwrap(), context) { let _ = p.trace.set(trace); }
+        if p.unified
+            && let Some(trace) = PcmTrace::from_sink(publish.unwrap(), context)
+        {
+            let _ = p.trace.set(trace);
         }
-        *pool=Some(crate::output_pool::Sink{lsac_eq,process:None,native:Some(processor),destination:crate::output_pool::Destination::Device{publish:publish.unwrap(),context:context as usize},context:context as usize});
+        *pool = Some(crate::output_pool::Sink {
+            lsac_eq,
+            process: None,
+            native: Some(processor),
+            destination: crate::output_pool::Destination::Device {
+                publish: publish.unwrap(),
+                context: context as usize,
+            },
+            context: context as usize,
+        });
         Ok(())
     })
 }
@@ -1614,93 +2250,177 @@ pub unsafe extern "C" fn nsp_pipeline_set_hardware_volume_db(p: *mut c_void, db:
 }
 /// Experimental native network destination; configure before any input submit.
 /// Both configurations are copied during this call; no PCM crosses this ABI.
-#[cfg(feature="aoip-output")]
+#[cfg(feature = "aoip-output")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_set_aoip_output(
-    p:*mut c_void, config:*const crate::output_processing::Config, network:*const crate::output_pool::aoip::NativeConfig,
-)->i32 {
+    p: *mut c_void,
+    config: *const crate::output_processing::Config,
+    network: *const crate::output_pool::aoip::NativeConfig,
+) -> i32 {
     status(|| {
-        if p.is_null() || config.is_null() || network.is_null(){return err("Null AoIP configuration");}
-        let p=unsafe{&mut *(p as *mut Pipeline)};
-        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire)!=0{return err("Configure AoIP before PCM");}
-        let dsp=unsafe{*config};
-        if p.notebook_post || dsp.channels as usize!=p.layout.channels{return err("AoIP requires a core output layout");}
-        let legacy=p.sink.lock().unwrap();let mut pool=p.pool_sink.lock().unwrap();
-        if legacy.is_some() || pool.is_some(){return err("Output already configured");}
-        let network=crate::output_pool::aoip::Config::from_native(unsafe{*network})?;
-        if network.prebuffer_frames>p.capacity.saturating_sub(1)*p.n {
+        if p.is_null() || config.is_null() || network.is_null() {
+            return err("Null AoIP configuration");
+        }
+        let p = unsafe { &mut *(p as *mut Pipeline) };
+        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
+            return err("Configure AoIP before PCM");
+        }
+        let dsp = unsafe { *config };
+        if p.notebook_post || dsp.channels as usize != p.layout.channels {
+            return err("AoIP requires a core output layout");
+        }
+        let legacy = p.sink.lock().unwrap();
+        let mut pool = p.pool_sink.lock().unwrap();
+        if legacy.is_some() || pool.is_some() {
+            return err("Output already configured");
+        }
+        let network = crate::output_pool::aoip::Config::from_native(unsafe { *network })?;
+        if network.prebuffer_frames > p.capacity.saturating_sub(1) * p.n {
             return err("AoIP prebuffer exceeds available native pool capacity");
         }
-        let processor=crate::output_processing::Processor::new(dsp)?;
-        let output=crate::output_pool::aoip::Output::start(network,dsp.channels as usize)?;
-        p.aoip=Some(output.metrics());
-        *pool=Some(crate::output_pool::Sink{lsac_eq:None,process:None,native:Some(processor),destination:crate::output_pool::Destination::Aoip(output),context:0});
+        let processor = crate::output_processing::Processor::new(dsp)?;
+        let output = crate::output_pool::aoip::Output::start(network, dsp.channels as usize)?;
+        p.aoip = Some(output.metrics());
+        *pool = Some(crate::output_pool::Sink {
+            lsac_eq: None,
+            process: None,
+            native: Some(processor),
+            destination: crate::output_pool::Destination::Aoip(output),
+            context: 0,
+        });
         Ok(())
     })
 }
-#[cfg(feature="aoip-output")]
+#[cfg(feature = "aoip-output")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(p:*mut c_void,config:*const crate::output_processing::Config,route:*const c_void,source:u32)->i32{
-    status(||{
-        if p.is_null() || config.is_null(){return err("Null output route configuration");}
-        let p=unsafe{&mut *p.cast::<Pipeline>()};let dsp=unsafe{*config};
-        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire)!=0{return err("Bind route before PCM");}
-        if p.notebook_post || dsp.channels as usize!=p.layout.channels{return err("AoIP route requires a core output layout");}
-        let legacy=p.sink.lock().unwrap();let mut pool=p.pool_sink.lock().unwrap();
-        if legacy.is_some() || pool.is_some(){return err("Output already configured");}
-        let processor=crate::output_processing::Processor::new(dsp)?;
-        let output=unsafe{crate::output_pool::aoip::RoutedOutput::attach(route,source as usize,dsp.channels as usize,p.capacity.saturating_sub(1)*p.n)}?;
-        p.aoip=Some(output.metrics());
-        *pool=Some(crate::output_pool::Sink{lsac_eq:None,process:None,native:Some(processor),destination:crate::output_pool::Destination::RoutedAoip(output),context:0});Ok(())
+pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
+    p: *mut c_void,
+    config: *const crate::output_processing::Config,
+    route: *const c_void,
+    source: u32,
+) -> i32 {
+    status(|| {
+        if p.is_null() || config.is_null() {
+            return err("Null output route configuration");
+        }
+        let p = unsafe { &mut *p.cast::<Pipeline>() };
+        let dsp = unsafe { *config };
+        if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
+            return err("Bind route before PCM");
+        }
+        if p.notebook_post || dsp.channels as usize != p.layout.channels {
+            return err("AoIP route requires a core output layout");
+        }
+        let legacy = p.sink.lock().unwrap();
+        let mut pool = p.pool_sink.lock().unwrap();
+        if legacy.is_some() || pool.is_some() {
+            return err("Output already configured");
+        }
+        let processor = crate::output_processing::Processor::new(dsp)?;
+        let output = unsafe {
+            crate::output_pool::aoip::RoutedOutput::attach(
+                route,
+                source as usize,
+                dsp.channels as usize,
+                p.capacity.saturating_sub(1) * p.n,
+            )
+        }?;
+        p.aoip = Some(output.metrics());
+        *pool = Some(crate::output_pool::Sink {
+            lsac_eq: None,
+            process: None,
+            native: Some(processor),
+            destination: crate::output_pool::Destination::RoutedAoip(output),
+            context: 0,
+        });
+        Ok(())
     })
 }
-#[cfg(feature="aoip-output")]
+#[cfg(feature = "aoip-output")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_aoip_fault(p:*mut c_void)->u32 {
-    if p.is_null(){return u32::MAX;}
-    let p=unsafe{&*(p as *const Pipeline)};
-    p.aoip.as_ref().map_or(0,|m|m.fault.load(Ordering::Acquire))
+pub unsafe extern "C" fn nsp_pipeline_aoip_fault(p: *mut c_void) -> u32 {
+    if p.is_null() {
+        return u32::MAX;
+    }
+    let p = unsafe { &*(p as *const Pipeline) };
+    p.aoip
+        .as_ref()
+        .map_or(0, |m| m.fault.load(Ordering::Acquire))
 }
 #[unsafe(no_mangle)]
 /// Control caller only; do not race finish/destroy. Returns -1 if unsupported/failed.
 pub unsafe extern "C" fn nsp_pipeline_telemetry_enable(p: *mut c_void, enabled: u32) -> i32 {
-    if p.is_null() || enabled > 1 { return -1; }
+    if p.is_null() || enabled > 1 {
+        return -1;
+    }
     let p = unsafe { &*(p as *const Pipeline) };
-    if p.worker.is_none() || !(p.telemetry.enable(enabled != 0) && p.object_telemetry.enable(enabled != 0)) { -1 } else { 0 }
+    if p.worker.is_none()
+        || !(p.telemetry.enable(enabled != 0) && p.object_telemetry.enable(enabled != 0))
+    {
+        -1
+    } else {
+        0
+    }
 }
 #[unsafe(no_mangle)]
 /// Control caller only. Returns required bytes including NUL; never truncates.
-pub unsafe extern "C" fn nsp_pipeline_telemetry_read(p: *mut c_void, out: *mut u8, len: usize) -> usize {
-    if p.is_null() { return 0; }
+pub unsafe extern "C" fn nsp_pipeline_telemetry_read(
+    p: *mut c_void,
+    out: *mut u8,
+    len: usize,
+) -> usize {
+    if p.is_null() {
+        return 0;
+    }
     catch_unwind(AssertUnwindSafe(|| {
         let p = unsafe { &*(p as *const Pipeline) };
         let json = p.telemetry.json();
         let needed = json.len() + 1;
         if !out.is_null() && len >= needed {
             let dest = unsafe { slice::from_raw_parts_mut(out, needed) };
-            dest[..needed - 1].copy_from_slice(json.as_bytes()); dest[needed - 1] = 0;
+            dest[..needed - 1].copy_from_slice(json.as_bytes());
+            dest[needed - 1] = 0;
         }
         needed
-    })).unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 #[unsafe(no_mangle)]
 /// Non-RT caller only, serialized with finish/destroy. No consume on size query.
 pub unsafe extern "C" fn nsp_pipeline_tap_read(p: *mut c_void, out: *mut u8, len: usize) -> usize {
-    if p.is_null() { return 0; }
+    if p.is_null() {
+        return 0;
+    }
     catch_unwind(AssertUnwindSafe(|| {
         let p = unsafe { &*(p as *const Pipeline) };
-        let dest = if out.is_null() { &mut [] } else { unsafe { slice::from_raw_parts_mut(out, len) } };
+        let dest = if out.is_null() {
+            &mut []
+        } else {
+            unsafe { slice::from_raw_parts_mut(out, len) }
+        };
         p.telemetry.read(dest)
-    })).unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_object_tap_read(p: *mut c_void, out: *mut u8, len: usize) -> usize {
-    if p.is_null() { return 0; }
+pub unsafe extern "C" fn nsp_pipeline_object_tap_read(
+    p: *mut c_void,
+    out: *mut u8,
+    len: usize,
+) -> usize {
+    if p.is_null() {
+        return 0;
+    }
     catch_unwind(AssertUnwindSafe(|| {
         let p = unsafe { &*(p as *const Pipeline) };
-        let dest = if out.is_null() { &mut [] } else { unsafe { slice::from_raw_parts_mut(out, len) } };
+        let dest = if out.is_null() {
+            &mut []
+        } else {
+            unsafe { slice::from_raw_parts_mut(out, len) }
+        };
         p.object_telemetry.read(dest)
-    })).unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_create(
@@ -1728,25 +2448,63 @@ pub unsafe extern "C" fn nsp_pipeline_create(
 /// ROAR/OLR additive entry. scaled=1 preserves radius with a uniform reference divisor;
 /// the legacy create entry retains direction semantics. No physical room model.
 pub unsafe extern "C" fn nsp_pipeline_create_with_position_mapping(
-    n: u32, capacity: u32, grouped: u32, gain: u32,
-    scaled: u32, reference: f64, path: *const c_char,
+    n: u32,
+    capacity: u32,
+    grouped: u32,
+    gain: u32,
+    scaled: u32,
+    reference: f64,
+    path: *const c_char,
 ) -> *mut c_void {
-    if path.is_null() || scaled > 1 || (scaled == 0 && reference != 1.) { return std::ptr::null_mut(); }
+    if path.is_null() || scaled > 1 || (scaled == 0 && reference != 1.) {
+        return std::ptr::null_mut();
+    }
     catch_unwind(|| {
-        let path = unsafe { CStr::from_ptr(path) }.to_str().map_err(|e| e.to_string())?;
-        Pipeline::with_position_mapping(n, capacity as usize, grouped != 0, gain != 0, scaled != 0, reference, path)
-            .map(|p| Box::into_raw(Box::new(p)) as *mut c_void)
-    }).ok().and_then(Result::ok).unwrap_or(std::ptr::null_mut())
+        let path = unsafe { CStr::from_ptr(path) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        Pipeline::with_position_mapping(
+            n,
+            capacity as usize,
+            grouped != 0,
+            gain != 0,
+            scaled != 0,
+            reference,
+            path,
+        )
+        .map(|p| Box::into_raw(Box::new(p)) as *mut c_void)
+    })
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(std::ptr::null_mut())
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_create_spatial(n:u32,capacity:u32,dll:*const c_char,path:*const c_char)->*mut c_void{
-    if dll.is_null()||path.is_null(){return std::ptr::null_mut();}
-    catch_unwind(||{
-        let dll=unsafe{CStr::from_ptr(dll)}.to_str().map_err(|e|e.to_string())?;
-        let path=unsafe{CStr::from_ptr(path)}.to_str().map_err(|e|e.to_string())?;
-        let engine=Backend::Lira(crate::spatial_input::Spatial::new(n,dll)?,Mapping::default());
-        Pipeline::with_backend(n,capacity as usize,false,1.,path,engine).map(|p|Box::into_raw(Box::new(p)) as *mut c_void)
-    }).ok().and_then(Result::ok).unwrap_or(std::ptr::null_mut())
+pub unsafe extern "C" fn nsp_pipeline_create_spatial(
+    n: u32,
+    capacity: u32,
+    dll: *const c_char,
+    path: *const c_char,
+) -> *mut c_void {
+    if dll.is_null() || path.is_null() {
+        return std::ptr::null_mut();
+    }
+    catch_unwind(|| {
+        let dll = unsafe { CStr::from_ptr(dll) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        let path = unsafe { CStr::from_ptr(path) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        let engine = Backend::Lira(
+            crate::spatial_input::Spatial::new(n, dll)?,
+            Mapping::default(),
+        );
+        Pipeline::with_backend(n, capacity as usize, false, 1., path, engine)
+            .map(|p| Box::into_raw(Box::new(p)) as *mut c_void)
+    })
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(std::ptr::null_mut())
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_submit(
@@ -1760,9 +2518,16 @@ pub unsafe extern "C" fn nsp_pipeline_submit(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_submit_timed(
-    p: *mut c_void, seq: u64, count: u32, data: *const u8, len: usize, capture_ns: u64,
+    p: *mut c_void,
+    seq: u64,
+    count: u32,
+    data: *const u8,
+    len: usize,
+    capture_ns: u64,
 ) -> i32 {
-    if capture_ns == 0 || capture_ns > qpc_ns() { return -1; }
+    if capture_ns == 0 || capture_ns > qpc_ns() {
+        return -1;
+    }
     unsafe { submit_packet(p, 0, seq, count, data, len, capture_ns, 0) }
 }
 
@@ -1775,39 +2540,75 @@ pub unsafe extern "C" fn nsp_pipeline_input(p: *mut c_void, lane: u32) -> *mut c
     if !pipeline.unified {
         return std::ptr::null_mut();
     }
-    std::ptr::from_ref(&pipeline.inputs[lane as usize]).cast_mut().cast()
+    std::ptr::from_ref(&pipeline.inputs[lane as usize])
+        .cast_mut()
+        .cast()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_submit_input(
-    input: *mut c_void, seq: u64, count: u32, data: *const u8, len: usize,
+    input: *mut c_void,
+    seq: u64,
+    count: u32,
+    data: *const u8,
+    len: usize,
 ) -> i32 {
     unsafe { nsp_pipeline_submit_input_timed(input, seq, count, data, len, 0) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_submit_input_timed(
-    input: *mut c_void, seq: u64, count: u32, data: *const u8, len: usize, capture_ns: u64,
+    input: *mut c_void,
+    seq: u64,
+    count: u32,
+    data: *const u8,
+    len: usize,
+    capture_ns: u64,
 ) -> i32 {
     unsafe { submit_input(input, seq, count, data, len, capture_ns, 0) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_submit_input_leased(
-    input: *mut c_void, seq: u64, count: u32, data: *const u8, len: usize,
-    capture_ns: u64, source_lease: u64,
+    input: *mut c_void,
+    seq: u64,
+    count: u32,
+    data: *const u8,
+    len: usize,
+    capture_ns: u64,
+    source_lease: u64,
 ) -> i32 {
-    if source_lease == 0 { return -1; }
+    if source_lease == 0 {
+        return -1;
+    }
     unsafe { submit_input(input, seq, count, data, len, capture_ns, source_lease) }
 }
 
 unsafe fn submit_input(
-    input: *mut c_void, seq: u64, count: u32, data: *const u8, len: usize,
-    capture_ns: u64, source_lease: u64,
+    input: *mut c_void,
+    seq: u64,
+    count: u32,
+    data: *const u8,
+    len: usize,
+    capture_ns: u64,
+    source_lease: u64,
 ) -> i32 {
-    if input.is_null() || (capture_ns != 0 && capture_ns > qpc_ns()) { return -1; }
+    if input.is_null() || (capture_ns != 0 && capture_ns > qpc_ns()) {
+        return -1;
+    }
     let input = unsafe { &*input.cast::<InputHandle>() };
-    unsafe { submit_packet(input.pipeline as *mut c_void, input.lane, seq, count, data, len, capture_ns, source_lease) }
+    unsafe {
+        submit_packet(
+            input.pipeline as *mut c_void,
+            input.lane,
+            seq,
+            count,
+            data,
+            len,
+            capture_ns,
+            source_lease,
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1817,31 +2618,62 @@ pub unsafe extern "C" fn nsp_pipeline_request_primary_lane(p: *mut c_void, lane:
         lane if (0..crate::unified_input::PCM as i32).contains(&lane) => lane as usize,
         _ => return -1,
     };
-    let Some(pipeline) = (unsafe { p.cast::<Pipeline>().as_ref() }) else { return -1 };
-    let Some(wake) = &pipeline.render_wake else { return -1 };
+    let Some(pipeline) = (unsafe { p.cast::<Pipeline>().as_ref() }) else {
+        return -1;
+    };
+    let Some(wake) = &pipeline.render_wake else {
+        return -1;
+    };
     pipeline.primary_request.store(request, Ordering::Release);
     wake.notify();
     0
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_unified_stats(p: *mut c_void, output: *mut u8, len: usize) -> usize {
-    if p.is_null() || output.is_null() { return 0; }
+pub unsafe extern "C" fn nsp_pipeline_unified_stats(
+    p: *mut c_void,
+    output: *mut u8,
+    len: usize,
+) -> usize {
+    if p.is_null() || output.is_null() {
+        return 0;
+    }
     let pipeline = unsafe { &*p.cast::<Pipeline>() };
-    if !pipeline.unified { return 0; }
+    if !pipeline.unified {
+        return 0;
+    }
     let stats = &pipeline.unified_stats;
-    let spatial = std::array::from_fn::<_, { crate::unified_input::PCM }, _>(|i| stats.source_blocks[i].load(Ordering::Relaxed));
-    let pcm_by_lane = std::array::from_fn::<_, { crate::unified_input::PCM_LANES }, _>(|i| stats.source_blocks[crate::unified_input::PCM + i].load(Ordering::Relaxed));
+    let spatial = std::array::from_fn::<_, { crate::unified_input::PCM }, _>(|i| {
+        stats.source_blocks[i].load(Ordering::Relaxed)
+    });
+    let pcm_by_lane = std::array::from_fn::<_, { crate::unified_input::PCM_LANES }, _>(|i| {
+        stats.source_blocks[crate::unified_input::PCM + i].load(Ordering::Relaxed)
+    });
     let pcm: u64 = pcm_by_lane.iter().sum();
-    let windows = stats.spatial_windows.each_ref().map(|count| count.load(Ordering::Relaxed));
+    let windows = stats
+        .spatial_windows
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
     let incomplete = stats.spatial_incomplete.load(Ordering::Relaxed);
     let late = stats.spatial_late.load(Ordering::Relaxed);
     let duplicates = stats.spatial_duplicates.load(Ordering::Relaxed);
     let untimed = stats.spatial_untimed.load(Ordering::Relaxed);
-    let closures = stats.spatial_window_closures.each_ref().map(|count| count.load(Ordering::Relaxed));
-    let primary_same = stats.primary_same.each_ref().map(|count| count.load(Ordering::Relaxed));
-    let primary_previous = stats.primary_previous.each_ref().map(|count| count.load(Ordering::Relaxed));
-    let primary_dropped = stats.primary_dropped.each_ref().map(|count| count.load(Ordering::Relaxed));
+    let closures = stats
+        .spatial_window_closures
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
+    let primary_same = stats
+        .primary_same
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
+    let primary_previous = stats
+        .primary_previous
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
+    let primary_dropped = stats
+        .primary_dropped
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
     let late_input = stats.spatial_over_with_late_input.load(Ordering::Relaxed);
     let pool_max = stats.output_pool_acquire_max_ns.load(Ordering::Relaxed);
     let tap_truncated_records = stats.object_tap_truncated_records.load(Ordering::Relaxed);
@@ -1849,17 +2681,37 @@ pub unsafe extern "C" fn nsp_pipeline_unified_stats(p: *mut c_void, output: *mut
     let wake = pipeline.render_wake.as_ref().unwrap().stats();
     let wake_report = format!(
         "{{\"timerMode\":\"{}\",\"highResolutionCreateError\":{},\"standardCreateError\":{},\"timedWaits\":{},\"eventWakes\":{},\"timerWakes\":{},\"fallbackWaits\":{},\"fallbackTimeouts\":{},\"timerArmFailures\":{},\"waitFailures\":{},\"notifyFailures\":{},\"lastTimerArmError\":{},\"lastWaitError\":{},\"lastWaitResult\":{},\"lastNotifyError\":{},\"deadlineWakes\":{},\"deadlineOverrunNsTotal\":{},\"deadlineOverrunNsMax\":{}}}",
-        wake.timer_mode, wake.high_resolution_create_error, wake.standard_create_error,
-        wake.timed_waits, wake.event_wakes, wake.timer_wakes, wake.fallback_waits,
-        wake.fallback_timeouts, wake.timer_arm_failures, wake.wait_failures, wake.notify_failures,
-        wake.last_timer_arm_error, wake.last_wait_error, wake.last_wait_result, wake.last_notify_error,
-        wake.deadline_wakes, wake.deadline_overrun_ns_total, wake.deadline_overrun_ns_max,
+        wake.timer_mode,
+        wake.high_resolution_create_error,
+        wake.standard_create_error,
+        wake.timed_waits,
+        wake.event_wakes,
+        wake.timer_wakes,
+        wake.fallback_waits,
+        wake.fallback_timeouts,
+        wake.timer_arm_failures,
+        wake.wait_failures,
+        wake.notify_failures,
+        wake.last_timer_arm_error,
+        wake.last_wait_error,
+        wake.last_wait_result,
+        wake.last_notify_error,
+        wake.deadline_wakes,
+        wake.deadline_overrun_ns_total,
+        wake.deadline_overrun_ns_max,
     );
-    let (expansion_drops, prepared_space, prepared_pcm, object_budget_drops) = pipeline.expansion.as_ref().map_or((0, 8, 8, 0), |expansion| {
-        let ready = expansion.ready.load(Ordering::Acquire);
-        (expansion.skipped.load(Ordering::Relaxed), (ready & 0xff).count_ones(), (ready >> 8).count_ones(),
-            expansion.object_budget_drops.load(Ordering::Relaxed))
-    });
+    let (expansion_drops, prepared_space, prepared_pcm, object_budget_drops) = pipeline
+        .expansion
+        .as_ref()
+        .map_or((0, 8, 8, 0), |expansion| {
+            let ready = expansion.ready.load(Ordering::Acquire);
+            (
+                expansion.skipped.load(Ordering::Relaxed),
+                (ready & 0xff).count_ones(),
+                (ready >> 8).count_ones(),
+                expansion.object_budget_drops.load(Ordering::Relaxed),
+            )
+        });
     let report = format!(
         "{{\"objectTapTruncatedRecords\":{tap_truncated_records},\"objectTapTruncatedBlocks\":{tap_truncated_blocks},\"expansionDrops\":{expansion_drops},\"objectBudgetDrops\":{object_budget_drops},\"preparedSpatialSlots\":{prepared_space},\"preparedPcmSlots\":{prepared_pcm},\"spatialBlocks\":{spatial:?},\"pcmBlocks\":{pcm},\"pcmBlocksByLane\":{pcm_by_lane:?},\"spatialSealBucketsUs200300400500Over\":{windows:?},\"spatialIncompleteBatches\":{incomplete},\"spatialLateBlocks\":{late},\"spatialDuplicateBlocks\":{duplicates},\"spatialUntimedBlocks\":{untimed},\"spatialWindowClosuresUs200300400500\":{closures:?},\"spatialOver500WithLateInput\":{late_input},\"outputPoolAcquireMaxNs\":{pool_max},\"renderWake\":{wake_report},\"primarySameByLane\":{primary_same:?},\"primaryPreviousByLane\":{primary_previous:?},\"primaryDroppedByLane\":{primary_dropped:?},\"mixedBlocks\":{},\"discardedBlocks\":{},\"queueRejected\":{},\"rendererFailed\":{},\"pcmUpmixLoaded\":{},\"upmixedPcmBlocks\":{},\"upmixedWithSpatialBlocks\":{},\"pcmUpmixFallbackBlocks\":{},\"pcmUpmixWorker\":{},\"limiter\":{}}}",
         stats.mixed_blocks.load(Ordering::Relaxed),
@@ -1870,22 +2722,42 @@ pub unsafe extern "C" fn nsp_pipeline_unified_stats(p: *mut c_void, output: *mut
         stats.upmixed.load(Ordering::Relaxed),
         stats.upmixed_with_spatial.load(Ordering::Relaxed),
         stats.upmix_fallback.load(Ordering::Relaxed),
-        if stats.upmix_loaded { crate::joint::status() } else { "null".into() },
+        if stats.upmix_loaded {
+            crate::joint::status()
+        } else {
+            "null".into()
+        },
         crate::limiter_control::status(),
     );
-    if report.len() > len { return 0; }
+    if report.len() > len {
+        return 0;
+    }
     unsafe { std::ptr::copy_nonoverlapping(report.as_ptr(), output, report.len()) };
     report.len()
 }
 
-unsafe fn submit_packet(p: *mut c_void, lane: usize, seq: u64, count: u32, data: *const u8, len: usize, capture_ns: u64, source_lease: u64) -> i32 {
+unsafe fn submit_packet(
+    p: *mut c_void,
+    lane: usize,
+    seq: u64,
+    count: u32,
+    data: *const u8,
+    len: usize,
+    capture_ns: u64,
+    source_lease: u64,
+) -> i32 {
     status(|| {
         if p.is_null() || data.is_null() {
             return err("Null packet");
         }
         let p = unsafe { &*(p as *const Pipeline) };
         if count == 0
-            || count as usize > if lane < crate::unified_input::PCM { SLOTS } else { PCM_CHANNELS }
+            || count as usize
+                > if lane < crate::unified_input::PCM {
+                    SLOTS
+                } else {
+                    PCM_CHANNELS
+                }
             || len != count as usize * (32 + p.n * 4)
             || p.failed.load(Ordering::Acquire) != 0
         {
@@ -1910,13 +2782,17 @@ unsafe fn submit_packet(p: *mut c_void, lane: usize, seq: u64, count: u32, data:
             upmix_ticket: None,
             upmix_eligible: false,
         };
-        if lane == crate::unified_input::PCM {
-            if let Some(trace) = p.trace.get() { trace.mark(TraceEvent::PcmSubmit, seq, capture_ns, 0); }
+        if lane == crate::unified_input::PCM
+            && let Some(trace) = p.trace.get()
+        {
+            trace.mark(TraceEvent::PcmSubmit, seq, capture_ns, 0);
         }
         match p.tx.as_ref().ok_or("Pipeline finished")?.try_send(packet) {
             Ok(()) => {
                 p.enqueued.fetch_add(1, Ordering::Relaxed);
-                if let Some(wake) = &p.render_wake { wake.notify(); }
+                if let Some(wake) = &p.render_wake {
+                    wake.notify();
+                }
                 Ok(())
             }
             Err(TrySendError::Full(mut pkt)) | Err(TrySendError::Disconnected(mut pkt)) => {
@@ -1960,84 +2836,293 @@ pub unsafe extern "C" fn nsp_pipeline_destroy(p: *mut c_void) {
 
 /// Additive layout-aware creation. Legacy exports retain exactly 7.1.4.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_create_layout(n:u32,capacity:u32,code:u32,scaled:u32,reference:f64,dll:*const c_char,path:*const c_char)->*mut c_void{
-    if path.is_null() || scaled>1 || (scaled==0 && reference!=1.) {return std::ptr::null_mut();}
-    catch_unwind(||->Result<*mut c_void,String>{
-        let path=unsafe{CStr::from_ptr(path)}.to_str().map_err(|e|e.to_string())?;
-        let engine=if dll.is_null(){Backend::Roar(RoarMode::Olr(Engine::new_layout(n,48000,false,false,scaled!=0,reference,code)?))}
-            else {let dll=unsafe{CStr::from_ptr(dll)}.to_str().map_err(|e|e.to_string())?;Backend::Lira(crate::spatial_input::Spatial::new_layout(n,dll,code)?,Mapping::default())};
-        Pipeline::with_backend(n,capacity as usize,scaled!=0,reference,path,engine).map(|p|Box::into_raw(Box::new(p)).cast())
-    }).ok().and_then(Result::ok).unwrap_or(std::ptr::null_mut())
+pub unsafe extern "C" fn nsp_pipeline_create_layout(
+    n: u32,
+    capacity: u32,
+    code: u32,
+    scaled: u32,
+    reference: f64,
+    dll: *const c_char,
+    path: *const c_char,
+) -> *mut c_void {
+    if path.is_null() || scaled > 1 || (scaled == 0 && reference != 1.) {
+        return std::ptr::null_mut();
+    }
+    catch_unwind(|| -> Result<*mut c_void, String> {
+        let path = unsafe { CStr::from_ptr(path) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        let engine = if dll.is_null() {
+            Backend::Roar(RoarMode::Olr(Engine::new_layout(
+                n,
+                48000,
+                false,
+                false,
+                scaled != 0,
+                reference,
+                code,
+            )?))
+        } else {
+            let dll = unsafe { CStr::from_ptr(dll) }
+                .to_str()
+                .map_err(|e| e.to_string())?;
+            Backend::Lira(
+                crate::spatial_input::Spatial::new_layout(n, dll, code)?,
+                Mapping::default(),
+            )
+        };
+        Pipeline::with_backend(n, capacity as usize, scaled != 0, reference, path, engine)
+            .map(|p| Box::into_raw(Box::new(p)).cast())
+    })
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]
 /// Live host entry: no recording by default; explicit recording is best effort.
-pub unsafe extern "C" fn nsp_pipeline_create_live(n:u32,capacity:u32,code:u32,scaled:u32,reference:f64,dll:*const c_char,path:*const c_char,record:u32)->*mut c_void{
-    if path.is_null() || record>1 || scaled>1 || (scaled==0 && reference!=1.) {return std::ptr::null_mut();}
-    catch_unwind(||->Result<*mut c_void,String>{
-        let path=unsafe{CStr::from_ptr(path)}.to_str().map_err(|e|e.to_string())?;
-        let engine=if dll.is_null(){Backend::Roar(RoarMode::Olr(Engine::new_layout(n,48000,false,false,scaled!=0,reference,code)?))}
-            else{let dll=unsafe{CStr::from_ptr(dll)}.to_str().map_err(|e|e.to_string())?;Backend::Lira(crate::spatial_input::Spatial::new_layout(n,dll,code)?,Mapping::default())};
-        Pipeline::with_recording(n,capacity as usize,scaled!=0,reference,path,engine,record!=0,false).map(|p|Box::into_raw(Box::new(p)).cast())
-    }).ok().and_then(Result::ok).unwrap_or(std::ptr::null_mut())
+pub unsafe extern "C" fn nsp_pipeline_create_live(
+    n: u32,
+    capacity: u32,
+    code: u32,
+    scaled: u32,
+    reference: f64,
+    dll: *const c_char,
+    path: *const c_char,
+    record: u32,
+) -> *mut c_void {
+    if path.is_null() || record > 1 || scaled > 1 || (scaled == 0 && reference != 1.) {
+        return std::ptr::null_mut();
+    }
+    catch_unwind(|| -> Result<*mut c_void, String> {
+        let path = unsafe { CStr::from_ptr(path) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        let engine = if dll.is_null() {
+            Backend::Roar(RoarMode::Olr(Engine::new_layout(
+                n,
+                48000,
+                false,
+                false,
+                scaled != 0,
+                reference,
+                code,
+            )?))
+        } else {
+            let dll = unsafe { CStr::from_ptr(dll) }
+                .to_str()
+                .map_err(|e| e.to_string())?;
+            Backend::Lira(
+                crate::spatial_input::Spatial::new_layout(n, dll, code)?,
+                Mapping::default(),
+            )
+        };
+        Pipeline::with_recording(
+            n,
+            capacity as usize,
+            scaled != 0,
+            reference,
+            path,
+            engine,
+            record != 0,
+            false,
+        )
+        .map(|p| Box::into_raw(Box::new(p)).cast())
+    })
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(std::ptr::null_mut())
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_progress(p:*mut c_void)->u64{
-    if p.is_null(){return 0;}unsafe{&*(p as *const Pipeline)}.progress.load(Ordering::Acquire)
+pub unsafe extern "C" fn nsp_pipeline_progress(p: *mut c_void) -> u64 {
+    if p.is_null() {
+        return 0;
+    }
+    unsafe { &*(p as *const Pipeline) }
+        .progress
+        .load(Ordering::Acquire)
 }
 
 /// Experimental 7.1.4 virtual directions -> explicit measured-device FIR -> L/R.
 /// Separate entry keeps every existing layout and ABI unchanged.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_create_notebook_live(n:u32,capacity:u32,scaled:u32,reference:f64,filters:*const c_char,path:*const c_char,record:u32)->*mut c_void {
-    unsafe{nsp_pipeline_create_notebook_live_v2(n,capacity,scaled,reference,filters,path,record,0,0.,130.)}
+pub unsafe extern "C" fn nsp_pipeline_create_notebook_live(
+    n: u32,
+    capacity: u32,
+    scaled: u32,
+    reference: f64,
+    filters: *const c_char,
+    path: *const c_char,
+    record: u32,
+) -> *mut c_void {
+    unsafe {
+        nsp_pipeline_create_notebook_live_v2(
+            n, capacity, scaled, reference, filters, path, record, 0, 0., 130.,
+        )
+    }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_create_notebook_live_v2(n:u32,capacity:u32,scaled:u32,reference:f64,filters:*const c_char,path:*const c_char,record:u32,bass:u32,amount:f64,highpass:f64)->*mut c_void {
-    if filters.is_null() || path.is_null() || record>1 || bass>1 || scaled>1 || (scaled==0 && reference!=1.) {return std::ptr::null_mut();}
-    catch_unwind(||->Result<*mut c_void,String>{
-        let file=unsafe{CStr::from_ptr(filters)}.to_str().map_err(|e|e.to_string())?;
-        let path=unsafe{CStr::from_ptr(path)}.to_str().map_err(|e|e.to_string())?;
-        let engine=Engine::new_layout(n,48000,false,false,scaled!=0,reference,714)?;
-        let backend=Backend::Notebook(Box::new(Backend::Roar(RoarMode::Olr(engine))),crate::notebook::Post::new(file,n as usize,bass!=0,amount,highpass,path)?);
-        Pipeline::with_recording(n,capacity as usize,scaled!=0,reference,path,backend,record!=0,false).map(|p|Box::into_raw(Box::new(p)).cast())
-    }).ok().and_then(|r|r.map_err(|e|eprintln!("Notebook pipeline initialization failed: {e}")).ok()).unwrap_or(std::ptr::null_mut())
+pub unsafe extern "C" fn nsp_pipeline_create_notebook_live_v2(
+    n: u32,
+    capacity: u32,
+    scaled: u32,
+    reference: f64,
+    filters: *const c_char,
+    path: *const c_char,
+    record: u32,
+    bass: u32,
+    amount: f64,
+    highpass: f64,
+) -> *mut c_void {
+    if filters.is_null()
+        || path.is_null()
+        || record > 1
+        || bass > 1
+        || scaled > 1
+        || (scaled == 0 && reference != 1.)
+    {
+        return std::ptr::null_mut();
+    }
+    catch_unwind(|| -> Result<*mut c_void, String> {
+        let file = unsafe { CStr::from_ptr(filters) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        let path = unsafe { CStr::from_ptr(path) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        let engine = Engine::new_layout(n, 48000, false, false, scaled != 0, reference, 714)?;
+        let backend = Backend::Notebook(
+            Box::new(Backend::Roar(RoarMode::Olr(engine))),
+            crate::notebook::Post::new(file, n as usize, bass != 0, amount, highpass, path)?,
+        );
+        Pipeline::with_recording(
+            n,
+            capacity as usize,
+            scaled != 0,
+            reference,
+            path,
+            backend,
+            record != 0,
+            false,
+        )
+        .map(|p| Box::into_raw(Box::new(p)).cast())
+    })
+    .ok()
+    .and_then(|r| {
+        r.map_err(|e| eprintln!("Notebook pipeline initialization failed: {e}"))
+            .ok()
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
-fn lsac_backend(core: Backend, filters: &str, n: usize, bass: bool, amount: f64, highpass: f64) -> Result<Backend, String> {
+fn lsac_backend(
+    core: Backend,
+    filters: &str,
+    n: usize,
+    bass: bool,
+    amount: f64,
+    highpass: f64,
+) -> Result<Backend, String> {
     let stage = nsp_lsac_adapter::Stage::new(filters, n, bass, amount, highpass)?;
-    Ok(Backend::Lsac(Box::new(core), stage, vec![0.; n * 12], vec![0.; n * 12]))
+    Ok(Backend::Lsac(
+        Box::new(core),
+        stage,
+        vec![0.; n * 12],
+        vec![0.; n * 12],
+    ))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_create_lsac_live(
-    n: u32, capacity: u32, scaled: u32, reference: f64, renderer: *const c_char,
-    filters: *const c_char, path: *const c_char, record: u32, bass: u32, amount: f64, highpass: f64,
+    n: u32,
+    capacity: u32,
+    scaled: u32,
+    reference: f64,
+    renderer: *const c_char,
+    filters: *const c_char,
+    path: *const c_char,
+    record: u32,
+    bass: u32,
+    amount: f64,
+    highpass: f64,
 ) -> *mut c_void {
-    if filters.is_null() || path.is_null() || record > 1 || bass > 1 || scaled > 1 ||
-        (renderer.is_null() && scaled == 0 && reference != 1.) {
+    if filters.is_null()
+        || path.is_null()
+        || record > 1
+        || bass > 1
+        || scaled > 1
+        || (renderer.is_null() && scaled == 0 && reference != 1.)
+    {
         return std::ptr::null_mut();
     }
     catch_unwind(|| -> Result<*mut c_void, String> {
-        let text = |ptr| unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|e| e.to_string());
-        let core = if renderer.is_null() {
-            Backend::Roar(RoarMode::Olr(Engine::new_layout(n, 48000, false, false, scaled != 0, reference, 714)?))
-        } else {
-            Backend::Lira(crate::spatial_input::Spatial::new_layout(n, text(renderer)?, 714)?, Mapping::default())
+        let text = |ptr| {
+            unsafe { CStr::from_ptr(ptr) }
+                .to_str()
+                .map_err(|e| e.to_string())
         };
-        let backend = lsac_backend(core, text(filters)?, n as usize, bass != 0, amount, highpass)?;
-        Pipeline::with_recording(n, capacity as usize, scaled != 0, reference, text(path)?, backend, record != 0, false)
-            .map(|p| Box::into_raw(Box::new(p)).cast())
-    }).ok().and_then(|r| r.map_err(|e| eprintln!("LSAC pipeline initialization failed: {e}")).ok())
-        .unwrap_or(std::ptr::null_mut())
+        let core = if renderer.is_null() {
+            Backend::Roar(RoarMode::Olr(Engine::new_layout(
+                n,
+                48000,
+                false,
+                false,
+                scaled != 0,
+                reference,
+                714,
+            )?))
+        } else {
+            Backend::Lira(
+                crate::spatial_input::Spatial::new_layout(n, text(renderer)?, 714)?,
+                Mapping::default(),
+            )
+        };
+        let backend = lsac_backend(
+            core,
+            text(filters)?,
+            n as usize,
+            bass != 0,
+            amount,
+            highpass,
+        )?;
+        Pipeline::with_recording(
+            n,
+            capacity as usize,
+            scaled != 0,
+            reference,
+            text(path)?,
+            backend,
+            record != 0,
+            false,
+        )
+        .map(|p| Box::into_raw(Box::new(p)).cast())
+    })
+    .ok()
+    .and_then(|r| {
+        r.map_err(|e| eprintln!("LSAC pipeline initialization failed: {e}"))
+            .ok()
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_create_unified(
-    capacity: u32, scaled: u32, reference: f64, filters: *const c_char,
-    path: *const c_char, record: u32, bass: u32, amount: f64, highpass: f64,
+    capacity: u32,
+    scaled: u32,
+    reference: f64,
+    filters: *const c_char,
+    path: *const c_char,
+    record: u32,
+    bass: u32,
+    amount: f64,
+    highpass: f64,
 ) -> *mut c_void {
-    unsafe { create_unified(capacity, scaled, reference, filters, path, record, bass, amount, highpass, 714, None, true, false) }
+    unsafe {
+        create_unified(
+            capacity, scaled, reference, filters, path, record, bass, amount, highpass, 714, None,
+            true, false,
+        )
+    }
 }
 
 #[repr(C)]
@@ -2050,40 +3135,112 @@ pub struct UnifiedUpmix {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_create_unified_v2(
-    capacity: u32, scaled: u32, reference: f64, filters: *const c_char,
-    path: *const c_char, record: u32, bass: u32, amount: f64, highpass: f64,
-    code: u32, upmix: *const UnifiedUpmix,
+    capacity: u32,
+    scaled: u32,
+    reference: f64,
+    filters: *const c_char,
+    path: *const c_char,
+    record: u32,
+    bass: u32,
+    amount: f64,
+    highpass: f64,
+    code: u32,
+    upmix: *const UnifiedUpmix,
 ) -> *mut c_void {
-    unsafe { create_unified(capacity, scaled, reference, filters, path, record, bass, amount, highpass, code, upmix.as_ref(), false, false) }
+    unsafe {
+        create_unified(
+            capacity,
+            scaled,
+            reference,
+            filters,
+            path,
+            record,
+            bass,
+            amount,
+            highpass,
+            code,
+            upmix.as_ref(),
+            false,
+            false,
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_create_unified_v3(
-    capacity: u32, scaled: u32, reference: f64, filters: *const c_char,
-    path: *const c_char, record: u32, bass: u32, amount: f64, highpass: f64,
-    code: u32, upmix: *const UnifiedUpmix, spatial_profile: u32,
+    capacity: u32,
+    scaled: u32,
+    reference: f64,
+    filters: *const c_char,
+    path: *const c_char,
+    record: u32,
+    bass: u32,
+    amount: f64,
+    highpass: f64,
+    code: u32,
+    upmix: *const UnifiedUpmix,
+    spatial_profile: u32,
 ) -> *mut c_void {
     if spatial_profile > 1 {
         return std::ptr::null_mut();
     }
-    unsafe { create_unified(capacity, scaled, reference, filters, path, record, bass, amount, highpass, code, upmix.as_ref(), false, spatial_profile == 1) }
+    unsafe {
+        create_unified(
+            capacity,
+            scaled,
+            reference,
+            filters,
+            path,
+            record,
+            bass,
+            amount,
+            highpass,
+            code,
+            upmix.as_ref(),
+            false,
+            spatial_profile == 1,
+        )
+    }
 }
 
 unsafe fn create_unified(
-    capacity: u32, scaled: u32, reference: f64, filters: *const c_char,
-    path: *const c_char, record: u32, bass: u32, amount: f64, highpass: f64,
-    code: u32, upmix: Option<&UnifiedUpmix>, legacy_upmix: bool, compact: bool,
+    capacity: u32,
+    scaled: u32,
+    reference: f64,
+    filters: *const c_char,
+    path: *const c_char,
+    record: u32,
+    bass: u32,
+    amount: f64,
+    highpass: f64,
+    code: u32,
+    upmix: Option<&UnifiedUpmix>,
+    legacy_upmix: bool,
+    compact: bool,
 ) -> *mut c_void {
     if path.is_null() || record > 1 || bass > 1 || scaled > 1 || (scaled == 0 && reference != 1.) {
         return std::ptr::null_mut();
     }
     catch_unwind(|| -> Result<*mut c_void, String> {
-        let text = |ptr| unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|e| e.to_string());
+        let text = |ptr| {
+            unsafe { CStr::from_ptr(ptr) }
+                .to_str()
+                .map_err(|e| e.to_string())
+        };
         let path = text(path)?;
         if (!filters.is_null() || upmix.is_some()) && code != 714 {
             return err("LSAC adaptation and Joint upmix require a 7.1.4 bus");
         }
-        let mut engine = Engine::new_layout_with_storage(480, 48000, false, false, scaled != 0, reference, code, !compact)?;
+        let mut engine = Engine::new_layout_with_storage(
+            480,
+            48000,
+            false,
+            false,
+            scaled != 0,
+            reference,
+            code,
+            !compact,
+        )?;
         let expansion = if compact {
             let (expansion, prepared) = Expansion::new(480);
             engine.enable_compact(prepared, expansion.object_budget_drops.clone())?;
@@ -2100,34 +3257,101 @@ unsafe fn create_unified(
             if cfg.dll.is_null() || cfg.model.is_null() || cfg.freesurround.is_null() {
                 return err("Incomplete Joint configuration");
             }
-            let fallback = if cfg.cpu_fallback.is_null() { None } else { Some(text(cfg.cpu_fallback)?) };
-            Some(crate::joint::Joint::open_unified(text(cfg.dll)?, fallback, text(cfg.model)?, text(cfg.freesurround)?)?)
+            let fallback = if cfg.cpu_fallback.is_null() {
+                None
+            } else {
+                Some(text(cfg.cpu_fallback)?)
+            };
+            Some(crate::joint::Joint::open_unified(
+                text(cfg.dll)?,
+                fallback,
+                text(cfg.model)?,
+                text(cfg.freesurround)?,
+            )?)
         } else if legacy_upmix {
             crate::joint::Joint::configured_unified()?
         } else {
             None
         };
         let mut pipeline = Box::new(Pipeline::with_ingress(
-            480, capacity as usize, scaled != 0, reference, path, backend, record != 0, false, true, joint,
+            480,
+            capacity as usize,
+            scaled != 0,
+            reference,
+            path,
+            backend,
+            record != 0,
+            false,
+            true,
+            joint,
         )?);
         pipeline.expansion = expansion;
         let address = std::ptr::from_ref(pipeline.as_ref()) as usize;
-        for input in &mut pipeline.inputs { input.pipeline = address; }
+        for input in &mut pipeline.inputs {
+            input.pipeline = address;
+        }
         Ok(Box::into_raw(pipeline).cast())
-    }).ok().and_then(|r| r.map_err(|e| eprintln!("Unified pipeline initialization failed: {e}")).ok())
-        .unwrap_or(std::ptr::null_mut())
+    })
+    .ok()
+    .and_then(|r| {
+        r.map_err(|e| eprintln!("Unified pipeline initialization failed: {e}"))
+            .ok()
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// LIRA virtual 7.1.4 followed by the exact same notebook post-render stage.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsp_pipeline_create_notebook_lira_live(n:u32,capacity:u32,dll:*const c_char,filters:*const c_char,path:*const c_char,record:u32,bass:u32,amount:f64,highpass:f64)->*mut c_void {
-    if dll.is_null()||filters.is_null()||path.is_null()||record>1||bass>1{return std::ptr::null_mut();}
-    catch_unwind(||->Result<*mut c_void,String>{
-        let text=|ptr|unsafe{CStr::from_ptr(ptr)}.to_str().map_err(|e|e.to_string());
-        let core=Backend::Lira(crate::spatial_input::Spatial::new_layout(n,text(dll)?,714)?,Mapping::default());
-        let backend=Backend::Notebook(Box::new(core),crate::notebook::Post::new(text(filters)?,n as usize,bass!=0,amount,highpass,text(path)?)?);
-        Pipeline::with_recording(n,capacity as usize,false,1.,text(path)?,backend,record!=0,false).map(|p|Box::into_raw(Box::new(p)).cast())
-    }).ok().and_then(Result::ok).unwrap_or(std::ptr::null_mut())
+pub unsafe extern "C" fn nsp_pipeline_create_notebook_lira_live(
+    n: u32,
+    capacity: u32,
+    dll: *const c_char,
+    filters: *const c_char,
+    path: *const c_char,
+    record: u32,
+    bass: u32,
+    amount: f64,
+    highpass: f64,
+) -> *mut c_void {
+    if dll.is_null() || filters.is_null() || path.is_null() || record > 1 || bass > 1 {
+        return std::ptr::null_mut();
+    }
+    catch_unwind(|| -> Result<*mut c_void, String> {
+        let text = |ptr| {
+            unsafe { CStr::from_ptr(ptr) }
+                .to_str()
+                .map_err(|e| e.to_string())
+        };
+        let core = Backend::Lira(
+            crate::spatial_input::Spatial::new_layout(n, text(dll)?, 714)?,
+            Mapping::default(),
+        );
+        let backend = Backend::Notebook(
+            Box::new(core),
+            crate::notebook::Post::new(
+                text(filters)?,
+                n as usize,
+                bass != 0,
+                amount,
+                highpass,
+                text(path)?,
+            )?,
+        );
+        Pipeline::with_recording(
+            n,
+            capacity as usize,
+            false,
+            1.,
+            text(path)?,
+            backend,
+            record != 0,
+            false,
+        )
+        .map(|p| Box::into_raw(Box::new(p)).cast())
+    })
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[cfg(test)]
@@ -2148,33 +3372,54 @@ mod source_lease_tests {
 
     #[test]
     fn full_compact_input_reports_object_tap_truncation() {
-        let mut engine = Engine::new_layout_with_storage(480, 48000, false, false, false, 1.0, 714, false).unwrap();
+        let mut engine =
+            Engine::new_layout_with_storage(480, 48000, false, false, false, 1.0, 714, false)
+                .unwrap();
         let (_, prepared) = mpsc::channel();
-        engine.enable_compact(prepared, Arc::new(AtomicU64::new(0))).unwrap();
+        engine
+            .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+            .unwrap();
         let storage = &mut engine.compact.as_mut().unwrap().0;
         for lane in 4..8 {
             for kind in [LaneKind::Bed, LaneKind::Pcm] {
-                assert!(storage.install_lane(PreparedLane::new(kind, lane, 480).unwrap()).is_ok());
+                assert!(
+                    storage
+                        .install_lane(PreparedLane::new(kind, lane, 480).unwrap())
+                        .is_ok()
+                );
             }
         }
-        let payloads: Vec<_> = (0..crate::unified_input::LANES).map(|lane| {
-            let mut types = BED_TYPES.to_vec();
-            if lane == 0 { types.extend([1; COMPACT_OBJECTS]); }
-            let count = types.len();
-            let mut bytes = Vec::new();
-            for (ident, typ) in types.into_iter().enumerate() {
-                for value in [ident as u32, 480, typ, 4] { bytes.extend(value.to_le_bytes()); }
-                for value in [0.0f32, 0., -1., 1.] { bytes.extend(value.to_le_bytes()); }
-            }
-            bytes.resize(count * (32 + 480 * 4), 0);
-            (count, bytes)
-        }).collect();
-        let sources: Vec<_> = payloads.iter().enumerate().map(|(lane, (count, data))|
-            (lane, *count, data.as_slice(), 1)).collect();
+        let payloads: Vec<_> = (0..crate::unified_input::LANES)
+            .map(|lane| {
+                let mut types = BED_TYPES.to_vec();
+                if lane == 0 {
+                    types.extend([1; COMPACT_OBJECTS]);
+                }
+                let count = types.len();
+                let mut bytes = Vec::new();
+                for (ident, typ) in types.into_iter().enumerate() {
+                    for value in [ident as u32, 480, typ, 4] {
+                        bytes.extend(value.to_le_bytes());
+                    }
+                    for value in [0.0f32, 0., -1., 1.] {
+                        bytes.extend(value.to_le_bytes());
+                    }
+                }
+                bytes.resize(count * (32 + 480 * 4), 0);
+                (count, bytes)
+            })
+            .collect();
+        let sources: Vec<_> = payloads
+            .iter()
+            .enumerate()
+            .map(|(lane, (count, data))| (lane, *count, data.as_slice(), 1))
+            .collect();
         let control = telemetry::Control::objects(true);
         assert!(control.enable(true));
         let mut producer = control.producer();
-        engine.process_sources(0, &sources, Some(&mut producer), true, None).unwrap();
+        engine
+            .process_sources(0, &sources, Some(&mut producer), true, None)
+            .unwrap();
         assert_eq!(engine.object_tap_truncated_records, 96);
         assert_eq!(engine.object_tap_truncated_blocks, 1);
         let mut wire = vec![0; telemetry::OBJECT_SIZE];
@@ -2184,7 +3429,9 @@ mod source_lease_tests {
 
     #[test]
     fn compact_budget_rejects_a_new_object_before_displacing_live_objects() {
-        let mut engine = Engine::new_layout_with_storage(480, 48000, false, false, false, 1.0, 714, false).unwrap();
+        let mut engine =
+            Engine::new_layout_with_storage(480, 48000, false, false, false, 1.0, 714, false)
+                .unwrap();
         let (_expansion, prepared) = Expansion::new(480);
         let drops = Arc::new(AtomicU64::new(0));
         engine.enable_compact(prepared, drops.clone()).unwrap();
@@ -2204,26 +3451,66 @@ mod source_lease_tests {
         other.resize(15 * one.len(), 0);
         let mut main = full[..32 * 32].to_vec();
         main.resize(32 * one.len(), 0);
-        engine.process_sources(0, &[(0, 15, &other, 1), (1, 32, &main, 1)], None, true, None).unwrap();
-        assert_eq!(engine.active[..COMPACT_OBJECTS].iter().filter(|&&generation| generation != 0).count(), 47);
+        engine
+            .process_sources(
+                0,
+                &[(0, 15, &other, 1), (1, 32, &main, 1)],
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.active[..COMPACT_OBJECTS]
+                .iter()
+                .filter(|&&generation| generation != 0)
+                .count(),
+            47
+        );
         assert_eq!(drops.load(Ordering::Relaxed), 0);
 
-        let mut engine = Engine::new_layout_with_storage(480, 48000, false, false, false, 1.0, 714, false).unwrap();
+        let mut engine =
+            Engine::new_layout_with_storage(480, 48000, false, false, false, 1.0, 714, false)
+                .unwrap();
         let (_expansion, prepared) = Expansion::new(480);
         engine.enable_compact(prepared, drops.clone()).unwrap();
-        engine.process_sources(1, &[(1, COMPACT_OBJECTS, &full, 1)], None, true, None).unwrap();
-        engine.process_sources(2, &[(0, 1, &one, 1), (1, COMPACT_OBJECTS, &full, 1)], None, true, None).unwrap();
-        assert!(engine.active[..COMPACT_OBJECTS].iter().all(|&generation| generation == 1));
+        engine
+            .process_sources(1, &[(1, COMPACT_OBJECTS, &full, 1)], None, true, None)
+            .unwrap();
+        engine
+            .process_sources(
+                2,
+                &[(0, 1, &one, 1), (1, COMPACT_OBJECTS, &full, 1)],
+                None,
+                true,
+                None,
+            )
+            .unwrap();
+        assert!(
+            engine.active[..COMPACT_OBJECTS]
+                .iter()
+                .all(|&generation| generation == 1)
+        );
         assert_eq!(drops.load(Ordering::Relaxed), 1);
 
         // Leave one capture cycle empty, then continue with no new position flag.
         engine.process_sources(3, &[], None, true, None).unwrap();
-        assert!(engine.active[..COMPACT_OBJECTS].iter().all(|&generation| generation == 1));
+        assert!(
+            engine.active[..COMPACT_OBJECTS]
+                .iter()
+                .all(|&generation| generation == 1)
+        );
         for prop in full[..32 * COMPACT_OBJECTS].chunks_exact_mut(32) {
             prop[12..16].copy_from_slice(&0u32.to_le_bytes());
         }
-        engine.process_sources(4, &[(1, COMPACT_OBJECTS, &full, 1)], None, true, None).unwrap();
-        assert!(engine.active[..COMPACT_OBJECTS].iter().all(|&generation| generation == 1));
+        engine
+            .process_sources(4, &[(1, COMPACT_OBJECTS, &full, 1)], None, true, None)
+            .unwrap();
+        assert!(
+            engine.active[..COMPACT_OBJECTS]
+                .iter()
+                .all(|&generation| generation == 1)
+        );
     }
 
     #[test]
@@ -2232,18 +3519,46 @@ mod source_lease_tests {
         engine.enable_unified();
         let positioned = object(4);
         let unpositioned = object(0);
-        engine.process_sources(0, &[(0, 1, &positioned, 1), (1, 1, &positioned, 1)], None, true, None).unwrap();
+        engine
+            .process_sources(
+                0,
+                &[(0, 1, &positioned, 1), (1, 1, &positioned, 1)],
+                None,
+                true,
+                None,
+            )
+            .unwrap();
         assert_eq!(engine.active[0], 1);
         assert_eq!(engine.active[SLOTS], 1);
 
-        engine.process_sources(1, &[(0, 1, &unpositioned, 2), (1, 1, &unpositioned, 1)], None, true, None).unwrap();
+        engine
+            .process_sources(
+                1,
+                &[(0, 1, &unpositioned, 2), (1, 1, &unpositioned, 1)],
+                None,
+                true,
+                None,
+            )
+            .unwrap();
         assert_eq!(engine.states[0].generation, 2);
         assert!(engine.states[0].position.is_none());
         assert_eq!(engine.active[0], 0);
         assert_eq!(engine.active[SLOTS], 1);
         assert_eq!(engine.states[SLOTS].position, Some([0., 0., -1.]));
 
-        engine.process_sources(2, &[(0, 1, &positioned, 1), (0, 1, &positioned, 2), (1, 1, &unpositioned, 1)], None, true, None).unwrap();
+        engine
+            .process_sources(
+                2,
+                &[
+                    (0, 1, &positioned, 1),
+                    (0, 1, &positioned, 2),
+                    (1, 1, &unpositioned, 1),
+                ],
+                None,
+                true,
+                None,
+            )
+            .unwrap();
         assert_eq!(engine.active[0], 2);
         assert_eq!(engine.active[SLOTS], 1);
     }

@@ -101,9 +101,13 @@ pub fn main() !void {
         if (block > 0) max_feed_gap_ns = @max(max_feed_gap_ns, elapsed - previous_feed_ns);
         previous_feed_ns = elapsed;
         if (block % 100 == 0) try timeline.append(.{
-            .elapsed_ns = elapsed, .callbacks = current.callbacks, .source_frame = current.source_frame,
-            .buffered_frames = current.buffered_source_frames, .starvation_frames = current.starvation_frames,
-            .rebuffers = current.rebuffers, .state = @tagName(current.state),
+            .elapsed_ns = elapsed,
+            .callbacks = current.callbacks,
+            .source_frame = current.source_frame,
+            .buffered_frames = current.buffered_source_frames,
+            .starvation_frames = current.starvation_frames,
+            .rebuffers = current.rebuffers,
+            .state = @tagName(current.state),
         });
         if (network_return) {
             for (0..480) |f| {
@@ -181,24 +185,6 @@ pub fn main() !void {
     defer a.free(path);
     const file = try std.fs.cwd().createFile(path, .{});
     defer file.close();
-    try std.json.stringify(.{ .passed = passed, .scenario = args[6], .driver = args[3],
-        .outputOrder = output_order,
-        .sourceMmcssRegistered = true, .sourceMmcssPrioritySet = true, .sourceMmcssReverted = source_reverted,
-        .schedulingPassed = scheduling_ok,
-        .asioOwnerSchedulingFlags = owner_scheduling,
-        .outputChannelLabels = try @import("output_layout.zig").labels(output_order),
-        .sourceChannelIndices = config.sources[0..12],
-        .requestedSeconds = seconds, .feedElapsedNs = feed_elapsed_ns,
-        .maxFeedGapNs = max_feed_gap_ns, .timeline = timeline.items,
-        .state = @tagName(status.state), .callbacks = status.callbacks,
-        .receivedFrames = status.received_frames, .submittedFrames = status.submitted_frames,
-        .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames,
-        .prebufferFrames = status.prebuffer_frames, .starvationFrames = status.starvation_frames,
-        .rebuffers = status.rebuffers, .rebufferWaitNs = status.rebuffer_wait_ns,
-        .silentStartCallbacks = before.callbacks, .silentStartSourceFrame = before.source_frame,
-        .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null),
-        .detail = std.mem.sliceTo(&detail, 0),
-        .scope = if (network_return) "Actual OLR/output path with test-only real input 25..36 capture; -40 dBFS sequential tones" else "Actual OLR, common processor and owner worker; real ASIO callbacks; silent PCM, no physical return capture" },
-        .{ .whitespace = .indent_2 }, file.writer());
+    try std.json.stringify(.{ .passed = passed, .scenario = args[6], .driver = args[3], .outputOrder = output_order, .sourceMmcssRegistered = true, .sourceMmcssPrioritySet = true, .sourceMmcssReverted = source_reverted, .schedulingPassed = scheduling_ok, .asioOwnerSchedulingFlags = owner_scheduling, .outputChannelLabels = try @import("output_layout.zig").labels(output_order), .sourceChannelIndices = config.sources[0..12], .requestedSeconds = seconds, .feedElapsedNs = feed_elapsed_ns, .maxFeedGapNs = max_feed_gap_ns, .timeline = timeline.items, .state = @tagName(status.state), .callbacks = status.callbacks, .receivedFrames = status.received_frames, .submittedFrames = status.submitted_frames, .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames, .prebufferFrames = status.prebuffer_frames, .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers, .rebufferWaitNs = status.rebuffer_wait_ns, .silentStartCallbacks = before.callbacks, .silentStartSourceFrame = before.source_frame, .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null), .detail = std.mem.sliceTo(&detail, 0), .scope = if (network_return) "Actual OLR/output path with test-only real input 25..36 capture; -40 dBFS sequential tones" else "Actual OLR, common processor and owner worker; real ASIO callbacks; silent PCM, no physical return capture" }, .{ .whitespace = .indent_2 }, file.writer());
     if (!passed) return error.RealDeviceCheckFailed;
 }

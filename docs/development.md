@@ -84,8 +84,10 @@ python tools/Check-MarkdownEncoding.py .
 ```
 
 Use temporary configuration homes and owned processes. Do not point isolated
-fixtures at the user's audiodg or live service ports. The public CI runs the
-applicable checks against its own checkout; see [CI scope](ci.md).
+fixtures at the user's audiodg or live service ports. Run the pre-commit hooks,
+static linters, formatters and `docs/core-source-manifest.json` verification
+commands listed in [AGENTS.md](../AGENTS.md) before pushing changes. The public
+CI runs the applicable checks against its own checkout; see [CI scope](ci.md).
 
 Real application capture, audible output, receiver delivery, device removal,
 long runs and clean-machine package startup require separate evidence. Keep

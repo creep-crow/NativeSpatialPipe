@@ -1,49 +1,55 @@
 //! Experimental, single-threaded ABI. All pointers belong to the Python caller.
+#![allow(
+    dead_code,
+    clippy::missing_safety_doc,
+    clippy::too_many_arguments,
+    clippy::large_enum_variant
+)]
 use aom_roar::*;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     slice,
 };
-mod packet;
-#[path = "render/layouts.rs"]
-mod layouts;
 #[path = "input/capture_input.rs"]
 mod capture_input;
-#[path = "input/unified_input.rs"]
-mod unified_input;
-#[cfg(test)]
-#[path = "input/pcm_sources.rs"]
-mod pcm_sources;
 #[path = "input/compact_storage.rs"]
 mod compact_storage;
-#[path = "input/render_wake.rs"]
-mod render_wake;
+#[path = "dsp/dsp_ab.rs"]
+mod dsp_ab;
+#[path = "dsp/freesurround.rs"]
+mod freesurround;
+#[path = "dsp/joint.rs"]
+mod joint;
+#[path = "render/layouts.rs"]
+mod layouts;
+#[path = "dsp/limiter_control.rs"]
+mod limiter_control;
+#[path = "dsp/notebook.rs"]
+mod notebook;
 #[path = "render/olr_input.rs"]
 mod olr_input;
-#[path = "render/spatial_input.rs"]
-mod spatial_input;
-#[path = "observability/raw_tap.rs"]
-mod raw_tap;
 #[path = "output/output_pool.rs"]
 mod output_pool;
 #[path = "dsp/output_processing.rs"]
 mod output_processing;
+mod packet;
+#[cfg(test)]
+#[path = "input/pcm_sources.rs"]
+mod pcm_sources;
+#[path = "observability/raw_tap.rs"]
+mod raw_tap;
 #[path = "observability/recording.rs"]
 mod recording;
-#[path = "dsp/notebook.rs"]
-mod notebook;
-#[path = "dsp/dsp_ab.rs"]
-mod dsp_ab;
-#[path = "dsp/stereo_upmix.rs"]
-mod stereo_upmix;
+#[path = "input/render_wake.rs"]
+mod render_wake;
 #[path = "dsp/semantic.rs"]
 mod semantic;
-#[path = "dsp/joint.rs"]
-mod joint;
-#[path = "dsp/freesurround.rs"]
-mod freesurround;
-#[path = "dsp/limiter_control.rs"]
-mod limiter_control;
+#[path = "render/spatial_input.rs"]
+mod spatial_input;
+#[path = "dsp/stereo_upmix.rs"]
+mod stereo_upmix;
+#[path = "input/unified_input.rs"]
+mod unified_input;
 
 struct Bridge {
     rdr: RoarRenderer,

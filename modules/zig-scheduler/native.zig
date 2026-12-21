@@ -64,9 +64,10 @@ fn applyProfile(cfg: *c.HookConfig, path: []const u8) !void {
 test "the native host rejects a cached profile with an empty prologue" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "profile.json", .data =
+    const profile_json =
         \\{"symbolKey":"882DC2C4101A0C7A6008528B0BB73AED1","capture":{"entryRva":203056,"vtableRva":[652536],"prologue":""}}
-    });
+    ;
+    try tmp.dir.writeFile(.{ .sub_path = "profile.json", .data = profile_json });
     const path = try tmp.dir.realpathAlloc(std.testing.allocator, "profile.json");
     defer std.testing.allocator.free(path);
     var config = std.mem.zeroes(c.HookConfig);
@@ -154,7 +155,7 @@ pub const Pipeline = struct {
     lib: std.DynLib,
     dll_path: []const u8,
     handle: ?*anyopaque,
-    progressFn:?*const fn(?*anyopaque) callconv(.C) u64=null,
+    progressFn: ?*const fn (?*anyopaque) callconv(.C) u64 = null,
     create: *const fn (u32, u32, u32, u32, [*:0]const u8) callconv(.C) ?*anyopaque,
     finishFn: *const fn (?*anyopaque, ?[*]u8, usize) callconv(.C) usize,
     destroy: *const fn (?*anyopaque) callconv(.C) void,
@@ -168,19 +169,19 @@ pub const Pipeline = struct {
     /// ROAR/OLR-only entry. Explicit radius mode requires the additive DLL entry; never silently
     /// fall back to direction when an older library is selected.
     pub fn initMapping(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64) !Pipeline {
-        return initBackend(dll,path,capacity,scaled,reference,null);
+        return initBackend(dll, path, capacity, scaled, reference, null);
     }
     pub fn initBackend(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8) !Pipeline {
-        return initLayout(dll,path,capacity,scaled,reference,lira_dll,714);
+        return initLayout(dll, path, capacity, scaled, reference, lira_dll, 714);
     }
-    pub fn initLayout(dll:[]const u8,path:[]const u8,capacity:u32,scaled:bool,reference:f64,lira_dll:?[]const u8,code:u32) !Pipeline {
-        return initOptions(dll,path,capacity,scaled,reference,lira_dll,code,null,null);
+    pub fn initLayout(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8, code: u32) !Pipeline {
+        return initOptions(dll, path, capacity, scaled, reference, lira_dll, code, null, null);
     }
-    pub fn initLive(dll:[]const u8,path:[]const u8,capacity:u32,scaled:bool,reference:f64,lira_dll:?[]const u8,code:u32,record:bool) !Pipeline {
-        return initOptions(dll,path,capacity,scaled,reference,lira_dll,code,record,null);
+    pub fn initLive(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8, code: u32, record: bool) !Pipeline {
+        return initOptions(dll, path, capacity, scaled, reference, lira_dll, code, record, null);
     }
-    pub fn initNotebookLive(dll:[]const u8,path:[]const u8,capacity:u32,scaled:bool,reference:f64,filter_file:[]const u8,record:bool,bass:?@import("desktop_playback.zig").NotebookBass,lira_dll:?[]const u8) !Pipeline {
-        return initOptionsBass(dll,path,capacity,scaled,reference,lira_dll,200,record,filter_file,bass,false,null,.standard);
+    pub fn initNotebookLive(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, filter_file: []const u8, record: bool, bass: ?@import("desktop_playback.zig").NotebookBass, lira_dll: ?[]const u8) !Pipeline {
+        return initOptionsBass(dll, path, capacity, scaled, reference, lira_dll, 200, record, filter_file, bass, false, null, .standard);
     }
     pub fn initUnified(dll: []const u8, path: []const u8, scaled: bool, reference: f64, config: @import("desktop_playback.zig").Config) !Pipeline {
         return initOptionsBass(dll, path, 64, scaled, reference, null, (try config.preset()).code, config.recording.pcm, config.filterFile(), config.virtualBass(), true, config.wasapiUpmix, config.unifiedSlotProfile);
@@ -195,11 +196,13 @@ pub const Pipeline = struct {
         if (len == 0 or len > buffer.len) return error.UnifiedStatsUnavailable;
         return u.parse(buffer[0..len]);
     }
-    pub fn progress(self:*Pipeline) u64 {return if(self.progressFn) |query| query(self.handle) else 0;}
-    fn initOptions(dll:[]const u8,path:[]const u8,capacity:u32,scaled:bool,reference:f64,lira_dll:?[]const u8,code:u32,record:?bool,notebook:?[]const u8) !Pipeline {
-        return initOptionsBass(dll,path,capacity,scaled,reference,lira_dll,code,record,notebook,null,false,null,.standard);
+    pub fn progress(self: *Pipeline) u64 {
+        return if (self.progressFn) |query| query(self.handle) else 0;
     }
-    fn initOptionsBass(dll:[]const u8,path:[]const u8,capacity:u32,scaled:bool,reference:f64,lira_dll:?[]const u8,code:u32,record:?bool,notebook:?[]const u8,bass:?@import("desktop_playback.zig").NotebookBass,unified:bool,upmix:?@import("desktop_playback.zig").Upmix,slot_profile:@import("desktop_playback.zig").UnifiedSlotProfile) !Pipeline {
+    fn initOptions(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8, code: u32, record: ?bool, notebook: ?[]const u8) !Pipeline {
+        return initOptionsBass(dll, path, capacity, scaled, reference, lira_dll, code, record, notebook, null, false, null, .standard);
+    }
+    fn initOptionsBass(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8, code: u32, record: ?bool, notebook: ?[]const u8, bass: ?@import("desktop_playback.zig").NotebookBass, unified: bool, upmix: ?@import("desktop_playback.zig").Upmix, slot_profile: @import("desktop_playback.zig").UnifiedSlotProfile) !Pipeline {
         // scaled/reference belong to ROAR's OLR adapter, not shared input or LIRA.
         if (lira_dll == null) {
             if (!std.math.isFinite(reference) or reference <= 0) return error.InvalidPositionReference;
@@ -219,19 +222,21 @@ pub const Pipeline = struct {
         p.submit = try u.symbol(@TypeOf(p.submit), &lib, "nsp_pipeline_submit");
         const z = try a.dupeZ(u8, path);
         defer a.free(z);
-        p.progressFn=null;
+        p.progressFn = null;
         if (unified) {
             const UpmixAbi = extern struct { dll: ?[*:0]const u8, cpu: ?[*:0]const u8, model: ?[*:0]const u8, fs: ?[*:0]const u8 };
             const Create = *const fn (u32, u32, f64, ?[*:0]const u8, [*:0]const u8, u32, u32, f64, f64, u32, ?*const UpmixAbi) callconv(.C) ?*anyopaque;
 
             var upmix_abi: ?UpmixAbi = null;
             var paths = [_]?[:0]u8{null} ** 4;
-            defer for (paths) |entry| { if (entry) |value| a.free(value); };
+            defer for (paths) |entry| {
+                if (entry) |value| a.free(value);
+            };
             if (upmix) |cfg| if (cfg.enabled) {
-                for ([_]?[]const u8{cfg.dllPath, cfg.cpuFallbackDll, cfg.modelPath, cfg.freeSurroundDll}, &paths) |src, *dest| {
+                for ([_]?[]const u8{ cfg.dllPath, cfg.cpuFallbackDll, cfg.modelPath, cfg.freeSurroundDll }, &paths) |src, *dest| {
                     if (src) |value| dest.* = try a.dupeZ(u8, value);
                 }
-                upmix_abi = .{ .dll=paths[0].?.ptr, .cpu=if (paths[1]) |value| value.ptr else null, .model=paths[2].?.ptr, .fs=paths[3].?.ptr };
+                upmix_abi = .{ .dll = paths[0].?.ptr, .cpu = if (paths[1]) |value| value.ptr else null, .model = paths[2].?.ptr, .fs = paths[3].?.ptr };
             };
             const filter = if (notebook) |file| try a.dupeZ(u8, file) else null;
             defer if (filter) |value| a.free(value);
@@ -241,44 +246,41 @@ pub const Pipeline = struct {
             const upmix_ptr = if (upmix_abi) |*value| value else null;
             if (slot_profile == .standard) {
                 const create = try u.symbol(Create, &lib, "nsp_pipeline_create_unified_v2");
-                p.handle = create(capacity, @intFromBool(scaled), reference, filter_ptr, z.ptr, @intFromBool(record orelse false),
-                    @intFromBool(settings.enabled), settings.amount, settings.highpassHz, code, upmix_ptr);
+                p.handle = create(capacity, @intFromBool(scaled), reference, filter_ptr, z.ptr, @intFromBool(record orelse false), @intFromBool(settings.enabled), settings.amount, settings.highpassHz, code, upmix_ptr);
             } else {
                 const CreateProfile = *const fn (u32, u32, f64, ?[*:0]const u8, [*:0]const u8, u32, u32, f64, f64, u32, ?*const UpmixAbi, u32) callconv(.C) ?*anyopaque;
                 const create = u.symbol(CreateProfile, &lib, "nsp_pipeline_create_unified_v3") catch return error.CompactSlotsUnavailable;
-                p.handle = create(capacity, @intFromBool(scaled), reference, filter_ptr, z.ptr, @intFromBool(record orelse false),
-                    @intFromBool(settings.enabled), settings.amount, settings.highpassHz, code, upmix_ptr, @intFromEnum(slot_profile));
+                p.handle = create(capacity, @intFromBool(scaled), reference, filter_ptr, z.ptr, @intFromBool(record orelse false), @intFromBool(settings.enabled), settings.amount, settings.highpassHz, code, upmix_ptr, @intFromEnum(slot_profile));
             }
-        } else if(notebook) |filter_file| {
-            const Create = *const fn(u32,u32,u32,f64,?[*:0]const u8,[*:0]const u8,[*:0]const u8,u32,u32,f64,f64) callconv(.C) ?*anyopaque;
+        } else if (notebook) |filter_file| {
+            const Create = *const fn (u32, u32, u32, f64, ?[*:0]const u8, [*:0]const u8, [*:0]const u8, u32, u32, f64, f64) callconv(.C) ?*anyopaque;
             const create_lsac = try u.symbol(Create, &lib, "nsp_pipeline_create_lsac_live");
             p.progressFn = try u.symbol(@TypeOf(p.progressFn.?), &lib, "nsp_pipeline_progress");
             const filter = try a.dupeZ(u8, filter_file);
             defer a.free(filter);
-            const renderer = if(lira_dll) |value| try a.dupeZ(u8,value) else null;
-            defer if(renderer) |value| a.free(value);
+            const renderer = if (lira_dll) |value| try a.dupeZ(u8, value) else null;
+            defer if (renderer) |value| a.free(value);
             const settings = bass orelse @import("desktop_playback.zig").NotebookBass{};
-            p.handle = create_lsac(480,capacity,@intFromBool(scaled),reference,if(renderer) |value| value.ptr else null,filter.ptr,z.ptr,
-                @intFromBool(record orelse false),@intFromBool(settings.enabled),settings.amount,settings.highpassHz);
-        } else if(record) |enabled| {
-            const CreateLive=*const fn(u32,u32,u32,u32,f64,?[*:0]const u8,[*:0]const u8,u32) callconv(.C) ?*anyopaque;
-            const create_live=try u.symbol(CreateLive,&lib,"nsp_pipeline_create_live");
-            p.progressFn=try u.symbol(@TypeOf(p.progressFn.?),&lib,"nsp_pipeline_progress");
-            const renderer_z=if(lira_dll) |value| try a.dupeZ(u8,value) else null;
-            defer if(renderer_z) |value| a.free(value);
-            p.handle=create_live(480,capacity,code,@intFromBool(scaled),reference,if(renderer_z) |value| value.ptr else null,z.ptr,@intFromBool(enabled));
-        } else if(code!=714) {
-            const CreateLayout=*const fn(u32,u32,u32,u32,f64,?[*:0]const u8,[*:0]const u8) callconv(.C) ?*anyopaque;
-            const create_layout=try u.symbol(CreateLayout,&lib,"nsp_pipeline_create_layout");
-            const renderer_z=if(lira_dll) |value| try a.dupeZ(u8,value) else null;
-            defer if(renderer_z) |value| a.free(value);
-            p.handle=create_layout(480,capacity,code,@intFromBool(scaled),reference,if(renderer_z) |value| value.ptr else null,z.ptr);
+            p.handle = create_lsac(480, capacity, @intFromBool(scaled), reference, if (renderer) |value| value.ptr else null, filter.ptr, z.ptr, @intFromBool(record orelse false), @intFromBool(settings.enabled), settings.amount, settings.highpassHz);
+        } else if (record) |enabled| {
+            const CreateLive = *const fn (u32, u32, u32, u32, f64, ?[*:0]const u8, [*:0]const u8, u32) callconv(.C) ?*anyopaque;
+            const create_live = try u.symbol(CreateLive, &lib, "nsp_pipeline_create_live");
+            p.progressFn = try u.symbol(@TypeOf(p.progressFn.?), &lib, "nsp_pipeline_progress");
+            const renderer_z = if (lira_dll) |value| try a.dupeZ(u8, value) else null;
+            defer if (renderer_z) |value| a.free(value);
+            p.handle = create_live(480, capacity, code, @intFromBool(scaled), reference, if (renderer_z) |value| value.ptr else null, z.ptr, @intFromBool(enabled));
+        } else if (code != 714) {
+            const CreateLayout = *const fn (u32, u32, u32, u32, f64, ?[*:0]const u8, [*:0]const u8) callconv(.C) ?*anyopaque;
+            const create_layout = try u.symbol(CreateLayout, &lib, "nsp_pipeline_create_layout");
+            const renderer_z = if (lira_dll) |value| try a.dupeZ(u8, value) else null;
+            defer if (renderer_z) |value| a.free(value);
+            p.handle = create_layout(480, capacity, code, @intFromBool(scaled), reference, if (renderer_z) |value| value.ptr else null, z.ptr);
         } else if (lira_dll) |renderer_dll| {
-            const CreateSpatial = *const fn(u32,u32,[*:0]const u8,[*:0]const u8) callconv(.C) ?*anyopaque;
-            const create_spatial = try u.symbol(CreateSpatial,&lib,"nsp_pipeline_create_spatial");
-            const renderer_z = try a.dupeZ(u8,renderer_dll);
+            const CreateSpatial = *const fn (u32, u32, [*:0]const u8, [*:0]const u8) callconv(.C) ?*anyopaque;
+            const create_spatial = try u.symbol(CreateSpatial, &lib, "nsp_pipeline_create_spatial");
+            const renderer_z = try a.dupeZ(u8, renderer_dll);
             defer a.free(renderer_z);
-            p.handle = create_spatial(480,capacity,renderer_z.ptr,z.ptr);
+            p.handle = create_spatial(480, capacity, renderer_z.ptr, z.ptr);
         } else if (scaled) {
             const CreateMapping = *const fn (u32, u32, u32, u32, u32, f64, [*:0]const u8) callconv(.C) ?*anyopaque;
             const create_mapping = try u.symbol(CreateMapping, &lib, "nsp_pipeline_create_with_position_mapping");
@@ -305,25 +307,25 @@ pub const Pipeline = struct {
         try stream.holdLibrary(self.dll_path);
         if (bind(self.handle, &config, pool.publishPool, stream) != 0) return error.OutputPoolBind;
     }
-    pub fn bindAoip(self:*Pipeline, processing:@import("output_processing.zig").Config, json:[]const u8) !void {
-        const Config=@import("output_processing.zig").NativeConfig;
-        const network=try @import("aoip_config.zig").parse(a,json);
-        const Bind=*const fn(?*anyopaque,*const Config,*const @import("aoip_config.zig").Native) callconv(.C) c_int;
-        const bind=try u.symbol(Bind,&self.lib,"nsp_pipeline_set_aoip_output");
-        const config=Config.from(processing);
-        if(bind(self.handle,&config,&network)!=0)return error.AoipOutputBind;
+    pub fn bindAoip(self: *Pipeline, processing: @import("output_processing.zig").Config, json: []const u8) !void {
+        const Config = @import("output_processing.zig").NativeConfig;
+        const network = try @import("aoip_config.zig").parse(a, json);
+        const Bind = *const fn (?*anyopaque, *const Config, *const @import("aoip_config.zig").Native) callconv(.C) c_int;
+        const bind = try u.symbol(Bind, &self.lib, "nsp_pipeline_set_aoip_output");
+        const config = Config.from(processing);
+        if (bind(self.handle, &config, &network) != 0) return error.AoipOutputBind;
     }
-    pub fn aoipFault(self:*Pipeline) !u32 {
-        const Fault=*const fn(?*anyopaque) callconv(.C) u32;
-        const fault=try u.symbol(Fault,&self.lib,"nsp_pipeline_aoip_fault");
+    pub fn aoipFault(self: *Pipeline) !u32 {
+        const Fault = *const fn (?*anyopaque) callconv(.C) u32;
+        const fault = try u.symbol(Fault, &self.lib, "nsp_pipeline_aoip_fault");
         return fault(self.handle);
     }
-    pub fn bindAoipRoute(self:*Pipeline,processing:@import("output_processing.zig").Config,route:?*anyopaque,source:u32) !void{
-        const Config=@import("output_processing.zig").NativeConfig;
-        const Bind=*const fn(?*anyopaque,*const Config,?*anyopaque,u32) callconv(.C) c_int;
-        const bind=try u.symbol(Bind,&self.lib,"nsp_pipeline_set_aoip_route");
-        const config=Config.from(processing);
-        if(bind(self.handle,&config,route,source)!=0)return error.OutputRouteBind;
+    pub fn bindAoipRoute(self: *Pipeline, processing: @import("output_processing.zig").Config, route: ?*anyopaque, source: u32) !void {
+        const Config = @import("output_processing.zig").NativeConfig;
+        const Bind = *const fn (?*anyopaque, *const Config, ?*anyopaque, u32) callconv(.C) c_int;
+        const bind = try u.symbol(Bind, &self.lib, "nsp_pipeline_set_aoip_route");
+        const config = Config.from(processing);
+        if (bind(self.handle, &config, route, source) != 0) return error.OutputRouteBind;
     }
     pub fn finish(self: *Pipeline) !std.json.Parsed(u.Value) {
         const size = self.finishFn(self.handle, null, 0);

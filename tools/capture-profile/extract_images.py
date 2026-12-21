@@ -16,6 +16,7 @@ Every image is stored under `<out>/<RSDS>/audiodg.exe` with a source record, and
 a combined `manifest.json` is written. The extractor never guesses an identity:
 a candidate must be a PE image with a CodeView RSDS record.
 """
+
 import argparse
 import hashlib
 import json
@@ -48,7 +49,9 @@ def tool(name):
 
 
 def run(args, timeout=900, cwd=None):
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    return subprocess.run(
+        args, capture_output=True, text=True, timeout=timeout, cwd=cwd
+    )
 
 
 def image_identity(path):
@@ -116,7 +119,9 @@ def store(out, image_path, source, manifest):
     target = os.path.join(out, key)
     os.makedirs(target, exist_ok=True)
     shutil.copyfile(image_path, os.path.join(target, "audiodg.exe"))
-    with open(os.path.join(target, "source.json"), "w", encoding="utf-8", newline="\n") as fh:
+    with open(
+        os.path.join(target, "source.json"), "w", encoding="utf-8", newline="\n"
+    ) as fh:
         json.dump(record, fh, indent=2)
         fh.write("\n")
     manifest.append(record)
@@ -161,11 +166,16 @@ def unpack(cab, dest, members=None):
         result = run([expand, "-F:" + member, cab, target], timeout=1800)
         if result.returncode or not os.path.isfile(target):
             result = run([expand, "-F:*", cab, folder], timeout=1800)
-            files = [os.path.join(base, item) for base, _dirs, names in os.walk(folder)
-                     for item in names]
+            files = [
+                os.path.join(base, item)
+                for base, _dirs, names in os.walk(folder)
+                for item in names
+            ]
             if result.returncode or not files:
-                raise ExtractError("expand failed for %s in %s: %s" % (
-                    member, cab, (result.stderr or result.stdout).strip()[:300]))
+                raise ExtractError(
+                    "expand failed for %s in %s: %s"
+                    % (member, cab, (result.stderr or result.stdout).strip()[:300])
+                )
             target = files[0]
         extracted.append((member, target))
     return extracted
@@ -183,6 +193,7 @@ def scan_update(path, out, manifest, arch="x64"):
         path = os.path.join(work, "scan-%d" % scans[0])
         os.makedirs(path, exist_ok=True)
         return path
+
     try:
         delta_only = []
         found = []
@@ -192,8 +203,11 @@ def scan_update(path, out, manifest, arch="x64"):
                 return []
             entries = cab_entries(cab)
             images = []
-            candidates = [name for name in entries
-                          if os.path.basename(name.replace("\\", "/")).lower() == "audiodg.exe"]
+            candidates = [
+                name
+                for name in entries
+                if os.path.basename(name.replace("\\", "/")).lower() == "audiodg.exe"
+            ]
             if candidates:
                 target = scan_dir()
                 for member, extracted in unpack(cab, target, candidates):
@@ -213,10 +227,15 @@ def scan_update(path, out, manifest, arch="x64"):
 
         packages = []
         if os.path.isdir(path):
-            packages = [os.path.join(path, name) for name in sorted(os.listdir(path))
-                        if name.lower().endswith(".cab")]
+            packages = [
+                os.path.join(path, name)
+                for name in sorted(os.listdir(path))
+                if name.lower().endswith(".cab")
+            ]
         elif path.lower().endswith(".msu"):
-            nested = [name for name in cab_entries(path) if name.lower().endswith(".cab")]
+            nested = [
+                name for name in cab_entries(path) if name.lower().endswith(".cab")
+            ]
             if not nested:
                 raise ExtractError("MSU contains no .cab package")
             packages = [target for _member, target in unpack(path, work, nested)]
@@ -233,11 +252,20 @@ def scan_update(path, out, manifest, arch="x64"):
                 raise ExtractError(
                     "only differential audiodg.exe found (%s); LCU deltas need the "
                     "matching base image - use a UUP full-file package instead"
-                    % ", ".join(sorted(set(delta_only))[:3]))
+                    % ", ".join(sorted(set(delta_only))[:3])
+                )
             raise ExtractError("no audiodg.exe in %s" % path)
         for candidate, _key in found:
-            store(out, candidate, {"kind": "update", "package": path,
-                                   "member": os.path.relpath(candidate, work)}, manifest)
+            store(
+                out,
+                candidate,
+                {
+                    "kind": "update",
+                    "package": path,
+                    "member": os.path.relpath(candidate, work),
+                },
+                manifest,
+            )
         return True
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -247,8 +275,10 @@ def iso_members(iso):
     tar = tool("tar")
     result = run([tar, "-tf", iso], timeout=300)
     if result.returncode:
-        raise ExtractError("cannot list ISO with bsdtar: %s" % (
-            result.stderr or result.stdout).strip()[:300])
+        raise ExtractError(
+            "cannot list ISO with bsdtar: %s"
+            % (result.stderr or result.stdout).strip()[:300]
+        )
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
@@ -256,9 +286,14 @@ def extract_wim(wim, index, dest):
     os.makedirs(dest, exist_ok=True)
     wimlib = shutil.which("wimlib-imagex")
     if wimlib:
-        for member in ("/Windows/System32/audiodg.exe", "Windows\\System32\\audiodg.exe"):
-            result = run([wimlib, "extract", wim, str(index), "--dest-dir", dest, member],
-                         timeout=1800)
+        for member in (
+            "/Windows/System32/audiodg.exe",
+            "Windows\\System32\\audiodg.exe",
+        ):
+            result = run(
+                [wimlib, "extract", wim, str(index), "--dest-dir", dest, member],
+                timeout=1800,
+            )
             candidate = os.path.join(dest, "Windows", "System32", "audiodg.exe")
             if result.returncode == 0 and os.path.isfile(candidate):
                 return "wimlib"
@@ -267,12 +302,23 @@ def extract_wim(wim, index, dest):
     mount = dest + "-mount"
     os.makedirs(mount, exist_ok=True)
     try:
-        result = run([dism, "/Mount-Image", "/ImageFile:" + wim, "/Index:" + str(index),
-                      "/MountDir:" + mount, "/ReadOnly", "/Quiet"], timeout=1800)
+        result = run(
+            [
+                dism,
+                "/Mount-Image",
+                "/ImageFile:" + wim,
+                "/Index:" + str(index),
+                "/MountDir:" + mount,
+                "/ReadOnly",
+                "/Quiet",
+            ],
+            timeout=1800,
+        )
         if result.returncode:
             raise ExtractError(
                 "DISM cannot mount the WIM (elevation required, or install wimlib-imagex): %s"
-                % (result.stdout or result.stderr).strip()[:400])
+                % (result.stdout or result.stderr).strip()[:400]
+            )
         source = os.path.join(mount, "Windows", "System32", "audiodg.exe")
         if not os.path.isfile(source):
             raise ExtractError("audiodg.exe missing inside WIM index %d" % index)
@@ -282,7 +328,10 @@ def extract_wim(wim, index, dest):
         return "dism"
     finally:
         if os.path.isdir(mount):
-            run([dism, "/Unmount-Image", "/MountDir:" + mount, "/Discard", "/Quiet"], timeout=600)
+            run(
+                [dism, "/Unmount-Image", "/MountDir:" + mount, "/Discard", "/Quiet"],
+                timeout=600,
+            )
             shutil.rmtree(mount, ignore_errors=True)
 
 
@@ -304,8 +353,10 @@ def scan_iso(iso, out, index, manifest, arch="x64"):
     try:
         result = run([tool("tar"), "-xf", iso, "-C", work, selected], timeout=1800)
         if result.returncode:
-            raise ExtractError("cannot extract %s from ISO: %s" % (
-                selected, (result.stderr or result.stdout).strip()[:300]))
+            raise ExtractError(
+                "cannot extract %s from ISO: %s"
+                % (selected, (result.stderr or result.stdout).strip()[:300])
+            )
         wim = os.path.join(work, selected.replace("/", os.sep))
         if not os.path.isfile(wim):
             raise ExtractError("ISO extraction produced no %s" % selected)
@@ -315,8 +366,18 @@ def scan_iso(iso, out, index, manifest, arch="x64"):
         image = os.path.join(extracted, IMAGE_RELATIVE)
         if not os.path.isfile(image):
             raise ExtractError("WIM extraction produced no audiodg.exe")
-        store(out, image, {"kind": "iso", "package": iso, "member": selected,
-                           "index": index, "method": method}, manifest)
+        store(
+            out,
+            image,
+            {
+                "kind": "iso",
+                "package": iso,
+                "member": selected,
+                "index": index,
+                "method": method,
+            },
+            manifest,
+        )
         return True
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -369,20 +430,33 @@ def main(argv=None):
             scan_tree(args.root, out, manifest, args.arch)
     except ExtractError as exc:
         print("FAIL %s" % exc)
-        result = {"ok": False, "command": args.command,
-                  "package": getattr(args, "package", None) or getattr(args, "root", ""),
-                  "error": str(exc), "images": [item["symbolKey"] for item in manifest]}
+        result = {
+            "ok": False,
+            "command": args.command,
+            "package": getattr(args, "package", None) or getattr(args, "root", ""),
+            "error": str(exc),
+            "images": [item["symbolKey"] for item in manifest],
+        }
         print(json.dumps(result, indent=2))
         return 1
     manifest.sort(key=lambda item: item["symbolKey"])
     with open(manifest_path, "w", encoding="utf-8", newline="\n") as fh:
         json.dump(manifest, fh, indent=2)
         fh.write("\n")
-    result = {"ok": True, "command": args.command,
-              "package": getattr(args, "package", None) or getattr(args, "root", ""),
-              "images": [{"symbolKey": item["symbolKey"], "bytes": item["bytes"],
-                          "sources": len(item["sources"])} for item in manifest],
-              "manifest": manifest_path}
+    result = {
+        "ok": True,
+        "command": args.command,
+        "package": getattr(args, "package", None) or getattr(args, "root", ""),
+        "images": [
+            {
+                "symbolKey": item["symbolKey"],
+                "bytes": item["bytes"],
+                "sources": len(item["sources"]),
+            }
+            for item in manifest
+        ],
+        "manifest": manifest_path,
+    }
     print(json.dumps(result, indent=2))
     return 0
 

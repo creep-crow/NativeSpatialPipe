@@ -2188,8 +2188,7 @@ fn parse_block(
     let mut drc_info = BlockDrcInfo::default();
     drc_info.dynamic_range_exists[0] = reader.read_bit().ok_or(ParseError::ShortPacket)?;
     if drc_info.dynamic_range_exists[0] {
-        drc_info.dynamic_range_word[0] =
-            reader.read_bits(8).ok_or(ParseError::ShortPacket)? as u8;
+        drc_info.dynamic_range_word[0] = reader.read_bits(8).ok_or(ParseError::ShortPacket)? as u8;
     }
     if channel_mode == 0 {
         drc_info.dynamic_range_exists[1] = reader.read_bit().ok_or(ParseError::ShortPacket)?;
@@ -2882,7 +2881,10 @@ fn read_stereo_coupling_phase_flags(
     for band in 0..state.ncplbnd {
         let invert = reader.read_bit().ok_or(ParseError::ShortPacket)?;
         if invert {
-            if let Some(coord) = state.coupling_coordinates.get_mut(1).and_then(|c| c.get_mut(band))
+            if let Some(coord) = state
+                .coupling_coordinates
+                .get_mut(1)
+                .and_then(|c| c.get_mut(band))
             {
                 *coord = -*coord;
             }
@@ -5137,8 +5139,15 @@ mod tests {
         let mut reader = super::BitReader::new(&bytes);
         let mut audio_frame = super::legacy_ac3_audio_frame_info(0, 1, false);
         let mut state = BlockSyntaxState::new(1, false, 0);
-        super::read_legacy_ac3_coupling_strategy(&mut reader, 0, 1, 1, &mut audio_frame, &mut state)
-            .expect("mono coupling strategy bits must parse");
+        super::read_legacy_ac3_coupling_strategy(
+            &mut reader,
+            0,
+            1,
+            1,
+            &mut audio_frame,
+            &mut state,
+        )
+        .expect("mono coupling strategy bits must parse");
         assert!(!audio_frame.coupling_in_use[0]);
         assert_eq!(reader.position(), 2); // cplstre + cplinu consumed
 

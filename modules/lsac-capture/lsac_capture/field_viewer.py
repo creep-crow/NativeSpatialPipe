@@ -1,231 +1,421 @@
 """Self-contained local Three.js field viewer; all samples stay in the HTML."""
+
 import argparse
 import hashlib
 import json
 import math
 from pathlib import Path
 
-from .calibration import checked_pose,normal
-from .core import rotate,unit
+from .calibration import checked_pose, normal
+from .core import rotate, unit
 
 
-def _dot(a,b):return sum(x*y for x,y in zip(a,b))
-def _cross(a,b):return [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
-def _add(a,b):return [x+y for x,y in zip(a,b)]
+def _dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _cross(a, b):
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+
+
+def _add(a, b):
+    return [x + y for x, y in zip(a, b)]
 
 
 def _matrix_quaternion(m):
-    trace=m[0][0]+m[1][1]+m[2][2]
-    if trace>0:
-        s=math.sqrt(trace+1)*2
-        q=[s/4,(m[2][1]-m[1][2])/s,(m[0][2]-m[2][0])/s,(m[1][0]-m[0][1])/s]
+    trace = m[0][0] + m[1][1] + m[2][2]
+    if trace > 0:
+        s = math.sqrt(trace + 1) * 2
+        q = [
+            s / 4,
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+        ]
     else:
-        i=max(range(3),key=lambda k:m[k][k]);j=(i+1)%3;k=(i+2)%3
-        s=math.sqrt(max(0,1+m[i][i]-m[j][j]-m[k][k]))*2
-        if s<1e-10:raise ValueError("Invalid orientation basis")
-        xyz=[0.,0.,0.];xyz[i]=s/4;xyz[j]=(m[j][i]+m[i][j])/s;xyz[k]=(m[k][i]+m[i][k])/s
-        q=[(m[k][j]-m[j][k])/s,*xyz]
+        i = max(range(3), key=lambda k: m[k][k])
+        j = (i + 1) % 3
+        k = (i + 2) % 3
+        s = math.sqrt(max(0, 1 + m[i][i] - m[j][j] - m[k][k])) * 2
+        if s < 1e-10:
+            raise ValueError("Invalid orientation basis")
+        xyz = [0.0, 0.0, 0.0]
+        xyz[i] = s / 4
+        xyz[j] = (m[j][i] + m[i][j]) / s
+        xyz[k] = (m[k][i] + m[i][k]) / s
+        q = [(m[k][j] - m[j][k]) / s, *xyz]
     return unit(q)
 
 
-def render_geometry(field,calibration=None):
+def render_geometry(field, calibration=None):
     """Keep original field coordinates; derive one palm-horizontal display SE3.
 
     The raw Tracker-defined in-plane X/Y are unverified. A physical horizontal
     screen edge is determined by intersection of screen and palm planes.
     """
-    screen_info=field.get("screen_reference",{})
-    source=calibration
-    if source is None and screen_info.get("world_from_screen") and screen_info.get("reference_world_pose"):
-        source=dict(screen_world_pose=screen_info["world_from_screen"],reference_world_pose=screen_info["reference_world_pose"],
-                    world_id=field.get("provenance",{}).get("world_id"),reference_kind="palm_rest")
+    screen_info = field.get("screen_reference", {})
+    source = calibration
+    if (
+        source is None
+        and screen_info.get("world_from_screen")
+        and screen_info.get("reference_world_pose")
+    ):
+        source = dict(
+            screen_world_pose=screen_info["world_from_screen"],
+            reference_world_pose=screen_info["reference_world_pose"],
+            world_id=field.get("provenance", {}).get("world_id"),
+            reference_kind="palm_rest",
+        )
     if source is None:
-        return dict(enabled=False,coordinate_frame="raw_calibration_plane",legacy_inplane_axis_unverified=True,
-                    raw_to_render_rotation_rows=[[1,0,0],[0,1,0],[0,0,1]],raw_to_render_quaternion_wxyz=[1,0,0,0],
-                    raw_to_render_translation_m=[0,0,0],screen_render_pose=dict(position_m=[0,0,0],quaternion_wxyz=[1,0,0,0]))
-    expected_world=field.get("provenance",{}).get("world_id")
-    if not expected_world or source.get("world_id")!=expected_world:
+        return dict(
+            enabled=False,
+            coordinate_frame="raw_calibration_plane",
+            legacy_inplane_axis_unverified=True,
+            raw_to_render_rotation_rows=[[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+            raw_to_render_quaternion_wxyz=[1, 0, 0, 0],
+            raw_to_render_translation_m=[0, 0, 0],
+            screen_render_pose=dict(position_m=[0, 0, 0], quaternion_wxyz=[1, 0, 0, 0]),
+        )
+    expected_world = field.get("provenance", {}).get("world_id")
+    if not expected_world or source.get("world_id") != expected_world:
         raise ValueError("Calibration world_id must match field provenance.world_id")
-    screen=checked_pose(source["screen_world_pose"]);palm=checked_pose(source["reference_world_pose"])
+    screen = checked_pose(source["screen_world_pose"])
+    palm = checked_pose(source["reference_world_pose"])
     if screen_info.get("world_from_screen"):
-        original=checked_pose(screen_info["world_from_screen"])
-        if math.dist(original["position_m"],screen["position_m"])>1e-8 or 1-abs(_dot(original["quaternion_wxyz"],screen["quaternion_wxyz"]))>1e-8:
-            raise ValueError("Screen calibration changed: rebuild the field before rendering this bundle")
-    up=normal(rotate(palm["quaternion_wxyz"],[0,0,1]))
-    screen_normal=normal(rotate(screen["quaternion_wxyz"],[0,0,1]))
-    raw_axes=[rotate(screen["quaternion_wxyz"],axis) for axis in ([1,0,0],[0,1,0],[0,0,1])]
-    right=normal(_cross(up,screen_normal))
-    if _dot(right,raw_axes[0])<0:right=[-x for x in right]
-    physical_up=normal(_cross(screen_normal,right))
-    if _dot(physical_up,up)<=0:
-        raise ValueError("Screen-plane intersection orientation conflicts with upward screen direction")
-    toward=normal(_cross(right,up));basis=[right,up,toward]
-    height=_dot([a-b for a,b in zip(screen["position_m"],palm["position_m"])],up)
-    origin=[s-height*n for s,n in zip(screen["position_m"],up)]
-    translation=[_dot(axis,[a-b for a,b in zip(screen["position_m"],origin)]) for axis in basis]
-    raw_rotation=[[_dot(axis,raw_axis) for raw_axis in raw_axes] for axis in basis]
-    physical_axes=[right,physical_up,screen_normal]
-    physical_rotation=[[_dot(axis,physical_axis) for physical_axis in physical_axes] for axis in basis]
-    width,height_screen=.30155,.18847
-    def screen_point(x,y):return _add(translation,[_dot(row,[x,y,0]) for row in physical_rotation])
-    bottom=[screen_point(-width/2,-height_screen/2),screen_point(width/2,-height_screen/2)]
-    bottom_center=screen_point(0,-height_screen/2)
-    opening=math.degrees(math.acos(max(-1,min(1,-_dot(up,screen_normal)))))
-    return dict(enabled=True,coordinate_frame="palm_horizontal_render",world_id=expected_world,
-                in_plane_heading_basis="intersection_of_screen_and_palm_planes",legacy_inplane_axis_unverified=True,
-                origin_definition="screen_center_projected_onto_measured_palm_plane",origin_world_m=origin,
-                basis_world_columns=basis,palm_normal_world=up,screen_normal_world=screen_normal,
-                screen_physical_up_world=physical_up,raw_screen_x_dot_palm_up=_dot(raw_axes[0],up),
-                raw_to_render_rotation_rows=raw_rotation,raw_to_render_quaternion_wxyz=_matrix_quaternion(raw_rotation),
-                raw_to_render_translation_m=translation,screen_world_pose=screen,reference_world_pose=palm,
-                screen_render_pose=dict(position_m=translation,quaternion_wxyz=_matrix_quaternion(physical_rotation)),
-                screen_bottom_render_endpoints_m=bottom,base_hinge_render_m=[bottom_center[0],0,bottom_center[2]],
-                opening_angle_degrees=opening,screen_center_height_m=height,
-                nominal_screen_size_m=[width,height_screen],schematic_base_size_m=[.32355,.012,.22],
-                dimensions_basis="screen nominal 14-inch 16:10; base/keyboard/touchpad schematic, not model CAD",
-                coordinate_data_modified=False)
+        original = checked_pose(screen_info["world_from_screen"])
+        if (
+            math.dist(original["position_m"], screen["position_m"]) > 1e-8
+            or 1 - abs(_dot(original["quaternion_wxyz"], screen["quaternion_wxyz"]))
+            > 1e-8
+        ):
+            raise ValueError(
+                "Screen calibration changed: rebuild the field before rendering this bundle"
+            )
+    up = normal(rotate(palm["quaternion_wxyz"], [0, 0, 1]))
+    screen_normal = normal(rotate(screen["quaternion_wxyz"], [0, 0, 1]))
+    raw_axes = [
+        rotate(screen["quaternion_wxyz"], axis)
+        for axis in ([1, 0, 0], [0, 1, 0], [0, 0, 1])
+    ]
+    right = normal(_cross(up, screen_normal))
+    if _dot(right, raw_axes[0]) < 0:
+        right = [-x for x in right]
+    physical_up = normal(_cross(screen_normal, right))
+    if _dot(physical_up, up) <= 0:
+        raise ValueError(
+            "Screen-plane intersection orientation conflicts with upward screen direction"
+        )
+    toward = normal(_cross(right, up))
+    basis = [right, up, toward]
+    height = _dot([a - b for a, b in zip(screen["position_m"], palm["position_m"])], up)
+    origin = [s - height * n for s, n in zip(screen["position_m"], up)]
+    translation = [
+        _dot(axis, [a - b for a, b in zip(screen["position_m"], origin)])
+        for axis in basis
+    ]
+    raw_rotation = [[_dot(axis, raw_axis) for raw_axis in raw_axes] for axis in basis]
+    physical_axes = [right, physical_up, screen_normal]
+    physical_rotation = [
+        [_dot(axis, physical_axis) for physical_axis in physical_axes] for axis in basis
+    ]
+    width, height_screen = 0.30155, 0.18847
+
+    def screen_point(x, y):
+        return _add(translation, [_dot(row, [x, y, 0]) for row in physical_rotation])
+
+    bottom = [
+        screen_point(-width / 2, -height_screen / 2),
+        screen_point(width / 2, -height_screen / 2),
+    ]
+    bottom_center = screen_point(0, -height_screen / 2)
+    opening = math.degrees(math.acos(max(-1, min(1, -_dot(up, screen_normal)))))
+    return dict(
+        enabled=True,
+        coordinate_frame="palm_horizontal_render",
+        world_id=expected_world,
+        in_plane_heading_basis="intersection_of_screen_and_palm_planes",
+        legacy_inplane_axis_unverified=True,
+        origin_definition="screen_center_projected_onto_measured_palm_plane",
+        origin_world_m=origin,
+        basis_world_columns=basis,
+        palm_normal_world=up,
+        screen_normal_world=screen_normal,
+        screen_physical_up_world=physical_up,
+        raw_screen_x_dot_palm_up=_dot(raw_axes[0], up),
+        raw_to_render_rotation_rows=raw_rotation,
+        raw_to_render_quaternion_wxyz=_matrix_quaternion(raw_rotation),
+        raw_to_render_translation_m=translation,
+        screen_world_pose=screen,
+        reference_world_pose=palm,
+        screen_render_pose=dict(
+            position_m=translation,
+            quaternion_wxyz=_matrix_quaternion(physical_rotation),
+        ),
+        screen_bottom_render_endpoints_m=bottom,
+        base_hinge_render_m=[bottom_center[0], 0, bottom_center[2]],
+        opening_angle_degrees=opening,
+        screen_center_height_m=height,
+        nominal_screen_size_m=[width, height_screen],
+        schematic_base_size_m=[0.32355, 0.012, 0.22],
+        dimensions_basis="screen nominal 14-inch 16:10; base/keyboard/touchpad schematic, not model CAD",
+        coordinate_data_modified=False,
+    )
 
 
-def table_geometry(table_reference,geometry):
+def table_geometry(table_reference, geometry):
     """Reproject the measured world plane, never reuse a cached old palm plane."""
-    if table_reference is None:return None
-    if not geometry.get("enabled") or table_reference.get("world_id")!=geometry.get("world_id"):
+    if table_reference is None:
+        return None
+    if not geometry.get("enabled") or table_reference.get("world_id") != geometry.get(
+        "world_id"
+    ):
         raise ValueError("Table reference must share the calibrated render world")
-    pose=checked_pose(table_reference["table_world_pose"])
-    basis=geometry["basis_world_columns"];origin=geometry["origin_world_m"]
-    normal_world=normal(rotate(pose["quaternion_wxyz"],[0,0,1]))
-    n=normal([_dot(axis,normal_world) for axis in basis])
-    point=[_dot(axis,[a-b for a,b in zip(pose["position_m"],origin)]) for axis in basis]
-    if n[1]<0:n=[-v for v in n]
-    if abs(n[1])<1e-6:raise ValueError("Table reference is nearly vertical in palm frame")
-    offset=_dot(n,point)
-    center=[0.,(offset-n[2]*.15)/n[1],.15]
-    right=normal([a-n[0]*b for a,b in zip([1,0,0],n)])
-    away=normal(_cross(n,right))
-    rotation=[[right[i],away[i],n[i]] for i in range(3)]
-    return dict(world_id=geometry["world_id"],unit_normal_render=n,offset_m=offset,
-                equation="n dot render_position = offset_m",sample_point_render_m=point,
-                table_height_at_palm_origin_m=offset/n[1],center_render_m=center,
-                quaternion_wxyz=_matrix_quaternion(rotation),schematic_extent_m=[1.1,.85],
-                horizontal_extent_basis="finite visual guide only; table boundaries not measured",
-                basis="recomputed from table_world_pose and current palm render basis; cached table_plane_palm ignored",
-                absolute_accuracy_validated=False,is_floor_reference=False)
+    pose = checked_pose(table_reference["table_world_pose"])
+    basis = geometry["basis_world_columns"]
+    origin = geometry["origin_world_m"]
+    normal_world = normal(rotate(pose["quaternion_wxyz"], [0, 0, 1]))
+    n = normal([_dot(axis, normal_world) for axis in basis])
+    point = [
+        _dot(axis, [a - b for a, b in zip(pose["position_m"], origin)])
+        for axis in basis
+    ]
+    if n[1] < 0:
+        n = [-v for v in n]
+    if abs(n[1]) < 1e-6:
+        raise ValueError("Table reference is nearly vertical in palm frame")
+    offset = _dot(n, point)
+    center = [0.0, (offset - n[2] * 0.15) / n[1], 0.15]
+    right = normal([a - n[0] * b for a, b in zip([1, 0, 0], n)])
+    away = normal(_cross(n, right))
+    rotation = [[right[i], away[i], n[i]] for i in range(3)]
+    return dict(
+        world_id=geometry["world_id"],
+        unit_normal_render=n,
+        offset_m=offset,
+        equation="n dot render_position = offset_m",
+        sample_point_render_m=point,
+        table_height_at_palm_origin_m=offset / n[1],
+        center_render_m=center,
+        quaternion_wxyz=_matrix_quaternion(rotation),
+        schematic_extent_m=[1.1, 0.85],
+        horizontal_extent_basis="finite visual guide only; table boundaries not measured",
+        basis="recomputed from table_world_pose and current palm render basis; cached table_plane_palm ignored",
+        absolute_accuracy_validated=False,
+        is_floor_reference=False,
+    )
 
 
 def validate_field(field):
-    if field.get("coordinate_frame")!="screen":
+    if field.get("coordinate_frame") != "screen":
         raise ValueError("Viewer requires screen-frame positions")
-    grid=field.get("grid",{})
-    shape=grid.get("shape",[])
-    if len(shape)!=3 or any(type(v) is not int or v<=0 for v in shape):
+    grid = field.get("grid", {})
+    shape = grid.get("shape", [])
+    if len(shape) != 3 or any(type(v) is not int or v <= 0 for v in shape):
         raise ValueError("Invalid voxel grid shape")
-    if type(grid.get("spacing_m")) not in (int,float) or not math.isfinite(grid["spacing_m"]) or grid["spacing_m"]<=0:
+    if (
+        type(grid.get("spacing_m")) not in (int, float)
+        or not math.isfinite(grid["spacing_m"])
+        or grid["spacing_m"] <= 0
+    ):
         raise ValueError("Invalid voxel spacing")
-    origin=grid.get("origin_m",[])
-    if len(origin)!=3 or any(type(v) not in (int,float) or not math.isfinite(v) for v in origin):
+    origin = grid.get("origin_m", [])
+    if len(origin) != 3 or any(
+        type(v) not in (int, float) or not math.isfinite(v) for v in origin
+    ):
         raise ValueError("Invalid voxel center origin")
-    for name,required in (("points",("x_m","y_m","z_m","energy_adc2")),
-                          ("voxels",("flat_index","energy_adc2","nearest_distance_m"))):
-        table=field.get(name,{})
-        columns=table.get("columns",[]);rows=table.get("rows",[])
-        if len(columns)!=len(set(columns)) or not all(key in columns for key in required):
+    for name, required in (
+        ("points", ("x_m", "y_m", "z_m", "energy_adc2")),
+        ("voxels", ("flat_index", "energy_adc2", "nearest_distance_m")),
+    ):
+        table = field.get(name, {})
+        columns = table.get("columns", [])
+        rows = table.get("rows", [])
+        if len(columns) != len(set(columns)) or not all(
+            key in columns for key in required
+        ):
             raise ValueError(f"Missing/duplicate {name} columns")
-        if any(len(row)!=len(columns) for row in rows):
+        if any(len(row) != len(columns) for row in rows):
             raise ValueError(f"Malformed {name} rows")
         for row in rows:
             for key in required:
-                value=row[columns.index(key)]
-                if type(value) not in (int,float) or not math.isfinite(value):
+                value = row[columns.index(key)]
+                if type(value) not in (int, float) or not math.isfinite(value):
                     raise ValueError(f"Nonfinite {name}.{key}")
-            if row[columns.index("energy_adc2")]<0:
+            if row[columns.index("energy_adc2")] < 0:
                 raise ValueError("Negative energy")
     if not field["points"]["rows"]:
         raise ValueError("No measured points")
-    maximum=math.prod(shape)
-    index=field["voxels"]["columns"].index("flat_index")
-    flat=[row[index] for row in field["voxels"]["rows"]]
-    if any(type(v) is not int or not 0<=v<maximum for v in flat) or len(flat)!=len(set(flat)):
+    maximum = math.prod(shape)
+    index = field["voxels"]["columns"].index("flat_index")
+    flat = [row[index] for row in field["voxels"]["rows"]]
+    if any(type(v) is not int or not 0 <= v < maximum for v in flat) or len(
+        flat
+    ) != len(set(flat)):
         raise ValueError("Voxel indices must be unique valid x-fastest grid indices")
     return field
 
 
-def validate_source_volume(volume,geometry,directions=None):
+def validate_source_volume(volume, geometry, directions=None):
     if volume is None:
         return
-    if not geometry.get("enabled") or volume.get("coordinate_frame")!="palm_render":
+    if not geometry.get("enabled") or volume.get("coordinate_frame") != "palm_render":
         raise ValueError("Source support requires the calibrated palm render frame")
-    if volume.get("world_id")!=geometry.get("world_id"):
+    if volume.get("world_id") != geometry.get("world_id"):
         raise ValueError("Source support world_id differs from the field")
     if volume.get("foa_assumption_enabled") is not True:
-        raise ValueError("Virtual-source support requires an explicit experimental FOA assumption")
-    basis=volume.get("render_geometry",{})
-    for key in ("origin_world_m","basis_world_columns"):
+        raise ValueError(
+            "Virtual-source support requires an explicit experimental FOA assumption"
+        )
+    basis = volume.get("render_geometry", {})
+    for key in ("origin_world_m", "basis_world_columns"):
         if key not in basis:
             raise ValueError("Source support must record its palm basis and origin")
+
         def flatten(value):
-            if isinstance(value,list):return [y for x in value for y in flatten(x)]
+            if isinstance(value, list):
+                return [y for x in value for y in flatten(x)]
             return [value]
-        expected=flatten(geometry[key]);actual=flatten(basis[key])
-        if len(expected)!=len(actual) or any(type(x) not in (int,float) or not math.isfinite(x) or abs(x-y)>1e-7 for x,y in zip(actual,expected)):
+
+        expected = flatten(geometry[key])
+        actual = flatten(basis[key])
+        if len(expected) != len(actual) or any(
+            type(x) not in (int, float) or not math.isfinite(x) or abs(x - y) > 1e-7
+            for x, y in zip(actual, expected)
+        ):
             raise ValueError("Source support render basis differs from current viewer")
-    grid=volume.get("grid",{})
-    shape=grid.get("shape",[]);origin=grid.get("origin_m",[]);spacing=grid.get("spacing_m")
-    if len(shape)!=3 or any(type(v) is not int or v<=0 for v in shape) or len(origin)!=3 or any(type(v) not in (int,float) or not math.isfinite(v) for v in origin):
+    grid = volume.get("grid", {})
+    shape = grid.get("shape", [])
+    origin = grid.get("origin_m", [])
+    spacing = grid.get("spacing_m")
+    if (
+        len(shape) != 3
+        or any(type(v) is not int or v <= 0 for v in shape)
+        or len(origin) != 3
+        or any(type(v) not in (int, float) or not math.isfinite(v) for v in origin)
+    ):
         raise ValueError("Invalid source support grid")
-    if type(spacing) not in (int,float) or not math.isfinite(spacing) or spacing<=0:
+    if type(spacing) not in (int, float) or not math.isfinite(spacing) or spacing <= 0:
         raise ValueError("Invalid source support spacing")
-    table=volume.get("voxels",{});columns=table.get("columns",[])
-    if not all(key in columns for key in ("flat_index","support_score")):
-        raise ValueError("Source support is not an energy table: support_score required")
-    total=math.prod(shape)
-    for row in table.get("rows",[]):
-        if len(row)!=len(columns):raise ValueError("Malformed source support row")
-        i=row[columns.index("flat_index")];score=row[columns.index("support_score")]
-        if type(i) is not int or not 0<=i<total or type(score) not in (int,float) or not math.isfinite(score) or not 0<=score<=1:
-            raise ValueError("Source support values must be valid indices and dimensionless scores 0..1")
+    table = volume.get("voxels", {})
+    columns = table.get("columns", [])
+    if not all(key in columns for key in ("flat_index", "support_score")):
+        raise ValueError(
+            "Source support is not an energy table: support_score required"
+        )
+    total = math.prod(shape)
+    for row in table.get("rows", []):
+        if len(row) != len(columns):
+            raise ValueError("Malformed source support row")
+        i = row[columns.index("flat_index")]
+        score = row[columns.index("support_score")]
+        if (
+            type(i) is not int
+            or not 0 <= i < total
+            or type(score) not in (int, float)
+            or not math.isfinite(score)
+            or not 0 <= score <= 1
+        ):
+            raise ValueError(
+                "Source support values must be valid indices and dimensionless scores 0..1"
+            )
     if directions is not None:
-        if directions.get("coordinate_frame")!="palm_render" or directions.get("world_id")!=volume.get("world_id"):
-            raise ValueError("Direction likelihood frame/world differs from source support")
-        if directions.get("render_geometry",{}).get("origin_world_m")!=volume["render_geometry"].get("origin_world_m") or directions.get("render_geometry",{}).get("basis_world_columns")!=volume["render_geometry"].get("basis_world_columns"):
-            raise ValueError("Direction likelihood palm basis differs from source support")
-        for point in directions.get("points",[]):
-            unit_directions=point.get("directions",[]);response=point.get("beam_response_over_sphere_max",[])
-            if len(unit_directions)!=len(response) or not unit_directions:
-                raise ValueError("Direction grid requires one normalized response per direction")
-            if any(len(v)!=3 or any(type(x) not in (int,float) or not math.isfinite(x) for x in v) or abs(sum(x*x for x in v)-1)>.01 for v in unit_directions):
-                raise ValueError("Direction grid vectors must be finite unit directions")
-            if any(type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=1.000001 for v in response):
-                raise ValueError("Direction response must be normalized 0..1, not acoustic energy")
+        if directions.get("coordinate_frame") != "palm_render" or directions.get(
+            "world_id"
+        ) != volume.get("world_id"):
+            raise ValueError(
+                "Direction likelihood frame/world differs from source support"
+            )
+        if directions.get("render_geometry", {}).get("origin_world_m") != volume[
+            "render_geometry"
+        ].get("origin_world_m") or directions.get("render_geometry", {}).get(
+            "basis_world_columns"
+        ) != volume["render_geometry"].get("basis_world_columns"):
+            raise ValueError(
+                "Direction likelihood palm basis differs from source support"
+            )
+        for point in directions.get("points", []):
+            unit_directions = point.get("directions", [])
+            response = point.get("beam_response_over_sphere_max", [])
+            if len(unit_directions) != len(response) or not unit_directions:
+                raise ValueError(
+                    "Direction grid requires one normalized response per direction"
+                )
+            if any(
+                len(v) != 3
+                or any(type(x) not in (int, float) or not math.isfinite(x) for x in v)
+                or abs(sum(x * x for x in v) - 1) > 0.01
+                for v in unit_directions
+            ):
+                raise ValueError(
+                    "Direction grid vectors must be finite unit directions"
+                )
+            if any(
+                type(v) not in (int, float)
+                or not math.isfinite(v)
+                or not 0 <= v <= 1.000001
+                for v in response
+            ):
+                raise ValueError(
+                    "Direction response must be normalized 0..1, not acoustic energy"
+                )
 
 
-def validate_multisource_fit(fit,geometry):
-    if fit is None:return
-    if fit.get("coordinate_frame")!="palm_render" or not geometry.get("enabled") or fit.get("world_id")!=geometry.get("world_id"):
+def validate_multisource_fit(fit, geometry):
+    if fit is None:
+        return
+    if (
+        fit.get("coordinate_frame") != "palm_render"
+        or not geometry.get("enabled")
+        or fit.get("world_id") != geometry.get("world_id")
+    ):
         raise ValueError("Multiregion fit must share the calibrated palm render world")
-    recorded=fit.get("render_geometry",{})
-    for key in ("origin_world_m","basis_world_columns"):
-        if key not in recorded:raise ValueError("Multiregion fit is missing its physical render basis")
-        expected=geometry[key];actual=recorded[key]
-        if key=="basis_world_columns":expected=[x for row in expected for x in row];actual=[x for row in actual for x in row]
-        if len(actual)!=len(expected) or any(type(x) not in (int,float) or not math.isfinite(x) or abs(x-y)>1e-7 for x,y in zip(actual,expected)):
+    recorded = fit.get("render_geometry", {})
+    for key in ("origin_world_m", "basis_world_columns"):
+        if key not in recorded:
+            raise ValueError("Multiregion fit is missing its physical render basis")
+        expected = geometry[key]
+        actual = recorded[key]
+        if key == "basis_world_columns":
+            expected = [x for row in expected for x in row]
+            actual = [x for row in actual for x in row]
+        if len(actual) != len(expected) or any(
+            type(x) not in (int, float) or not math.isfinite(x) or abs(x - y) > 1e-7
+            for x, y in zip(actual, expected)
+        ):
             raise ValueError("Multiregion fit palm basis differs from current viewer")
-    regions=fit.get("regions",[])
-    if len(regions)!=4 or len({region.get("name") for region in regions})!=4:
+    regions = fit.get("regions", [])
+    if len(regions) != 4 or len({region.get("name") for region in regions}) != 4:
         raise ValueError("Four distinctly named nominal source regions are required")
     for region in regions:
-        for key in ("center_m","size_m"):
-            value=region.get(key,[])
-            if len(value)!=3 or any(type(v) not in (int,float) or not math.isfinite(v) or (key=="size_m" and v<=0) for v in value):
-                raise ValueError("Source-region centers/sizes must be finite metre vectors")
-    for key in ("selected_model","diagonal_power_only_comparison"):
-        model=fit.get(key,{})
-        for metric in ("train_relative_covariance_error","spatial_holdout_relative_covariance_error"):
-            value=model.get(metric)
-            if type(value) not in (int,float) or not math.isfinite(value) or value<0:
-                raise ValueError("Training/holdout relative covariance errors are required")
+        for key in ("center_m", "size_m"):
+            value = region.get(key, [])
+            if len(value) != 3 or any(
+                type(v) not in (int, float)
+                or not math.isfinite(v)
+                or (key == "size_m" and v <= 0)
+                for v in value
+            ):
+                raise ValueError(
+                    "Source-region centers/sizes must be finite metre vectors"
+                )
+    for key in ("selected_model", "diagonal_power_only_comparison"):
+        model = fit.get(key, {})
+        for metric in (
+            "train_relative_covariance_error",
+            "spatial_holdout_relative_covariance_error",
+        ):
+            value = model.get(metric)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(
+                    "Training/holdout relative covariance errors are required"
+                )
 
 
-HTML_TEMPLATE=r'''<!doctype html>
+HTML_TEMPLATE = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LSAC · 实测声场分布</title>
 <style>
@@ -382,62 +572,171 @@ const resize=()=>{const w=viewport.clientWidth,h=viewport.clientHeight;renderer.
 state.cameraSnapshot=()=>({position:camera.position.toArray(),target:controls.target.toArray(),up:camera.up.toArray()});state.setView=setView;state.update=update;
 function animate(){requestAnimationFrame(animate);controls.update();renderer.render(scene,camera);state.frames++;state.render={calls:renderer.info.render.calls,triangles:renderer.info.render.triangles,points:renderer.info.render.points};state.ready=true;}animate();
 }catch(error){fail(error);}
-</script></body></html>'''
+</script></body></html>"""
 
 
-def render_viewer(field,calibration=None,source_volume=None,direction_likelihoods=None,table_reference=None,multisource_fit=None):
-    field=validate_field(field)
+def render_viewer(
+    field,
+    calibration=None,
+    source_volume=None,
+    direction_likelihoods=None,
+    table_reference=None,
+    multisource_fit=None,
+):
+    field = validate_field(field)
     # Escape HTML-significant characters even inside an application/json block.
     # No field metadata is ever treated as executable HTML or JavaScript.
-    encoded=json.dumps(field,ensure_ascii=False,separators=(",",":"),allow_nan=False).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")
-    geometry=render_geometry(field,calibration)
-    geometry["table_reference"]=table_geometry(table_reference,geometry)
-    validate_multisource_fit(multisource_fit,geometry)
-    validate_source_volume(source_volume,geometry,direction_likelihoods)
-    render_json=json.dumps(geometry,ensure_ascii=False,separators=(",",":"),allow_nan=False).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")
-    source_json=json.dumps(dict(volume=source_volume,directions=direction_likelihoods),ensure_ascii=False,separators=(",",":"),allow_nan=False).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")
-    multi_json=json.dumps(multisource_fit,ensure_ascii=False,separators=(",",":"),allow_nan=False).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")
-    return HTML_TEMPLATE.replace("__FIELD_JSON__",encoded).replace("__RENDER_JSON__",render_json).replace("__SOURCE_JSON__",source_json).replace("__MULTISOURCE_JSON__",multi_json)
+    encoded = (
+        json.dumps(field, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+    geometry = render_geometry(field, calibration)
+    geometry["table_reference"] = table_geometry(table_reference, geometry)
+    validate_multisource_fit(multisource_fit, geometry)
+    validate_source_volume(source_volume, geometry, direction_likelihoods)
+    render_json = (
+        json.dumps(geometry, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+    source_json = (
+        json.dumps(
+            dict(volume=source_volume, directions=direction_likelihoods),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+    multi_json = (
+        json.dumps(
+            multisource_fit, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        )
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+    return (
+        HTML_TEMPLATE.replace("__FIELD_JSON__", encoded)
+        .replace("__RENDER_JSON__", render_json)
+        .replace("__SOURCE_JSON__", source_json)
+        .replace("__MULTISOURCE_JSON__", multi_json)
+    )
 
 
-def build_viewer(field_path,output_html,calibration_path=None,source_volume_path=None,table_reference_path=None,multisource_fit_path=None):
-    source=Path(field_path).resolve()
-    field=json.loads(source.read_text(encoding="utf-8-sig"))
-    calibration=json.loads(Path(calibration_path).read_text(encoding="utf-8-sig")) if calibration_path else None
-    source_volume=json.loads(Path(source_volume_path).read_text(encoding="utf-8-sig")) if source_volume_path else None
+def build_viewer(
+    field_path,
+    output_html,
+    calibration_path=None,
+    source_volume_path=None,
+    table_reference_path=None,
+    multisource_fit_path=None,
+):
+    source = Path(field_path).resolve()
+    field = json.loads(source.read_text(encoding="utf-8-sig"))
+    calibration = (
+        json.loads(Path(calibration_path).read_text(encoding="utf-8-sig"))
+        if calibration_path
+        else None
+    )
+    source_volume = (
+        json.loads(Path(source_volume_path).read_text(encoding="utf-8-sig"))
+        if source_volume_path
+        else None
+    )
     if source_volume is not None:
-        expected=source_volume.get("provenance",{}).get("field_sha256")
-        if expected and hashlib.sha256(source.read_bytes()).hexdigest()!=expected:
-            raise ValueError("Source support was built from a different field.json hash")
-    directions_path=Path(source_volume_path).with_name("direction-likelihoods.json") if source_volume_path else None
-    directions=json.loads(directions_path.read_text(encoding="utf-8-sig")) if directions_path and directions_path.is_file() else None
-    table_reference=json.loads(Path(table_reference_path).read_text(encoding="utf-8-sig")) if table_reference_path else None
-    multisource_fit=json.loads(Path(multisource_fit_path).read_text(encoding="utf-8-sig")) if multisource_fit_path else None
+        expected = source_volume.get("provenance", {}).get("field_sha256")
+        if expected and hashlib.sha256(source.read_bytes()).hexdigest() != expected:
+            raise ValueError(
+                "Source support was built from a different field.json hash"
+            )
+    directions_path = (
+        Path(source_volume_path).with_name("direction-likelihoods.json")
+        if source_volume_path
+        else None
+    )
+    directions = (
+        json.loads(directions_path.read_text(encoding="utf-8-sig"))
+        if directions_path and directions_path.is_file()
+        else None
+    )
+    table_reference = (
+        json.loads(Path(table_reference_path).read_text(encoding="utf-8-sig"))
+        if table_reference_path
+        else None
+    )
+    multisource_fit = (
+        json.loads(Path(multisource_fit_path).read_text(encoding="utf-8-sig"))
+        if multisource_fit_path
+        else None
+    )
     if multisource_fit is not None:
-        expected=multisource_fit.get("provenance",{}).get("field_sha256")
-        if not expected or hashlib.sha256(source.read_bytes()).hexdigest()!=expected:
-            raise ValueError("Multiregion fit must match the current field.json provenance hash")
-    result=render_viewer(field,calibration,source_volume,directions,table_reference,multisource_fit)
-    output=Path(output_html).resolve();output.parent.mkdir(parents=True,exist_ok=True)
-    output.write_text(result,encoding="utf-8")
-    result_geometry=render_geometry(field,calibration);result_geometry["table_reference"]=table_geometry(table_reference,result_geometry)
-    return dict(output=str(output),point_count=len(field["points"]["rows"]),voxel_count=len(field["voxels"]["rows"]),
-                embedded_data=True,network_data_fetch=False,vendor_imports=["./vendor/three.module.js","./vendor/OrbitControls.js"],
-                render_geometry=result_geometry,source_volume_embedded=source_volume is not None,
-                direction_likelihoods_embedded=directions is not None,multisource_fit_embedded=multisource_fit is not None)
+        expected = multisource_fit.get("provenance", {}).get("field_sha256")
+        if not expected or hashlib.sha256(source.read_bytes()).hexdigest() != expected:
+            raise ValueError(
+                "Multiregion fit must match the current field.json provenance hash"
+            )
+    result = render_viewer(
+        field, calibration, source_volume, directions, table_reference, multisource_fit
+    )
+    output = Path(output_html).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(result, encoding="utf-8")
+    result_geometry = render_geometry(field, calibration)
+    result_geometry["table_reference"] = table_geometry(
+        table_reference, result_geometry
+    )
+    return dict(
+        output=str(output),
+        point_count=len(field["points"]["rows"]),
+        voxel_count=len(field["voxels"]["rows"]),
+        embedded_data=True,
+        network_data_fetch=False,
+        vendor_imports=["./vendor/three.module.js", "./vendor/OrbitControls.js"],
+        render_geometry=result_geometry,
+        source_volume_embedded=source_volume is not None,
+        direction_likelihoods_embedded=directions is not None,
+        multisource_fit_embedded=multisource_fit is not None,
+    )
 
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("field_path");parser.add_argument("--output",required=True)
-    parser.add_argument("--calibration",help="Same-world calibration bundle; palm-horizontal render frame only, raw field unchanged")
-    parser.add_argument("--source-volume",help="Independent dimensionless virtual-source support JSON; sibling direction-likelihoods.json is embedded when present")
-    parser.add_argument("--table-reference",help="Measured table_world_pose; reproject into current palm render frame, finite extent is schematic")
-    parser.add_argument("--multisource-fit",help="Same-world four nominal source-region fit; categorical boxes and residual summary only, not FR or localization")
-    args=parser.parse_args(argv)
-    result=build_viewer(args.field_path,args.output,args.calibration,args.source_volume,args.table_reference,args.multisource_fit)
-    print(json.dumps(result,ensure_ascii=False,indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("field_path")
+    parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--calibration",
+        help="Same-world calibration bundle; palm-horizontal render frame only, raw field unchanged",
+    )
+    parser.add_argument(
+        "--source-volume",
+        help="Independent dimensionless virtual-source support JSON; sibling direction-likelihoods.json is embedded when present",
+    )
+    parser.add_argument(
+        "--table-reference",
+        help="Measured table_world_pose; reproject into current palm render frame, finite extent is schematic",
+    )
+    parser.add_argument(
+        "--multisource-fit",
+        help="Same-world four nominal source-region fit; categorical boxes and residual summary only, not FR or localization",
+    )
+    args = parser.parse_args(argv)
+    result = build_viewer(
+        args.field_path,
+        args.output,
+        args.calibration,
+        args.source_volume,
+        args.table_reference,
+        args.multisource_fit,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return result
 
 
-if __name__=="__main__":main()
+if __name__ == "__main__":
+    main()

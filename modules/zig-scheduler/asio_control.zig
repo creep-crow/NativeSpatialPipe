@@ -204,10 +204,8 @@ pub const Backend = struct {
             self.since = now;
         }
         if (self.device_eof and self.state == .draining and stats.drained != 0) self.state = .done;
-        const wait_ns = self.rebuffer_wait_ns + if (self.state == .rebuffering) now - self.since else @as(u64,0);
-        stream.metrics(stats.device_sample_rate, stats.device_buffer_frames, stats.buffered_source_frames,
-            stats.source_frame, timing.calibration_max_frames, timing.lookahead_frames,
-            prebuffer, wait_ns);
+        const wait_ns = self.rebuffer_wait_ns + if (self.state == .rebuffering) now - self.since else @as(u64, 0);
+        stream.metrics(stats.device_sample_rate, stats.device_buffer_frames, stats.buffered_source_frames, stats.source_frame, timing.calibration_max_frames, timing.lookahead_frames, prebuffer, wait_ns);
         // Only explicit session termination drains and has a bounded deadline.
         // Initial wait and later gaps never mean EOF or device stop.
         if (self.state == .draining and now - self.since >= @as(u64, self.limits.drain_timeout_ms) * std.time.ns_per_ms) return error.OutputTimeout;
