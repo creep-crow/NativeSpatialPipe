@@ -44,8 +44,8 @@ foreach ($crate in $crates) {
     try {
         Write-Output "Running Clippy: $($crate.Manifest)"
         $targetDir = Join-Path $lintTargetRoot $crate.Name
-        $clippyArgs = @($toolchain) + @($crate.Config) + @(
-            'clippy', '--no-deps', '--locked', '--offline',
+        $clippyArgs = @($toolchain, 'clippy') + @($crate.Config) + @(
+            '--no-deps', '--locked', '--offline',
             '--target', $target,
             '--manifest-path', $crate.Manifest,
             '--target-dir', $targetDir,

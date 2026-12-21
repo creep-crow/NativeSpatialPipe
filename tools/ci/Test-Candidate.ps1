@@ -14,7 +14,7 @@ try {
  if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}
  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-WebHostUser.ps1 -Python $Python -HostExecutable $env:NSP_SCHEDULER_TEST_EXE
  if($LASTEXITCODE){throw 'Web host contracts failed'}
- foreach($directory in @('modules/pipeline-init','modules/telemetry')){
+ foreach($directory in @('modules/pipeline-init','modules/telemetry','modules/croksor')){
   & $Python -m unittest discover -s $directory -p 'test_*.py'
   if($LASTEXITCODE){throw "Python contracts failed: $directory"}
  }

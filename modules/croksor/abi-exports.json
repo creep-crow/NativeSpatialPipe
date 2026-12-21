@@ -1,0 +1,115 @@
+{
+  "crate": "nsp-croksor",
+  "dll": "nsp_croksor.dll",
+  "crateVersion": "0.2.0",
+  "abiVersion": 2,
+  "coreExports": [
+    "nsp_output_dsp_create",
+    "nsp_output_dsp_destroy",
+    "nsp_output_dsp_process",
+    "nsp_packet_create",
+    "nsp_packet_destroy",
+    "nsp_packet_render",
+    "nsp_pipeline_create",
+    "nsp_pipeline_create_layout",
+    "nsp_pipeline_create_live",
+    "nsp_pipeline_create_lsac_live",
+    "nsp_pipeline_create_spatial",
+    "nsp_pipeline_create_unified_v2",
+    "nsp_pipeline_create_unified_v3",
+    "nsp_pipeline_create_with_position_mapping",
+    "nsp_pipeline_destroy",
+    "nsp_pipeline_finish",
+    "nsp_pipeline_input",
+    "nsp_pipeline_object_tap_read",
+    "nsp_pipeline_progress",
+    "nsp_pipeline_request_primary_lane",
+    "nsp_pipeline_set_hardware_volume_db",
+    "nsp_pipeline_set_native_pool_output",
+    "nsp_pipeline_set_native_pool_output_v2",
+    "nsp_pipeline_set_output_sink",
+    "nsp_pipeline_set_pool_output",
+    "nsp_pipeline_submit",
+    "nsp_pipeline_submit_input_leased",
+    "nsp_pipeline_submit_timed",
+    "nsp_pipeline_tap_read",
+    "nsp_pipeline_telemetry_enable",
+    "nsp_pipeline_telemetry_read",
+    "nsp_pipeline_unified_stats"
+  ],
+  "featureExports": {
+    "aoip-output": [
+      "nsp_aoip_route_create",
+      "nsp_aoip_route_destroy",
+      "nsp_aoip_route_select",
+      "nsp_aoip_standby_create",
+      "nsp_aoip_standby_destroy",
+      "nsp_aoip_standby_status",
+      "nsp_pipeline_aoip_fault",
+      "nsp_pipeline_set_aoip_output",
+      "nsp_pipeline_set_aoip_route"
+    ]
+  },
+  "removedExports": [
+    {
+      "symbol": "nsp_create",
+      "removedIn": "0.2.0",
+      "replacement": "nsp_packet_create (offline block rendering) or nsp_pipeline_create_live / nsp_pipeline_create_unified_v3 (live pipeline)"
+    },
+    {
+      "symbol": "nsp_destroy",
+      "removedIn": "0.2.0",
+      "replacement": "nsp_packet_destroy or nsp_pipeline_destroy"
+    },
+    {
+      "symbol": "nsp_add",
+      "removedIn": "0.2.0",
+      "replacement": "Submit packet or pipeline block metadata through nsp_packet_render / nsp_pipeline_submit_input_leased"
+    },
+    {
+      "symbol": "nsp_remove",
+      "removedIn": "0.2.0",
+      "replacement": "Omit the inactive element in subsequent packet/pipeline blocks"
+    },
+    {
+      "symbol": "nsp_position",
+      "removedIn": "0.2.0",
+      "replacement": "Provide per-block object coordinates in nsp_packet_render / nsp_pipeline_submit_input_leased"
+    },
+    {
+      "symbol": "nsp_render",
+      "removedIn": "0.2.0",
+      "replacement": "nsp_packet_render (offline) or nsp_pipeline_submit_input_leased + output sink/pool (live)"
+    },
+    {
+      "symbol": "nsp_pipeline_submit_input",
+      "removedIn": "0.2.0",
+      "replacement": "nsp_pipeline_submit_input_leased (pass capture_ns=0 and source_lease=0 when untimed/unleased)"
+    },
+    {
+      "symbol": "nsp_pipeline_submit_input_timed",
+      "removedIn": "0.2.0",
+      "replacement": "nsp_pipeline_submit_input_leased (pass source_lease=0 when unleased)"
+    },
+    {
+      "symbol": "nsp_pipeline_create_unified",
+      "removedIn": "0.2.0",
+      "replacement": "nsp_pipeline_create_unified_v2 (explicit layout code and optional UnifiedUpmix*) or nsp_pipeline_create_unified_v3 (adds spatial_profile)"
+    },
+    {
+      "symbol": "nsp_pipeline_create_notebook_live",
+      "removedIn": "0.2.0",
+      "replacement": "nsp_pipeline_create_lsac_live or nsp_pipeline_create_unified_v3 with explicit filters"
+    },
+    {
+      "symbol": "nsp_pipeline_create_notebook_live_v2",
+      "removedIn": "0.2.0",
+      "replacement": "nsp_pipeline_create_lsac_live or nsp_pipeline_create_unified_v3 with explicit filters and bass/highpass parameters"
+    },
+    {
+      "symbol": "nsp_pipeline_create_notebook_lira_live",
+      "removedIn": "0.2.0",
+      "replacement": "nsp_pipeline_create_lsac_live with explicit LIRA renderer DLL path"
+    }
+  ]
+}

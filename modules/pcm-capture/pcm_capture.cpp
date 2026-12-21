@@ -20,8 +20,67 @@
 #include <cstring>
 #include "browser_identity_reader.h"
 #include "pcm_source_pool.h"
+#include "pcm_scan_gate.h"
 #include <array>
 #include <sstream>
+
+class PcmSessionNotification final : public IAudioSessionNotification {
+    std::atomic<LONG> refs{1};
+    std::atomic<bool> attached{true};
+    HANDLE wakeEvent = nullptr;
+    std::atomic<uint32_t>* wakeFlags = nullptr;
+
+public:
+    PcmSessionNotification(HANDLE wake, std::atomic<uint32_t>* flags)
+        : wakeEvent(wake), wakeFlags(flags) {}
+
+    void detach() {
+        attached.store(false, std::memory_order_release);
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(refs.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG remaining = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (remaining == 0) delete this;
+        return static_cast<ULONG>(remaining);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioSessionNotification)) {
+            *ppv = static_cast<IAudioSessionNotification*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnSessionCreated(IAudioSessionControl*) override {
+        if (attached.load(std::memory_order_acquire) && wakeFlags) {
+            wakeFlags->fetch_or(PCM_WAKE_SESSION_CREATED, std::memory_order_release);
+            if (wakeEvent) SetEvent(wakeEvent);
+        }
+        return S_OK;
+    }
+};
+
+static bool enable_session_notifications(IAudioSessionManager2* sessionManager,
+                                         PcmSessionNotification* sessionNotification) {
+    if (!sessionManager || !sessionNotification) return false;
+    return pcm_enable_session_notifications<IAudioSessionEnumerator*>(
+        [&] { return SUCCEEDED(sessionManager->RegisterSessionNotification(sessionNotification)); },
+        [&](IAudioSessionEnumerator** out) { return SUCCEEDED(sessionManager->GetSessionEnumerator(out)); },
+        [&](IAudioSessionEnumerator* prime, int* count) { return SUCCEEDED(prime->GetCount(count)); },
+        [&](IAudioSessionEnumerator* prime) { prime->Release(); },
+        [&] {
+            sessionNotification->detach();
+            sessionManager->UnregisterSessionNotification(sessionNotification);
+        });
+}
 
 struct PcmSourceTransport {
     HANDLE mapping = nullptr, event = nullptr;
@@ -58,6 +117,8 @@ struct PcmSourceTransport {
 struct PcmCapture : QueueProbe {
     static constexpr uint32_t copyBufferBytes = 65536;
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::atomic<uint32_t> wakeFlags{PCM_WAKE_NONE};
     std::thread discover, reader;
     std::mutex lock;
     bool multi = false;
@@ -145,75 +206,213 @@ struct PcmCapture : QueueProbe {
             }
         }
     }
- void find(){
-  HRESULT co=CoInitializeEx(nullptr,COINIT_MULTITHREADED);IMMDeviceEnumerator*enumerator=nullptr;
-  CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,__uuidof(IMMDeviceEnumerator),(void**)&enumerator);
-  std::vector<BYTE> bytes(1024*1024);
-  FirstPartyPlayerIdentity playerIdentity;
-  std::map<PcmStreamId, uint64_t> lastAppxPositions;
-  bool cacheAttempted=false;
-  auto publishProfile=[&]{
-   if(pcmFingerprint&&!cacheAttempted&&packets.load(std::memory_order_acquire)!=0){
-    remember_pcm_profile();cacheAttempted=true;
-   }
-  };
-  while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0){
-   publishProfile();
-   auto allowed=enumerator?eligible(enumerator):std::set<DWORD>{};eligibleCount=allowed.size();std::vector<QueueInfo> found;uint64_t scanned=0;
-   const auto players = sourceTabId ? FirstPartyPlayerIdentity::ActivePlayers{} :
-       FirstPartyPlayerIdentity::active_players(*this, allowed);
-   const bool appx = std::any_of(players.begin(), players.end(), [](DWORD pid) { return pid != 0; });
-   if(!allowed.empty())for(uintptr_t at=0x10000;at<0x00007fffffff0000ULL&&scanned<256*1024*1024ULL;){
-    MEMORY_BASIC_INFORMATION region{};if(!VirtualQueryEx(process,(void*)at,&region,sizeof(region)))break;
-    uintptr_t next=(uintptr_t)region.BaseAddress+region.RegionSize;if(next<=at)break;at=next;
-    if(region.State!=MEM_COMMIT||region.Type!=MEM_PRIVATE||(region.Protect&(PAGE_GUARD|PAGE_NOACCESS))||!(region.Protect&(PAGE_READWRITE|PAGE_WRITECOPY))||region.RegionSize>32*1024*1024)continue;
-    for(size_t offset=0;offset<region.RegionSize;offset+=bytes.size()){
-     if(WaitForSingleObject(stop,0)==WAIT_OBJECT_0)break;
-     size_t n=(std::min)(bytes.size(),region.RegionSize-offset);uintptr_t address=(uintptr_t)region.BaseAddress+offset;
-     if(!read(address,bytes.data(),n))continue;scanned+=n;scanBytes+=n;
-     for(size_t p=0;p+8<=n;p+=8){uintptr_t v;memcpy(&v,bytes.data()+p,8);if(v==inputVtable&&address+p>=0x1e0){vtableHits++;QueueInfo q;if(inspect(address+p-0x1e0,q,allowed,appx)&&std::none_of(found.begin(),found.end(),[&](auto& old){return old.base==q.base;}))found.push_back(q);}}
+    struct SlotHealthSummary {
+        uint32_t activeSlots = 0;
+        uint32_t expiredCount = 0;
+    };
+
+    void wake_discovery(uint32_t reason) {
+        wakeFlags.fetch_or(reason, std::memory_order_release);
+        if (wake) SetEvent(wake);
     }
-   }
-   // Queue objects can outlive playback. Distinguish live producers by cursor
-   // progression, never by audio level: an advancing silent stream is still live.
-   std::vector<uint64_t> positions(found.size());std::vector<bool> valid(found.size());
-   for(size_t i=0;i<found.size();i++)valid[i]=value(found[i].control+0x10,positions[i]);
-   if(!found.empty()&&WaitForSingleObject(stop,30)==WAIT_OBJECT_0)break;
-   std::vector<QueueInfo> advancing, anonymous;
-   std::map<PcmStreamId, uint64_t> appxPositions;
-   for(size_t i=0;i<found.size();i++){
-    uint64_t now=0;QueueInfo verified;
-    if(!valid[i]||!value(found[i].control+0x10,now)||
-       !inspect(found[i].base,verified,allowed,appx)||verified.mapping!=found[i].mapping||
-       verified.control!=found[i].control||verified.streamId!=found[i].streamId)continue;
-    if(!verified.pid){
-     // These players commit in bursts that can be wider than the ordinary 30 ms probe.
-     const auto previous=lastAppxPositions.find(verified.streamId);
-     const auto before=previous==lastAppxPositions.end()?positions[i]:previous->second;
-     appxPositions[verified.streamId]=now;
-     if(now>before)anonymous.push_back(verified);
-    }else if(now>positions[i]){
-     auto tag=browserIdentity.lookup(host,verified.pid,verified.base,verified.mapping,verified.control);
-     if(!sourceTabId||tag.tabId==sourceTabId)advancing.push_back(verified);
+
+    SlotHealthSummary sync_and_expire(uint64_t now) {
+        SlotHealthSummary summary{};
+        std::lock_guard guard(lock);
+        const uint64_t beforeRetirements = pool.retirements;
+        for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
+            auto& binding = pool.slots[i];
+            binding.lastProgress = (std::max)(binding.lastProgress,
+                transports[i].lastProgress.load(std::memory_order_acquire));
+        }
+        pool.expire(now);
+        summary.expiredCount = static_cast<uint32_t>(pool.retirements - beforeRetirements);
+        const uint32_t limit = multi ? PCM_SOURCE_LIMIT : 1;
+        for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
+            if (!pool.slots[i].active) {
+                transports[i].activeLease.store(0, std::memory_order_release);
+            } else if (i < limit) {
+                ++summary.activeSlots;
+            }
+        }
+        return summary;
     }
-   }
-   lastAppxPositions.swap(appxPositions);
-   playerIdentity.match(anonymous,players,bytes,stop);
-   for(const auto& queue:anonymous)if(queue.pid)advancing.push_back(queue);
-   queuesFound=static_cast<uint32_t>(found.size());
-   candidates=static_cast<uint32_t>(advancing.size());
-   select_sources(advancing);
-   discoveries++;WaitForSingleObject(stop,allowed.empty()?50:500);
-  }
-  publishProfile();
-  if(enumerator)enumerator->Release();if(SUCCEEDED(co))CoUninitialize();
- }
+
+    void find() {
+        HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        IMMDeviceEnumerator* enumerator = nullptr;
+        CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                         __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+        IMMDevice* endpointDevice = nullptr;
+        IAudioSessionManager2* sessionManager = nullptr;
+        PcmSessionNotification* sessionNotification = nullptr;
+        bool sessionHooksAvailable = false;
+        if (enumerator && !endpoint.empty() &&
+            SUCCEEDED(enumerator->GetDevice(endpoint.c_str(), &endpointDevice)) &&
+            SUCCEEDED(endpointDevice->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                               reinterpret_cast<void**>(&sessionManager)))) {
+            sessionNotification = new PcmSessionNotification(wake, &wakeFlags);
+            if (enable_session_notifications(sessionManager, sessionNotification)) {
+                sessionHooksAvailable = true;
+            } else {
+                sessionNotification->detach();
+                sessionNotification->Release();
+                sessionNotification = nullptr;
+                sessionManager->Release();
+                sessionManager = nullptr;
+                endpointDevice->Release();
+                endpointDevice = nullptr;
+            }
+        } else {
+            if (sessionManager) { sessionManager->Release(); sessionManager = nullptr; }
+            if (endpointDevice) { endpointDevice->Release(); endpointDevice = nullptr; }
+        }
+        std::vector<BYTE> bytes(1024 * 1024);
+        FirstPartyPlayerIdentity playerIdentity;
+        std::map<PcmStreamId, uint64_t> lastAppxPositions;
+        PcmScanGate gate;
+        bool cacheAttempted = false;
+        auto publishProfile = [&] {
+            if (pcmFingerprint && !cacheAttempted && packets.load(std::memory_order_acquire) != 0) {
+                remember_pcm_profile();
+                cacheAttempted = true;
+            }
+        };
+        auto wait_discovery = [&](uint32_t timeoutMs) -> bool {
+            if (timeoutMs == 0) return WaitForSingleObject(stop, 0) == WAIT_OBJECT_0;
+            if (wake) {
+                HANDLE waits[]{stop, wake};
+                return WaitForMultipleObjects(2, waits, FALSE, timeoutMs) == WAIT_OBJECT_0;
+            }
+            return WaitForSingleObject(stop, timeoutMs) == WAIT_OBJECT_0;
+        };
+        while (WaitForSingleObject(stop, 0) != WAIT_OBJECT_0) {
+            publishProfile();
+            const uint64_t tickNow = pcm_qpc_ns();
+            const uint32_t pendingWake = wakeFlags.exchange(PCM_WAKE_NONE, std::memory_order_acq_rel);
+            const auto health = sync_and_expire(tickNow);
+            if (!gate.should_scan(tickNow, multi, health.activeSlots, health.expiredCount, pendingWake)) {
+                if (wait_discovery(gate.wait_timeout_ms(tickNow, health.activeSlots))) break;
+                continue;
+            }
+            uint64_t admissionsBefore = 0;
+            {
+                std::lock_guard guard(lock);
+                admissionsBefore = pool.admissions;
+            }
+            auto allowed = enumerator ? eligible(enumerator) : std::set<DWORD>{};
+            eligibleCount = allowed.size();
+            std::vector<QueueInfo> found;
+            uint64_t scanned = 0;
+            const auto players = sourceTabId ? FirstPartyPlayerIdentity::ActivePlayers{} :
+                FirstPartyPlayerIdentity::active_players(*this, allowed);
+            const bool appx = std::any_of(players.begin(), players.end(), [](DWORD pid) { return pid != 0; });
+            if (!allowed.empty()) {
+                for (uintptr_t at = 0x10000; at < 0x00007fffffff0000ULL && scanned < PCM_SCAN_BUDGET_BYTES;) {
+                    MEMORY_BASIC_INFORMATION region{};
+                    if (!VirtualQueryEx(process, reinterpret_cast<void*>(at), &region, sizeof(region))) break;
+                    uintptr_t next = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
+                    if (next <= at) break;
+                    at = next;
+                    if (region.State != MEM_COMMIT || region.Type != MEM_PRIVATE ||
+                        (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+                        !(region.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) ||
+                        region.RegionSize > 32 * 1024 * 1024) continue;
+                    for (size_t offset = 0; offset < region.RegionSize && scanned < PCM_SCAN_BUDGET_BYTES; offset += bytes.size()) {
+                        if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) break;
+                        const size_t n = pcm_scan_chunk_size(bytes.size(), region.RegionSize - offset,
+                                                             PCM_SCAN_BUDGET_BYTES, scanned);
+                        if (n == 0) break;
+                        const uintptr_t address = reinterpret_cast<uintptr_t>(region.BaseAddress) + offset;
+                        if (!read(address, bytes.data(), n)) continue;
+                        scanned += n;
+                        scanBytes += n;
+                        for (size_t p = 0; p + 8 <= n; p += 8) {
+                            uintptr_t v;
+                            memcpy(&v, bytes.data() + p, 8);
+                            if (v == inputVtable && address + p >= 0x1e0) {
+                                vtableHits++;
+                                QueueInfo q;
+                                if (inspect(address + p - 0x1e0, q, allowed, appx) &&
+                                    std::none_of(found.begin(), found.end(), [&](auto& old) { return old.base == q.base; }))
+                                    found.push_back(q);
+                            }
+                        }
+                    }
+                }
+            }
+            // Queue objects can outlive playback. Distinguish live producers by cursor
+            // progression, never by audio level: an advancing silent stream is still live.
+            std::vector<uint64_t> positions(found.size());
+            std::vector<bool> valid(found.size());
+            for (size_t i = 0; i < found.size(); i++) valid[i] = value(found[i].control + 0x10, positions[i]);
+            if (!found.empty() && WaitForSingleObject(stop, 30) == WAIT_OBJECT_0) break;
+            std::vector<QueueInfo> advancing, anonymous;
+            std::map<PcmStreamId, uint64_t> appxPositions;
+            for (size_t i = 0; i < found.size(); i++) {
+                uint64_t now = 0;
+                QueueInfo verified;
+                if (!valid[i] || !value(found[i].control + 0x10, now) ||
+                    !inspect(found[i].base, verified, allowed, appx) || verified.mapping != found[i].mapping ||
+                    verified.control != found[i].control || verified.streamId != found[i].streamId) continue;
+                if (!verified.pid) {
+                    // These players commit in bursts that can be wider than the ordinary 30 ms probe.
+                    const auto previous = lastAppxPositions.find(verified.streamId);
+                    const auto before = previous == lastAppxPositions.end() ? positions[i] : previous->second;
+                    appxPositions[verified.streamId] = now;
+                    if (now > before) anonymous.push_back(verified);
+                } else if (now > positions[i]) {
+                    auto tag = browserIdentity.lookup(host, verified.pid, verified.base, verified.mapping, verified.control);
+                    if (!sourceTabId || tag.tabId == sourceTabId) advancing.push_back(verified);
+                }
+            }
+            lastAppxPositions.swap(appxPositions);
+            playerIdentity.match(anonymous, players, bytes, stop);
+            for (const auto& queue : anonymous) if (queue.pid) advancing.push_back(queue);
+            queuesFound = static_cast<uint32_t>(found.size());
+            candidates = static_cast<uint32_t>(advancing.size());
+            select_sources(advancing);
+            uint32_t activeAfter = 0;
+            uint64_t admissionsAfter = 0;
+            {
+                std::lock_guard guard(lock);
+                admissionsAfter = pool.admissions;
+                const uint32_t limit = multi ? PCM_SOURCE_LIMIT : 1;
+                for (uint32_t i = 0; i < limit; ++i)
+                    if (pool.slots[i].active) ++activeAfter;
+            }
+            discoveries++;
+            const uint64_t afterScanNs = pcm_qpc_ns();
+            const uint32_t effectiveWake = pendingWake | (health.expiredCount ? PCM_WAKE_SLOT_EXPIRED : PCM_WAKE_NONE);
+            gate.on_scan_completed(afterScanNs, multi, activeAfter, allowed.empty(),
+                                   effectiveWake, admissionsAfter - admissionsBefore, sessionHooksAvailable);
+            if (wait_discovery(gate.wait_timeout_ms(afterScanNs, activeAfter))) break;
+        }
+        publishProfile();
+        if (sessionNotification) {
+            sessionNotification->detach();
+            if (sessionManager && sessionHooksAvailable)
+                sessionManager->UnregisterSessionNotification(sessionNotification);
+            sessionNotification->Release();
+            sessionNotification = nullptr;
+        }
+        if (sessionManager) sessionManager->Release();
+        if (endpointDevice) endpointDevice->Release();
+        if (enumerator) enumerator->Release();
+        if (SUCCEEDED(co)) CoUninitialize();
+    }
 
     void retire(uint32_t slot, uint64_t lease) {
-        std::lock_guard guard(lock);
-        pool.retire(slot, lease);
-        if (!pool.slots[slot].active)
-            transports[slot].activeLease.store(0, std::memory_order_release);
+        bool retired = false;
+        {
+            std::lock_guard guard(lock);
+            const uint64_t before = pool.retirements;
+            pool.retire(slot, lease);
+            retired = pool.retirements != before;
+            if (!pool.slots[slot].active)
+                transports[slot].activeLease.store(0, std::memory_order_release);
+        }
+        if (retired) wake_discovery(PCM_WAKE_SLOT_RETIRED);
     }
 
     struct ReaderState {
@@ -404,8 +603,9 @@ struct PcmCapture : QueueProbe {
 
     ~PcmCapture() {
         if (stop) SetEvent(stop);
-        if (discover.joinable()) discover.join();
         if (reader.joinable()) reader.join();
+        if (discover.joinable()) discover.join();
+        if (wake) CloseHandle(wake);
         if (stop) CloseHandle(stop);
     }
 };

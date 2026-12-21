@@ -11,12 +11,20 @@
     },
     {
       "path": ".github/workflows/lint.yml",
-      "sha256": "6a7cc9269d9957b5f1b88284929ebbb72459a3943dedff5edc6039e1a9015d98",
-      "origin": "public-maintained"
+      "sourcePath": ".github/workflows/lint.yml",
+      "origin": "public-maintained",
+      "bytes": 1561,
+      "sha256": "6a7cc9269d9957b5f1b88284929ebbb72459a3943dedff5edc6039e1a9015d98"
     },
     {
       "path": ".github/workflows/windows-build.yml",
       "sha256": "ad7390dd2fa522a88cab9deed5b891726f12aa138e39906e3cf33cf76f89e4d8",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": ".github/workflows/windows-release.yml",
+      "sha256": "8f9c85b2417792c4474ac90e90fe9dcd9665219f176567a090e7c48c22d20a44",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -28,13 +36,17 @@
     },
     {
       "path": ".pre-commit-config.yaml",
-      "sha256": "3405fb317de69b4e19e8fe6276357a6e5406c801fb817c5c7ea54b644ab5f6d0",
-      "origin": "public-maintained"
+      "sourcePath": ".pre-commit-config.yaml",
+      "origin": "public-maintained",
+      "bytes": 2189,
+      "sha256": "3405fb317de69b4e19e8fe6276357a6e5406c801fb817c5c7ea54b644ab5f6d0"
     },
     {
       "path": "AGENTS.md",
-      "sha256": "e4b028b51be2d25e48f3cc399f0c3c2b8e535a2cb2fabc65764c0ef59f5a57f0",
-      "origin": "public-maintained"
+      "sourcePath": "AGENTS.md",
+      "origin": "public-maintained",
+      "bytes": 5303,
+      "sha256": "e990f57e3204eee99f904d8259bb91c62e1d2e2808d41e0be545a272c7eeab0d"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -344,13 +356,13 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "cb3ecbbcf9be7ed5b1bf913df1a03fcdd957bcd4da3f039eb812982d80b79edd",
+      "sha256": "829ed0673f451d0ab96a0cd322bc73f46e3a98a1114718ed384172d1cd1465cf",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "docs/development.md",
-      "sha256": "c5586583249e147c284bd663ce327a7f7d8305e99a4e70e91e7f6f6f45fd0f5a",
+      "sha256": "14828bd9b8ca0efe0540e144a67c56bd343c36b304ffc41c57a70756d66c77ec",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -368,7 +380,7 @@
     },
     {
       "path": "docs/release.md",
-      "sha256": "11ccf28d467730c2e75473c0fa09ff72d879934ee0494031024fcac731206c43",
+      "sha256": "8a6ccbcb536243bf4bfe21ff8085e674be7c1b81c760d533ed7621f402063d62",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -865,13 +877,19 @@
       "path": "modules/croksor/Cargo.lock",
       "sourcePath": "modules/croksor/Cargo.lock",
       "sourceSha256": "76916d9b7f8033c06e4e3c7672e6af932c70d5b5bed716a2a08b6a34b31bee04",
-      "sha256": "76916d9b7f8033c06e4e3c7672e6af932c70d5b5bed716a2a08b6a34b31bee04"
+      "sha256": "d34e1ca71ae0130c7d803694e10aaae007e75ebd84659d4455bbb526b96da5ac"
     },
     {
       "path": "modules/croksor/Cargo.toml",
       "sourcePath": "modules/croksor/Cargo.toml",
       "sourceSha256": "93e86670c4878c34cdcd702f90a2fef99d5e528c0a40f5af70f830afc6ca0753",
-      "sha256": "93e86670c4878c34cdcd702f90a2fef99d5e528c0a40f5af70f830afc6ca0753"
+      "sha256": "8c71c11b4ddafa0c24dd2c383dd63c27904a1c31cb2f861e807c6f46edc353b2"
+    },
+    {
+      "path": "modules/croksor/Check-AbiExports.py",
+      "sha256": "1d2c9fc05c833e00c868b096cd70ff45e9551b0398acd4de122075169a1e85af",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/croksor/Compare-DirectOutput.py",
@@ -881,7 +899,7 @@
     },
     {
       "path": "modules/croksor/README.md",
-      "sha256": "14c4a43761dc7ef1492abfdfa64eb1b2927581fe23e0cb6e528825350a37a5fe",
+      "sha256": "ee8664ccbeb3b8742b4d6b49f5d1ae89ce9725f5c99ecb852b093a62c17784e3",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -964,6 +982,12 @@
       "sha256": "780ef4894c9b973d0f516e0ff9b09f743b8b2d8d05c3768323ae18effa8317e2"
     },
     {
+      "path": "modules/croksor/abi-exports.json",
+      "sha256": "b45f6e1c66edf4b490e65c98fd230f4d8ef6dff4d46f6874d81068d24e9ff180",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "modules/croksor/patches/README.md",
       "sha256": "08f89361e9b13204d13ebacbbf3b5c86693473a16b8b4824b06bf6174d78c6ef",
       "origin": "public-maintained",
@@ -1024,22 +1048,10 @@
       "sha256": "3a3d1086bd09b8f15fcf1b7843be7ed6a29f16a71d821df28b2b32593a8119ec"
     },
     {
-      "path": "modules/croksor/src/dsp/dsp_ab.rs",
-      "sourcePath": "modules/croksor/src/dsp/dsp_ab.rs",
-      "sourceSha256": "8b65dafd5e7e04165b09b463e95d90d2a446a6a6c855281b1a9d657bca6e1d45",
-      "sha256": "1de4dcbbc6610d9788db63a2c2deb72e4dd27f2e8b866e5d30a64939458e4be4"
-    },
-    {
-      "path": "modules/croksor/src/dsp/freesurround.rs",
-      "sourcePath": "modules/croksor/src/dsp/freesurround.rs",
-      "sourceSha256": "df107206448bc882988ed3ce03878d5427d05e55756c99357e8c316d0171913e",
-      "sha256": "9ec43d7b260bd3dccc8ab15cacbe6f906f0e68144ecc9cba1cd73fb9c63d7dc0"
-    },
-    {
       "path": "modules/croksor/src/dsp/joint.rs",
       "sourcePath": "modules/croksor/src/dsp/joint.rs",
       "sourceSha256": "701c0a0b4da2c7a42cbc97e09ddd6185170dbbdec7ae980050a3498ca04aad6b",
-      "sha256": "2a9592654d726ef08dde9450a5484a9ae766e6a27e3de73cfb2e1074cec13b8e"
+      "sha256": "1c06c5bbee1864e7c9ca9c8d19e9f96321488e1bccba13b9f27e4abfee8552d9"
     },
     {
       "path": "modules/croksor/src/dsp/limiter_control.rs",
@@ -1048,28 +1060,10 @@
       "sha256": "6a22e938482e1298c1c31c2a98cf0222614cefc73a7c9c57719da0da5fb21ed1"
     },
     {
-      "path": "modules/croksor/src/dsp/notebook.rs",
-      "sourcePath": "modules/croksor/src/dsp/notebook.rs",
-      "sourceSha256": "e0b93c3fe1f278ebcd0a8cd85f5ddf674aa1507999485f9c2f381e2ed82e9014",
-      "sha256": "21c47f1652f343e981297ea3a95d67258490d6c8061b913f0cb8e232ce6b7a45"
-    },
-    {
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
       "sha256": "a86973ce610349084ae9cf90b33e0721a450b20651df0eb1e23ae954a3e85ecb"
-    },
-    {
-      "path": "modules/croksor/src/dsp/semantic.rs",
-      "sourcePath": "modules/croksor/src/dsp/semantic.rs",
-      "sourceSha256": "56c0459ded83271e7cbcc89ed7b6e48b1e50f3b9b812c926c576dc980899f104",
-      "sha256": "b975ba4bf0a7c4175435594d74186085207947b2377b53c0d784fc325d1acf6b"
-    },
-    {
-      "path": "modules/croksor/src/dsp/stereo_upmix.rs",
-      "sourcePath": "modules/croksor/src/dsp/stereo_upmix.rs",
-      "sourceSha256": "bfb7ad4595fca176bae48813a398e1bcf2b50564eb7e031667aeedfe4ad9da05",
-      "sha256": "a6837cf3a26c4978261e50a39852f7ca5e8eb00868528e55bd14ca75766108ad"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -1105,7 +1099,7 @@
       "path": "modules/croksor/src/lib.rs",
       "sourcePath": "modules/croksor/src/lib.rs",
       "sourceSha256": "994064a4b6b6706dd39729733329c828f9389f722e3e39d05df85c0df2c06692",
-      "sha256": "de3208615bcc4f96f3fc6eb2b5732e245f67308939101e5f0e92d17288f9cc42"
+      "sha256": "a575bdfc532534ea693a0e9359d1f75aefa020ca42d05d368f09db5ee78d7760"
     },
     {
       "path": "modules/croksor/src/observability/raw_tap.rs",
@@ -1153,13 +1147,13 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "c3b0a196338bfd4ab7561356af0ad7031195920e6ff4830a90f05aa3a000c61e"
+      "sha256": "6a865351a9861bec3c44105a4133cdbc35808f5f97bdfaece8479106a537f0b5"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
       "sourcePath": "modules/croksor/src/render/backend.rs",
       "sourceSha256": "b3c4290b8f26681ea923cd5dc7a11eba37cce7499131979d1eafcaf8c36a7c73",
-      "sha256": "8c281890c6c7fc7ca80de7388745f5680a7739c86c7c099fef37ce48c37d2faf"
+      "sha256": "d75b94ecfeecc63e57cbdeb13653471b239273ee18da679ac5932592c40f8c12"
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
@@ -1178,6 +1172,12 @@
       "sourcePath": "modules/croksor/src/render/spatial_input.rs",
       "sourceSha256": "998f84b234a01aa3c2a29377f8ba2c780064cfd1c8cd054df885b05630e53edc",
       "sha256": "8d4f693fbd03b49947653c6d7bf0881dad438e384cf61123a5a1fa1e6a9a9d42"
+    },
+    {
+      "path": "modules/croksor/test_abi_exports.py",
+      "sha256": "dcc197a02f97d25a6dcd658abba27b8f42a5d4b733887116e3abacb26e41b653",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/croksor/tests/aoip_pool_native.rs",
@@ -4129,7 +4129,7 @@
       "path": "modules/pcm-capture/Build.ps1",
       "sourcePath": "modules/pcm-capture/Build.ps1",
       "sourceSha256": "505d419438e622a9977a6be776b88aedbc43cebc48758f740f1bde10e9f74aaf",
-      "sha256": "505d419438e622a9977a6be776b88aedbc43cebc48758f740f1bde10e9f74aaf"
+      "sha256": "360348d9a40b7e3d0829111749ac98c07323ae18383daa7ff8312ecf92920943"
     },
     {
       "path": "modules/pcm-capture/browser_identity_reader.h",
@@ -4141,7 +4141,7 @@
       "path": "modules/pcm-capture/first_party_player_identity.h",
       "sourcePath": "modules/pcm-capture/first_party_player_identity.h",
       "sourceSha256": "2cf3aa8cb1659d2be5796218ef695a193b565ff02155729847561b9cc5bac5f6",
-      "sha256": "2cf3aa8cb1659d2be5796218ef695a193b565ff02155729847561b9cc5bac5f6"
+      "sha256": "68a2bf1b94be11d5e57f95d84d8851508a7aec5b79baa1a32c61fb114515a0bd"
     },
     {
       "path": "modules/pcm-capture/ingress_test.cpp",
@@ -4153,7 +4153,8 @@
       "path": "modules/pcm-capture/pcm_capture.cpp",
       "sourcePath": "modules/pcm-capture/pcm_capture.cpp",
       "sourceSha256": "d14c81c5df4b07c492b33248c33ecba3106b10181692948f54699702e5368354",
-      "sha256": "d14c81c5df4b07c492b33248c33ecba3106b10181692948f54699702e5368354"
+      "sha256": "2bf6661247f004caa9f4b1203e74979ca4dd19c080428c02de0ebab577945b0e",
+      "bytes": 33849
     },
     {
       "path": "modules/pcm-capture/pcm_ingress.cpp",
@@ -4172,6 +4173,13 @@
       "sourcePath": "modules/pcm-capture/pcm_ring.h",
       "sourceSha256": "ce55c711f5cb1f87b28aa0b77c642660997b7d234f51379055c8136ccb0de6f7",
       "sha256": "ce55c711f5cb1f87b28aa0b77c642660997b7d234f51379055c8136ccb0de6f7"
+    },
+    {
+      "path": "modules/pcm-capture/pcm_scan_gate.h",
+      "sha256": "3340aa7ef67503980bc2c122916bdd8da1553c68c5f62f53c422896de88edeb2",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 6327
     },
     {
       "path": "modules/pcm-capture/pcm_source_pool.h",
@@ -4198,10 +4206,18 @@
       "sha256": "d738382c8c2281724b76a51d4517575dc9a7e8b511a05a60ff3443f62d3e90f4"
     },
     {
+      "path": "modules/pcm-capture/scan_gate_test.cpp",
+      "sha256": "d39b97ae1e5faaace54faa2a372977062e17f8f4badc0e8d6738bd902e5da168",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 18903
+    },
+    {
       "path": "modules/pcm-capture/test_multi_capture.cpp",
       "sourcePath": "modules/pcm-capture/test_multi_capture.cpp",
       "sourceSha256": "99c9e734c3b7a2a66349e291c6b245c608d7dd1598d31f142ea3df2be8048773",
-      "sha256": "99c9e734c3b7a2a66349e291c6b245c608d7dd1598d31f142ea3df2be8048773"
+      "sha256": "eb283d709a955d1afda445183540a019ed7afa35c4165d95cdd697db9dddadc9",
+      "bytes": 17125
     },
     {
       "path": "modules/pipeline-init/Build-EndpointProbe.ps1",
@@ -4657,10 +4673,16 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "modules/visualization-frontend/a11y.js",
+      "sourcePath": "modules/visualization-frontend/a11y.js",
+      "sourceSha256": "73958e04da87b190955a6871edc55998ef672b134f2f97974d9336dacb83d74e",
+      "sha256": "73958e04da87b190955a6871edc55998ef672b134f2f97974d9336dacb83d74e"
+    },
+    {
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
-      "sourceSha256": "6bb84be073a2e4115b70962aecd6a73c128e20c1b06caede3787101671a03326",
-      "sha256": "6bb84be073a2e4115b70962aecd6a73c128e20c1b06caede3787101671a03326"
+      "sourceSha256": "e8177b3a709ab3ac660674dc9b793ee6b66356f0ad5891c2fe18180e0d1f56a6",
+      "sha256": "e8177b3a709ab3ac660674dc9b793ee6b66356f0ad5891c2fe18180e0d1f56a6"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4707,14 +4729,14 @@
     {
       "path": "modules/visualization-frontend/configuration.html",
       "sourcePath": "modules/visualization-frontend/configuration.html",
-      "sourceSha256": "24ccaa3b0e2bd1a0e179e228bf14f421522bab1457978aea042d47884492c36b",
-      "sha256": "24ccaa3b0e2bd1a0e179e228bf14f421522bab1457978aea042d47884492c36b"
+      "sourceSha256": "d5e7eda51e6737fbb52919c5bec0daf76c4467eb6e7ff74f86b1126794548cf7",
+      "sha256": "d5e7eda51e6737fbb52919c5bec0daf76c4467eb6e7ff74f86b1126794548cf7"
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
-      "sourceSha256": "254b37aa6ec178bc1027d6a4a29b748452add873cf17e99a5184d3523c2afcfe",
-      "sha256": "254b37aa6ec178bc1027d6a4a29b748452add873cf17e99a5184d3523c2afcfe"
+      "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
+      "sha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4749,8 +4771,8 @@
     {
       "path": "modules/visualization-frontend/index.html",
       "sourcePath": "modules/visualization-frontend/index.html",
-      "sourceSha256": "61ce8c5a388c455c285fe7f6200c65e5c9147a5c9d7965317ba5015d9b3f53d0",
-      "sha256": "61ce8c5a388c455c285fe7f6200c65e5c9147a5c9d7965317ba5015d9b3f53d0"
+      "sourceSha256": "2ad9e0c017d16a9a2987a5062a0feff3c0c90e3d3a9c6cc2283a70469e4762d2",
+      "sha256": "2ad9e0c017d16a9a2987a5062a0feff3c0c90e3d3a9c6cc2283a70469e4762d2"
     },
     {
       "path": "modules/visualization-frontend/layout-presets.js",
@@ -4797,8 +4819,8 @@
     {
       "path": "modules/visualization-frontend/package.json",
       "sourcePath": "modules/visualization-frontend/package.json",
-      "sourceSha256": "f156f41f1df9106a914d683c70da4a68616cad5e308bf838083ccab49a2a8eab",
-      "sha256": "504ec0c64e64590dc4c1ac794600f1e57e542ec5b63d29a45ae07f96ab49cf9b",
+      "sourceSha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
+      "sha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
       "adaptations": [
         "Omit private-recording test commands"
       ]
@@ -4836,8 +4858,14 @@
     {
       "path": "modules/visualization-frontend/style.css",
       "sourcePath": "modules/visualization-frontend/style.css",
-      "sourceSha256": "62d40638b971f028e1c616ebcdc2083af8027e805454501809c745a1d5031614",
-      "sha256": "62d40638b971f028e1c616ebcdc2083af8027e805454501809c745a1d5031614"
+      "sourceSha256": "29eb4335387761544da190e0ee1c3fbfb199e28634f12302420713137ad55cd8",
+      "sha256": "29eb4335387761544da190e0ee1c3fbfb199e28634f12302420713137ad55cd8"
+    },
+    {
+      "path": "modules/visualization-frontend/test-a11y.js",
+      "sourcePath": "modules/visualization-frontend/test-a11y.js",
+      "sourceSha256": "578e39ea0adc96c35b9f1c43170ab2bec73b44886c6f4a1ad9898d089e8e589c",
+      "sha256": "578e39ea0adc96c35b9f1c43170ab2bec73b44886c6f4a1ad9898d089e8e589c"
     },
     {
       "path": "modules/visualization-frontend/test-cloud-field.js",
@@ -4848,8 +4876,8 @@
     {
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
-      "sourceSha256": "2f8a45136919e904e0a1b79eb61bfa08e969f9c395d365e58e3e6583e301eb5a",
-      "sha256": "2f8a45136919e904e0a1b79eb61bfa08e969f9c395d365e58e3e6583e301eb5a"
+      "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
+      "sha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -5360,14 +5388,16 @@
     },
     {
       "path": "ruff.toml",
-      "sha256": "835db6a3750fc4a35174757485c79c674b0d305595a285ae366db823d30fa110",
-      "origin": "public-maintained"
+      "sourcePath": "ruff.toml",
+      "origin": "public-maintained",
+      "bytes": 279,
+      "sha256": "835db6a3750fc4a35174757485c79c674b0d305595a285ae366db823d30fa110"
     },
     {
       "path": "tools/Build-Product.ps1",
       "sourcePath": "tools/Build-Product.ps1",
       "sourceSha256": "92f7dcab8f98edc5abe71c3524975ca717fcb240faf3dda9e1a6216e221b9ffd",
-      "sha256": "f0cfa529584340809a9c05469c4f0e7323d7dd756a1535dc26cd496bba0b42d6",
+      "sha256": "45a5c02f9cd1d9497516da6a99095d3a9e7cfb8020c7ea3a2ba3e32630d46068",
       "adaptations": [
         "Omit private AudioSrv enumeration build and reuse switch"
       ]
@@ -5506,8 +5536,16 @@
     },
     {
       "path": "tools/ci/Lint-Windows.ps1",
-      "sha256": "7f0f3841f9e49143c2d73bed44f776150227d8d1663ecd68226c1f587c5240eb",
-      "origin": "public-maintained"
+      "sourcePath": "tools/ci/Lint-Windows.ps1",
+      "origin": "public-maintained",
+      "bytes": 4722,
+      "sha256": "3d7908ade4d47442d52cf48cbe26298e157e1a67fa2194bdb31684f4883dd5d8"
+    },
+    {
+      "path": "tools/ci/Package-Release.py",
+      "sha256": "46e41473119ce13dfe8366d3ac54f72aee442586c292aa79d7aa1b7956cd686b",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
@@ -5517,7 +5555,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "4289b611d0014138c1bb0f5db3264a7e6a237e0730b06d8ae44e86cdfca11824",
+      "sha256": "93338882c4a383a3388b6fb8f0d84d85e670cadc2957349a034e4edf29d87963",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5530,6 +5568,12 @@
     {
       "path": "tools/ci/Verify-Candidate.py",
       "sha256": "a68bc526fd09f2686c7993f36eb50c3c262b30ce475f5d118365ea3c19174c19",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "tools/ci/test_package_release.py",
+      "sha256": "09f6a62271ba46976b2a487e1c7152b186358f8cc83af25acab35da258db60ac",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5671,6 +5715,5 @@
       "sourceSha256": "a328a03bd108046fef369176439ca4c2c4f0a793f8d716ad1697b537a2124560",
       "sha256": "a328a03bd108046fef369176439ca4c2c4f0a793f8d716ad1697b537a2124560"
     }
-  ],
-  "fileCount": 940
+  ]
 }
