@@ -899,7 +899,7 @@
     },
     {
       "path": "modules/croksor/README.md",
-      "sha256": "ee8664ccbeb3b8742b4d6b49f5d1ae89ce9725f5c99ecb852b093a62c17784e3",
+      "sha256": "ba1b8a4d15665e8d3a366cfb7573fe9be627446177cbf878414a34287ec865b3",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -983,7 +983,7 @@
     },
     {
       "path": "modules/croksor/abi-exports.json",
-      "sha256": "b45f6e1c66edf4b490e65c98fd230f4d8ef6dff4d46f6874d81068d24e9ff180",
+      "sha256": "1df8d21bf4ceaa71b96d7a88200d2239da2b0160024fb2735ff352fc847a2fe9",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1175,7 +1175,7 @@
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "dcc197a02f97d25a6dcd658abba27b8f42a5d4b733887116e3abacb26e41b653",
+      "sha256": "8fe6a110a23daddcb6fb681b7ad95c1f632605ea28987e8ea3e3199d9b744984",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -4724,7 +4724,7 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "2f09d4b3f0e8ec23e466c21c5afd349c071713768b699b338bb3cc19147ceb20"
+      "sha256": "ad27d2618d4331c210df37cac1fc81db991056a00af08a683550e218445bf6ba"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",

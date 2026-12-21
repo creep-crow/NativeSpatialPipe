@@ -1,7 +1,7 @@
 .configuration{background:#0e1417;color:#dee3e7}
 .configuration main{display:block;max-width:1080px;margin:auto;padding:28px 24px 40px}
 .configuration header nav a,.configuration header .brand{color:inherit;text-decoration:none}
-.configuration header nav a{border:1px solid #3c4a45;background:#1a2024;border-radius:6px;padding:8px 14px;font-size:13px;font-weight:500}
+.configuration header nav a{border:1px solid var(--border-control);background:#1a2024;border-radius:6px;padding:8px 14px;font-size:13px;font-weight:500}
 .configuration header nav a:hover{background:#252b2e}
 .config-intro{margin:8px 0 20px}
 .config-intro .eyebrow{display:block;font-size:11px;letter-spacing:.08em;font-weight:600;color:#bbcac3;margin-bottom:4px}
@@ -23,14 +23,14 @@
 .configuration .session-revision[data-state=offline],.configuration .session-revision[data-state=unknown]{color:#9db4ba}
 .runtime-config{margin-top:8px!important;font:12px/1.5 Consolas,'JetBrains Mono',monospace;color:#8fa4aa!important;overflow-wrap:anywhere}
 .config-tabs{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:16px 0}
-.config-tabs button{padding:8px 16px;border-radius:6px;border:1px solid #3c4a45;background:#161c20;color:#bbcac3;font-size:13px;font-weight:500}
+.config-tabs button{padding:8px 16px;border-radius:6px;border:1px solid var(--border-control);background:#161c20;color:#bbcac3;font-size:13px;font-weight:500}
 .config-tabs button:hover{background:#252b2e;color:#dee3e7}
 .config-tabs button[aria-pressed=true]{border-color:#61f3d0;background:#1a2024;color:#61f3d0}
 .editor-header{border-bottom:1px solid #2b3835;padding-bottom:14px;margin-bottom:14px}
 .editor-header p{font-size:13px;margin:6px 0 0}
 .config-actions{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-top:20px;padding-top:16px;border-top:1px solid #2b3835}
 .config-actions-buttons{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.configuration button{cursor:pointer;border-radius:6px;padding:9px 16px;font-size:13px;font-weight:500;border:1px solid #3c4a45;background:#1a2024;color:#dee3e7;transition:background .15s,border-color .15s,opacity .15s}
+.configuration button{cursor:pointer;border-radius:6px;padding:9px 16px;font-size:13px;font-weight:500;border:1px solid var(--border-control);background:#1a2024;color:#dee3e7;transition:background .15s,border-color .15s,opacity .15s}
 .configuration button:hover:not(:disabled){background:#252b2e}
 #saveApply.btn-primary{border-color:#61f3d0;background:#3dd6b5;color:#00382d;font-weight:600}
 #saveApply.btn-primary:hover:not(:disabled){background:#61f3d0}
@@ -48,7 +48,7 @@
 .config-field{display:flex;flex-direction:column;gap:6px;min-width:0;padding:12px 14px;border-radius:8px;background:#090f12;border:1px solid #2b3835}
 .config-field>span{font-size:13px;font-weight:500;color:#dee3e7}
 .config-field small{color:#9db4ba;font-size:12px;line-height:1.45}
-.configuration input:not([type=checkbox]),.configuration select,.configuration textarea{background:#161c20;color:#dee3e7;border:1px solid #3c4a45;border-radius:6px;padding:8px 10px;min-width:0;width:100%;box-sizing:border-box;font:13px/1.4 Consolas,'JetBrains Mono',monospace;font-variant-numeric:tabular-nums}
+.configuration input:not([type=checkbox]),.configuration select,.configuration textarea{background:#161c20;color:#dee3e7;border:1px solid var(--border-control);border-radius:6px;padding:8px 10px;min-width:0;width:100%;box-sizing:border-box;font:13px/1.4 Consolas,'JetBrains Mono',monospace;font-variant-numeric:tabular-nums}
 .configuration input:not([type=checkbox]):focus,.configuration select:focus,.configuration textarea:focus{border-color:#61f3d0;outline:none}
 .configuration input[type=checkbox]{align-self:flex-start;width:18px;height:18px;accent-color:#3dd6b5}
 .configuration textarea{min-height:300px;font:13px/1.6 Consolas,'JetBrains Mono',monospace;resize:vertical}
@@ -67,7 +67,7 @@
 #result{font-size:13px;margin:12px 0 0}
 #result[data-error=true]{color:#ffb4ab}
 #result[data-error=false]{color:#61f3d0}
-.configuration :focus-visible{outline:2px solid #61f3d0;outline-offset:2px}
+.configuration :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .route-preview{white-space:pre-line;line-height:1.8!important;background:#090f12;border-left:3px solid #61f3d0;border-radius:6px;padding:12px 14px;overflow-wrap:anywhere;color:#d6eeea!important;font:12px/1.7 Consolas,'JetBrains Mono',monospace}
 .configuration .config-channels select{min-width:100px}
 .configuration .config-channels td label{margin:0}
