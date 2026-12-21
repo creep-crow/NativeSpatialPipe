@@ -14,7 +14,6 @@ import {toiletLines,toiletFaces} from './assets/toilet-wire.js';
 import {ToiletFollow,toiletBoundsCenter,toiletTransform} from './toilet-follow.js';
 import {prepareToiletOccluders,coveredToiletLine} from './toilet-occlusion.js';
 import {projectViewPoint,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
-import {Navigation as LegacyNavigation} from './navigation-legacy.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
 import {FrontendDiagnostics} from './diagnostics.js';
 import {uiReady} from './i18n.js';
@@ -24,8 +23,7 @@ let diagnosticStorage=null;try{diagnosticStorage=localStorage;}catch{}
 const diagnostics=new FrontendDiagnostics({storage:diagnosticStorage});
 function diagnostic(kind,message,details={}){const event=diagnostics.record(kind,message,details);if(event)console.info('[NSp frontend]',JSON.stringify(event));}
 const baseline=new URLSearchParams(location.search).get('navigation')==='off';
-const legacyMode=new URLSearchParams(location.search).get('navigation')==='legacy';
-const navigation=legacyMode?new LegacyNavigation():new Navigation(),heading=new VisualHeading(),forecast=new NavigationForecast(),pattern=new SpatialPattern(),weakInertia=new WeakInertia(),toiletFollow=new ToiletFollow(),toiletCenter=toiletBoundsCenter(toiletLines);
+const navigation=new Navigation(),heading=new VisualHeading(),forecast=new NavigationForecast(),pattern=new SpatialPattern(),weakInertia=new WeakInertia(),toiletFollow=new ToiletFollow(),toiletCenter=toiletBoundsCenter(toiletLines);
 let demoTick=0,spaceScale=null;
 let scenario='turn',manualUntil=0,lastNavigation=0,gridOffset=[0,0,0],lastHeadingYaw=0,lastHeadingPitch=0,lastRollSeq=-1;
 let toiletHidden=[],lastToiletOcclusion=-Infinity;
@@ -99,7 +97,7 @@ function accept(m){
   const previousSourceTimeUs=state.snapshot?.sourceTimeUs;
   const interval=state.snapshot?Math.min(250,Math.max(10,(m.sourceTimeUs-state.snapshot.sourceTimeUs)/1000)):100;
   state.snapshot=m;state.received=performance.now();state.error='';
-  if(!baseline&&!legacyMode)forecast.observe(navigation,state.received);
+  if(!baseline)forecast.observe(navigation,state.received);
   // Classify the onset halos that the UI actually displays. The telemetry
   // contains many onset candidates that never receive a halo.
   const serverOnsets=new Set();
@@ -380,14 +378,14 @@ function drawVoiceArcs(now,alpha){
 function navigationStep(now){
   const dt=Math.min(.1,(now-lastNavigation)/1000||.05);lastNavigation=now;
   const advancing=state.source!=='replay'||replay?.playing;
-  const displayNav=!baseline&&!legacyMode?forecast.step(navigation,now,{allow:advancing}):navigation;
+  const displayNav=!baseline?forecast.step(navigation,now,{allow:advancing}):navigation;
   const prediction=displayNav.result.prediction;
   const fresh=(now-state.received<350||prediction?.active)&&advancing;
   const manual=!!drag||now<manualUntil;
-  heading.step(displayNav,dt,{manual,reduced:state.reduced,fresh,idleForwardSpeed:state.mode==='navigation'&&!baseline&&!legacyMode ? .025 : 0});
+  heading.step(displayNav,dt,{manual,reduced:state.reduced,fresh,idleForwardSpeed:state.mode==='navigation'&&!baseline ? .025 : 0});
   const rollFresh=state.snapshot?.telemetrySeq!==lastRollSeq;
   if(rollFresh)lastRollSeq=state.snapshot?.telemetrySeq;
-  const motionEnabled=state.mode==='navigation'&&!baseline&&!legacyMode&&!manual&&!state.reduced&&fresh&&!heading.phase&&
+  const motionEnabled=state.mode==='navigation'&&!baseline&&!manual&&!state.reduced&&fresh&&!heading.phase&&
     !displayNav.result.stationaryLock?.active&&(displayNav.result.navigationCandidate?.valid||prediction?.active||heading.idleForward>1e-5);
   // Return-to-center and forecast reconciliation are camera presentation,
   // not new measured angular motion. Never feed them back into prop inertia.
@@ -402,8 +400,7 @@ function navigationStep(now){
   lastHeadingYaw=heading.yaw;lastHeadingPitch=heading.pitch;
   for(let i=0;i<3;i++)gridOffset[i]=(gridOffset[i]+heading.flow[i]*dt)% .5;
   const r=navigation.result,translation=r.translation,turn=Math.abs(r.sceneDelta[0])>.0003?(r.sceneDelta[0]>0?'场景左转':'场景右转'):'旋转稳定';
-  $('headingStatus').textContent=baseline?'性能对照 · 航向与分层关闭':!fresh?'参考暂停 · 回稳':r.stationaryLock?.active?'远处静止参考锁定 · 低参考位姿暂停':prediction?.pose==='holding'?'低置信度姿态保持 · 等待观测':prediction?.pose==='predicted'?'姿态短时前推 · 等待观测':prediction?.pose==='reconciling'?'姿态回归观测':r.valid?`${turn} · 一致度 ${Math.round(r.confidence*100)}%${legacyMode?' · 旧算法':''}`:r.reason;
-  if(legacyMode&&!baseline)$('headingStatus').textContent=`旧算法对照 · ${$('headingStatus').textContent}`;
+  $('headingStatus').textContent=baseline?'性能对照 · 航向与分层关闭':!fresh?'参考暂停 · 回稳':r.stationaryLock?.active?'远处静止参考锁定 · 低参考位姿暂停':prediction?.pose==='holding'?'低置信度姿态保持 · 等待观测':prediction?.pose==='predicted'?'姿态短时前推 · 等待观测':prediction?.pose==='reconciling'?'姿态回归观测':r.valid?`${turn} · 一致度 ${Math.round(r.confidence*100)}%`:r.reason;
   $('flowStatus').textContent=prediction?.flow==='predicted'?`流向短时前推：${direction(displayNav.result.visualFlow||[0,0,0],.04)}`:prediction?.flow==='reconciling'?`流向回归观测：${direction(displayNav.result.visualFlow||[0,0,0],.04)}`:r.cooperativeFlow?.valid?`多源${direction(r.cooperativeFlow.scene,.04)}移 → ${direction(r.cooperativeFlow.observer,.04)}移候选`:translation?state.source==='replay'?`共同空间流：${direction(translation,.04)} · 源单位`:`模拟场景流：${direction(translation)}移`:'共同流动：参考不足';
   $('flowStatus').dataset.flow=JSON.stringify({cooperative:r.cooperativeFlow?.valid||false,scene:r.cooperativeFlow?.scene||translation||null,observer:r.cooperativeFlow?.observer||null,confidence:r.cooperativeFlow?.confidence||0,prediction:prediction?.flow||'none'});
   $('energyStatus').textContent=`全声场能量方位流：${r.energyAvailable?direction(r.energyFlow):'参考不足'}`;
@@ -415,7 +412,7 @@ function navigationStep(now){
   const idle=state.mode==='navigation'&&!r.valid&&!['predicted','reconciling'].includes(prediction?.pose)&&!state.reduced&&!state.paused;
   $('headingNote').textContent=heading.phase?'参考网格重定位':now<manualUntil?'手动观察 · 自动参考暂缓':idle?(r.cooperativeFlow?.valid?'流向候选 · 中心微幅浮动':'参考不足 · 中心微幅浮动'):prediction?.pose==='predicted'?'短时前推 · 等待新观测':prediction?.pose==='reconciling'?'前推校正 · 平滑回归':`共同旋转候选 · 视觉偏转 ${(heading.yaw/rad).toFixed(0)}° / ${(heading.pitch/rad).toFixed(0)}°`;
   $('headingStatus').dataset.relocations=heading.relocations;
-  $('headingStatus').dataset.estimate=JSON.stringify({algorithm:legacyMode?'legacy':'weighted',yaw:navigation.yaw/rad,pitch:navigation.pitch/rad,confidence:r.confidence,valid:r.valid,inlierRatio:r.inlierRatio??null,medianResidual:r.medianResidual??null,degenerate:r.degenerate??null,groups:r.groupMotion?.groups??0,signals:r.navigationCandidate?.signals??[],observerStatus:r.observerMotion?.status??'legacy-unknown',prediction:prediction||null});
+  $('headingStatus').dataset.estimate=JSON.stringify({algorithm:'weighted',yaw:navigation.yaw/rad,pitch:navigation.pitch/rad,confidence:r.confidence,valid:r.valid,inlierRatio:r.inlierRatio??null,medianResidual:r.medianResidual??null,degenerate:r.degenerate??null,groups:r.groupMotion?.groups??0,signals:r.navigationCandidate?.signals??[],observerStatus:r.observerMotion?.status??'legacy-unknown',prediction:prediction||null});
 }
 function draw(now){
   if(!gl)return;const start=performance.now();let query=null;
