@@ -17,6 +17,62 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+mod mmcss {
+    use super::Metrics;
+    use std::{
+        ffi::c_void,
+        marker::PhantomData,
+        rc::Rc,
+        sync::{Arc, atomic::Ordering},
+    };
+
+    #[link(name = "avrt")]
+    unsafe extern "system" {
+        fn AvSetMmThreadCharacteristicsW(name: *const u16, index: *mut u32) -> *mut c_void;
+        fn AvSetMmThreadPriority(handle: *mut c_void, priority: i32) -> i32;
+        fn AvRevertMmThreadCharacteristics(handle: *mut c_void) -> i32;
+    }
+
+    pub struct Guard {
+        handle: *mut c_void,
+        metrics: Arc<Metrics>,
+        _thread: PhantomData<Rc<()>>,
+    }
+
+    impl Guard {
+        pub fn enter(metrics: Arc<Metrics>) -> Self {
+            let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+            let mut index = 0u32;
+            let handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) };
+            let registered = !handle.is_null();
+            if registered {
+                let _ = unsafe { AvSetMmThreadPriority(handle, 1) };
+            }
+            metrics
+                .mmcss_registered
+                .store(registered, Ordering::Release);
+            Self {
+                handle,
+                metrics,
+                _thread: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                let reverted = unsafe { AvRevertMmThreadCharacteristics(self.handle) } != 0;
+                self.metrics
+                    .mmcss_reverted
+                    .store(reverted, Ordering::Release);
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NativeConfig {
@@ -162,6 +218,8 @@ impl Runtime {
         let worker = thread::Builder::new()
             .name("NSP AoIP control".into())
             .spawn(move || {
+                #[cfg(windows)]
+                let _mmcss = mmcss::Guard::enter(worker_metrics.clone());
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -493,19 +551,32 @@ pub unsafe extern "C" fn nsp_aoip_standby_status(
         return -1;
     }
     let r = &unsafe { &*handle.cast::<Standby>() }._runtime;
-    let m = &r.publisher.metrics;
-    let values = [
-        m.fault.load(Ordering::Acquire) as u64,
-        m.sent.load(Ordering::Relaxed),
-        m.accepted.load(Ordering::Relaxed),
-        m.recycled.load(Ordering::Relaxed),
-        m.silence_packets.load(Ordering::Relaxed),
-        m.underflows.load(Ordering::Relaxed),
-        m.clock_jumps.load(Ordering::Relaxed),
-        u64::from(r.active.load(Ordering::Acquire)),
-    ];
     unsafe {
-        std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
+        super::aoip_source::write_standby_status_v1(
+            &r.publisher.metrics,
+            r.active.load(Ordering::Acquire),
+            out,
+        )
     }
-    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_aoip_standby_status_v2(
+    handle: *const std::ffi::c_void,
+    out: *mut u64,
+    capacity: usize,
+    written: *mut usize,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let r = &unsafe { &*handle.cast::<Standby>() }._runtime;
+    unsafe {
+        super::aoip_source::write_standby_status_v2(
+            &r.publisher.metrics,
+            r.active.load(Ordering::Acquire),
+            out,
+            capacity,
+            written,
+        )
+    }
 }
