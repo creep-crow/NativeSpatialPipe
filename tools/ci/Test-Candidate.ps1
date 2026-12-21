@@ -8,6 +8,8 @@ Start-Transcript build/ci-logs/contracts.txt
 try {
  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
  if($LASTEXITCODE){throw 'LLVM toolchain resolver regression tests failed'}
+ & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-PrepareWindows.ps1
+ if($LASTEXITCODE){throw 'Windows toolchain preparation cleanup regression tests failed'}
  $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { 'work/rust/cargo' }
  $cargoBin = if ([IO.Path]::IsPathRooted($cargoHome)) { Join-Path $cargoHome 'bin/cargo.exe' } else { Join-Path $root (Join-Path $cargoHome 'bin/cargo.exe') }
  if (-not (Test-Path -LiteralPath $cargoBin)) { throw "Cargo binary not found: $cargoBin" }

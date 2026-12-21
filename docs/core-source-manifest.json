@@ -13,18 +13,18 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 1821,
-      "sha256": "988b33173b89b2ce06ca5ce9c7329ced570de1de409f9c36d925c50e198750d3"
+      "bytes": 2427,
+      "sha256": "9c8ac499342bd2add0acd9cc12f77f357e1c2ffd1f389727f7386db952f73626"
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "ad7390dd2fa522a88cab9deed5b891726f12aa138e39906e3cf33cf76f89e4d8",
+      "sha256": "4bd0485fc17c302b31dead0b6932318b7e021df0cf194eadde8f5ac50c0f41fd",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "8f9c85b2417792c4474ac90e90fe9dcd9665219f176567a090e7c48c22d20a44",
+      "sha256": "17c29c119dacd06b538b51c4c7d44f498a9f8796b05469051b8b65f4edaa1e1d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5666,13 +5666,19 @@
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
-      "sha256": "b0654832c94bf568826dfdd127054c65c8ba4280517fcb4fcd70e80f302233e0",
+      "sha256": "67c7b6ec55a2c3e06538632d187e2b1ae0d5bcba983e3626a9aa05d11f001ae9",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "81765f1cc8fd516a7699284a1b96b337425f2d2702152d95dc5a371752e5e240",
+      "sha256": "ef1fc8f668cc806ca48ca2ccf40bdf3b5c6bcdf5c51fb20fc5402156d8cd4162",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "tools/ci/Test-PrepareWindows.ps1",
+      "sha256": "4d357902246bcf6028ce006dc418ca97f40c776995bb83537c299dad013c602d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
