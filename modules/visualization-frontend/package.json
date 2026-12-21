@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node test-data.js",
+    "test": "node test-data.js && node test-contrast.js",
+    "test:contrast": "node test-contrast.js",
     "test:configuration": "node test-configuration.js",
     "test:configuration-page": "node test-configuration-page.js",
     "test:a11y": "node test-a11y.js",
@@ -15,6 +16,7 @@
     "test:visual-space": "node test-visual-space.js",
     "test:weak-field": "node test-weak-field.js",
     "test:cloud-field": "node test-cloud-field.js",
+    "test:spectrum-field": "node test-spectrum-field.js",
     "test:voice-visual": "node test-voice-visual.js"
   }
 }

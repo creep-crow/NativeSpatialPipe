@@ -6,15 +6,14 @@ New-Item -ItemType Directory -Force build/ci-logs | Out-Null
 New-Item -ItemType Directory -Force build/zig-scheduler | Out-Null
 Start-Transcript build/ci-logs/contracts.txt
 try {
+ & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
+ if($LASTEXITCODE){throw 'LLVM toolchain resolver regression tests failed'}
  $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { 'work/rust/cargo' }
  $cargoBin = if ([IO.Path]::IsPathRooted($cargoHome)) { Join-Path $cargoHome 'bin/cargo.exe' } else { Join-Path $root (Join-Path $cargoHome 'bin/cargo.exe') }
  if (-not (Test-Path -LiteralPath $cargoBin)) { throw "Cargo binary not found: $cargoBin" }
- $llvmBin = if ($env:NSP_LLVM_BIN) { $env:NSP_LLVM_BIN } else { 'work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin' }
- $llvmPath = if ([IO.Path]::IsPathRooted($llvmBin)) { $llvmBin } else { Join-Path $root $llvmBin }
- if (Test-Path -LiteralPath $llvmPath) {
-  $env:PATH = "$llvmPath;$env:PATH"
-  $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = Join-Path $llvmPath 'clang.exe'
- }
+ $llvmPath = & "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'clang.exe','libunwind.dll'
+ $env:PATH = "$llvmPath;$env:PATH"
+ $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = Join-Path $llvmPath 'clang.exe'
  $croksorTestArgs = @(
   '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
   '--config', "$root/tools/aoip/cargo-official-index.toml",
@@ -39,6 +38,8 @@ try {
  }
  & $Python tools/capture-profile/test_extract.py
  if($LASTEXITCODE){throw 'Synthetic capture-profile extraction failed'}
+ & node modules/visualization-frontend/test-contrast.js
+ if($LASTEXITCODE){throw 'Frontend contrast contract failed'}
  Push-Location modules/visualization-frontend
  try {
   foreach($script in @('test-data.js','test-configuration.js','test-configuration-page.js','test-i18n.js')){
