@@ -4,13 +4,18 @@
 #include "progress_signal.h"
 #include "spatial_mixer.h"
 #include "spsc_ring.h"
+#include <audioclient.h>
 #include <avrt.h>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mmdeviceapi.h>
 #include <spatialaudioclient.h>
 #include <string>
 #include <thread>
+#ifndef AUDCLNT_E_DEVICE_INVALIDATED
+#define AUDCLNT_E_DEVICE_INVALIDATED ((HRESULT)0x88890004L)
+#endif
 struct SpatialSubmitter {
   using Pose = SpatialMixer::Pose;
   using Slot = SpatialMixer::Slot;
@@ -42,7 +47,10 @@ struct SpatialSubmitter {
   std::unique_ptr<SpatialMixer> mixer = std::make_unique<SpatialMixer>();
   std::atomic<HRESULT> error{S_OK};
   std::atomic<UINT64> submitted{0}, nonzero{0}, consumedSamples{0},
-      positionUpdates{0};
+      positionUpdates{0}, lateFramesDropped{0}, hardResyncs{0}, slipSteps{0},
+      deviceRecoveries{0}, maxCycleCursorStep{0},
+      minCycleCursorStep{UINT64_MAX}, maxAbsDrift{0};
+  std::function<HRESULT(IMMDeviceEnumerator **)> createEnumerator;
   explicit SpatialSubmitter(Decoder &d,
                             std::shared_ptr<ProgressSignal> signal = {})
       : decoder(d), progress(std::move(signal)) {}
@@ -61,7 +69,7 @@ struct SpatialSubmitter {
         count++;
       }
       if (count) {
-        credits.fetch_add(count, std::memory_order_release);
+        credits.fetch_add(count, std::memory_order_seq_cst);
         notifyCapacity();
       }
       if (reclaimerStopping)
@@ -137,8 +145,8 @@ struct SpatialSubmitter {
   }
   bool capacity(UINT32 n) {
     return !stopping && SUCCEEDED(error) &&
-           credits.load(std::memory_order_acquire) > 0 &&
-           queuedSamples.load(std::memory_order_acquire) + n <= maxSamples;
+           credits.load(std::memory_order_seq_cst) > 0 &&
+           queuedSamples.load(std::memory_order_seq_cst) + n <= maxSamples;
   }
   HRESULT enqueue(const NspFrame &view) {
     if (stopping || FAILED(error))
@@ -171,7 +179,7 @@ struct SpatialSubmitter {
   bool retireActive() {
     if (!retired.push(active.owner))
       return false;
-    queuedSamples.fetch_sub(active.view.samples, std::memory_order_release);
+    queuedSamples.fetch_sub(active.view.samples, std::memory_order_seq_cst);
     haveActive = false;
     return true;
   }
