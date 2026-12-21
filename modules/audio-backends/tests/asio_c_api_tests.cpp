@@ -2,11 +2,14 @@
 #include "asio_test_driver.h"
 #include "asio_output_c.h"
 #include "asio_format.h"
+#include "tpdf_dither.h"
+#include <algorithm>
 #include <thread>
 #include <limits>
 extern "C" uint32_t nsp_asio_c_config_size(void);
 extern "C" uint32_t nsp_asio_c_stats_size(void);
 extern "C" int32_t nsp_asio_c_open(const nsp_asio_config*,nsp_asio_handle*);
+extern "C" uint32_t nsp_asio_test_has_scheduling(nsp_asio_handle);
 int main(){
     try {
         Expect(nsp_asio_c_config_size()==sizeof(nsp_asio_config)&&nsp_asio_c_stats_size()==sizeof(nsp_asio_stats),"C/C++ structure mismatch");
@@ -120,6 +123,25 @@ int main(){
         }
         Expect(drained,"714 EOF did not drain");
         Expect(nsp_asio_stop(h)==0&&nsp_asio_close(&h)==0&&!h&&opens==releases,"714 lifecycle leaked");
+        // Injected stop error must clear started state, reset scheduling, allow close and reopen.
+        Expect(nsp_asio_open(&config,&h)==0&&h,"Stop-fault open failed");
+        Expect(nsp_asio_start(h)==0,"Stop-fault start failed");
+        Expect(nsp_asio_test_has_scheduling(h)==1,"Scheduling not active before stop fault");
+        failStop=1;
+        const auto stopsBeforeFault=stops;
+        Expect(nsp_asio_stop(h)==NSP_ASIO_DEVICE_ERROR,"Injected stop error was hidden");
+        char stopError[128]{};
+        Expect(nsp_asio_last_error(stopError,sizeof(stopError))>1&&std::strstr(stopError,"stop")!=nullptr,"Stop error detail missing");
+        Expect(nsp_asio_get_stats(h,&stats)==0&&!stats.started&&stats.stopped&&stats.faulted,"Stop fault left started or unstopped");
+        Expect(nsp_asio_test_has_scheduling(h)==0,"Scheduling leaked after failed stop");
+        Expect(nsp_asio_stop(h)==0&&stops==stopsBeforeFault+1,"Repeated stop after fault not idempotent");
+        Expect(nsp_asio_close(&h)==0&&!h&&opens==releases,"Close failed or leaked after stop error");
+        failStop=0;
+        Expect(nsp_asio_open(&config,&h)==0&&h&&nsp_asio_start(h)==0,"Reopen after stop error failed");
+        current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr);
+        Expect(nsp_asio_service(h)==NSP_ASIO_DEVICE_ERROR,"Faulted device service did not fail");
+        Expect(nsp_asio_close(&h)==0&&!h&&opens==releases,"Close rejected faulted device");
+        Expect(nsp_asio_open(&config,&h)==0&&h&&nsp_asio_stop(h)==0&&nsp_asio_close(&h)==0&&!h&&opens==releases,"Reopen after faulted close failed");
         float floating{};std::int16_t integer{};
         spatial::WriteAsioSample(&floating,ASIOSTFloat32LSB,2.5,true);
         Expect(floating==2.5f,"Float format silently limited output");
@@ -127,6 +149,72 @@ int main(){
         Expect(floating==1.f,"Legacy format behavior changed");
         spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true);
         Expect(integer==32767,"Integer format did not saturate");
+        // 16-bit TPDF dither: saturation, idle silence, -80 dBFS harmonic suppression, -98 dBFS tone recovery.
+        std::uint64_t dither=spatial::TpdfChannelSeed(0);
+        for(int i=0;i<1024;++i){
+            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true,&dither);
+            Expect(integer==32767,"Dithered Int16 positive saturation failed");
+            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,-2.5,true,&dither);
+            Expect(integer==-32768,"Dithered Int16 negative saturation failed");
+        }
+        integer=12345;
+        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,0.0,true,nullptr);
+        Expect(integer==0,"Idle silence was not exact zero");
+        constexpr double sampleRate=48000.0;
+        constexpr std::size_t toneFrames=48000;
+        auto measureBinDbfs=[&](const std::vector<double>& signal,double freqHz){
+            double re=0.0,im=0.0;
+            const double w=2.0*3.14159265358979323846*freqHz/sampleRate;
+            for(std::size_t n=0;n<signal.size();++n){
+                re+=signal[n]*std::cos(w*static_cast<double>(n));
+                im+=signal[n]*std::sin(w*static_cast<double>(n));
+            }
+            const double mag=2.0*std::hypot(re,im)/static_cast<double>(signal.size());
+            return 20.0*std::log10(std::max(mag,1e-15));
+        };
+        {
+            const double amp80=std::pow(10.0,-80.0/20.0);
+            std::vector<double> dithered(toneFrames);
+            std::uint64_t state=spatial::TpdfChannelSeed(0);
+            for(std::size_t n=0;n<toneFrames;++n){
+                const double x=amp80*std::sin(2.0*3.14159265358979323846*997.0*static_cast<double>(n)/sampleRate);
+                std::int16_t q=0;
+                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,true,&state);
+                dithered[n]=static_cast<double>(q)/32768.0;
+            }
+            const double f1=measureBinDbfs(dithered,997.0);
+            const double h3=measureBinDbfs(dithered,2991.0)-f1;
+            const double h5=measureBinDbfs(dithered,4985.0)-f1;
+            Expect(std::abs(f1-(-80.0))<0.5,"Dithered -80 dBFS fundamental level mismatch");
+            Expect(h3<-45.0,"Dithered Int16 H3 harmonic spur not suppressed");
+            Expect(h5<-45.0,"Dithered Int16 H5 harmonic spur not suppressed");
+        }
+        {
+            const double amp98=std::pow(10.0,-98.0/20.0);
+            std::vector<double> dithered(toneFrames);
+            std::uint64_t state=spatial::TpdfChannelSeed(1);
+            bool unditheredNonZero=false;
+            for(std::size_t n=0;n<toneFrames;++n){
+                const double x=amp98*std::sin(2.0*3.14159265358979323846*997.0*static_cast<double>(n)/sampleRate);
+                std::int16_t raw=0,q=0;
+                spatial::WriteAsioSample(&raw,ASIOSTInt16LSB,x,true,nullptr);
+                if(raw!=0)unditheredNonZero=true;
+                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,true,&state);
+                dithered[n]=static_cast<double>(q)/32768.0;
+            }
+            Expect(!unditheredNonZero,"Undithered -98 dBFS baseline was expected to quantize to zero");
+            const double f1=measureBinDbfs(dithered,997.0);
+            double noiseSum=0.0;
+            int noiseBins=0;
+            for(int hz=980;hz<=1014;++hz){
+                if(std::abs(hz-997)<=2)continue;
+                noiseSum+=measureBinDbfs(dithered,static_cast<double>(hz));
+                ++noiseBins;
+            }
+            const double noiseFloor=noiseSum/static_cast<double>(noiseBins);
+            Expect(std::abs(f1-(-98.0))<2.0,"Dithered -98 dBFS tone level mismatch");
+            Expect(f1-noiseFloor>20.0,"Dithered -98 dBFS tone did not rise above noise floor");
+        }
         std::cout<<"ASIO C ABI: C layout/calls, config/PCM ownership, thread/lifecycle guards, fault latch and cleanup passed\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
