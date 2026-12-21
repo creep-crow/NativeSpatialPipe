@@ -224,7 +224,7 @@ fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
         if(u.option(args,"--playback-config")) |path| {
             if(!std.fs.path.isAbsolute(path))return error.PlaybackProfileRequiresAbsolutePath;
             const bytes=try u.read(path);defer a.free(bytes);
-            playback=try @import("desktop_playback.zig").parse(a,bytes);
+            playback=try @import("desktop_playback.zig").parseConfined(a,bytes,root);
         }
         try ensure(args, root, home);
         const prior = try backend.request(home, "status", empty_request);

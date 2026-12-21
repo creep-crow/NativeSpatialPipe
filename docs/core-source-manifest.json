@@ -1573,7 +1573,7 @@
       "path": "modules/fsa-integration/native/nsp_playback.h",
       "sourcePath": "modules/fsa-integration/native/nsp_playback.h",
       "sourceSha256": "cd80bfc0d418a1611983394f3b24cc306718e343f6bf02f29547a4b1f5ca244a",
-      "sha256": "cd80bfc0d418a1611983394f3b24cc306718e343f6bf02f29547a4b1f5ca244a"
+      "sha256": "59ff244e9fa024b9f2885debab7ef7a4e68c6b4b78ebe0320d2546c608f59d29"
     },
     {
       "path": "modules/fsa-integration/native/nsp_playback_test.c",
@@ -5094,7 +5094,7 @@
       "path": "modules/zig-scheduler/aoip_resident.zig",
       "sourcePath": "modules/zig-scheduler/aoip_resident.zig",
       "sourceSha256": "846402ae77cda77f69f0014dbad3925f6a43539be3ea2ec3998b512bcdd3e764",
-      "sha256": "846402ae77cda77f69f0014dbad3925f6a43539be3ea2ec3998b512bcdd3e764"
+      "sha256": "789510d91fc39378a40672a2296831c8b3e102351db76d85e427eca234392e1a"
     },
     {
       "path": "modules/zig-scheduler/asio_control.zig",
@@ -5112,25 +5112,25 @@
       "path": "modules/zig-scheduler/common.zig",
       "sourcePath": "modules/zig-scheduler/common.zig",
       "sourceSha256": "d652f24c1ce24b9b8bd3d69b0254fbfd3397c4fd2b74ec356fae2bd5f6abfddd",
-      "sha256": "d652f24c1ce24b9b8bd3d69b0254fbfd3397c4fd2b74ec356fae2bd5f6abfddd"
+      "sha256": "3cae9058a934563a3917ff8a174f62c1d30e7ddf7e39ad0178381ccd580c3e6d"
     },
     {
       "path": "modules/zig-scheduler/control.zig",
       "sourcePath": "modules/zig-scheduler/control.zig",
       "sourceSha256": "dd26561f7119271ecaf4e52ce292a0f1105eb8509106c84820ec9d0671cc22c3",
-      "sha256": "dd26561f7119271ecaf4e52ce292a0f1105eb8509106c84820ec9d0671cc22c3"
+      "sha256": "8adf9b06779fba1887c95a355bb05206a3f5ae99e2138dda6771b7df9c72b248"
     },
     {
       "path": "modules/zig-scheduler/desktop_playback.zig",
       "sourcePath": "modules/zig-scheduler/desktop_playback.zig",
       "sourceSha256": "d5ea0ff6b4cff3845ee12a4987c6a35aa0f6c58651ea124ce458b8e39b2177e7",
-      "sha256": "d5ea0ff6b4cff3845ee12a4987c6a35aa0f6c58651ea124ce458b8e39b2177e7"
+      "sha256": "182b662e36fceec329511065a5c35d7bff20625dc7686da951b24f963c22ff93"
     },
     {
       "path": "modules/zig-scheduler/desktop_playback_tests.zig",
       "sourcePath": "modules/zig-scheduler/desktop_playback_tests.zig",
       "sourceSha256": "656d9edeb76718adf6e248cdde8962aa20bb6d1ddbff014432b367d57c933ea2",
-      "sha256": "656d9edeb76718adf6e248cdde8962aa20bb6d1ddbff014432b367d57c933ea2"
+      "sha256": "3aa75286b83f75d8b10f8f1728b1d1d2550fbe87481a0af2f33b4984ea9b8b52"
     },
     {
       "path": "modules/zig-scheduler/dsp_probe_client.zig",
@@ -5154,7 +5154,7 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90"
+      "sha256": "5551743b1aaaf4eb507c1a4f9cc8cfaf56087b2cc90fc730fc890ec9dfbfb7e9"
     },
     {
       "path": "modules/zig-scheduler/json_processing_probe.zig",
@@ -5172,7 +5172,7 @@
       "path": "modules/zig-scheduler/main.zig",
       "sourcePath": "modules/zig-scheduler/main.zig",
       "sourceSha256": "2b356507c88bb5442c3cc9679768a70fcca4842071c227229f7b9f76abc435c6",
-      "sha256": "2b356507c88bb5442c3cc9679768a70fcca4842071c227229f7b9f76abc435c6"
+      "sha256": "5b6bdcfe636614816e7d7a50c9566ea5be94a5bc03915db3a8da4b99bd49a3d7"
     },
     {
       "path": "modules/zig-scheduler/media_foundation.zig",
@@ -5181,16 +5181,22 @@
       "sha256": "1de0654ab90a886e0befd5898abda39241793202d799c959cf7911305a848a97"
     },
     {
+      "path": "modules/zig-scheduler/module_guard.zig",
+      "sha256": "318e1f27bf40cf59f1a5bcc6d39fca09808cba797b687ba330c3f60256d9cdda",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "modules/zig-scheduler/native.zig",
       "sourcePath": "modules/zig-scheduler/native.zig",
       "sourceSha256": "f42bc29d5ee6e4faf188ed910c894614d2d6930f97696f1d6be3e7d9c2f499fa",
-      "sha256": "f42bc29d5ee6e4faf188ed910c894614d2d6930f97696f1d6be3e7d9c2f499fa"
+      "sha256": "43d8d5cecaca6f676aee800174afa8be7fde3efbe9d6bcb869f32503ca89160c"
     },
     {
       "path": "modules/zig-scheduler/native_library.zig",
       "sourcePath": "modules/zig-scheduler/native_library.zig",
       "sourceSha256": "d179e9357bfc33bb4fa4f19013cf31025ff61096be777888badb57bd9d0a316e",
-      "sha256": "d179e9357bfc33bb4fa4f19013cf31025ff61096be777888badb57bd9d0a316e"
+      "sha256": "31a1a23db3adecb7bc22c8edd89de89c0cf62d655e5202884e02faf8190a377c"
     },
     {
       "path": "modules/zig-scheduler/native_library_probe.zig",
@@ -5256,7 +5262,7 @@
       "path": "modules/zig-scheduler/output_stream.zig",
       "sourcePath": "modules/zig-scheduler/output_stream.zig",
       "sourceSha256": "8ae9119c4abb257c269bc5330bab3caedce4e025edd70705146f9f576fdcbd4a",
-      "sha256": "8ae9119c4abb257c269bc5330bab3caedce4e025edd70705146f9f576fdcbd4a"
+      "sha256": "18a78a375bce55f5b2424b8d822510321425c61a7d74e5a853edf2050378a2b1"
     },
     {
       "path": "modules/zig-scheduler/output_stream_tests.zig",
@@ -5268,7 +5274,7 @@
       "path": "modules/zig-scheduler/pcm_capture.zig",
       "sourcePath": "modules/zig-scheduler/pcm_capture.zig",
       "sourceSha256": "bd823a6e086d183df28c3e283233649b2e6f1df94d8a20af581a1b7d6d98c65d",
-      "sha256": "bd823a6e086d183df28c3e283233649b2e6f1df94d8a20af581a1b7d6d98c65d"
+      "sha256": "28934830e9ce00ba8436fdeafa8d9ed12cf437808a3a88a1c11a198a96320d20"
     },
     {
       "path": "modules/zig-scheduler/pcm_capture_tests.zig",
@@ -5379,7 +5385,7 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "5da7a1113bdd192472576518cf6960e9114eb6507389145933e8695a60183c5e"
+      "sha256": "79f804d730180e4764127fa176166d0db07229ba7c99f81adf57198bd8888243"
     },
     {
       "path": "tools/Build-Product.ps1",

@@ -1,5 +1,6 @@
 const std = @import("std");
 const u = @import("common.zig");
+const module_guard = @import("module_guard.zig");
 const host = @import("host.zig");
 const backend = @import("backend.zig");
 const control = @import("control.zig");
@@ -17,6 +18,7 @@ fn execute() !void {
     defer u.a.free(exe);
     const inferred = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(exe) orelse return error.RootRequired) orelse return error.RootRequired) orelse return error.RootRequired;
     const root = u.option(args, "--root") orelse inferred;
+    const runtime_root = if (module_guard.isProcessElevated()) inferred else root;
     if (std.mem.eql(u8,args[1],"validate-playback")) {
         const profile=@import("desktop_playback.zig");
         const path=u.option(args,"--playback-config") orelse return error.PlaybackConfigRequired;
@@ -38,7 +40,7 @@ fn execute() !void {
                     .configuredLookaheadFrames=processing.lookahead_frames,.effectiveLookaheadFrames=if(processing.limiter and !processing.bypass) processing.lookahead_frames else @as(u32,0)}}});
         defer u.a.free(result);try std.io.getStdOut().writer().print("{s}\n",.{result});return;
     }
-    if (std.mem.eql(u8, args[1], "host")) return host.run(args, root);
+    if (std.mem.eql(u8, args[1], "host")) return host.run(args, runtime_root);
     // Capture-profile work requested by a UI action or an offline import. It
     // never needs the session home; the cached profile path is fixed.
     if (std.mem.eql(u8, args[1], "profile-resolve")) std.process.exit(try @import("profile_cli.zig").resolve(args, root));
@@ -50,9 +52,9 @@ fn execute() !void {
     const home = u.option(args, "--home") orelse defaultHome;
     if (std.mem.eql(u8, args[1], "verify-hook-baseline")) return @import("stop_proof.zig").printBaseline(root, home);
     if (std.mem.eql(u8, args[1], "media-foundation")) return @import("media_foundation.zig").update(args, home);
-    if(std.mem.eql(u8,args[1],"standby-start"))return @import("aoip_resident.zig").start(args,root,home);
-    if(std.mem.eql(u8,args[1],"aoip-resident"))return @import("aoip_resident.zig").serve(args,root,home);
-    if(std.mem.eql(u8,args[1],"resident-session"))std.process.exit(try @import("aoip_resident.zig").session(args,root,home));
+    if(std.mem.eql(u8,args[1],"standby-start"))return @import("aoip_resident.zig").start(args,runtime_root,home);
+    if(std.mem.eql(u8,args[1],"aoip-resident"))return @import("aoip_resident.zig").serve(args,runtime_root,home);
+    if(std.mem.eql(u8,args[1],"resident-session"))std.process.exit(try @import("aoip_resident.zig").session(args,runtime_root,home));
     if (std.mem.eql(u8, args[1], "web-host")) return @import("web_host.zig").serve(args, root, home);
     if (std.mem.eql(u8, args[1], "serve")) return backend.serve(args, root, home);
     if (std.mem.eql(u8, args[1], "backend-start")) return control.ensure(args, root, home);
@@ -65,5 +67,5 @@ fn execute() !void {
         try std.io.getStdOut().writer().print("{s}\n", .{reply});
         return;
     }
-    std.process.exit(try control.run(args, root, home));
+    std.process.exit(try control.run(args, runtime_root, home));
 }

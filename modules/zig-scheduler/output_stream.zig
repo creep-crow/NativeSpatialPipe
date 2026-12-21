@@ -65,7 +65,7 @@ pub const Stream = struct {
     /// Pipeline teardown may precede device drain; leases never retain Pipeline.
     pub fn holdLibrary(self: *Stream, path: []const u8) !void {
         if (self.pool_library != null) return error.OutputAlreadyBound;
-        self.pool_library = try std.DynLib.open(path);
+        self.pool_library = try @import("native_library.zig").open(path);
     }
     /// Only after renderer finish and output worker join.
     pub fn destroy(self: *Stream) void {

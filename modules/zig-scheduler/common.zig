@@ -1,4 +1,5 @@
 const std = @import("std");
+const module_guard = @import("module_guard.zig");
 pub const c = @cImport({
     @cDefine("_WIN32_WINNT", "0x0A00");
     @cDefine("WIN32_LEAN_AND_MEAN", "1");
@@ -160,6 +161,49 @@ pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
 pub fn spawn(args: []const []const u8) !Process {
     return spawnLog(args, null);
 }
+/// Spawns a helper process without inheriting Administrator privileges, using
+/// the Explorer shell token pattern from `modules/fsa-integration/native/web_host.h`.
+/// Fails closed if de-elevation fails when the current process is elevated.
+pub fn spawnLogDeElevated(args: []const []const u8, log: ?[]const u8) !Process {
+    if (args.len == 0) return error.ChildSpawn;
+    if (!module_guard.isProcessElevated()) return spawnLog(args, log);
+    var shell_pid: u32 = 0;
+    const shell_wnd = c.GetShellWindow();
+    if (shell_wnd == null) return error.DeElevationUnavailable;
+    _ = c.GetWindowThreadProcessId(shell_wnd, &shell_pid);
+    if (shell_pid == 0) return error.DeElevationUnavailable;
+    const shell = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid) orelse return error.DeElevationUnavailable;
+    defer _ = c.CloseHandle(shell);
+    var shell_token: c.HANDLE = null;
+    if (c.OpenProcessToken(shell, c.TOKEN_QUERY | c.TOKEN_DUPLICATE, &shell_token) == 0 or shell_token == null)
+        return error.DeElevationUnavailable;
+    defer _ = c.CloseHandle(shell_token);
+    var elevation = std.mem.zeroes(c.TOKEN_ELEVATION);
+    var elevation_len: u32 = 0;
+    if (c.GetTokenInformation(shell_token, c.TokenElevation, &elevation, @sizeOf(c.TOKEN_ELEVATION), &elevation_len) == 0 or
+        elevation.TokenIsElevated != 0)
+        return error.DeElevationUnavailable;
+    var primary: c.HANDLE = null;
+    if (c.DuplicateTokenEx(shell_token, c.MAXIMUM_ALLOWED, null, c.SecurityImpersonation, c.TokenPrimary, &primary) == 0 or primary == null)
+        return error.DeElevationUnavailable;
+    defer _ = c.CloseHandle(primary);
+    const exe_w = try wide(args[0]);
+    defer a.free(exe_w);
+    const command = try quote(args);
+    defer a.free(command);
+    const cmd_w = try wide(command);
+    defer a.free(cmd_w);
+    var startup = std.mem.zeroes(c.STARTUPINFOW);
+    startup.cb = @sizeOf(c.STARTUPINFOW);
+    const desktop = try wide("winsta0\\default");
+    defer a.free(desktop);
+    startup.lpDesktop = desktop.ptr;
+    var info = std.mem.zeroes(c.PROCESS_INFORMATION);
+    if (c.CreateProcessWithTokenW(primary, 0, exe_w.ptr, cmd_w.ptr, c.CREATE_NO_WINDOW, null, null, &startup, &info) == 0)
+        return error.ChildSpawn;
+    _ = c.CloseHandle(info.hThread);
+    return .{ .handle = info.hProcess, .pid = info.dwProcessId };
+}
 pub fn done(child: *Process) !?u32 {
     if (c.WaitForSingleObject(child.handle, 0) != c.WAIT_OBJECT_0) return null;
     var code: u32 = 0;
@@ -314,14 +358,16 @@ pub fn symbol(comptime T: type, lib: *std.DynLib, name: [:0]const u8) !T {
     };
 }
 pub fn library(path: []const u8) !std.DynLib {
+    // Verify canonical final path stays inside the install root and satisfies
+    // Administrator/SYSTEM ACL checks before loading any native module.
+    const verified = try module_guard.verifyModulePath(a, path);
+    defer a.free(verified);
+    const w = try wide(verified);
+    defer a.free(w);
     // Match ctypes' dependency lookup: bundled libunwind beside the Rust DLL,
     // plus Windows default directories; never search the working directory.
-    const normalized = try std.fs.path.resolve(a, &.{path});
-    defer a.free(normalized);
-    const w = try wide(normalized);
-    defer a.free(w);
     const handle = c.LoadLibraryExW(w.ptr, null, 0x1100) orelse {
-        std.debug.print("LoadLibraryExW {s}: Win32={d}\n", .{ normalized, c.GetLastError() });
+        std.debug.print("LoadLibraryExW {s}: Win32={d}\n", .{ verified, c.GetLastError() });
         return error.NativeLibraryLoad;
     };
     return .{ .inner = .{ .dll = @ptrCast(handle) } };

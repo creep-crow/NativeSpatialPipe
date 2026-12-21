@@ -29,7 +29,7 @@ fn alive(home:[]const u8,owner:u32) bool {
 pub fn start(args:[]const []const u8,root:[]const u8,home:[]const u8) !void {
     const path=u.option(args,"--playback-config") orelse return;
     const bytes=try u.read(path);defer a.free(bytes);
-    var profile=try @import("desktop_playback.zig").parse(a,bytes);defer profile.deinit();
+    var profile=try @import("desktop_playback.zig").parseConfined(a,bytes,root);defer profile.deinit();
     if(!std.mem.eql(u8,profile.value.outputBackend,"aoip"))return;
     const ownerText=u.option(args,"--owner-pid") orelse return error.OwnerRequired;
     const owner=try std.fmt.parseInt(u32,ownerText,10);
@@ -55,7 +55,7 @@ pub fn serve(args:[]const []const u8,root:[]const u8,home:[]const u8) !void {
     defer _=c.CloseHandle(mutex);
     if(c.GetLastError()==c.ERROR_ALREADY_EXISTS)return;
     const bytes=try u.read(u.option(args,"--playback-config") orelse return error.PlaybackConfigRequired);defer a.free(bytes);
-    var profile=try @import("desktop_playback.zig").parse(a,bytes);defer profile.deinit();
+    var profile=try @import("desktop_playback.zig").parseConfined(a,bytes,root);defer profile.deinit();
     const network=try @import("aoip_config.zig").native(profile.value.aoip orelse return error.AoipConfigRequired);
     var lib=try u.library(profile.value.bridgeDll);defer lib.close();
     const Create=*const fn(*const @import("aoip_config.zig").Native,u32) callconv(.C) ?*anyopaque;

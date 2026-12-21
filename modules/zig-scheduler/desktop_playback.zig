@@ -2,6 +2,7 @@
 const std = @import("std");
 const processing = @import("output_processing.zig");
 const layout = @import("output_layout.zig");
+const module_guard = @import("module_guard.zig");
 pub const Limiter = struct { enabled: bool = false, ceiling: f64 = 1, releaseMs: f64 = 50, lookaheadFrames: u32 = 0 };
 pub const LoudnessLevel = extern struct { splDb: f64, lowDb: f64, highDb: f64 };
 pub const Loudness = struct {
@@ -36,7 +37,7 @@ pub const PositionMapping = struct { mode: []const u8 = "scaled", reference: f64
 pub const Routing = struct { sourceChannelIndices: ?[]const u32 = null, physicalChannels: ?[]const u32 = null };
 pub const RoarCustomLayout=struct{version:u32=1,measurementFile:?[]const u8=null};
 pub const Recording=struct{pcm:bool=false,telemetrySnapshots:bool=false,rawStreamStats:bool=false};
-pub const Wasapi=struct{dllPath:[]const u8,endpointId:[]const u8,mode:[]const u8="shared",periodFrames:u32=480};
+pub const Wasapi=struct{dllPath:[]const u8="",endpointId:[]const u8,mode:[]const u8="shared",periodFrames:u32=480};
 pub const BrowserIdentity=struct{enabled:bool=false,nodeExe:[]const u8="",agentScript:[]const u8="",backendExe:[]const u8="",identityFile:[]const u8="",devtoolsUrl:[]const u8="http://127.0.0.1:9229",devtoolsActivePortFile:?[]const u8=null,metadataPort:u16=8784,extensionId:[]const u8="",leaseMs:u32=500,sourceTabId:u32=0};
 pub const PcmCapture=struct{enabled:bool=false,captureDll:[]const u8="",ingressDll:[]const u8="",inputEndpointId:[]const u8="",sourcePid:u32=0,routeToOutput:bool=false,browserIdentity:?BrowserIdentity=null};
 pub const MediaFoundation = struct { enabled: bool = false };
@@ -90,7 +91,7 @@ pub const Config = struct {
     roarCustomLayout: ?RoarCustomLayout = null,
     renderer: []const u8 = "roar",
     mode: ?[]const u8 = null,
-    bridgeDll: []const u8,
+    bridgeDll: []const u8 = "",
     notebookFilterFile: ?[]const u8 = null,
     notebookVirtualBass: ?NotebookBass = null,
     rendererDll: []const u8 = "",
@@ -341,8 +342,83 @@ pub const Config = struct {
                 (std.mem.eql(u8,mapping.mode,"direction") and mapping.reference!=1)) return error.InvalidPositionMapping;
         }
     }
+    /// Resolves omitted executable/DLL paths to allowlisted install-root defaults
+    /// and rejects any legacy path pointing outside the allowlisted install module.
+    pub fn confineToInstallRoot(self: *Config, allocator: std.mem.Allocator, root: []const u8) !void {
+        self.bridgeDll = try confineRequired(allocator, root, .bridge_dll, self.bridgeDll);
+        if (std.mem.eql(u8, self.renderer, "lira")) {
+            self.rendererDll = try confineRequired(allocator, root, .renderer_dll, self.rendererDll);
+        } else if (self.rendererDll.len != 0) {
+            self.rendererDll = try module_guard.validateAllowlistedPath(allocator, root, .renderer_dll, self.rendererDll);
+        }
+        if (std.mem.eql(u8, self.outputBackend, "asio")) {
+            self.asioDll = try confineRequired(allocator, root, .asio_dll, self.asioDll);
+        } else if (self.asioDll.len != 0) {
+            self.asioDll = try module_guard.validateAllowlistedPath(allocator, root, .asio_dll, self.asioDll);
+        }
+        if (self.wasapi) |*sink| {
+            if (std.mem.eql(u8, self.outputBackend, "wasapi") or sink.dllPath.len != 0) {
+                sink.dllPath = try confineRequired(allocator, root, .wasapi_dll, sink.dllPath);
+            }
+        }
+        if (self.pcmCapture) |*capture| {
+            if (capture.enabled) {
+                capture.captureDll = try confineRequired(allocator, root, .pcm_capture_dll, capture.captureDll);
+                capture.ingressDll = try confineRequired(allocator, root, .pcm_ingress_dll, capture.ingressDll);
+            } else {
+                if (capture.captureDll.len != 0) capture.captureDll = try module_guard.validateAllowlistedPath(allocator, root, .pcm_capture_dll, capture.captureDll);
+                if (capture.ingressDll.len != 0) capture.ingressDll = try module_guard.validateAllowlistedPath(allocator, root, .pcm_ingress_dll, capture.ingressDll);
+            }
+            if (capture.browserIdentity) |*identity| {
+                try confineBrowserIdentity(allocator, root, identity);
+            }
+        }
+        if (self.browserIdentity) |*identity| {
+            try confineBrowserIdentity(allocator, root, identity);
+        }
+        if (self.wasapiUpmix) |*upmix| {
+            if (upmix.enabled) {
+                upmix.dllPath = try confineOptionalRequired(allocator, root, .upmix_dll, upmix.dllPath);
+                upmix.modelPath = try confineOptionalRequired(allocator, root, .upmix_model, upmix.modelPath);
+                upmix.freeSurroundDll = try confineOptionalRequired(allocator, root, .upmix_free_surround_dll, upmix.freeSurroundDll);
+                if (upmix.cpuFallbackDll) |fallback| {
+                    if (fallback.len != 0) upmix.cpuFallbackDll = try module_guard.validateAllowlistedPath(allocator, root, .upmix_cpu_fallback_dll, fallback);
+                }
+            } else {
+                if (upmix.dllPath) |p| if (p.len != 0) { upmix.dllPath = try module_guard.validateAllowlistedPath(allocator, root, .upmix_dll, p); };
+                if (upmix.modelPath) |p| if (p.len != 0) { upmix.modelPath = try module_guard.validateAllowlistedPath(allocator, root, .upmix_model, p); };
+                if (upmix.freeSurroundDll) |p| if (p.len != 0) { upmix.freeSurroundDll = try module_guard.validateAllowlistedPath(allocator, root, .upmix_free_surround_dll, p); };
+                if (upmix.cpuFallbackDll) |p| if (p.len != 0) { upmix.cpuFallbackDll = try module_guard.validateAllowlistedPath(allocator, root, .upmix_cpu_fallback_dll, p); };
+            }
+        }
+    }
+
+    fn confineBrowserIdentity(allocator: std.mem.Allocator, root: []const u8, identity: *BrowserIdentity) !void {
+        if (identity.enabled) {
+            identity.nodeExe = try confineRequired(allocator, root, .browser_node_exe, identity.nodeExe);
+            identity.agentScript = try confineRequired(allocator, root, .browser_agent_script, identity.agentScript);
+            identity.backendExe = try confineRequired(allocator, root, .browser_backend_exe, identity.backendExe);
+        } else {
+            if (identity.nodeExe.len != 0) identity.nodeExe = try module_guard.validateAllowlistedPath(allocator, root, .browser_node_exe, identity.nodeExe);
+            if (identity.agentScript.len != 0) identity.agentScript = try module_guard.validateAllowlistedPath(allocator, root, .browser_agent_script, identity.agentScript);
+            if (identity.backendExe.len != 0) identity.backendExe = try module_guard.validateAllowlistedPath(allocator, root, .browser_backend_exe, identity.backendExe);
+        }
+    }
+
+    fn confineRequired(allocator: std.mem.Allocator, root: []const u8, kind: module_guard.ModuleKind, supplied: []const u8) ![]u8 {
+        if (supplied.len == 0) return module_guard.resolveInstallModule(allocator, root, kind);
+        return module_guard.validateAllowlistedPath(allocator, root, kind, supplied);
+    }
+
+    fn confineOptionalRequired(allocator: std.mem.Allocator, root: []const u8, kind: module_guard.ModuleKind, supplied: ?[]const u8) ![]u8 {
+        if (supplied) |value| {
+            if (value.len != 0) return module_guard.validateAllowlistedPath(allocator, root, kind, value);
+        }
+        return module_guard.resolveInstallModule(allocator, root, kind);
+    }
+
     fn absolute(path: []const u8) !void {
-        if (!std.fs.path.isAbsolute(path) or path.len > 1024 or std.mem.indexOfScalar(u8,path,0) != null) return error.InvalidDesktopPlaybackPath;
+        try module_guard.validateSafeDrivePath(path);
     }
 };
 pub fn validRenderEndpoint(id:[]const u8) bool {
@@ -363,6 +439,18 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(C
     const json=if(std.mem.startsWith(u8,bytes,"\xef\xbb\xbf")) bytes[3..] else bytes;
     var result=try std.json.parseFromSlice(Config,allocator,json,.{.allocate=.alloc_always});
     errdefer result.deinit();
+    try result.value.validate();
+    return result;
+}
+
+/// Parses playback.json and confines every executable/DLL path to the allowlisted
+/// install root before running full validation. Omitted module paths are resolved
+/// from `root`; legacy paths outside the allowlisted install module are rejected.
+pub fn parseConfined(allocator: std.mem.Allocator, bytes: []const u8, root: []const u8) !std.json.Parsed(Config) {
+    const json = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    var result = try std.json.parseFromSlice(Config, allocator, json, .{ .allocate = .alloc_always });
+    errdefer result.deinit();
+    try result.value.confineToInstallRoot(result.arena.allocator(), root);
     try result.value.validate();
     return result;
 }
