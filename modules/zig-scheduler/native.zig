@@ -1,5 +1,6 @@
 const std = @import("std");
 const u = @import("common.zig");
+const module_guard = @import("module_guard.zig");
 const profile_refresh = @import("profile_refresh.zig");
 const a = u.a;
 const c = u.c;
@@ -208,6 +209,9 @@ pub const Pipeline = struct {
             if (!std.math.isFinite(reference) or reference <= 0) return error.InvalidPositionReference;
             if (!scaled and reference != 1.0) return error.ReferenceRequiresScaledMode;
         }
+        const verified_lira: ?[]u8 = if (lira_dll) |renderer_path| try module_guard.verifyModulePath(a, renderer_path) else null;
+        defer if (verified_lira) |value| a.free(value);
+        const effective_lira: ?[]const u8 = verified_lira;
         var lib = try u.library(dll);
         errdefer |err| std.debug.print("Render bridge initialization failed: {s}: {s}\n", .{ dll, @errorName(err) });
         errdefer lib.close();
@@ -233,8 +237,14 @@ pub const Pipeline = struct {
                 if (entry) |value| a.free(value);
             };
             if (upmix) |cfg| if (cfg.enabled) {
-                for ([_]?[]const u8{ cfg.dllPath, cfg.cpuFallbackDll, cfg.modelPath, cfg.freeSurroundDll }, &paths) |src, *dest| {
-                    if (src) |value| dest.* = try a.dupeZ(u8, value);
+                for ([_]?[]const u8{ cfg.dllPath, cfg.cpuFallbackDll, cfg.modelPath, cfg.freeSurroundDll }, &paths, 0..) |src, *dest, idx| {
+                    if (src) |value| {
+                        // Indexes 0, 1, 3 are native DLLs; index 2 is the ONNX model under the install root.
+                        _ = idx;
+                        const verified = try module_guard.verifyModulePath(a, value);
+                        defer a.free(verified);
+                        dest.* = try a.dupeZ(u8, verified);
+                    }
                 }
                 upmix_abi = .{ .dll = paths[0].?.ptr, .cpu = if (paths[1]) |value| value.ptr else null, .model = paths[2].?.ptr, .fs = paths[3].?.ptr };
             };
@@ -258,7 +268,7 @@ pub const Pipeline = struct {
             p.progressFn = try u.symbol(@TypeOf(p.progressFn.?), &lib, "nsp_pipeline_progress");
             const filter = try a.dupeZ(u8, filter_file);
             defer a.free(filter);
-            const renderer = if (lira_dll) |value| try a.dupeZ(u8, value) else null;
+            const renderer = if (effective_lira) |value| try a.dupeZ(u8, value) else null;
             defer if (renderer) |value| a.free(value);
             const settings = bass orelse @import("desktop_playback.zig").NotebookBass{};
             p.handle = create_lsac(480, capacity, @intFromBool(scaled), reference, if (renderer) |value| value.ptr else null, filter.ptr, z.ptr, @intFromBool(record orelse false), @intFromBool(settings.enabled), settings.amount, settings.highpassHz);
@@ -266,16 +276,16 @@ pub const Pipeline = struct {
             const CreateLive = *const fn (u32, u32, u32, u32, f64, ?[*:0]const u8, [*:0]const u8, u32) callconv(.C) ?*anyopaque;
             const create_live = try u.symbol(CreateLive, &lib, "nsp_pipeline_create_live");
             p.progressFn = try u.symbol(@TypeOf(p.progressFn.?), &lib, "nsp_pipeline_progress");
-            const renderer_z = if (lira_dll) |value| try a.dupeZ(u8, value) else null;
+            const renderer_z = if (effective_lira) |value| try a.dupeZ(u8, value) else null;
             defer if (renderer_z) |value| a.free(value);
             p.handle = create_live(480, capacity, code, @intFromBool(scaled), reference, if (renderer_z) |value| value.ptr else null, z.ptr, @intFromBool(enabled));
         } else if (code != 714) {
             const CreateLayout = *const fn (u32, u32, u32, u32, f64, ?[*:0]const u8, [*:0]const u8) callconv(.C) ?*anyopaque;
             const create_layout = try u.symbol(CreateLayout, &lib, "nsp_pipeline_create_layout");
-            const renderer_z = if (lira_dll) |value| try a.dupeZ(u8, value) else null;
+            const renderer_z = if (effective_lira) |value| try a.dupeZ(u8, value) else null;
             defer if (renderer_z) |value| a.free(value);
             p.handle = create_layout(480, capacity, code, @intFromBool(scaled), reference, if (renderer_z) |value| value.ptr else null, z.ptr);
-        } else if (lira_dll) |renderer_dll| {
+        } else if (effective_lira) |renderer_dll| {
             const CreateSpatial = *const fn (u32, u32, [*:0]const u8, [*:0]const u8) callconv(.C) ?*anyopaque;
             const create_spatial = try u.symbol(CreateSpatial, &lib, "nsp_pipeline_create_spatial");
             const renderer_z = try a.dupeZ(u8, renderer_dll);

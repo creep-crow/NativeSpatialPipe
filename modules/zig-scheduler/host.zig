@@ -430,7 +430,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     if (u.option(args, "--playback-config")) |path| {
         const bytes = try u.read(path);
         defer a.free(bytes);
-        desktop = try @import("desktop_playback.zig").parse(a, bytes);
+        desktop = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
         if (u.flag(args, "--record-pcm") or u.flag(args, "--archive-telemetry")) return error.DuplicatePlaybackConfiguration;
         for ([_][]const u8{ "--output-layout", "--renderer", "--renderer-mode", "--render-bridge-dll", "--lira-renderer-dll", "--spatial-renderer-dll", "--asio-driver", "--asio-dll", "--asio-stream", "--asio-channel-order" }) |key| {
             if (u.option(args, key) != null) return error.DuplicatePlaybackConfiguration;

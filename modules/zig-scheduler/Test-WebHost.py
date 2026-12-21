@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import http.server
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -137,12 +138,12 @@ def main():
                 checks.append("host-origin-and-cross-site-protection")
                 initial = get("/api/web/config/playback")
                 paths = initial["formDefaults"]
-                pcm = root / "build/pcm-capture-v1"
+                pcm_dir = root / "build/pcm-capture-v1"
                 for key, name in [
                     ("captureDll", "NSP.PcmCapture.dll"),
                     ("ingressDll", "NSP.PcmIngress.dll"),
                 ]:
-                    expected = pcm / name
+                    expected = pcm_dir / name
                     supplied = paths["pcmCapture"][key]
                     assert (Path(supplied) if supplied else None) == (
                         expected if expected.is_file() else None
@@ -286,7 +287,11 @@ def main():
                 assert code == 200, body
                 pre_wasapi_bytes = saved_path.read_bytes()
                 current = get("/api/web/config/playback")
-                wasapi_switched = {
+                wasapi_dll = (
+                    root
+                    / "build/audio-backends/wasapi-exclusive-v1/NSP.WasapiOutput.dll"
+                )
+                untrusted_wasapi = {
                     **asio_calibrated,
                     "outputBackend": "wasapi",
                     "sampleRate": 48000,
@@ -301,6 +306,25 @@ def main():
                         "filterFile": "C:/fixture/filters.nbf",
                         "trim": [0.85, 0.9],
                         "delayFrames": [2, 5],
+                    },
+                }
+                code, body, _ = request(
+                    "PUT",
+                    "/api/web/config/playback",
+                    json.dumps(
+                        {"revision": current["revision"], "config": untrusted_wasapi}
+                    ),
+                    headers,
+                )
+                assert code == 400, body
+                assert json.loads(body)["error"] == "UntrustedModulePath", body
+                assert saved_path.read_bytes() == pre_wasapi_bytes
+                checks.append("wasapi-external-dll-path-rejected")
+                wasapi_switched = {
+                    **untrusted_wasapi,
+                    "wasapi": {
+                        **untrusted_wasapi["wasapi"],
+                        "dllPath": str(wasapi_dll),
                     },
                 }
                 code, body, _ = request(
@@ -443,7 +467,6 @@ def main():
                         "preservedOutputLayout": layout_id,
                         "sampleRate": 48000,
                         "wasapi": {
-                            "dllPath": "C:/fixture/NSP.WasapiOutput.dll",
                             "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}",
                             "mode": "shared",
                             "periodFrames": 480,
@@ -466,10 +489,21 @@ def main():
                     assert code == 200, (layout_id, body)
                     assert backup_path.read_bytes() == pre_switch_bytes
                     wasapi_valid = run_validate_playback(saved_path)
+                    assert (
+                        Path(wasapi_valid["playback"]["wasapi"]["dllPath"]).resolve()
+                        == (
+                            Path(args.host).resolve().parents[2]
+                            / "build/audio-backends/wasapi-exclusive-v1/NSP.WasapiOutput.dll"
+                        ).resolve()
+                    ), wasapi_valid["playback"]["wasapi"]
                     assert wasapi_valid["outputLayout"] == "7.1.4"
                     assert wasapi_valid["deviceOutputLayout"] == "2.0"
                     assert wasapi_valid["sourceChannels"] == 2
                     reloaded = get("/api/web/config/playback")
+                    assert reloaded["validationError"] is None, reloaded
+                    assert "dllPath" not in reloaded["config"]["wasapi"], reloaded[
+                        "config"
+                    ]["wasapi"]
                     assert reloaded["config"]["preservedOutputLayout"] == layout_id
                     restored_cfg = {
                         **reloaded["config"],
@@ -502,14 +536,17 @@ def main():
                 checks.append(
                     "non-714-layout-wasapi-asio-roundtrip-and-validate-playback"
                 )
-                for pcm, archive in (
+                for record_pcm, archive in (
                     (False, False),
                     (True, False),
                     (False, True),
                     (True, True),
                 ):
                     current = get("/api/web/config/playback")
-                    config["recording"] = {"pcm": pcm, "telemetrySnapshots": archive}
+                    config["recording"] = {
+                        "pcm": record_pcm,
+                        "telemetrySnapshots": archive,
+                    }
                     code, body, _ = request(
                         "PUT",
                         "/api/web/config/playback",
@@ -561,8 +598,8 @@ def main():
                     **unified,
                     "pcmCapture": {
                         "enabled": True,
-                        "captureDll": "C:/fixture/capture.dll",
-                        "ingressDll": "C:/fixture/ingress.dll",
+                        "captureDll": str(pcm_dir / "NSP.PcmCapture.dll"),
+                        "ingressDll": str(pcm_dir / "NSP.PcmIngress.dll"),
                     },
                 }
                 code, body, _ = request(
@@ -656,6 +693,58 @@ def main():
                 listing = get("/api/web/drivers")
                 assert isinstance(listing["drivers"], list)
                 checks.append("registry-only-driver-enumeration")
+                minimal_asio = {
+                    "outputBackend": "asio",
+                    "driver": "asio:test",
+                    "master": 0.5,
+                }
+                saved_path.write_text(json.dumps(minimal_asio), encoding="utf-8")
+                minimal_read = get("/api/web/config/playback")
+                assert minimal_read["validationError"] is None, minimal_read
+                assert minimal_read["config"] == minimal_asio
+                updated_minimal = {**minimal_asio, "master": 0.75}
+                code, body, _ = request(
+                    "PUT",
+                    "/api/web/config/playback",
+                    json.dumps(
+                        {
+                            "revision": minimal_read["revision"],
+                            "config": updated_minimal,
+                        }
+                    ),
+                    headers,
+                )
+                assert code == 200, (code, body)
+                saved_minimal = json.loads(body)
+                assert saved_minimal["validationError"] is None, saved_minimal
+                assert saved_minimal["config"] == updated_minimal
+                reread_minimal = get("/api/web/config/playback")
+                assert reread_minimal["validationError"] is None, reread_minimal
+                assert reread_minimal["config"] == updated_minimal
+                assert "bridgeDll" not in reread_minimal["config"]
+                assert "asioDll" not in reread_minimal["config"]
+                before_untrusted = saved_path.read_bytes()
+                assert (
+                    request(
+                        "PUT",
+                        "/api/web/config/playback",
+                        json.dumps(
+                            {
+                                "revision": reread_minimal["revision"],
+                                "config": {
+                                    **updated_minimal,
+                                    "bridgeDll": "C:/fixture/evil.dll",
+                                },
+                            }
+                        ),
+                        headers,
+                    )[0]
+                    == 400
+                )
+                assert saved_path.read_bytes() == before_untrusted
+                checks.append(
+                    "minimal-asio-read-save-reread-and-untrusted-path-rejection"
+                )
                 saved_path.write_text("{broken", encoding="utf-8")
                 broken = get("/api/web/config/playback")
                 assert broken["raw"] == "{broken" and broken["config"] is None
@@ -720,11 +809,13 @@ def main():
                 # Mock running backend to verify pending, failed, consecutive, and
                 # confirmed live DSP reload + activeConfigurationRevision tracking.
                 mock_state = {
+                    "session_state": "running",
                     "active_rev": offline_apply["revision"],
                     "pending_rev": None,
                     "dsp_error": None,
                     "playback": offline_apply["config"],
                     "reloads": [],
+                    "starts": [],
                     "mode": "pending",
                 }
                 mock_token = "mock-backend-token"
@@ -751,7 +842,32 @@ def main():
                             reply = {
                                 "backend": "ready",
                                 "scheduler": "zig",
-                                "sessionState": "running",
+                                "sessionState": mock_state["session_state"],
+                                "session": {
+                                    "id": "mock-session",
+                                    "playback": mock_state["playback"],
+                                    "activeConfigurationRevision": mock_state[
+                                        "active_rev"
+                                    ],
+                                    "pendingConfigurationRevision": mock_state[
+                                        "pending_rev"
+                                    ],
+                                    "dspReloadError": mock_state["dsp_error"],
+                                },
+                            }
+                        elif self.path == "/api/backend/start-session":
+                            mock_state["starts"].append(payload_obj)
+                            mock_state["session_state"] = "starting"
+                            mock_state["playback"] = payload_obj.get("playback")
+                            mock_state["active_rev"] = payload_obj.get(
+                                "playbackRevision"
+                            )
+                            mock_state["pending_rev"] = None
+                            mock_state["dsp_error"] = None
+                            reply = {
+                                "backend": "ready",
+                                "scheduler": "zig",
+                                "sessionState": mock_state["session_state"],
                                 "session": {
                                     "id": "mock-session",
                                     "playback": mock_state["playback"],
@@ -984,6 +1100,131 @@ def main():
                         == applied["revision"]
                     )
                     checks.append("live-dsp-apply-and-active-revision-tracking")
+
+                    # Minimal config omitting module paths starts cleanly via control.zig
+                    # and reports its first activeConfigurationRevision equal to Web's raw file revision.
+                    minimal_raw = (
+                        '{\n  "outputBackend": "asio",\n'
+                        '  "driver": "asio:test",\n'
+                        '  "master": 0.5\n}\n'
+                    )
+                    saved_path.write_text(minimal_raw, encoding="utf-8")
+                    minimal_web = get("/api/web/config/playback")
+                    assert minimal_web["validationError"] is None, minimal_web
+                    minimal_web_rev = minimal_web["revision"]
+                    assert (
+                        minimal_web_rev
+                        == hashlib.sha256(saved_path.read_bytes()).hexdigest()
+                    )
+                    mock_state["session_state"] = "idle"
+                    mock_state["active_rev"] = None
+                    mock_state["pending_rev"] = None
+                    mock_state["dsp_error"] = None
+                    mock_state["playback"] = None
+                    inferred_root = Path(args.host).resolve().parents[2]
+                    start_res = subprocess.run(
+                        [
+                            str(Path(args.host).resolve()),
+                            "start",
+                            "--owner-pid",
+                            str(os.getpid()),
+                            "--endpoint",
+                            "fixture",
+                            "--playback-config",
+                            str(saved_path),
+                            "--root",
+                            str(inferred_root),
+                            "--home",
+                            str(home),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    assert start_res.returncode == 11, (
+                        start_res.returncode,
+                        start_res.stdout,
+                        start_res.stderr,
+                    )
+                    assert len(mock_state["starts"]) == 1
+                    started_payload = mock_state["starts"][0]
+                    assert started_payload["playbackRevision"] == minimal_web_rev
+                    assert (
+                        Path(started_payload["playback"]["bridgeDll"]).resolve()
+                        == (
+                            inferred_root
+                            / "build/nsp-product/runtime/release/nsp_croksor.dll"
+                        ).resolve()
+                    )
+                    assert (
+                        Path(started_payload["playback"]["asioDll"]).resolve()
+                        == (
+                            inferred_root
+                            / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
+                        ).resolve()
+                    )
+                    first_status = get("/api/web/status")
+                    assert (
+                        first_status["activeConfigurationRevision"] == minimal_web_rev
+                    )
+
+                    # Live DSP apply also supports omitted module paths and rejects untrusted paths.
+                    mock_state["session_state"] = "running"
+                    mock_state["mode"] = "apply"
+                    mock_state["playback"] = {
+                        **started_payload["playback"],
+                        "bridgeDll": str(
+                            root / "build/nsp-product/runtime/release/nsp_croksor.dll"
+                        ),
+                        "asioDll": str(
+                            root
+                            / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
+                        ),
+                    }
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": minimal_web_rev,
+                                "config": {
+                                    "outputBackend": "asio",
+                                    "driver": "asio:test",
+                                    "master": 0.65,
+                                },
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    applied_minimal = json.loads(body)
+                    assert applied_minimal["apply"] == "live-applied"
+                    assert (
+                        applied_minimal["activeConfigurationRevision"]
+                        == applied_minimal["revision"]
+                    )
+                    assert (
+                        request(
+                            "POST",
+                            "/api/web/dsp/apply",
+                            json.dumps(
+                                {
+                                    "revision": applied_minimal["revision"],
+                                    "config": {
+                                        "outputBackend": "asio",
+                                        "bridgeDll": "C:/fixture/evil.dll",
+                                        "driver": "asio:test",
+                                        "master": 0.6,
+                                    },
+                                }
+                            ),
+                            headers,
+                        )[0]
+                        == 400
+                    )
+                    checks.append(
+                        "minimal-config-start-revision-parity-and-live-dsp-confinement"
+                    )
                 finally:
                     mock_server.shutdown()
                     mock_server.server_close()

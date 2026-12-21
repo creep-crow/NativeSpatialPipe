@@ -137,7 +137,11 @@ def main():
         env=env,
         check=True,
     )
-    subprocess.run([str(executable)], cwd=ROOT, env=env, check=True, timeout=30)
+    # asio-c-api executes ~9.6M HighQualitySinc frames across its 24-cell
+    # clock-sync starvation matrix and stall-during-reset recovery (~35s pure
+    # compute on x86_64, longer on 2-vCPU CI runners); its internal concurrent
+    # handoff waits enforce 5s deadlines so deadlocks fail fast.
+    subprocess.run([str(executable)], cwd=ROOT, env=env, check=True, timeout=180)
     dll = output / "NSP.AsioOutput.dll"
     subprocess.run(
         [

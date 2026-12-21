@@ -17,6 +17,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
+INSTALL_ROOT = Path(os.environ.get("NSP_SCHEDULER_TEST_ROOT", ROOT))
 EXE = Path(
     os.environ.get(
         "NSP_SCHEDULER_TEST_EXE", ROOT / "build/zig-scheduler/nsp-scheduler.exe"
@@ -61,6 +62,44 @@ def cli(home, *args, **kwargs):
         **FLAGS,
         **kwargs,
     )
+
+
+def is_windows_elevated():
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def run_icacls(*args):
+    result = subprocess.run(
+        ["icacls.exe", *args],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        **FLAGS,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"icacls.exe {' '.join(args)} failed ({result.returncode}): "
+            f"{result.stderr or result.stdout}"
+        )
+
+
+def stage_trusted_install_subtree(path):
+    """Match Invoke-InstallLayoutStage.ps1 owner and ACL inheritance on staged subtrees."""
+    if not is_windows_elevated():
+        return
+    resolved = Path(path).resolve()
+    install_root = INSTALL_ROOT.resolve()
+    if not resolved.is_relative_to(install_root) or resolved == install_root:
+        raise AssertionError(
+            f"Refusing to alter ACL outside staged install root: {resolved}"
+        )
+    run_icacls(str(resolved), "/setowner", "*S-1-5-32-544", "/T", "/Q")
+    run_icacls(str(resolved), "/reset", "/T", "/Q")
 
 
 class SchedulerTests(unittest.TestCase):
@@ -1187,57 +1226,65 @@ if(Test-Path -LiteralPath $fault){exit 2}
     def test_full_timing_native_fixture(self):
         self.fixture(True)
 
+    def write_missing_live_export_bridge(self, target_dir):
+        # Keep the missing-export negative case independent of stale build
+        # directories: telemetry-objects may legitimately hold today's DLL.
+        # Change only this copied fixture's export name; it is never invoked.
+        export = b"nsp_pipeline_create_live\0"
+        bridge_bytes = bytearray(BRIDGE.read_bytes())
+        pe = struct.unpack_from("<I", bridge_bytes, 0x3C)[0]
+        self.assertEqual(bridge_bytes[pe : pe + 4], b"PE\0\0")
+        section_count = struct.unpack_from("<H", bridge_bytes, pe + 6)[0]
+        optional_size = struct.unpack_from("<H", bridge_bytes, pe + 20)[0]
+        optional = pe + 24
+        self.assertEqual(struct.unpack_from("<H", bridge_bytes, optional)[0], 0x20B)
+        sections = optional + optional_size
+
+        def file_offset(rva):
+            for index in range(section_count):
+                size, address, raw_size, raw_offset = struct.unpack_from(
+                    "<IIII", bridge_bytes, sections + index * 40 + 8
+                )
+                if address <= rva < address + max(size, raw_size):
+                    return raw_offset + rva - address
+            self.fail(f"Unmapped PE RVA {rva}")
+
+        table = file_offset(struct.unpack_from("<I", bridge_bytes, optional + 112)[0])
+        name_count = struct.unpack_from("<I", bridge_bytes, table + 24)[0]
+        names = file_offset(struct.unpack_from("<I", bridge_bytes, table + 32)[0])
+        matches = []
+        for index in range(name_count):
+            offset = file_offset(
+                struct.unpack_from("<I", bridge_bytes, names + index * 4)[0]
+            )
+            if bridge_bytes[offset : offset + len(export)] == export:
+                matches.append(offset)
+        self.assertEqual(len(matches), 1, "Expected one PE export name")
+        # Preserve the PE export table's lexical order for other lookups.
+        bridge_bytes[matches[0] + len(export) - 2] = ord("f")
+        legacy_bridge = target_dir / "missing-live-export.dll"
+        legacy_bridge.write_bytes(bridge_bytes)
+        for dependency in BRIDGE.parent.glob("*.dll"):
+            if dependency != BRIDGE:
+                shutil.copy2(dependency, target_dir / dependency.name)
+        return legacy_bridge
+
     def test_default_live_bridge_reaches_telemetry_and_missing_export_is_reported(self):
         # Native fixture target only. Occupy telemetry so a compatible default
         # must pass bridge creation but cannot activate Hook/capture.
         with tempfile.TemporaryDirectory(
-            dir=ROOT / "build", prefix="zig-default-bridge-"
+            dir=INSTALL_ROOT / "build", prefix="zig-default-bridge-"
         ) as temp:
             base = Path(temp)
             sample = base / "sample.bin"
             sample.write_bytes(bytes(140 * (32 + 1920)))
-            # Keep the missing-export negative case independent of stale build
-            # directories: telemetry-objects may legitimately hold today's DLL.
-            # Change only this copied fixture's export name; it is never invoked.
-            export = b"nsp_pipeline_create_live\0"
-            bridge_bytes = bytearray(BRIDGE.read_bytes())
-            pe = struct.unpack_from("<I", bridge_bytes, 0x3C)[0]
-            self.assertEqual(bridge_bytes[pe : pe + 4], b"PE\0\0")
-            section_count = struct.unpack_from("<H", bridge_bytes, pe + 6)[0]
-            optional_size = struct.unpack_from("<H", bridge_bytes, pe + 20)[0]
-            optional = pe + 24
-            self.assertEqual(struct.unpack_from("<H", bridge_bytes, optional)[0], 0x20B)
-            sections = optional + optional_size
-
-            def file_offset(rva):
-                for index in range(section_count):
-                    size, address, raw_size, raw_offset = struct.unpack_from(
-                        "<IIII", bridge_bytes, sections + index * 40 + 8
-                    )
-                    if address <= rva < address + max(size, raw_size):
-                        return raw_offset + rva - address
-                self.fail(f"Unmapped PE RVA {rva}")
-
-            table = file_offset(
-                struct.unpack_from("<I", bridge_bytes, optional + 112)[0]
-            )
-            name_count = struct.unpack_from("<I", bridge_bytes, table + 24)[0]
-            names = file_offset(struct.unpack_from("<I", bridge_bytes, table + 32)[0])
-            matches = []
-            for index in range(name_count):
-                offset = file_offset(
-                    struct.unpack_from("<I", bridge_bytes, names + index * 4)[0]
-                )
-                if bridge_bytes[offset : offset + len(export)] == export:
-                    matches.append(offset)
-            self.assertEqual(len(matches), 1, "Expected one PE export name")
-            # Preserve the PE export table's lexical order for other lookups.
-            bridge_bytes[matches[0] + len(export) - 2] = ord("f")
-            legacy_bridge = base / "missing-live-export.dll"
-            legacy_bridge.write_bytes(bridge_bytes)
-            for dependency in BRIDGE.parent.glob("*.dll"):
-                if dependency != BRIDGE:
-                    shutil.copy2(dependency, base / dependency.name)
+            legacy_bridge = self.write_missing_live_export_bridge(base)
+            # Python 3.13+ TemporaryDirectory passes mode 0o700 on Windows, which
+            # creates a protected DACL granting full access to OWNER RIGHTS/user SID
+            # instead of inheriting INSTALL_ROOT's install-layout ACL. Align the
+            # staged fixture subtree with the same owner + inheritance reset used by
+            # Invoke-InstallLayoutStage.ps1 for the normal bridge library.
+            stage_trusted_install_subtree(base)
             source = subprocess.Popen(
                 [
                     str(ROOT / "build/native-hook-managed-v2/nsp_fixture_host.exe"),
@@ -1262,7 +1309,7 @@ if(Test-Path -LiteralPath $fault){exit 2}
                             str(EXE),
                             "host",
                             "--root",
-                            str(ROOT),
+                            str(INSTALL_ROOT),
                             "--out",
                             str(output),
                             "--pid",
@@ -1286,11 +1333,89 @@ if(Test-Path -LiteralPath $fault){exit 2}
                         if old:
                             self.assertIn("nsp_pipeline_create_live", result.stderr)
                             self.assertIn("missing-live-export.dll", result.stderr)
+                            self.assertNotIn("UntrustedModuleAcl", result.stderr)
                         else:
                             self.assertIn("TelemetryStart", result.stderr)
                             self.assertNotIn("MissingNativeExport", result.stderr)
+                            self.assertNotIn("UntrustedModuleAcl", result.stderr)
                         self.assertFalse((output / "hook-session.json").exists())
                         self.assertFalse((output / "ready.txt").exists())
+            finally:
+                source.stdin.write("quit\n")
+                source.stdin.flush()
+                source.wait(timeout=5)
+                source.stdin.close()
+                source.stdout.close()
+                source.stderr.close()
+
+    def test_untrusted_bridge_directory_acl_rejected_before_load(self):
+        if not is_windows_elevated():
+            self.skipTest("Elevated Windows token required to enforce module ACL guard")
+        with tempfile.TemporaryDirectory(
+            dir=INSTALL_ROOT / "build", prefix="zig-untrusted-bridge-"
+        ) as temp:
+            base = Path(temp)
+            sample = base / "sample.bin"
+            sample.write_bytes(bytes(140 * (32 + 1920)))
+            legacy_bridge = self.write_missing_live_export_bridge(base)
+            # Start from an admin-owned subtree and explicitly add a non-admin write
+            # ACE (BUILTIN\Users Modify) so the rejection is guaranteed to be
+            # UntrustedModuleAcl before LoadLibraryExW / export lookup.
+            stage_trusted_install_subtree(base)
+            run_icacls(str(base), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q")
+            source = subprocess.Popen(
+                [
+                    str(ROOT / "build/native-hook-managed-v2/nsp_fixture_host.exe"),
+                    str(ROOT / "build/capture-fixture/nsp_fixture.dll"),
+                    str(sample),
+                    "1",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                **FLAGS,
+            )
+            try:
+                self.assertEqual(source.stdout.readline().strip(), "ready")
+                with socket.socket() as occupied:
+                    occupied.bind(("127.0.0.1", 0))
+                    occupied.listen()
+                    output = base / "rejected"
+                    result = subprocess.run(
+                        [
+                            str(EXE),
+                            "host",
+                            "--root",
+                            str(INSTALL_ROOT),
+                            "--out",
+                            str(output),
+                            "--pid",
+                            str(source.pid),
+                            "--owner-pid",
+                            str(os.getpid()),
+                            "--stop-file",
+                            str(base / "stop"),
+                            "--fixture",
+                            "--python",
+                            sys.executable,
+                            "--telemetry-port",
+                            str(occupied.getsockname()[1]),
+                            "--render-bridge-dll",
+                            str(legacy_bridge),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        **FLAGS,
+                    )
+                    self.assertEqual(result.returncode, 20, result.stderr)
+                    self.assertIn("UntrustedModuleAcl", result.stderr)
+                    self.assertNotIn("nsp_pipeline_create_live", result.stderr)
+                    self.assertNotIn("MissingNativeExport", result.stderr)
+                    self.assertNotIn("TelemetryStart", result.stderr)
+                    self.assertFalse((output / "hook-session.json").exists())
+                    self.assertFalse((output / "ready.txt").exists())
             finally:
                 source.stdin.write("quit\n")
                 source.stdin.flush()
@@ -1599,6 +1724,79 @@ if(Test-Path -LiteralPath $fault){exit 2}
                 source.stdin.close()
                 source.stdout.close()
                 source.stderr.close()
+
+    def test_validate_playback_resolves_minimal_asio_defaults_and_rejects_untrusted_paths(
+        self,
+    ):
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "build", prefix="validate-playback-"
+        ) as temp:
+            base = Path(temp)
+            home = base / "home"
+            minimal = base / "minimal-asio.json"
+            minimal.write_text(
+                json.dumps(dict(outputBackend="asio", driver="asio:test", master=0.5)),
+                encoding="utf-8",
+            )
+            for expected_root, cmd in (
+                (
+                    ROOT,
+                    [
+                        str(EXE),
+                        "validate-playback",
+                        "--root",
+                        str(ROOT),
+                        "--playback-config",
+                        str(minimal),
+                    ],
+                ),
+                (
+                    INSTALL_ROOT,
+                    [
+                        str(EXE),
+                        "validate-playback",
+                        "--playback-config",
+                        str(minimal),
+                    ],
+                ),
+            ):
+                expected_bridge = (
+                    expected_root / "build/nsp-product/runtime/release/nsp_croksor.dll"
+                )
+                expected_asio = (
+                    expected_root
+                    / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
+                )
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=15, **FLAGS
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                payload = json.loads(result.stdout)
+                self.assertTrue(payload["valid"])
+                self.assertEqual(
+                    Path(payload["playback"]["bridgeDll"]).resolve(),
+                    expected_bridge.resolve(),
+                )
+                self.assertEqual(
+                    Path(payload["playback"]["asioDll"]).resolve(),
+                    expected_asio.resolve(),
+                )
+            untrusted = base / "untrusted.json"
+            untrusted.write_text(
+                json.dumps(
+                    dict(
+                        outputBackend="asio",
+                        bridgeDll="C:/fixture/evil.dll",
+                        driver="asio:test",
+                    )
+                ),
+                encoding="utf-8",
+            )
+            rejected = cli(
+                home, "validate-playback", "--playback-config", str(untrusted)
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("UntrustedModulePath", rejected.stderr)
 
 
 if __name__ == "__main__":

@@ -173,7 +173,7 @@ pub fn start(args: []const []const u8, root: []const u8, home: []const u8) !void
     const path = u.option(args, "--playback-config") orelse return;
     const bytes = try u.read(path);
     defer a.free(bytes);
-    var profile = try @import("desktop_playback.zig").parse(a, bytes);
+    var profile = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
     defer profile.deinit();
     if (!std.mem.eql(u8, profile.value.outputBackend, "aoip")) return;
     const ownerText = u.option(args, "--owner-pid") orelse return error.OwnerRequired;
@@ -214,7 +214,7 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     if (c.GetLastError() == c.ERROR_ALREADY_EXISTS) return;
     const bytes = try u.read(u.option(args, "--playback-config") orelse return error.PlaybackConfigRequired);
     defer a.free(bytes);
-    var profile = try @import("desktop_playback.zig").parse(a, bytes);
+    var profile = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
     defer profile.deinit();
     const fingerprint = try configFingerprint(profile.value);
     defer a.free(fingerprint);

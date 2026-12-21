@@ -2,6 +2,7 @@ const std = @import("std");
 const u = @import("common.zig");
 const n = @import("native.zig");
 const d = @import("desktop_playback.zig");
+const module_guard = @import("module_guard.zig");
 const window_identity = @import("pcm_window_identity.zig");
 const OpenIngress = *const fn ([*:0]const u16, [*:0]const u16, ?*anyopaque, Submit) callconv(.C) ?*anyopaque;
 const SubmitLeased = *const fn (?*anyopaque, u64, u32, [*]const u8, usize, u64, u64) callconv(.C) c_int;
@@ -103,9 +104,19 @@ pub const Session = struct {
         var stopPath: ?[]const u8 = null;
         if (binding) |identity| {
             if (identity.enabled) {
+                const verified_node = try module_guard.verifyModulePath(u.a, identity.nodeExe);
+                defer u.a.free(verified_node);
+                const verified_script = try module_guard.verifyModulePath(u.a, identity.agentScript);
+                defer u.a.free(verified_script);
+                const verified_backend = try module_guard.verifyModulePath(u.a, identity.backendExe);
+                defer u.a.free(verified_backend);
+                var safe_identity = identity;
+                safe_identity.nodeExe = verified_node;
+                safe_identity.agentScript = verified_script;
+                safe_identity.backendExe = verified_backend;
                 const file = try u.join(&.{ out, "browser-identity-config.json" });
                 defer u.a.free(file);
-                try u.writeJson(file, .{ .inputEndpointId = settings.inputEndpointId, .browserIdentity = identity });
+                try u.writeJson(file, .{ .inputEndpointId = settings.inputEndpointId, .browserIdentity = safe_identity });
                 const host = try u.fmt("{d}", .{pid});
                 defer u.a.free(host);
                 const owner = try u.fmt("{d}", .{u.c.GetCurrentProcessId()});
@@ -114,7 +125,7 @@ pub const Session = struct {
                 defer u.a.free(log);
                 stopPath = try u.join(&.{ out, "browser-identity.stop" });
                 u.remove(stopPath.?);
-                agent = u.spawnLog(&.{ identity.nodeExe, identity.agentScript, "--config", file, "--host-pid", host, "--owner-pid", owner, "--output", out }, log) catch null;
+                agent = u.spawnLogDeElevated(&.{ verified_node, verified_script, "--config", file, "--host-pid", host, "--owner-pid", owner, "--output", out }, log) catch null;
             }
         }
         return .{ .captureLib = cap, .ingressLib = ing, .capture = capture, .closeCapture = closeCap, .closeIngress = closeIng, .captureStats = cs, .ingressStats = is, .pipeline = pipeline, .shared = shared, .openIngress = openIng, .ingressName = wn, .ingressEvent = we, .identity = binding, .agent = agent, .agentStopPath = stopPath, .openLeasedIngress = openLeased, .sourceMask = sourceMask, .activateSource = activateSource };
