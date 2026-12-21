@@ -43,5 +43,7 @@ try {
   if($LASTEXITCODE){throw 'Mixer regression host build failed'}
   & "$llvm/clang++.exe" -std=c++20 -O2 -static-libstdc++ -static-libgcc modules/media-foundation/src/queue_test.cpp -o "$out/NspQueueTest.exe" -lmf -lmfplat -lmfuuid -lole32 -lavrt
   if($LASTEXITCODE){throw 'Queue ownership regression host build failed'}
+  & "$llvm/clang++.exe" -std=c++20 -O2 -static-libstdc++ -static-libgcc modules/media-foundation/src/recovery_test.cpp -o "$out/NspRecoveryTest.exe" -lmf -lmfplat -lmfuuid -lole32 -luuid -lavrt
+  if($LASTEXITCODE){throw 'Recovery regression host build failed'}
  }
 } finally { Pop-Location }

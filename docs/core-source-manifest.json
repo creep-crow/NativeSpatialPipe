@@ -3406,7 +3406,7 @@
       "path": "modules/media-foundation/Build.ps1",
       "sourcePath": "modules/media-foundation/Build.ps1",
       "sourceSha256": "24fcda961ff01027f23e7223366a1e45245b2fca2fe735b15db3a6644076a02e",
-      "sha256": "19c3c0f77e5b4eb9d209a914988e0a267f9e37aa71d41abcb9c628a40d220af7"
+      "sha256": "b1811d26def437a122a293ae73b48c686efdcb6ca379e0b424ea2f29d97f799f"
     },
     {
       "path": "modules/media-foundation/LICENSING.md",
@@ -3958,13 +3958,19 @@
       "path": "modules/media-foundation/src/progress_signal.h",
       "sourcePath": "modules/media-foundation/src/progress_signal.h",
       "sourceSha256": "1d849f452f221f2f0e5905016fd57db2c215d1c71cc73e0efd7b7298697b2d43",
-      "sha256": "1d849f452f221f2f0e5905016fd57db2c215d1c71cc73e0efd7b7298697b2d43"
+      "sha256": "aa73056070d0ea5ee79da569d4f92780eecd790609e80c63d9f821cfd6d53540"
     },
     {
       "path": "modules/media-foundation/src/queue_test.cpp",
       "sourcePath": "modules/media-foundation/src/queue_test.cpp",
       "sourceSha256": "11f4836cd5902e347790651a89ef58631960dfed6ad8b98baa34b51c106cb7b7",
-      "sha256": "11f4836cd5902e347790651a89ef58631960dfed6ad8b98baa34b51c106cb7b7"
+      "sha256": "91a5a5c0659ccfc919304eee4d5a769214c85010272f1e793a877a28dc62ae3e"
+    },
+    {
+      "path": "modules/media-foundation/src/recovery_test.cpp",
+      "sha256": "9dd1d6ff51c83fe137c71b3bc5af5366bec881a1592ad0538249c8d5efa9f06f",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/media-foundation/src/registration.h",
@@ -3994,19 +4000,19 @@
       "path": "modules/media-foundation/src/spatial_mixer.h",
       "sourcePath": "modules/media-foundation/src/spatial_mixer.h",
       "sourceSha256": "c061fdaa42fb9c931b266ddc020f619ac87e49e97c2abfab41542d10ce6dba0c",
-      "sha256": "c061fdaa42fb9c931b266ddc020f619ac87e49e97c2abfab41542d10ce6dba0c"
+      "sha256": "251f128269fae522049ba7a9807e60a502c1eca8e68912c78442549b8227e877"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit.h",
       "sourceSha256": "f0c9afb330353ae31a3d505b4363a6cbba02ac08ecaaa31db550cd5c7915e82c",
-      "sha256": "f0c9afb330353ae31a3d505b4363a6cbba02ac08ecaaa31db550cd5c7915e82c"
+      "sha256": "50e25eae39ba6fb4bdafbf613f977fd09f8d8cfe3d395f8fdb9e7ab557d73ba5"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit_run.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit_run.h",
       "sourceSha256": "6d0d6ee8724c4145e8ccfc7cb2e7ac82d372528b16c77f99500a860cbdd4f9fa",
-      "sha256": "6d0d6ee8724c4145e8ccfc7cb2e7ac82d372528b16c77f99500a860cbdd4f9fa"
+      "sha256": "605571a634c5d16c82ff2f0975fa07defb69b4b64febfc2eafdb87a37c9db65d"
     },
     {
       "path": "modules/media-foundation/src/spatial_test.cpp",
@@ -4030,7 +4036,7 @@
       "path": "modules/media-foundation/src/transform.h",
       "sourcePath": "modules/media-foundation/src/transform.h",
       "sourceSha256": "208d8253dd0c19997dfee6523f11623c5136d6ba58e43833625417e574db8d99",
-      "sha256": "208d8253dd0c19997dfee6523f11623c5136d6ba58e43833625417e574db8d99"
+      "sha256": "8a79054151ab0e922be1da4551b9e29859dc0e9f10fe2621b6af871e1450cfc3"
     },
     {
       "path": "modules/native-capture/Build-CaptureScheduler.ps1",

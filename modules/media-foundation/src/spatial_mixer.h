@@ -28,7 +28,9 @@ struct SpatialMixer {
     bool dynamic = false;
     void *native = nullptr;
     float *buffer = nullptr;
+    float *savedBuffer = nullptr;
     uint32_t bytes = 0;
+    float lastSample = 0.f, slipSample = 0.f;
     std::array<float, 3> position{};
     PoseEntry *pendingPose = nullptr;
     int64_t lastPositionSample = 0;
