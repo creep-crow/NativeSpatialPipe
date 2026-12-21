@@ -19,6 +19,29 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(message)
 
+    def _assert_export_equal(self, actual, expected, path="root"):
+        if isinstance(actual, bool) or isinstance(expected, bool):
+            self.assertIs(type(actual), type(expected), path)
+            self.assertEqual(actual, expected, path)
+        elif isinstance(actual, dict) and isinstance(expected, dict):
+            self.assertEqual(set(actual), set(expected), path)
+            for key in expected:
+                self._assert_export_equal(actual[key], expected[key], f"{path}.{key}")
+        elif isinstance(actual, list) and isinstance(expected, list):
+            self.assertEqual(len(actual), len(expected), path)
+            for index, (a_item, e_item) in enumerate(zip(actual, expected)):
+                self._assert_export_equal(a_item, e_item, f"{path}[{index}]")
+        elif isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+            if isinstance(actual, float) or isinstance(expected, float):
+                self.assertTrue(
+                    math.isclose(actual, expected, rel_tol=1e-12, abs_tol=1e-12),
+                    f"{path}: {actual!r} != {expected!r}",
+                )
+            else:
+                self.assertEqual(actual, expected, path)
+        else:
+            self.assertEqual(actual, expected, path)
+
     def test_export_matches_source(self):
         self.assertEqual(load(DEST / "schema.json"), SCHEMA)
         self.assertEqual(
@@ -27,7 +50,7 @@ class ContractTests(unittest.TestCase):
         for name, expected in examples().items():
             with self.subTest(name=name):
                 actual = load(DEST / "fixtures" / (name + ".json"))
-                self.assertEqual(actual, expected)
+                self._assert_export_equal(actual, expected, name)
                 validate(actual)
 
     def test_rms_reference_and_weighted_gain(self):
