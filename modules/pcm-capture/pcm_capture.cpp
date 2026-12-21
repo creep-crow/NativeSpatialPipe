@@ -68,6 +68,20 @@ public:
     }
 };
 
+static bool enable_session_notifications(IAudioSessionManager2* sessionManager,
+                                         PcmSessionNotification* sessionNotification) {
+    if (!sessionManager || !sessionNotification) return false;
+    return pcm_enable_session_notifications<IAudioSessionEnumerator*>(
+        [&] { return SUCCEEDED(sessionManager->RegisterSessionNotification(sessionNotification)); },
+        [&](IAudioSessionEnumerator** out) { return SUCCEEDED(sessionManager->GetSessionEnumerator(out)); },
+        [&](IAudioSessionEnumerator* prime, int* count) { return SUCCEEDED(prime->GetCount(count)); },
+        [&](IAudioSessionEnumerator* prime) { prime->Release(); },
+        [&] {
+            sessionNotification->detach();
+            sessionManager->UnregisterSessionNotification(sessionNotification);
+        });
+}
+
 struct PcmSourceTransport {
     HANDLE mapping = nullptr, event = nullptr;
     PcmRing* ring = nullptr;
@@ -238,14 +252,20 @@ struct PcmCapture : QueueProbe {
             SUCCEEDED(endpointDevice->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
                                                reinterpret_cast<void**>(&sessionManager)))) {
             sessionNotification = new PcmSessionNotification(wake, &wakeFlags);
-            if (SUCCEEDED(sessionManager->RegisterSessionNotification(sessionNotification))) {
-                IAudioSessionEnumerator* prime = nullptr;
-                if (SUCCEEDED(sessionManager->GetSessionEnumerator(&prime)) && prime) prime->Release();
+            if (enable_session_notifications(sessionManager, sessionNotification)) {
                 sessionHooksAvailable = true;
             } else {
+                sessionNotification->detach();
                 sessionNotification->Release();
                 sessionNotification = nullptr;
+                sessionManager->Release();
+                sessionManager = nullptr;
+                endpointDevice->Release();
+                endpointDevice = nullptr;
             }
+        } else {
+            if (sessionManager) { sessionManager->Release(); sessionManager = nullptr; }
+            if (endpointDevice) { endpointDevice->Release(); endpointDevice = nullptr; }
         }
         std::vector<BYTE> bytes(1024 * 1024);
         FirstPartyPlayerIdentity playerIdentity;

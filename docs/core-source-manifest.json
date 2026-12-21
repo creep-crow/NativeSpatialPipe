@@ -4138,7 +4138,8 @@
       "path": "modules/pcm-capture/pcm_capture.cpp",
       "sourcePath": "modules/pcm-capture/pcm_capture.cpp",
       "sourceSha256": "d14c81c5df4b07c492b33248c33ecba3106b10181692948f54699702e5368354",
-      "sha256": "6d5bbf206969f818cb88bc5ca7609e905019d20bcc0094c8cda608264628764f"
+      "sha256": "2bf6661247f004caa9f4b1203e74979ca4dd19c080428c02de0ebab577945b0e",
+      "bytes": 33849
     },
     {
       "path": "modules/pcm-capture/pcm_ingress.cpp",
@@ -4160,9 +4161,10 @@
     },
     {
       "path": "modules/pcm-capture/pcm_scan_gate.h",
-      "sha256": "30bab6ee16d00dd234229c11287b920ad165a5b38bf89c864b7098088719a2c7",
+      "sha256": "3340aa7ef67503980bc2c122916bdd8da1553c68c5f62f53c422896de88edeb2",
       "origin": "public-maintained",
-      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 6327
     },
     {
       "path": "modules/pcm-capture/pcm_source_pool.h",
@@ -4190,15 +4192,17 @@
     },
     {
       "path": "modules/pcm-capture/scan_gate_test.cpp",
-      "sha256": "6aa327c234ced5a847c5cd8728d1db6f448aabcc07a4340523d1976b2b50da64",
+      "sha256": "d39b97ae1e5faaace54faa2a372977062e17f8f4badc0e8d6738bd902e5da168",
       "origin": "public-maintained",
-      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 18903
     },
     {
       "path": "modules/pcm-capture/test_multi_capture.cpp",
       "sourcePath": "modules/pcm-capture/test_multi_capture.cpp",
       "sourceSha256": "99c9e734c3b7a2a66349e291c6b245c608d7dd1598d31f142ea3df2be8048773",
-      "sha256": "2a8b3010a880a1ded19d24c23b530df66172f4e9fa5a196efbfa98039818346d"
+      "sha256": "eb283d709a955d1afda445183540a019ed7afa35c4165d95cdd697db9dddadc9",
+      "bytes": 17125
     },
     {
       "path": "modules/pipeline-init/Build-EndpointProbe.ps1",

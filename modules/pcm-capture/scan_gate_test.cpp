@@ -258,6 +258,181 @@ static void benchmark_steady_60s() {
     assert(reductionPct >= 95.0);
 }
 
+static void test_session_notification_init_and_fallback() {
+    constexpr uint64_t ms = PcmScanGate::ns_per_ms;
+
+    struct FakeEnumerator {
+        bool failGetCount = false;
+        int sessionCountValue = 2;
+        uint32_t getCountCalls = 0;
+        uint32_t releaseCalls = 0;
+    };
+
+    struct FakeSessionManager {
+        bool failRegister = false;
+        bool failGetEnumerator = false;
+        bool returnNullEnumerator = false;
+        FakeEnumerator enumerator{};
+        uint32_t registerCalls = 0;
+        uint32_t getEnumeratorCalls = 0;
+        uint32_t unregisterCalls = 0;
+        bool registered = false;
+        bool armed = false;
+        uint32_t wakeFlags = PCM_WAKE_NONE;
+
+        bool enable() {
+            return pcm_enable_session_notifications<FakeEnumerator*>(
+                [&] {
+                    ++registerCalls;
+                    if (failRegister) return false;
+                    registered = true;
+                    return true;
+                },
+                [&](FakeEnumerator** out) {
+                    ++getEnumeratorCalls;
+                    if (failGetEnumerator) {
+                        *out = nullptr;
+                        return false;
+                    }
+                    *out = returnNullEnumerator ? nullptr : &enumerator;
+                    return true;
+                },
+                [&](FakeEnumerator* e, int* count) {
+                    ++e->getCountCalls;
+                    if (e->failGetCount) return false;
+                    *count = e->sessionCountValue;
+                    if (registered) armed = true;
+                    return true;
+                },
+                [&](FakeEnumerator* e) { ++e->releaseCalls; },
+                [&] {
+                    ++unregisterCalls;
+                    registered = false;
+                    armed = false;
+                });
+        }
+
+        // Mirrors Windows Core Audio: OnSessionCreated is dropped until GetCount succeeds.
+        void emit_session_created() {
+            if (registered && armed) wakeFlags |= PCM_WAKE_SESSION_CREATED;
+        }
+    };
+
+    // 1. Success path: Register -> GetSessionEnumerator -> GetCount -> Release arms notifications
+    //    and allows long steady-state backoff while still waking immediately on new sessions.
+    {
+        FakeSessionManager mgr;
+        const bool hooksAvailable = mgr.enable();
+        assert(hooksAvailable);
+        assert(mgr.registerCalls == 1);
+        assert(mgr.getEnumeratorCalls == 1);
+        assert(mgr.enumerator.getCountCalls == 1);
+        assert(mgr.enumerator.releaseCalls == 1);
+        assert(mgr.unregisterCalls == 0);
+        assert(mgr.registered && mgr.armed);
+
+        PcmScanGate gate;
+        uint64_t now = 0;
+        assert(gate.should_scan(now, true, 0, 0, PCM_WAKE_NONE));
+        gate.on_scan_completed(now, true, 1, false, PCM_WAKE_NONE, 1, hooksAvailable);
+        assert(gate.currentBackoffMs == 4000);
+        gate.currentBackoffMs = 60000;
+        gate.nextScanDueNs = now + 60000 * ms;
+
+        mgr.emit_session_created();
+        assert((mgr.wakeFlags & PCM_WAKE_SESSION_CREATED) != 0);
+        now = 1000 * ms;
+        assert(gate.should_scan(now, true, 1, 0, mgr.wakeFlags));
+    }
+
+    // 2. RegisterSessionNotification failure: does not enumerate or unregister; gate uses short fallback.
+    {
+        FakeSessionManager mgr;
+        mgr.failRegister = true;
+        const bool hooksAvailable = mgr.enable();
+        assert(!hooksAvailable);
+        assert(mgr.registerCalls == 1);
+        assert(mgr.getEnumeratorCalls == 0);
+        assert(mgr.enumerator.getCountCalls == 0);
+        assert(mgr.enumerator.releaseCalls == 0);
+        assert(mgr.unregisterCalls == 0);
+        assert(!mgr.registered && !mgr.armed);
+
+        PcmScanGate multiGate;
+        assert(multiGate.should_scan(0, true, 0, 0, PCM_WAKE_NONE));
+        multiGate.on_scan_completed(0, true, 1, false, PCM_WAKE_NONE, 1, hooksAvailable);
+        assert(multiGate.currentBackoffMs == 1000);
+    }
+
+    // 3. GetSessionEnumerator failure: rolls back registration and falls back to short interval.
+    {
+        FakeSessionManager mgr;
+        mgr.failGetEnumerator = true;
+        const bool hooksAvailable = mgr.enable();
+        assert(!hooksAvailable);
+        assert(mgr.registerCalls == 1);
+        assert(mgr.getEnumeratorCalls == 1);
+        assert(mgr.enumerator.getCountCalls == 0);
+        assert(mgr.enumerator.releaseCalls == 0);
+        assert(mgr.unregisterCalls == 1);
+        assert(!mgr.registered && !mgr.armed);
+
+        mgr.emit_session_created();
+        assert(mgr.wakeFlags == PCM_WAKE_NONE);
+
+        PcmScanGate multiGate;
+        uint64_t now = 0;
+        assert(multiGate.should_scan(now, true, 0, 0, PCM_WAKE_NONE));
+        multiGate.on_scan_completed(now, true, 1, false, PCM_WAKE_NONE, 1, hooksAvailable);
+        assert(multiGate.currentBackoffMs == 1000);
+        now += 1000 * ms;
+        assert(multiGate.should_scan(now, true, 1, 0, PCM_WAKE_NONE));
+        multiGate.on_scan_completed(now, true, 1, false, PCM_WAKE_NONE, 0, hooksAvailable);
+        assert(multiGate.currentBackoffMs == 2000);
+    }
+
+    // 4. Null enumerator returned with S_OK: rolls back registration safely without dereferencing.
+    {
+        FakeSessionManager mgr;
+        mgr.returnNullEnumerator = true;
+        const bool hooksAvailable = mgr.enable();
+        assert(!hooksAvailable);
+        assert(mgr.registerCalls == 1);
+        assert(mgr.getEnumeratorCalls == 1);
+        assert(mgr.enumerator.getCountCalls == 0);
+        assert(mgr.enumerator.releaseCalls == 0);
+        assert(mgr.unregisterCalls == 1);
+        assert(!mgr.registered && !mgr.armed);
+    }
+
+    // 5. GetCount failure: releases enumerator, rolls back registration, and uses short fallback.
+    {
+        FakeSessionManager mgr;
+        mgr.enumerator.failGetCount = true;
+        const bool hooksAvailable = mgr.enable();
+        assert(!hooksAvailable);
+        assert(mgr.registerCalls == 1);
+        assert(mgr.getEnumeratorCalls == 1);
+        assert(mgr.enumerator.getCountCalls == 1);
+        assert(mgr.enumerator.releaseCalls == 1);
+        assert(mgr.unregisterCalls == 1);
+        assert(!mgr.registered && !mgr.armed);
+
+        mgr.emit_session_created();
+        assert(mgr.wakeFlags == PCM_WAKE_NONE);
+
+        PcmScanGate singleGate;
+        uint64_t now = 0;
+        assert(singleGate.should_scan(now, false, 0, 0, PCM_WAKE_NONE));
+        singleGate.on_scan_completed(now, false, 1, false, PCM_WAKE_NONE, 1, hooksAvailable);
+        assert(singleGate.currentBackoffMs == 2000);
+        now += 2000 * ms;
+        assert(singleGate.should_scan(now, false, 1, 0, PCM_WAKE_NONE));
+        singleGate.on_scan_completed(now, false, 1, false, PCM_WAKE_NONE, 0, hooksAvailable);
+        assert(singleGate.currentBackoffMs == 4000);
+    }
+}
+
 int main() {
     test_exact_256mib_cap();
     test_steady_state_gating_and_backoff();
@@ -265,6 +440,7 @@ int main() {
     test_multi_source_session_wakeup();
     test_no_session_hooks_fallback();
     test_vacant_single_source_resets_backoff();
+    test_session_notification_init_and_fallback();
     benchmark_steady_60s();
     puts("PCM scan gate tests and 60s benchmark passed");
     return 0;

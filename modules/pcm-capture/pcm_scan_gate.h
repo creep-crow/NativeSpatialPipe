@@ -20,6 +20,34 @@ inline size_t pcm_scan_chunk_size(size_t bufferBytes, size_t regionRemaining,
     return static_cast<size_t>((std::min)(regionCap, budgetRemaining));
 }
 
+// Enable Windows Core Audio session creation notifications in the required order:
+// 1) RegisterSessionNotification
+// 2) GetSessionEnumerator
+// 3) IAudioSessionEnumerator::GetCount (required before Windows delivers OnSessionCreated)
+// Always releases the enumerator. Rolls back the registration if priming fails.
+template <typename EnumeratorPtr, typename RegisterFn, typename GetEnumeratorFn,
+          typename GetCountFn, typename ReleaseEnumeratorFn, typename UnregisterFn>
+inline bool pcm_enable_session_notifications(RegisterFn&& registerNotification,
+                                             GetEnumeratorFn&& getSessionEnumerator,
+                                             GetCountFn&& getSessionCount,
+                                             ReleaseEnumeratorFn&& releaseEnumerator,
+                                             UnregisterFn&& unregisterNotification) {
+    if (!registerNotification()) return false;
+    EnumeratorPtr enumerator = nullptr;
+    if (!getSessionEnumerator(&enumerator) || !enumerator) {
+        unregisterNotification();
+        return false;
+    }
+    int sessionCount = 0;
+    const bool primed = getSessionCount(enumerator, &sessionCount);
+    releaseEnumerator(enumerator);
+    if (!primed) {
+        unregisterNotification();
+        return false;
+    }
+    return true;
+}
+
 struct PcmScanGateConfig {
     uint32_t expiryCheckIntervalMs = 25;
     uint32_t emptyFastIntervalMs = 50;
