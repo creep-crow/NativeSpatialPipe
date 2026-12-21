@@ -3659,6 +3659,110 @@ mod source_lease_tests {
     }
 
     #[test]
+    fn folded_714_pcm_bed_and_subsequent_audio_render_in_unified_modes() {
+        let make_bed_packet = |types: &[u32], sample: f32| {
+            let mut bytes = Vec::with_capacity(types.len() * (32 + 480 * 4));
+            for (ident, &typ) in types.iter().enumerate() {
+                for field in [ident as u32 + 1, 480, typ, 5] {
+                    bytes.extend(field.to_le_bytes());
+                }
+                for field in [0.0f32, 0.0, 0.0, 1.0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            for ch in 0..types.len() {
+                let value = sample * (ch as f32 + 1.0) * 0.05;
+                for _ in 0..480 {
+                    bytes.extend(value.to_le_bytes());
+                }
+            }
+            bytes
+        };
+        let lane_8 = crate::unified_input::PCM;
+        let bed_714 = make_bed_packet(&BED_TYPES, 1.0);
+        let stereo = make_bed_packet(&[BED_TYPES[0], BED_TYPES[1]], 1.0);
+
+        for compact in [false, true] {
+            let mut engine = Engine::new_layout_with_storage(
+                480, 48000, false, false, false, 1.0, 714, !compact,
+            )
+            .unwrap();
+            if compact {
+                let (_expansion, prepared) = Expansion::new(480);
+                engine
+                    .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+                    .unwrap();
+            } else {
+                engine.enable_unified();
+            }
+
+            let out_folded = engine
+                .process_sources(
+                    0,
+                    &[(lane_8, BED_TYPES.len(), &bed_714, 1)],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(out_folded.len(), 480 * 12);
+            assert!(out_folded.iter().all(|s| s.is_finite()));
+            assert!(out_folded.iter().any(|&s| s.abs() > 1e-4));
+
+            // Subsequent stereo stream after a lease change continues cleanly.
+            let out_next = engine
+                .process_sources(1, &[(lane_8, 2, &stereo, 2)], None, true, None)
+                .unwrap();
+            assert_eq!(out_next.len(), 480 * 12);
+            assert!(out_next.iter().all(|s| s.is_finite()));
+            assert!(out_next[..480].iter().all(|&s| (s - 0.05).abs() < 1e-6));
+            assert!(out_next[480..960].iter().all(|&s| (s - 0.10).abs() < 1e-6));
+            assert_eq!(engine.source_leases[lane_8], 2);
+        }
+    }
+
+    #[test]
+    fn oversized_pcm_and_unsupported_static_types_are_explicitly_rejected() {
+        let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
+        engine.enable_unified();
+        let lane_8 = crate::unified_input::PCM;
+
+        let make_packet = |types: &[u32]| {
+            let mut bytes = Vec::with_capacity(types.len() * (32 + 480 * 4));
+            for (ident, &typ) in types.iter().enumerate() {
+                for field in [ident as u32 + 1, 480, typ, 5] {
+                    bytes.extend(field.to_le_bytes());
+                }
+                for field in [0.0f32, 0.0, 0.0, 1.0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            bytes.resize(types.len() * (32 + 480 * 4), 0);
+            bytes
+        };
+
+        let mut fourteen = BED_TYPES.to_vec();
+        fourteen.extend([262144, 524288]);
+        let oversized = make_packet(&fourteen);
+        let err_budget = engine
+            .process_sources(
+                0,
+                &[(lane_8, fourteen.len(), &oversized, 1)],
+                None,
+                true,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err_budget, "PCM input exceeds its 12-channel budget");
+
+        let unsupported_bed = make_packet(&[262144, 524288]);
+        let err_type = engine
+            .process_sources(0, &[(lane_8, 2, &unsupported_bed, 1)], None, true, None)
+            .unwrap_err();
+        assert_eq!(err_type, "Unsupported static type");
+    }
+
+    #[test]
     fn upmixed_bed_sums_all_twelve_channels_including_heights() {
         let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
         engine.enable_unified();
