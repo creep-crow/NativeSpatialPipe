@@ -1,0 +1,157 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, package, and attest without creating a GitHub Release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-package:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: powershell
+    env:
+      CARGO_HOME: ${{ github.workspace }}/work/rust/cargo
+      RUSTUP_HOME: ${{ github.workspace }}/work/rust/rustup
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out public candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Set up Node for isolated frontend tests
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify public source and documentation
+        run: |
+          python tools/ci/Verify-Candidate.py
+          if ($LASTEXITCODE) { throw 'Public boundary/manifest check failed' }
+          python tools/Check-MarkdownEncoding.py .
+          if ($LASTEXITCODE) { throw 'Markdown encoding check failed' }
+      - name: Prepare pinned build tools and public dependencies
+        run: ./tools/ci/Prepare-Windows.ps1 -Stage All
+      - name: Build current product
+        run: |
+          New-Item -ItemType Directory -Force build/ci-logs | Out-Null
+          Start-Transcript build/ci-logs/product-build.txt
+          try {
+            ./tools/Build-Product.ps1 -Python (Get-Command python.exe).Source -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi
+            if ($LASTEXITCODE) { throw 'Product build failed' }
+            ./modules/freesurround/Build.ps1 -TargetDirectory build/freesurround-mature480 -Window 480 -HalfHop
+            if ($LASTEXITCODE) { throw 'FreeSurround build failed' }
+          } finally { Stop-Transcript }
+      - name: Run isolated contracts
+        run: ./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source
+      - name: Verify final source manifest
+        run: |
+          python tools/ci/Verify-Candidate.py
+          if ($LASTEXITCODE) { throw 'Build changed shipped source unexpectedly' }
+      - name: Package deterministic release archives and SHA256SUMS
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -like 'v*') {
+            $releaseVersion = $env:GITHUB_REF_NAME
+          } else {
+            $releaseVersion = 'dryrun-' + $env:GITHUB_SHA.Substring(0, 7)
+          }
+          $env:RELEASE_VERSION = $releaseVersion
+          python tools/ci/Package-Release.py --version $releaseVersion --output-dir build/release
+          if ($LASTEXITCODE) { throw 'Release packaging failed' }
+      - name: Attest release archives and checksums
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            build/release/*.zip
+            build/release/SHA256SUMS
+      - name: Upload staged release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/release/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Preserve build logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci-logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish-release:
+    needs: build-and-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download staged release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-bundle
+      - name: Verify SHA256SUMS
+        working-directory: release-bundle
+        run: |
+          sha256sum -c SHA256SUMS
+      - name: Create draft GitHub Release
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true }}
+        working-directory: release-bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          notes=$(printf '%s\n' \
+            "Draft Windows release for \`${RELEASE_TAG}\` built from commit \`${GITHUB_SHA}\`." \
+            "" \
+            "Attached artifacts:" \
+            "- \`NativeSpatialPipe-${RELEASE_TAG}-windows-x64.zip\` — compiled Windows binaries, web assets, profiles, \`RELEASE-MANIFEST.json\`, and runtime notices." \
+            "- \`NativeSpatialPipe-${RELEASE_TAG}-corresponding-source.zip\` — tracked source, pinned MinHook and patched ROAR 1.1 sources, resolved Cargo registry sources, and third-party notices." \
+            "- \`SHA256SUMS\` — SHA-256 digests for both ZIP archives." \
+            "" \
+            "Verify downloads with \`sha256sum -c SHA256SUMS\` and \`gh attestation verify <archive> --repo ${GITHUB_REPOSITORY}\`." \
+            "" \
+            "Installer packaging and hardware audio playback verification remain separate manual steps before publishing this release.")
+          gh release create "$RELEASE_TAG" \
+            "NativeSpatialPipe-${RELEASE_TAG}-windows-x64.zip" \
+            "NativeSpatialPipe-${RELEASE_TAG}-corresponding-source.zip" \
+            "SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --verify-tag \
+            --title "NativeSpatialPipe ${RELEASE_TAG}" \
+            --notes "$notes"
