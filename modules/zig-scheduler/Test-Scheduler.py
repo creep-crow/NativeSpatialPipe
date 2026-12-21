@@ -263,68 +263,88 @@ try {
 """,
                 encoding="utf-8",
             )
-            backend = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    temp,
-                    "--home",
-                    str(home),
-                    "--port",
-                    "0",
-                    "--telemetry-port",
-                    str(free_port()),
-                ],
-                **FLAGS,
-            )
-            try:
-                runtime = wait_for(
-                    lambda: json.loads((home / "runtime.json").read_text()), backend
-                )
-                request = Request(
-                    runtime["url"] + "/api/backend/start-session",
-                    data=json.dumps(
-                        dict(ownerPid=os.getpid(), endpoint="fixture")
-                    ).encode(),
-                    headers={"Authorization": "Bearer " + runtime["token"]},
+            backend_stderr = home / "backend.stderr.log"
+            with backend_stderr.open("wb") as stderr_file:
+                backend = subprocess.Popen(
+                    [
+                        str(EXE),
+                        "serve",
+                        "--root",
+                        temp,
+                        "--home",
+                        str(home),
+                        "--port",
+                        "0",
+                        "--telemetry-port",
+                        str(free_port()),
+                    ],
+                    stderr=stderr_file,
+                    **FLAGS,
                 )
                 try:
-                    with urlopen(request, timeout=10) as response:
-                        started = json.load(response)
-                except HTTPError as error:
-                    with error:
-                        self.fail(error.read().decode())
-                output = Path(started["session"]["outputDirectory"]) / "observed"
-                wait_for(lambda: (output / "ready.txt").exists(), backend)
-
-                def state():
-                    return json.loads((home / "session.json").read_text())["state"]
-
-                self.assertEqual(state(), "starting")
-                (output / "signal").touch()
-                try:
-                    wait_for(lambda: state() == "running", backend)
-                except AssertionError as error:
-                    log = (
-                        output.parent.with_suffix(".log")
-                        .read_bytes()
-                        .decode(errors="replace")
+                    runtime = wait_for(
+                        lambda: json.loads((home / "runtime.json").read_text()), backend
                     )
-                    self.fail(f"{error}; state={state()}; orchestrator={log}")
-                self.assertEqual(
-                    cli(home, "request", "--action", "stop-session").returncode, 0
-                )
-                wait_for(lambda: state() == "stopped", backend)
-            finally:
-                if backend.poll() is None:
-                    cli(home, "request", "--action", "stop-session")
-                    cli(home, "request", "--action", "exit")
+                    request = Request(
+                        runtime["url"] + "/api/backend/start-session",
+                        data=json.dumps(
+                            dict(ownerPid=os.getpid(), endpoint="fixture")
+                        ).encode(),
+                        headers={"Authorization": "Bearer " + runtime["token"]},
+                    )
                     try:
-                        backend.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        backend.kill()
-                        backend.wait(timeout=5)
+                        with urlopen(request, timeout=10) as response:
+                            started = json.load(response)
+                    except HTTPError as error:
+                        with error:
+                            self.fail(error.read().decode())
+                    output = Path(started["session"]["outputDirectory"]) / "observed"
+                    wait_for(lambda: (output / "ready.txt").exists(), backend)
+
+                    def state():
+                        return json.loads((home / "session.json").read_text())["state"]
+
+                    def read_text_or_missing(path):
+                        try:
+                            return path.read_bytes().decode(errors="replace")
+                        except OSError as exc:
+                            return f"<unreadable: {exc}>"
+
+                    def failure_diagnostics():
+                        session_text = read_text_or_missing(home / "session.json")
+                        try:
+                            session_state = json.loads(session_text).get("state")
+                        except ValueError:
+                            session_state = "<invalid-json>"
+                        log = read_text_or_missing(output.parent.with_suffix(".log"))
+                        err = read_text_or_missing(backend_stderr)
+                        return (
+                            f"state={session_state}; session={session_text}; "
+                            f"orchestrator={log}; backend_stderr={err}"
+                        )
+
+                    self.assertEqual(state(), "starting")
+                    (output / "signal").touch()
+                    try:
+                        wait_for(lambda: state() == "running", backend)
+                    except AssertionError as error:
+                        self.fail(f"{error}; {failure_diagnostics()}")
+                    self.assertEqual(
+                        cli(home, "request", "--action", "stop-session").returncode, 0
+                    )
+                    try:
+                        wait_for(lambda: state() == "stopped", backend)
+                    except AssertionError as error:
+                        self.fail(f"{error}; {failure_diagnostics()}")
+                finally:
+                    if backend.poll() is None:
+                        cli(home, "request", "--action", "stop-session")
+                        cli(home, "request", "--action", "exit")
+                        try:
+                            backend.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            backend.kill()
+                            backend.wait(timeout=5)
 
     def test_explicit_start_recovers_retired_fault_only_after_live_stop_proof(self):
         target = subprocess.Popen([sys.executable, "-c", "pass"], **FLAGS)

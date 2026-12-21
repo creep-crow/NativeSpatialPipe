@@ -380,70 +380,79 @@ inline void SpatialSubmitter::run() {
       }
       return s;
     };
-    UINT32 k = 0;
-    bool underrun = false;
-    while (k < n && SUCCEEDED(hr) && haveCursor) {
-      INT64 sample = cursor + k;
-      if (sample < 0) {
-        k += UINT32(std::min<UINT64>(n - k, UINT64(-sample)));
-        continue;
-      }
-      if (!haveActive) {
-        Held front;
-        if (!queue.peek(front) || front.generation > epoch) {
-          underrun = true;
+    auto renderRange = [&](INT64 startSample, UINT32 targetCount,
+                           UINT32 outputBase, bool &ranDry) -> UINT32 {
+      UINT32 rendered = 0;
+      while (rendered < targetCount && SUCCEEDED(hr)) {
+        INT64 sample = startSample + rendered;
+        if (sample < 0) {
+          rendered +=
+              UINT32(std::min<UINT64>(targetCount - rendered, UINT64(-sample)));
+          continue;
+        }
+        if (!haveActive) {
+          Held front;
+          if (!queue.peek(front) || front.generation > epoch) {
+            ranDry = true;
+            break;
+          }
+          queue.pop(active);
+          haveActive = true;
+          activeRendered = false;
+        }
+        if (active.generation < epoch) {
+          if (!retireActive()) {
+            hr = E_UNEXPECTED;
+            break;
+          }
+          recycle = true;
+          continue;
+        }
+        auto &f = active.view;
+        if (active.start + f.samples <= UINT64(sample)) {
+          if (!mix.apply(f, active.event, active.start + f.samples)) {
+            hr = MF_E_INVALID_STREAM_DATA;
+            break;
+          }
+          if (!activeRendered)
+            lateFramesDropped.fetch_add(1, std::memory_order_relaxed);
+          blockConsumed += f.samples;
+          if (!retireActive()) {
+            hr = E_UNEXPECTED;
+            break;
+          }
+          recycle = true;
+          continue;
+        }
+        if (UINT64(sample) < active.start) {
+          rendered += UINT32(
+              std::min<UINT64>(targetCount - rendered, active.start - sample));
+          continue;
+        }
+        if (!mix.prepare(f, active.start, future, resolve,
+                         SpatialSubmitter::fixedPosition, retireSlot)) {
+          if (generation.load(std::memory_order_acquire) == epoch &&
+              SUCCEEDED(hr))
+            hr = MF_E_INVALIDMEDIATYPE;
           break;
         }
-        queue.pop(active);
-        haveActive = true;
-        activeRendered = false;
-      }
-      if (active.generation < epoch) {
-        if (!retireActive()) {
-          hr = E_UNEXPECTED;
-          break;
-        }
-        recycle = true;
-        continue;
-      }
-      auto &f = active.view;
-      if (active.start + f.samples <= UINT64(sample)) {
-        if (!mix.apply(f, active.event, active.start + f.samples)) {
+        UINT32 offset = UINT32(UINT64(sample) - active.start),
+               count = std::min(targetCount - rendered, f.samples - offset);
+        if (!mix.render(f, active.start, active.event, offset, count,
+                        outputBase + rendered, blockNonzero)) {
           hr = MF_E_INVALID_STREAM_DATA;
           break;
         }
-        if (!activeRendered)
-          lateFramesDropped.fetch_add(1, std::memory_order_relaxed);
-        blockConsumed += f.samples;
-        if (!retireActive()) {
-          hr = E_UNEXPECTED;
-          break;
-        }
-        recycle = true;
-        continue;
+        if (count > 0)
+          activeRendered = true;
+        rendered += count;
       }
-      if (UINT64(sample) < active.start) {
-        k += UINT32(std::min<UINT64>(n - k, active.start - sample));
-        continue;
-      }
-      if (!mix.prepare(f, active.start, future, resolve,
-                       SpatialSubmitter::fixedPosition, retireSlot)) {
-        if (generation.load(std::memory_order_acquire) == epoch &&
-            SUCCEEDED(hr))
-          hr = MF_E_INVALIDMEDIATYPE;
-        break;
-      }
-      UINT32 offset = UINT32(UINT64(sample) - active.start),
-             count = std::min(n - k, f.samples - offset);
-      if (!mix.render(f, active.start, active.event, offset, count, k,
-                      blockNonzero)) {
-        hr = MF_E_INVALID_STREAM_DATA;
-        break;
-      }
-      if (count > 0)
-        activeRendered = true;
-      k += count;
-    }
+      return rendered;
+    };
+    UINT32 k = 0;
+    bool underrun = false;
+    if (haveCursor)
+      k = renderRange(cursor, n, 0, underrun);
     INT64 appliedSlip = 0;
     if (SUCCEEDED(hr) && haveCursor && n >= 2) {
       if (hardResync) {
@@ -468,65 +477,8 @@ inline void SpatialSubmitter::run() {
           if (s.buffer)
             s.buffer = &s.slipSample;
         }
-        bool extraDone = false;
-        INT64 sample = cursor + n;
-        while (!extraDone && SUCCEEDED(hr)) {
-          if (sample < 0) {
-            extraDone = true;
-            break;
-          }
-          if (!haveActive) {
-            Held front;
-            if (!queue.peek(front) || front.generation > epoch)
-              break;
-            queue.pop(active);
-            haveActive = true;
-            activeRendered = false;
-          }
-          if (active.generation < epoch) {
-            if (!retireActive()) {
-              hr = E_UNEXPECTED;
-              break;
-            }
-            recycle = true;
-            continue;
-          }
-          auto &f = active.view;
-          if (active.start + f.samples <= UINT64(sample)) {
-            if (!mix.apply(f, active.event, active.start + f.samples)) {
-              hr = MF_E_INVALID_STREAM_DATA;
-              break;
-            }
-            if (!activeRendered)
-              lateFramesDropped.fetch_add(1, std::memory_order_relaxed);
-            blockConsumed += f.samples;
-            if (!retireActive()) {
-              hr = E_UNEXPECTED;
-              break;
-            }
-            recycle = true;
-            continue;
-          }
-          if (UINT64(sample) < active.start) {
-            extraDone = true;
-            break;
-          }
-          if (!mix.prepare(f, active.start, future, resolve,
-                           SpatialSubmitter::fixedPosition, retireSlot)) {
-            if (generation.load(std::memory_order_acquire) == epoch &&
-                SUCCEEDED(hr))
-              hr = MF_E_INVALIDMEDIATYPE;
-            break;
-          }
-          UINT32 offset = UINT32(UINT64(sample) - active.start);
-          if (!mix.render(f, active.start, active.event, offset, 1, 0,
-                          blockNonzero)) {
-            hr = MF_E_INVALID_STREAM_DATA;
-            break;
-          }
-          activeRendered = true;
-          extraDone = true;
-        }
+        bool slipDry = false;
+        bool extraDone = (renderRange(cursor + n, 1, 0, slipDry) == 1);
         for (UINT32 i = 0; i < mix.slotCount; i++) {
           auto &s = mix.slots[i];
           if (!s.inUse)

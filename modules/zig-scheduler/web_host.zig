@@ -1,4 +1,4 @@
-//! HTTP configuration/status only. Never invokes backend ensure or controls.
+//! HTTP configuration, status, and live DSP reload. Never starts/stops sessions.
 const std = @import("std");
 const u = @import("common.zig");
 const backend = @import("backend.zig");
@@ -133,6 +133,282 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
         },
     };
 }
+const ValidationErrorDetail = struct {
+    code: []const u8,
+    field: ?[]const u8 = null,
+    expected: []const u8,
+};
+fn validIpv4(text: []const u8, allow_loopback: bool) bool {
+    var parts = std.mem.splitScalar(u8, text, '.');
+    var octets: [4]u8 = undefined;
+    for (&octets) |*v| {
+        const part = parts.next() orelse return false;
+        v.* = std.fmt.parseInt(u8, part, 10) catch return false;
+    }
+    if (parts.next() != null) return false;
+    if (octets[0] == 0 or octets[0] >= 224) return false;
+    if (!allow_loopback and octets[0] == 127) return false;
+    return true;
+}
+fn validAbsPath(path: []const u8) bool {
+    return std.fs.path.isAbsolute(path) and path.len <= 1024 and std.mem.indexOfScalar(u8, path, 0) == null;
+}
+fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
+    const code = @errorName(err);
+    var parsed_cfg: ?std.json.Parsed(playback.Config) = if (bytes) |raw| blk: {
+        const json = if (std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
+        break :blk std.json.parseFromSlice(playback.Config, allocator, json, .{ .allocate = .alloc_always }) catch null;
+    } else null;
+    defer if (parsed_cfg) |*p| p.deinit();
+
+    if (err == error.UnifiedInputRequired) return .{ .code = code, .field = "sourcePolicy", .expected = "unified" };
+    if (err == error.ReservedCustomLayoutNotReady or err == error.UnsupportedOutputLayout) return .{ .code = code, .field = "outputLayout", .expected = "5.1.2 | 5.1.4 | 7.1.2 | 7.1.4 | 7.1.6 | 9.1.4 | 9.1.6" };
+    if (err == error.InvalidRendererMode or err == error.RoarOptionsWithLiraBackend) return .{ .code = code, .field = "renderer", .expected = "roar | lira" };
+    if (err == error.ConflictingLsacConfig or err == error.LsacFilterRequired or err == error.LsacAdapterRequired) return .{ .code = code, .field = "lsac.filterFile", .expected = "Absolute path to LSAC FIR filter file with WASAPI 7.1.4" };
+    if (err == error.LsacRequires714Wasapi) return .{ .code = code, .field = "outputLayout", .expected = "7.1.4 with outputBackend=wasapi" };
+    if (err == error.UpmixRequiresUnifiedPcm714) return .{ .code = code, .field = "wasapiUpmix.enabled", .expected = "sourcePolicy=unified, pcmCapture.enabled=true, outputLayout=7.1.4" };
+    if (err == error.UpmixPathRequired) {
+        if (parsed_cfg) |p| {
+            if (p.value.wasapiUpmix) |upmix| {
+                if (upmix.dllPath == null) return .{ .code = code, .field = "wasapiUpmix.dllPath", .expected = "Absolute path to Joint DLL" };
+                if (upmix.modelPath == null) return .{ .code = code, .field = "wasapiUpmix.modelPath", .expected = "Absolute path to model file" };
+                if (upmix.freeSurroundDll == null) return .{ .code = code, .field = "wasapiUpmix.freeSurroundDll", .expected = "Absolute path to FreeSurround DLL" };
+            }
+        }
+        return .{ .code = code, .field = "wasapiUpmix.dllPath", .expected = "Absolute paths for Joint DLL, model file, and FreeSurround DLL" };
+    }
+    if (err == error.InvalidSourcePolicy or err == error.UnifiedInputRequiresRoarStreamZero or err == error.UnifiedInputConflictsWithDedicatedPcm or err == error.WasapiRequiresFixedSource) {
+        return .{ .code = code, .field = "sourcePolicy", .expected = "fixed | active | unified" };
+    }
+    if (err == error.InvalidOutputBackend or err == error.PcmOutputRequiresWasapi) return .{ .code = code, .field = "outputBackend", .expected = "asio | aoip | wasapi" };
+    if (err == error.AoipConfigRequired) return .{ .code = code, .field = "aoip.interfaceIp", .expected = "AoIP network settings required when outputBackend=aoip" };
+    if (err == error.AoipRequires48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
+    if (err == error.WasapiConfigRequired or err == error.InvalidWasapiEndpoint) return .{ .code = code, .field = "wasapi.endpointId", .expected = "{0.0.0.00000000}.{GUID}" };
+    if (err == error.InvalidWasapiMode) return .{ .code = code, .field = "wasapi.mode", .expected = "shared | exclusive" };
+    if (err == error.InvalidWasapiPeriod) return .{ .code = code, .field = "wasapi.periodFrames", .expected = "128..1920" };
+    if (err == error.WasapiRequiresLsac48000) return .{ .code = code, .field = "sampleRate", .expected = "48000 with LSAC enabled" };
+    if (err == error.InvalidPcmInputEndpoint or err == error.PcmInputEqualsOutput) return .{ .code = code, .field = "pcmCapture.inputEndpointId", .expected = "Valid WASAPI render endpoint ID distinct from output endpoint" };
+    if (err == error.PcmCaptureDisabled or err == error.BrowserIdentityRequiresPcm) return .{ .code = code, .field = "pcmCapture.enabled", .expected = "true" };
+    if (err == error.CustomRoutingRequired or err == error.InvalidSourceChannelCount or err == error.CustomRoutingNeedsCustomOrder or err == error.DvsOrderRequires714 or err == error.UnknownOutputOrder) {
+        return .{ .code = code, .field = "channelOrder", .expected = "olr | dvs-speakers (7.1.4 only) | custom" };
+    }
+    if (err == error.InvalidSourceChannel) {
+        if (parsed_cfg) |p| {
+            const count: usize = if (p.value.lsacEnabled()) 2 else if (p.value.preset()) |pr| pr.labels.len else |_| 12;
+            if (p.value.routing) |route| {
+                if (route.sourceChannelIndices) |indices| {
+                    for (indices, 0..) |idx, i| {
+                        if (idx >= count) {
+                            const field = std.fmt.allocPrint(allocator, "routing.sourceChannelIndices.{d}", .{i}) catch "channelOrder";
+                            return .{ .code = code, .field = field, .expected = "0..(channelCount-1)" };
+                        }
+                    }
+                }
+            }
+        }
+        return .{ .code = code, .field = "channelOrder", .expected = "0..(channelCount-1)" };
+    }
+    if (err == error.InvalidPhysicalChannelCount) return .{ .code = code, .field = "routing.physicalChannels.0", .expected = "One physical channel per layout channel" };
+    if (err == error.InvalidPhysicalChannel) {
+        if (parsed_cfg) |p| {
+            if (p.value.routing) |route| {
+                if (route.physicalChannels) |indices| {
+                    for (indices, 0..) |idx, i| {
+                        if (idx > 255) {
+                            const field = std.fmt.allocPrint(allocator, "routing.physicalChannels.{d}", .{i}) catch "routing.physicalChannels.0";
+                            return .{ .code = code, .field = field, .expected = "1..256" };
+                        }
+                    }
+                }
+            }
+        }
+        return .{ .code = code, .field = "routing.physicalChannels.0", .expected = "1..256" };
+    }
+    if (err == error.DuplicatePhysicalChannel) {
+        if (parsed_cfg) |p| {
+            if (p.value.routing) |route| {
+                if (route.physicalChannels) |indices| {
+                    for (indices, 0..) |idx, i| {
+                        for (indices[0..i]) |prev| {
+                            if (prev == idx) {
+                                const field = std.fmt.allocPrint(allocator, "routing.physicalChannels.{d}", .{i}) catch "routing.physicalChannels.0";
+                                return .{ .code = code, .field = field, .expected = "Unique 1-based physical channel per output slot" };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return .{ .code = code, .field = "routing.physicalChannels.0", .expected = "Unique 1-based physical channel per output slot" };
+    }
+    if (err == error.InvalidCalibrationChannelCount) {
+        const prefix = if (parsed_cfg != null and std.mem.eql(u8, parsed_cfg.?.value.outputBackend, "wasapi")) "lsac.trim.0" else "outputProcessing.trim.0";
+        return .{ .code = code, .field = prefix, .expected = "Calibration channel count must match output layout" };
+    }
+    if (err == error.OlrOptionsWithLiraBackend) return .{ .code = code, .field = "positionMapping.mode", .expected = "Only valid when renderer=roar" };
+    if (err == error.InvalidPositionMapping) {
+        if (parsed_cfg) |p| {
+            if (p.value.positionMapping) |mapping| {
+                if (!std.mem.eql(u8, mapping.mode, "scaled") and !std.mem.eql(u8, mapping.mode, "direction")) {
+                    return .{ .code = code, .field = "positionMapping.mode", .expected = "scaled | direction" };
+                }
+            }
+        }
+        return .{ .code = code, .field = "positionMapping.reference", .expected = "> 0 (must be 1 when mode=direction)" };
+    }
+    if (err == error.InvalidVirtualBass) {
+        if (parsed_cfg) |p| {
+            if (p.value.virtualBass()) |bass| {
+                if (!std.math.isFinite(bass.amount) or bass.amount < 0 or bass.amount > 0.5) {
+                    return .{ .code = code, .field = "lsac.virtualBass.amount", .expected = "0..0.5" };
+                }
+            }
+        }
+        return .{ .code = code, .field = "lsac.virtualBass.highpassHz", .expected = "0 or 80..180" };
+    }
+    if (err == error.InvalidAoipIp) {
+        if (parsed_cfg) |p| {
+            if (p.value.aoip) |aoip| {
+                const master = std.mem.trim(u8, aoip.masterIp, " \t\r\n");
+                if (master.len != 0 and !validIpv4(master, true)) {
+                    return .{ .code = code, .field = "aoip.masterIp", .expected = "Valid unicast IPv4 or empty" };
+                }
+            }
+        }
+        return .{ .code = code, .field = "aoip.interfaceIp", .expected = "Valid non-loopback unicast IPv4" };
+    }
+    if (err == error.InvalidAoipConfig) {
+        if (parsed_cfg) |p| {
+            if (p.value.aoip) |aoip| {
+                if (aoip.txLatencyUs < 250 or aoip.txLatencyUs > 100000) return .{ .code = code, .field = "aoip.txLatencyUs", .expected = "250..100000" };
+                if (aoip.framesPerPacket != 0 and (aoip.framesPerPacket < 2 or aoip.framesPerPacket > 256)) return .{ .code = code, .field = "aoip.framesPerPacket", .expected = "0 or 2..256" };
+                var mac_ok = aoip.mac.len == 12;
+                if (mac_ok) {
+                    for (aoip.mac) |ch| {
+                        if (!std.ascii.isHex(ch)) {
+                            mac_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!mac_ok) return .{ .code = code, .field = "aoip.mac", .expected = "12 hexadecimal characters" };
+                var name_ok = aoip.name.len > 0 and aoip.name.len <= 31;
+                if (name_ok) {
+                    for (aoip.name) |ch| {
+                        if (ch < 32 or ch > 126) {
+                            name_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!name_ok) return .{ .code = code, .field = "aoip.name", .expected = "1..31 printable ASCII characters" };
+                if (aoip.prebufferFrames < 32 or aoip.prebufferFrames > 4800) return .{ .code = code, .field = "aoip.prebufferFrames", .expected = "32..4800" };
+            }
+        }
+        return .{ .code = code, .field = "aoip.interfaceIp", .expected = "Valid AoIP network parameters" };
+    }
+    if (err == error.InvalidDesktopPlayback) {
+        if (parsed_cfg) |p| {
+            const v = p.value;
+            if (!std.mem.eql(u8, v.renderer, "roar") and !std.mem.eql(u8, v.renderer, "olr") and !std.mem.eql(u8, v.renderer, "lira")) {
+                return .{ .code = code, .field = "renderer", .expected = "roar | lira" };
+            }
+            if (std.mem.eql(u8, v.outputBackend, "asio") and (!std.mem.startsWith(u8, v.driver, "asio:") or v.driver.len > 4095 or std.mem.indexOfScalar(u8, v.driver, 0) != null)) {
+                return .{ .code = code, .field = "driver", .expected = "asio:{CLSID}" };
+            }
+            if (v.sourceStream > 3) return .{ .code = code, .field = "sourceStream", .expected = "0..3" };
+            if (v.bufferFrames > 65536) return .{ .code = code, .field = "bufferFrames", .expected = "0..65536" };
+            if (!std.math.isFinite(v.sampleRate) or v.sampleRate < 8000 or v.sampleRate > 384000) return .{ .code = code, .field = "sampleRate", .expected = "8000..384000" };
+            if (!std.math.isFinite(v.master) or v.master < 0 or v.master > 16) return .{ .code = code, .field = "master", .expected = "0..16" };
+            if (v.prebufferFrames > 48000) return .{ .code = code, .field = "prebufferFrames", .expected = "0..48000" };
+            if (v.drainTimeoutMs == 0) return .{ .code = code, .field = "drainTimeoutMs", .expected = ">= 1" };
+            if (!std.mem.eql(u8, v.channelOrder, "olr") and !std.mem.eql(u8, v.channelOrder, "dvs-speakers") and !std.mem.eql(u8, v.channelOrder, "custom")) {
+                return .{ .code = code, .field = "channelOrder", .expected = "olr | dvs-speakers | custom" };
+            }
+        }
+        return .{ .code = code, .field = "driver", .expected = "Valid playback settings" };
+    }
+    if (err == error.InvalidDesktopPlaybackPath) {
+        if (parsed_cfg) |p| {
+            const v = p.value;
+            if (v.lsacEnabled()) {
+                if (v.filterFile()) |f| if (!validAbsPath(f)) return .{ .code = code, .field = "lsac.filterFile", .expected = "Absolute file path" };
+            }
+            if (v.wasapiUpmix) |upmix| if (upmix.enabled) {
+                if (upmix.dllPath) |f| if (!validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.dllPath", .expected = "Absolute file path" };
+                if (upmix.modelPath) |f| if (!validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.modelPath", .expected = "Absolute file path" };
+                if (upmix.freeSurroundDll) |f| if (!validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.freeSurroundDll", .expected = "Absolute file path" };
+                if (upmix.cpuFallbackDll) |f| if (!validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.cpuFallbackDll", .expected = "Absolute file path" };
+            };
+            if (std.mem.eql(u8, v.outputBackend, "wasapi")) {
+                if (v.wasapi) |w| if (!validAbsPath(w.dllPath)) return .{ .code = code, .field = "wasapi.dllPath", .expected = "Absolute file path" };
+            } else if (std.mem.eql(u8, v.outputBackend, "asio")) {
+                if (!validAbsPath(v.asioDll)) return .{ .code = code, .field = "asioDll", .expected = "Absolute file path" };
+            }
+            if (v.pcmCapture) |capture| if (capture.enabled) {
+                if (!validAbsPath(capture.captureDll)) return .{ .code = code, .field = "pcmCapture.captureDll", .expected = "Absolute file path" };
+                if (!validAbsPath(capture.ingressDll)) return .{ .code = code, .field = "pcmCapture.ingressDll", .expected = "Absolute file path" };
+            };
+            if (!validAbsPath(v.bridgeDll)) return .{ .code = code, .field = "bridgeDll", .expected = "Absolute file path" };
+            if (std.mem.eql(u8, v.renderer, "lira") and !validAbsPath(v.rendererDll)) return .{ .code = code, .field = "rendererDll", .expected = "Absolute file path" };
+        }
+        return .{ .code = code, .field = "bridgeDll", .expected = "Absolute file path (<= 1024 characters)" };
+    }
+    if (err == error.InvalidOutputConfig) {
+        if (parsed_cfg) |p| {
+            const v = p.value;
+            const proc = v.processingConfig();
+            const use_lsac = v.lsacEnabled();
+            const limiter_prefix = if (use_lsac and v.lsac != null and v.lsac.?.limiter != null) "lsac.limiter" else "outputProcessing.limiter";
+            const gain_field = if (use_lsac and v.lsac != null and v.lsac.?.gain != null) "lsac.gain" else "master";
+            const cal_prefix = if (use_lsac) "lsac" else "outputProcessing";
+            if (!std.math.isFinite(proc.master) or proc.master < 0 or proc.master > 16) return .{ .code = code, .field = gain_field, .expected = "0..16" };
+            if (!std.math.isFinite(proc.ceiling) or proc.ceiling <= 0 or proc.ceiling > 1) {
+                const f = std.fmt.allocPrint(allocator, "{s}.ceiling", .{limiter_prefix}) catch "outputProcessing.limiter.ceiling";
+                return .{ .code = code, .field = f, .expected = "(0, 1]" };
+            }
+            if (!std.math.isFinite(proc.release_ms) or proc.release_ms < 0 or proc.release_ms > 10000) {
+                const f = std.fmt.allocPrint(allocator, "{s}.releaseMs", .{limiter_prefix}) catch "outputProcessing.limiter.releaseMs";
+                return .{ .code = code, .field = f, .expected = "0..10000" };
+            }
+            if (proc.lookahead_frames > 4800) {
+                const f = std.fmt.allocPrint(allocator, "{s}.lookaheadFrames", .{limiter_prefix}) catch "outputProcessing.limiter.lookaheadFrames";
+                return .{ .code = code, .field = f, .expected = "0..4800" };
+            }
+            for (0..proc.channels) |ch| {
+                if (!std.math.isFinite(proc.trim[ch]) or proc.trim[ch] < 0 or proc.trim[ch] > 16) {
+                    const f = std.fmt.allocPrint(allocator, "{s}.trim.{d}", .{ cal_prefix, ch }) catch "outputProcessing.trim.0";
+                    return .{ .code = code, .field = f, .expected = "0..16" };
+                }
+                if (proc.delay_frames[ch] > 48000) {
+                    const f = std.fmt.allocPrint(allocator, "{s}.delayFrames.{d}", .{ cal_prefix, ch }) catch "outputProcessing.delayFrames.0";
+                    return .{ .code = code, .field = f, .expected = "0..48000" };
+                }
+            }
+        }
+        return .{ .code = code, .field = "master", .expected = "Valid DSP processing parameters" };
+    }
+    return .{ .code = code, .field = null, .expected = "Valid JSON matching playback configuration schema" };
+}
+fn describeValidationError(allocator: std.mem.Allocator, id: []const u8, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
+    if (std.mem.eql(u8, id, "backend")) {
+        if (err == error.InvalidConfig) {
+            if (bytes) |raw| {
+                var parsed = std.json.parseFromSlice(backend.Config, allocator, raw, .{ .allocate = .alloc_always }) catch null;
+                defer if (parsed) |*p| p.deinit();
+                if (parsed) |p| {
+                    if (p.value.version != 1) return .{ .code = "InvalidConfig", .field = "version", .expected = "1" };
+                    if (!backend.validFormat(p.value.spatialFormat)) return .{ .code = "InvalidConfig", .field = "spatialFormat", .expected = "Supported Windows spatial format" };
+                }
+            }
+        }
+        return .{ .code = @errorName(err), .field = null, .expected = "Valid backend defaults configuration" };
+    }
+    return describePlaybackError(allocator, err, bytes);
+}
+fn sendValidationError(stream: std.net.Stream, detail: ValidationErrorDetail) !void {
+    try send(stream, 400, .{ .@"error" = detail.code, .field = detail.field, .expected = detail.expected });
+}
 fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     const path = try configPath(ctx, id);
     defer a.free(path);
@@ -149,22 +425,31 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     const suggestions = if (std.mem.eql(u8, id, "playback")) try formDefaults(ctx, arena.allocator()) else null;
     // Preserve malformed files for repair rather than replacing them with defaults.
     var parsed = u.parse(bytes) catch {
-        return send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = @as(?u.Value, null), .raw = bytes, .validationError = "InvalidJson", .formDefaults = suggestions, .apply = "saved-only" });
+        const detail = ValidationErrorDetail{ .code = "InvalidJson", .field = null, .expected = "Valid JSON object" };
+        return send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = @as(?u.Value, null), .raw = bytes, .validationError = "InvalidJson", .validationErrorDetail = detail, .formDefaults = suggestions, .apply = "saved-only" });
     };
     defer parsed.deinit();
     var validation_error: ?[]const u8 = null;
+    var validation_detail: ?ValidationErrorDetail = null;
     validate(id, bytes) catch |err| {
         validation_error = @errorName(err);
+        validation_detail = describeValidationError(arena.allocator(), id, err, bytes);
     };
-    try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value, .validationError = validation_error, .formDefaults = suggestions, .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
+    try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value, .validationError = validation_error, .validationErrorDetail = validation_detail, .formDefaults = suggestions, .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
 }
 fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
     const Request = struct { revision: []const u8, config: u.Value };
-    var parsed = try std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch |err| {
+        return sendValidationError(stream, describeValidationError(arena.allocator(), id, err, null));
+    };
     defer parsed.deinit();
     const encoded = try u.json(parsed.value.config);
     defer a.free(encoded);
-    try validate(id, encoded);
+    validate(id, encoded) catch |err| {
+        return sendValidationError(stream, describeValidationError(arena.allocator(), id, err, encoded));
+    };
     const path = try configPath(ctx, id);
     defer a.free(path);
     // Serialize Web saves and require external editors to respect revisions.
@@ -191,6 +476,104 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     // FSA resolves the same user default; default saves do not require write
     // access to the installation INI. Explicit custom paths are already set.
     try getConfig(ctx, id, stream);
+}
+fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
+    const Request = struct { revision: []const u8, config: u.Value };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch |err| {
+        return sendValidationError(stream, describeValidationError(arena.allocator(), "playback", err, null));
+    };
+    defer parsed.deinit();
+    const encoded = try u.json(parsed.value.config);
+    defer a.free(encoded);
+    var next_playback = playback.parse(a, encoded) catch |err| {
+        return sendValidationError(stream, describeValidationError(arena.allocator(), "playback", err, encoded));
+    };
+    defer next_playback.deinit();
+    const path = try configPath(ctx, "playback");
+    defer a.free(path);
+    try std.fs.cwd().makePath(std.fs.path.dirname(path) orelse return error.InvalidConfigPath);
+    const lockpath = try u.fmt("{s}.web.lock", .{path});
+    defer a.free(lockpath);
+    const lockw = try u.wide(lockpath);
+    defer a.free(lockw);
+    const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+    if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
+    defer _ = c.CloseHandle(lock);
+    const prior = u.read(path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (prior) |value| a.free(value);
+    if (!std.mem.eql(u8, parsed.value.revision, &revision(prior))) return send(stream, 409, .{ .@"error" = "RevisionConflict" });
+    const status_reply = backend.request(ctx.home, "status", .{}) catch null;
+    defer if (status_reply) |reply| a.free(reply);
+    var observed: ?std.json.Parsed(u.Value) = if (status_reply) |reply| u.parse(reply) catch null else null;
+    defer if (observed) |*value| value.deinit();
+    const running = if (observed) |value| std.mem.eql(u8, u.string(u.field(value.value, "sessionState")) catch "", "running") else false;
+    var active_matches_live = false;
+    if (running) {
+        const session_val = u.field(observed.?.value, "session");
+        const active_val = u.field(session_val, "playback");
+        if (active_val == .null) return send(stream, 409, .{ .@"error" = "DspReloadUnavailable" });
+        var active_parsed = std.json.parseFromValue(playback.Config, a, active_val, .{ .allocate = .alloc_always }) catch return send(stream, 409, .{ .@"error" = "DspReloadUnavailable" });
+        defer active_parsed.deinit();
+        if (!try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value)) {
+            return send(stream, 409, .{ .@"error" = "RestartRequiredForStructuralChange" });
+        }
+        active_matches_live = true;
+    }
+    try u.write(path, encoded);
+    const new_rev = revision(encoded);
+    const suggestions = try formDefaults(ctx, arena.allocator());
+    if (active_matches_live) {
+        const reloaded = backend.request(ctx.home, "reload-dsp", .{ .playback = next_playback.value, .revision = &new_rev }) catch {
+            return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+        };
+        defer a.free(reloaded);
+        var reloaded_parsed = u.parse(reloaded) catch null;
+        defer if (reloaded_parsed) |*value| value.deinit();
+        const reloaded_session = if (reloaded_parsed) |value| u.field(value.value, "session") else @as(u.Value, .null);
+        const active_rev: ?[]const u8 = u.string(u.field(reloaded_session, "activeConfigurationRevision")) catch null;
+        const pending_rev: ?[]const u8 = u.string(u.field(reloaded_session, "pendingConfigurationRevision")) catch null;
+        const dsp_err: ?[]const u8 = u.string(u.field(reloaded_session, "dspReloadError")) catch null;
+        const applied_live = if (active_rev) |rev| std.mem.eql(u8, rev, &new_rev) else false;
+        const pending_live = if (pending_rev) |rev| (!applied_live and std.mem.eql(u8, rev, &new_rev)) else false;
+        const apply_state: []const u8 = if (applied_live) "live-applied" else if (pending_live) "live-pending" else if (dsp_err != null) "live-failed" else "next-session";
+        return send(stream, 200, .{
+            .id = "playback",
+            .path = path,
+            .exists = true,
+            .revision = &new_rev,
+            .config = parsed.value.config,
+            .validationError = @as(?[]const u8, null),
+            .validationErrorDetail = @as(?ValidationErrorDetail, null),
+            .formDefaults = suggestions,
+            .apply = apply_state,
+            .appliedLive = applied_live,
+            .pendingLive = pending_live,
+            .activeConfigurationRevision = active_rev,
+            .pendingConfigurationRevision = pending_rev,
+            .dspReloadError = dsp_err,
+        });
+    }
+    try send(stream, 200, .{
+        .id = "playback",
+        .path = path,
+        .exists = true,
+        .revision = &new_rev,
+        .config = parsed.value.config,
+        .validationError = @as(?[]const u8, null),
+        .validationErrorDetail = @as(?ValidationErrorDetail, null),
+        .formDefaults = suggestions,
+        .apply = "next-session",
+        .appliedLive = false,
+        .pendingLive = false,
+        .activeConfigurationRevision = @as(?[]const u8, null),
+        .pendingConfigurationRevision = @as(?[]const u8, null),
+        .dspReloadError = @as(?[]const u8, null),
+    });
 }
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     if (ctx.isolated_preview) return null;
@@ -225,7 +608,14 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
     defer if (reply) |bytes| a.free(bytes);
     var observed: ?std.json.Parsed(u.Value) = if (reply) |bytes| u.parse(bytes) catch null else null;
     defer if (observed) |*value| value.deinit();
-    try send(stream, 200, .{ .control = false, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = @as(?[]const u8, null) });
+    const session_active = if (observed) |value| blk: {
+        const state = u.string(u.field(value.value, "sessionState")) catch "";
+        break :blk std.mem.eql(u8, state, "running") or std.mem.eql(u8, state, "starting");
+    } else false;
+    const active_revision: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "activeConfigurationRevision")) catch null else null;
+    const pending_revision: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "pendingConfigurationRevision")) catch null else null;
+    const dsp_reload_error: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "dspReloadError")) catch null else null;
+    try send(stream, 200, .{ .control = false, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = active_revision, .pendingConfigurationRevision = pending_revision, .dspReloadError = dsp_reload_error });
 }
 fn drivers(stream: std.net.Stream) !void {
     var result = std.ArrayList(struct { name: []const u8, driver: []const u8 }).init(a);
@@ -265,6 +655,9 @@ fn drivers(stream: std.net.Stream) !void {
         }
     }
     try send(stream, 200, .{ .drivers = result.items });
+}
+fn staticRoutePath(path: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, path, '?')) |query| path[0..query] else path;
 }
 fn handle(ctx: Context, stream: std.net.Stream) !void {
     var io = try SocketIO.init(stream, 2000);
@@ -318,18 +711,35 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         }
     }
     if (!host_ok or !origin_ok) return send(stream, 403, .{ .@"error" = "OriginRejected" });
-    if (std.mem.eql(u8, method, "GET")) {
-        if (std.mem.eql(u8, path, "/ui-language.js")) return backend.sendResponse(stream, 200, "text/javascript; charset=utf-8", if (std.mem.eql(u8, ctx.language, "zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";");
-        if (std.mem.eql(u8, path, "/api/web/bootstrap")) return send(stream, 200, .{ .token = ctx.token, .language = ctx.language, .control = false, .pid = c.GetCurrentProcessId(), .ownerPid = ctx.owner, .elevated = false, .configs = .{ "playback", "backend" } });
-        if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
-        if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
-        if (std.mem.startsWith(u8, path, "/api/web/config/")) return getConfig(ctx, path[16..], stream);
-        if (std.mem.startsWith(u8, path, "/api/")) return send(stream, 404, .{ .@"error" = "NotFound" });
-        const file = backend.staticFile(ctx.root, path) catch return send(stream, 404, .{ .@"error" = "NotFound" });
+    const is_get = std.mem.eql(u8, method, "GET");
+    const is_head = std.mem.eql(u8, method, "HEAD");
+    if (is_get or is_head) {
+        if (std.mem.eql(u8, path, "/ui-language.js")) {
+            const body = if (std.mem.eql(u8, ctx.language, "zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";";
+            if (is_head) return backend.sendHead(stream, 200, "text/javascript; charset=utf-8", body.len);
+            return backend.sendResponse(stream, 200, "text/javascript; charset=utf-8", body);
+        }
+        if (is_get) {
+            if (std.mem.eql(u8, path, "/api/web/bootstrap")) return send(stream, 200, .{ .token = ctx.token, .language = ctx.language, .control = false, .pid = c.GetCurrentProcessId(), .ownerPid = ctx.owner, .elevated = false, .configs = .{ "playback", "backend" } });
+            if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
+            if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
+            if (std.mem.startsWith(u8, path, "/api/web/config/")) return getConfig(ctx, path[16..], stream);
+        }
+        if (std.mem.startsWith(u8, path, "/api/")) {
+            if (is_head) return backend.sendHead(stream, 405, "application/json; charset=utf-8", 0);
+            return send(stream, 404, .{ .@"error" = "NotFound" });
+        }
+        const file = backend.staticFile(ctx.root, staticRoutePath(path)) catch {
+            if (is_head) return backend.sendHead(stream, 404, "application/json; charset=utf-8", 0);
+            return send(stream, 404, .{ .@"error" = "NotFound" });
+        };
         defer a.free(file.body);
+        if (is_head) return backend.sendHead(stream, 200, file.mime, file.body.len);
         return backend.sendResponse(stream, 200, file.mime, file.body);
     }
-    if (!std.mem.eql(u8, method, "PUT") or !std.mem.startsWith(u8, path, "/api/web/config/")) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
+    const is_put_config = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/api/web/config/");
+    const is_apply_dsp = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/dsp/apply");
+    if (!is_put_config and !is_apply_dsp) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
     if (size == 0 or size > 65536) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
     while (used < end + size) {
@@ -337,7 +747,11 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         if (count == 0) return error.TruncatedRequest;
         used += count;
     }
-    try putConfig(ctx, path[16..], buffer[end .. end + size], stream);
+    if (is_apply_dsp) {
+        try applyDsp(ctx, buffer[end .. end + size], stream);
+    } else {
+        try putConfig(ctx, path[16..], buffer[end .. end + size], stream);
+    }
 }
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
     var process_token: c.HANDLE = null;
@@ -385,7 +799,9 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
         };
         defer connection.stream.close();
         handle(ctx, connection.stream) catch |err| {
-            send(connection.stream, 400, .{ .@"error" = @errorName(err) }) catch {};
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            sendValidationError(connection.stream, describeValidationError(arena.allocator(), "playback", err, null)) catch {};
         };
         // An unread rejected body followed by closesocket can turn the reply
         // into a TCP reset on Windows. Half-close and drain within fixed bounds.

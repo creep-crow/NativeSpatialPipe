@@ -27,7 +27,10 @@ export function namedView(name,oblique,points,aspect){
   const angles={front:[0,0],top:[0,Math.PI/2],left:[Math.PI/2,0]};
   if(!angles[name])throw Error('unknown view');
   const [yaw,tilt]=angles[name];
-  return {yaw,tilt,zoom:fitViewZoom(points,yaw,tilt,aspect),toiletHeight:oblique.toiletHeight};
+  const result={yaw,tilt,zoom:fitViewZoom(points,yaw,tilt,aspect)};
+  if(oblique.listenerHeight!==undefined)result.listenerHeight=oblique.listenerHeight;
+  if(oblique.toiletHeight!==undefined)result.toiletHeight=oblique.toiletHeight;
+  return result;
 }
 
 export function dragView(view,dx,dy){

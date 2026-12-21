@@ -95,7 +95,7 @@ if ($LASTEXITCODE) { throw 'ROAR pin checkout failed' }
 & git -C work/roar-product-1.1 apply --ignore-space-change "$root/modules/croksor/patches/roar-1.1-validated.patch"
 if ($LASTEXITCODE) { throw 'ROAR product patch failed' }
 $cargo=Join-Path $env:CARGO_HOME 'bin/cargo.exe'
-foreach ($manifest in @('modules/native-receiver/Cargo.toml','modules/croksor/Cargo.toml','modules/media-foundation/decoder/Cargo.toml')) {
+foreach ($manifest in @('modules/native-receiver/Cargo.toml','modules/croksor/Cargo.toml','modules/lsac-adapter/Cargo.toml','modules/media-foundation/decoder/Cargo.toml')) {
     $registry=if($manifest -eq 'modules/croksor/Cargo.toml'){@('--config',"$root/tools/aoip/cargo-official-index.toml")}else{@()}
     & $cargo +1.97.1-x86_64-pc-windows-gnullvm @registry fetch --locked --target x86_64-pc-windows-gnullvm --manifest-path $manifest
     if ($LASTEXITCODE) { throw "Locked dependency fetch failed: $manifest" }
