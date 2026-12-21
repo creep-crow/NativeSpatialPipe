@@ -337,6 +337,13 @@ pub const Pipeline = struct {
         const config = Config.from(processing);
         if (bind(self.handle, &config, route, source) != 0) return error.OutputRouteBind;
     }
+    pub fn updateOutputDsp(self: *Pipeline, processing: @import("output_processing.zig").Config) !void {
+        const Config = @import("output_processing.zig").NativeConfig;
+        const Update = *const fn (?*anyopaque, *const Config) callconv(.C) c_int;
+        const update = try u.symbol(Update, &self.lib, "nsp_pipeline_update_output_dsp");
+        const config = Config.from(processing);
+        if (update(self.handle, &config) != 0) return error.OutputDspUpdate;
+    }
     pub fn finish(self: *Pipeline) !std.json.Parsed(u.Value) {
         const size = self.finishFn(self.handle, null, 0);
         if (size == 0 or size > 1024 * 1024) return error.PipelineFinish;

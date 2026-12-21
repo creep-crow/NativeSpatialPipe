@@ -144,6 +144,13 @@ const Bridge = struct {
     audioSelected: ?usize = null,
     routeRevision: u64 = 0,
     routeError: ?[]const u8 = null,
+    dspPipelines: [4]?*n.Pipeline = .{ null, null, null, null },
+    dspPipelineCount: usize = 0,
+    dspRevision: u64 = 0,
+    dspAppliedRevision: u64 = 0,
+    dspAppliedConfigRevisionBuf: [64]u8 = undefined,
+    dspAppliedConfigRevisionLen: usize = 0,
+    dspError: ?[]const u8 = null,
     epoch: u64 = 0,
     attached: bool = false,
     forwarded: u64 = 0,
@@ -210,6 +217,64 @@ const Bridge = struct {
                         }
                     }
                 }
+                {
+                    const dsp_path = try u.join(&.{ self.out, "dsp-reload-request.json" });
+                    defer a.free(dsp_path);
+                    if (u.exists(dsp_path)) {
+                        var request = u.load(dsp_path) catch null;
+                        defer if (request) |*parsed| parsed.deinit();
+                        if (request) |parsed| {
+                            if (u.number(u.field(parsed.value, "revision"))) |revision| {
+                                if (revision > self.dspRevision) {
+                                    const config_rev: ?[]const u8 = u.string(u.field(parsed.value, "configRevision")) catch null;
+                                    var apply_err: ?anyerror = null;
+                                    if (self.dspPipelineCount == 0) {
+                                        apply_err = error.NoDspPipelineAvailable;
+                                    } else if (parseDspConfig(parsed.value)) |cfg| {
+                                        var applied_count: usize = 0;
+                                        for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
+                                            if (maybe_pipeline) |pipeline| {
+                                                pipeline.updateOutputDsp(cfg) catch |err| {
+                                                    apply_err = err;
+                                                    continue;
+                                                };
+                                                applied_count += 1;
+                                            }
+                                        }
+                                        if (apply_err == null and applied_count == 0) {
+                                            apply_err = error.NoDspPipelineAvailable;
+                                        }
+                                    } else |err| {
+                                        apply_err = err;
+                                    }
+                                    self.dspRevision = revision;
+                                    self.dspError = if (apply_err) |err| @errorName(err) else null;
+                                    if (apply_err == null) {
+                                        self.dspAppliedRevision = revision;
+                                        if (config_rev) |rev| {
+                                            if (rev.len <= self.dspAppliedConfigRevisionBuf.len) {
+                                                @memcpy(self.dspAppliedConfigRevisionBuf[0..rev.len], rev);
+                                                self.dspAppliedConfigRevisionLen = rev.len;
+                                            }
+                                        }
+                                    }
+                                    const status_path = try u.join(&.{ self.out, "dsp-reload-status.json" });
+                                    defer a.free(status_path);
+                                    const applied_cfg_rev: ?[]const u8 = if (self.dspAppliedConfigRevisionLen > 0) self.dspAppliedConfigRevisionBuf[0..self.dspAppliedConfigRevisionLen] else null;
+                                    u.writeJson(status_path, .{
+                                        .revision = self.dspRevision,
+                                        .configRevision = config_rev,
+                                        .applied = apply_err == null,
+                                        .@"error" = self.dspError,
+                                        .appliedRevision = if (self.dspAppliedRevision > 0) @as(?u64, self.dspAppliedRevision) else null,
+                                        .appliedConfigRevision = applied_cfg_rev,
+                                    }) catch {};
+                                    nextReport = 0;
+                                }
+                            } else |_| {}
+                        }
+                    }
+                }
                 if (next != self.selected) {
                     if (self.selected) |i| try self.pipelines[i].enable(false);
                     if (next) |i| {
@@ -242,7 +307,38 @@ const Bridge = struct {
         var receiver_buffer: [2048]u8 = undefined;
         var receiver_status = self.receiver.routeStatus(&receiver_buffer) catch null;
         defer if (receiver_status) |*parsed| parsed.deinit();
-        try u.writeJson(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .adapter = if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
+        const applied_cfg_rev: ?[]const u8 = if (self.dspAppliedConfigRevisionLen > 0) self.dspAppliedConfigRevisionBuf[0..self.dspAppliedConfigRevisionLen] else null;
+        try u.writeJson(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = applied_cfg_rev, .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .adapter = if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
+    }
+    fn jsonFloat(v: u.Value) !f64 {
+        return switch (v) {
+            .float => v.float,
+            .integer => @floatFromInt(v.integer),
+            else => error.ExpectedNumber,
+        };
+    }
+    fn parseDspConfig(v: u.Value) !@import("output_processing.zig").Config {
+        const processing = u.field(v, "processing");
+        if (processing != .object) return error.InvalidDspReloadRequest;
+        var cfg = @import("output_processing.zig").Config{
+            .channels = std.math.cast(u32, try u.number(u.field(processing, "channels"))) orelse return error.InvalidOutputConfig,
+            .sample_rate = std.math.cast(u32, try u.number(u.field(processing, "sampleRate"))) orelse return error.InvalidOutputConfig,
+            .bypass = u.yes(u.field(processing, "bypass")),
+            .master = try jsonFloat(u.field(processing, "master")),
+            .limiter = u.yes(u.field(processing, "limiter")),
+            .ceiling = try jsonFloat(u.field(processing, "ceiling")),
+            .release_ms = try jsonFloat(u.field(processing, "releaseMs")),
+            .lookahead_frames = std.math.cast(u32, try u.number(u.field(processing, "lookaheadFrames"))) orelse return error.InvalidOutputConfig,
+        };
+        if (cfg.channels == 0 or cfg.channels > 32) return error.InvalidOutputConfig;
+        const trims = u.field(processing, "trim");
+        if (trims != .array or trims.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+        for (0..cfg.channels) |ch| cfg.trim[ch] = try jsonFloat(trims.array.items[ch]);
+        const delays = u.field(processing, "delayFrames");
+        if (delays != .array or delays.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+        for (0..cfg.channels) |ch| cfg.delay_frames[ch] = std.math.cast(u32, try u.number(delays.array.items[ch])) orelse return error.InvalidOutputConfig;
+        try cfg.validate();
+        return cfg;
     }
     fn send(self: *Bridge, bytes: []const u8) void {
         const result = c.sendto(self.socket, @ptrCast(bytes.ptr), @intCast(bytes.len), 0, @ptrCast(&self.telemetry.udp.any), @intCast(self.telemetry.udp.getOsSockLen()));
@@ -604,6 +700,18 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
     var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected };
+    if (aoip_enabled) {
+        for (pipelines, 0..) |*pipeline, i| {
+            bridge.dspPipelines[i] = pipeline;
+        }
+        bridge.dspPipelineCount = pipelines.len;
+    } else if (wasapi_profile != null) {
+        bridge.dspPipelines[0] = wasapi_pipeline;
+        bridge.dspPipelineCount = 1;
+    } else if (audio != null) {
+        bridge.dspPipelines[0] = &pipelines[audio_source];
+        bridge.dspPipelineCount = 1;
+    }
     var thread = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
     errdefer if (!capture_may_have_started) {
         bridge.stop.store(true, .release);

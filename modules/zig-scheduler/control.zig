@@ -221,11 +221,15 @@ fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
         const Playback = @import("desktop_playback.zig").Config;
         var playback: ?std.json.Parsed(Playback) = null;
         defer if (playback) |*settings| settings.deinit();
+        var playback_revision: ?[64]u8 = null;
         if (u.option(args, "--playback-config")) |path| {
             if (!std.fs.path.isAbsolute(path)) return error.PlaybackProfileRequiresAbsolutePath;
             const bytes = try u.read(path);
             defer a.free(bytes);
             playback = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            playback_revision = std.fmt.bytesToHex(digest, .lower);
         }
         try ensure(args, root, home);
         const prior = try backend.request(home, "status", empty_request);
@@ -242,7 +246,7 @@ fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
         }
         const frontend = u.option(args, "--spatial-format") orelse "WindowsSonic";
         if (!backend.validFormat(frontend)) return error.InvalidConfig;
-        const reply = try backend.request(home, "start-session", .{ .ownerPid = owner, .endpoint = endpoint, .spatialFormat = frontend, .playback = if (playback) |settings| @as(?Playback, settings.value) else null });
+        const reply = try backend.request(home, "start-session", .{ .ownerPid = owner, .endpoint = endpoint, .spatialFormat = frontend, .playback = if (playback) |settings| @as(?Playback, settings.value) else null, .playbackRevision = if (playback_revision) |*rev| @as(?[]const u8, rev) else null });
         a.free(reply);
         return 11;
     }
