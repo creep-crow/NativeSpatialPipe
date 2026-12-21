@@ -21,11 +21,15 @@ struct SpatialMixer {
     uint32_t id = 0;
     Pose value{};
     int slot = -1;
+    bool inUse = false;
+    uint64_t lastActiveCycle = 0;
   };
   struct Slot {
     uint64_t key = 0;
     uint32_t type = 0;
     bool dynamic = false;
+    bool inUse = false;
+    bool usedThisCycle = false;
     void *native = nullptr;
     float *buffer = nullptr;
     uint32_t bytes = 0;
@@ -41,19 +45,25 @@ struct SpatialMixer {
     bool dynamicPosition = false;
     float scale = 1.f;
   };
+  struct NoopSlotCleanup {
+    void operator()(Slot &) const {}
+  };
   std::array<Slot, maxSignals> slots{};
   std::array<PoseEntry, maxPoses> poses{};
   std::array<Route, maxSignals> routes{};
   std::array<uint8_t, maxSignals> knownLabels{};
   std::array<uint32_t, maxSignals> knownIds{};
   uint32_t slotCount = 0, poseCount = 0, channels = 0;
-  uint64_t mappedStart = UINT64_MAX;
+  uint64_t mappedStart = UINT64_MAX, cycleIndex = 0;
   uint64_t mappingChecks = 0, routeBuilds = 0, positionCalculations = 0;
   bool drcEnabled = false;
   double drcFromGain = 1., drcGain = 1.;
   int64_t drcAt = 0;
   uint32_t drcRamp = 0;
   uint64_t drcAppliedStart = UINT64_MAX;
+  static constexpr bool isKnownBedLabel(uint8_t label) {
+    return label <= 29 && label != 24;
+  }
   static std::array<double, 3> fixedPosition(uint8_t label) {
     switch (label) {
     case 0:
@@ -114,6 +124,18 @@ struct SpatialMixer {
       return {0, 0, 0};
     }
   }
+  uint32_t activeSlotCount() const {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < slotCount; i++)
+      count += slots[i].inUse;
+    return count;
+  }
+  uint32_t activePoseCount() const {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < poseCount; i++)
+      count += poses[i].inUse;
+    return count;
+  }
   static double blend(int64_t sample, int64_t at, uint32_t duration) {
     return duration ? std::clamp(double(sample - at) / duration, 0., 1.) : 1.;
   }
@@ -136,27 +158,95 @@ struct SpatialMixer {
   static std::array<float, 3> windowsPosition(const std::array<double, 3> &p) {
     return {float(p[0]), float(p[2]), float(-p[1])};
   }
-  PoseEntry *pose(uint32_t id) {
+  PoseEntry *findPose(uint32_t id) {
     for (uint32_t i = 0; i < poseCount; i++)
-      if (poses[i].id == id)
+      if (poses[i].inUse && poses[i].id == id)
         return &poses[i];
-    if (poseCount == maxPoses)
+    return nullptr;
+  }
+  int pickPoseIndex() const {
+    for (uint32_t i = 0; i < poseCount; i++)
+      if (!poses[i].inUse)
+        return int(i);
+    if (poseCount < maxPoses)
+      return int(poseCount);
+    int victim = -1;
+    for (uint32_t i = 0; i < poseCount; i++) {
+      if (!poses[i].inUse || poses[i].slot >= 0 ||
+          poses[i].lastActiveCycle >= cycleIndex)
+        continue;
+      if (victim < 0 ||
+          poses[i].lastActiveCycle < poses[victim].lastActiveCycle)
+        victim = int(i);
+    }
+    return victim;
+  }
+  PoseEntry *pose(uint32_t id) {
+    if (auto *existing = findPose(id)) {
+      existing->lastActiveCycle = cycleIndex;
+      return existing;
+    }
+    int idx = pickPoseIndex();
+    if (idx < 0)
       return nullptr;
-    auto &entry = poses[poseCount++];
+    if (uint32_t(idx) == poseCount)
+      poseCount++;
+    auto &entry = poses[idx];
+    entry = PoseEntry{};
     entry.id = id;
+    entry.inUse = true;
+    entry.lastActiveCycle = cycleIndex;
     return &entry;
   }
   Slot *slot(uint64_t key, bool dynamic, uint32_t type) {
-    for (uint32_t i = 0; i < slotCount; i++)
-      if (slots[i].key == key)
-        return &slots[i];
-    if (slotCount == maxSignals)
-      return nullptr;
-    auto &s = slots[slotCount++];
-    s.key = key;
-    s.dynamic = dynamic;
-    s.type = type;
-    return &s;
+    int freeIndex = -1;
+    for (uint32_t i = 0; i < slotCount; i++) {
+      if (slots[i].inUse) {
+        if (slots[i].key == key)
+          return &slots[i];
+      } else if (freeIndex < 0) {
+        freeIndex = int(i);
+      }
+    }
+    Slot *s = nullptr;
+    if (freeIndex >= 0) {
+      s = &slots[freeIndex];
+    } else {
+      if (slotCount == maxSignals)
+        return nullptr;
+      s = &slots[slotCount++];
+    }
+    *s = Slot{};
+    s->key = key;
+    s->dynamic = dynamic;
+    s->type = type;
+    s->inUse = true;
+    return s;
+  }
+  bool isSlotReferenced(const Slot *s) const {
+    for (uint32_t ch = 0; ch < channels; ch++)
+      if (routes[ch].slot == s)
+        return true;
+    return false;
+  }
+  template <class Cleanup>
+  uint32_t retireInactive(Cleanup cleanup) {
+    uint32_t retired = 0;
+    for (uint32_t i = 0; i < slotCount; i++) {
+      auto &s = slots[i];
+      if (!s.inUse || !s.dynamic || s.usedThisCycle || isSlotReferenced(&s))
+        continue;
+      cleanup(s);
+      for (uint32_t p = 0; p < poseCount; p++)
+        if (poses[p].inUse && poses[p].slot == int(i))
+          poses[p].slot = -1;
+      s = Slot{};
+      retired++;
+    }
+    return retired;
+  }
+  uint32_t retireInactive() {
+    return retireInactive(NoopSlotCleanup{});
   }
   void finishPosition(Slot &s) {
     if (!s.positionPending)
@@ -167,17 +257,22 @@ struct SpatialMixer {
     positionCalculations++;
   }
   void beginCycle() {
+    cycleIndex++;
     for (uint32_t i = 0; i < slotCount; i++) {
       auto &s = slots[i];
+      if (!s.inUse)
+        continue;
       s.buffer = nullptr;
       s.bytes = 0;
       s.positioned = false;
       s.positionPending = false;
+      s.usedThisCycle = false;
     }
   }
   void finishCycle() {
     for (uint32_t i = 0; i < slotCount; i++)
-      finishPosition(slots[i]);
+      if (slots[i].inUse)
+        finishPosition(slots[i]);
   }
   bool apply(const NspFrame &f, uint32_t &event, uint64_t sample) {
     while (event < f.event_count && f.events[event].sample_pos <= sample) {
@@ -187,7 +282,7 @@ struct SpatialMixer {
         return false;
       if (entry->slot >= 0) {
         auto &s = slots[entry->slot];
-        if (s.positionPending && s.pendingPose == entry)
+        if (s.inUse && s.positionPending && s.pendingPose == entry)
           finishPosition(s);
       }
       auto &p = entry->value;
@@ -205,9 +300,10 @@ struct SpatialMixer {
   }
   // future(i, view) only borrows queued frames while the caller remains their
   // sole consumer. resolve(label,id) returns a prepared current-cycle slot.
-  template <class Future, class Resolve, class Fixed>
+  template <class Future, class Resolve, class Fixed,
+            class Cleanup = NoopSlotCleanup>
   bool prepare(const NspFrame &f, uint64_t start, Future future,
-               Resolve resolve, Fixed fixed) {
+               Resolve resolve, Fixed fixed, Cleanup cleanup = {}) {
     if (mappedStart == start)
       return true;
     mappingChecks++;
@@ -237,65 +333,117 @@ struct SpatialMixer {
       declaration = &lookahead;
       known = true;
     }
-    std::array<uint32_t, maxSignals> ids{};
-    ids.fill(UINT32_MAX);
-    bool changed = channels != f.channels;
+    uint32_t nextChannels = f.channels;
+    std::array<uint8_t, maxSignals> nextLabels{};
+    std::array<uint32_t, maxSignals> nextIds{};
+    nextIds.fill(UINT32_MAX);
+    bool changed = channels != nextChannels;
     if (known) {
+      if (declaration->object_count && !declaration->objects)
+        return false;
       for (uint32_t o = 0; o < declaration->object_count; o++) {
         const auto &object = declaration->objects[o];
-        if (object.channel >= f.channels)
+        if (object.channel >= nextChannels)
           return false;
-        ids[object.channel] = object.id;
+        nextIds[object.channel] = object.id;
       }
-      for (uint32_t ch = 0; ch < f.channels; ch++)
-        changed |= knownLabels[ch] != declaration->labels[ch] ||
-                   knownIds[ch] != ids[ch];
-      channels = f.channels;
-      for (uint32_t ch = 0; ch < channels; ch++) {
-        knownLabels[ch] = declaration->labels[ch];
-        knownIds[ch] = ids[ch];
+      for (uint32_t ch = 0; ch < nextChannels; ch++) {
+        nextLabels[ch] = declaration->labels[ch];
+        changed |= knownLabels[ch] != nextLabels[ch] ||
+                   knownIds[ch] != nextIds[ch];
       }
     }
     if (changed) {
-      routeBuilds++;
-      for (uint32_t ch = 0; ch < channels; ch++) {
-        uint8_t label = knownLabels[ch];
-        uint32_t id = knownIds[ch];
-        if (label == 24 && id == UINT32_MAX)
+      std::array<Route, maxSignals> nextRoutes{};
+      std::array<bool, maxSignals> prevSlotInUse{};
+      uint32_t prevSlotCount = slotCount;
+      for (uint32_t i = 0; i < prevSlotCount; i++)
+        prevSlotInUse[i] = slots[i].inUse;
+      struct SavedPose {
+        uint32_t index = 0;
+        PoseEntry previous{};
+      };
+      std::array<SavedPose, maxSignals> savedPoses{};
+      uint32_t savedPoseCount = 0;
+      uint32_t prevPoseCount = poseCount;
+      auto rollback = [&] {
+        for (uint32_t i = savedPoseCount; i > 0; i--)
+          poses[savedPoses[i - 1].index] = savedPoses[i - 1].previous;
+        poseCount = prevPoseCount;
+        for (uint32_t i = 0; i < slotCount; i++) {
+          bool wasInUse = i < prevSlotCount && prevSlotInUse[i];
+          if (!wasInUse && slots[i].inUse) {
+            cleanup(slots[i]);
+            slots[i] = Slot{};
+          }
+        }
+        slotCount = prevSlotCount;
+      };
+      for (uint32_t ch = 0; ch < nextChannels; ch++) {
+        uint8_t label = nextLabels[ch];
+        uint32_t id = nextIds[ch];
+        if (label == 24 && id == UINT32_MAX) {
+          rollback();
           return false;
+        }
         auto *s = resolve(label, id);
-        if (!s)
+        if (!s) {
+          rollback();
           return false;
+        }
         bool isObject = label == 24;
         uint32_t poseId = isObject ? id : (NSP_BED_EVENT_ID_FLAG | ch);
-        auto *p = pose(poseId);
-        if (!p)
-          return false;
-        routes[ch] = {s, p, windowsPosition(fixed(label)), isObject, 1.f};
-        if (isObject)
-          p->slot = int(s - slots.data());
+        PoseEntry *p = findPose(poseId);
+        if (!p) {
+          int idx = pickPoseIndex();
+          if (idx < 0) {
+            rollback();
+            return false;
+          }
+          savedPoses[savedPoseCount++] = {uint32_t(idx), poses[idx]};
+          if (uint32_t(idx) == poseCount)
+            poseCount++;
+          poses[idx] = PoseEntry{};
+          poses[idx].id = poseId;
+          poses[idx].inUse = true;
+          poses[idx].lastActiveCycle = cycleIndex;
+          p = &poses[idx];
+        }
+        nextRoutes[ch] = {s, p, windowsPosition(fixed(label)), isObject, 1.f};
       }
       Slot *lfeSlot = nullptr;
       bool hasLfe = false, hasLfe2 = false;
-      for (uint32_t ch = 0; ch < channels; ch++) {
-        if (knownLabels[ch] == 3 && !routes[ch].slot->dynamic) {
+      for (uint32_t ch = 0; ch < nextChannels; ch++) {
+        if (nextLabels[ch] == 3 && !nextRoutes[ch].slot->dynamic) {
           hasLfe = true;
-          lfeSlot = routes[ch].slot;
+          lfeSlot = nextRoutes[ch].slot;
         }
       }
       if (hasLfe) {
-        for (uint32_t ch = 0; ch < channels; ch++) {
-          if (knownLabels[ch] == 23 && routes[ch].slot == lfeSlot)
+        for (uint32_t ch = 0; ch < nextChannels; ch++) {
+          if (nextLabels[ch] == 23 && nextRoutes[ch].slot == lfeSlot)
             hasLfe2 = true;
         }
       }
       if (hasLfe && hasLfe2) {
-        for (uint32_t ch = 0; ch < channels; ch++) {
-          if ((knownLabels[ch] == 3 || knownLabels[ch] == 23) &&
-              routes[ch].slot == lfeSlot)
-            routes[ch].scale = 0.5f;
+        for (uint32_t ch = 0; ch < nextChannels; ch++) {
+          if ((nextLabels[ch] == 3 || nextLabels[ch] == 23) &&
+              nextRoutes[ch].slot == lfeSlot)
+            nextRoutes[ch].scale = 0.5f;
         }
       }
+      channels = nextChannels;
+      for (uint32_t ch = 0; ch < channels; ch++) {
+        knownLabels[ch] = nextLabels[ch];
+        knownIds[ch] = nextIds[ch];
+        routes[ch] = nextRoutes[ch];
+        if (routes[ch].pose) {
+          if (routes[ch].dynamicPosition)
+            routes[ch].pose->slot = int(routes[ch].slot - slots.data());
+          routes[ch].pose->lastActiveCycle = cycleIndex;
+        }
+      }
+      routeBuilds++;
     }
     mappedStart = start;
     return true;
@@ -328,6 +476,9 @@ struct SpatialMixer {
         auto &s = *r.slot;
         if (!s.buffer)
           return false;
+        s.usedThisCycle = true;
+        if (r.pose)
+          r.pose->lastActiveCycle = cycleIndex;
         const int32_t *src =
             f.pcm + size_t(sourceOffset + done) * f.channels + ch;
         float *dst = s.buffer + destination + done;

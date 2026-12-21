@@ -217,6 +217,9 @@ struct SpatialSubmitter {
       return 0;
     }
   }
+  static constexpr bool isKnownBedLabel(UINT8 label) {
+    return SpatialMixer::isKnownBedLabel(label);
+  }
   static std::array<double, 3> fixedPosition(UINT8 label) {
     return SpatialMixer::fixedPosition(label);
   }

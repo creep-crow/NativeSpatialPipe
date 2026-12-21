@@ -2,7 +2,7 @@
 
 Decoder and channel maps vendored from https://github.com/kodi-adsp/adsp.freesurround at 03ec0899e1d45ff40c4184d17429b8a1bab65ccb (GPL-3.0-or-later); KissFFT carries its own BSD license in vendor/kissfft/COPYING. This adapter is GPL-3.0-or-later. No redistribution of the combined NSp binary is performed by this local experiment.
 
-Local upstream changes: replace Kodi-only channel identifiers with unique local bit flags; remove Kodi DSP wrapper include; correct the float output buffer shift/clear byte counts (upstream used sizeof(double)), use memmove for overlapping buffers; Flush also clears input and spectrum history to isolate discontinuities.
+Local upstream changes: replace Kodi-only channel identifiers with unique local bit flags; remove Kodi DSP wrapper include; correct the float output buffer shift/clear byte counts (upstream used sizeof(double)), use memmove for overlapping buffers; Flush also clears input and spectrum history to isolate discontinuities; process DC bin 0 and Nyquist bin N/2 with real-only edge bins for kiss_fftri; clamp and apply m_CenterImage redistribution from front center to front left/right before LFE redirection when FL/FC/FR are present.
 
 1024-sample stereo blocks, standard 7.1 geometry, center image 0.7, bass redirection disabled. No synthetic height channels. Streaming adapter contributes 1024 FIFO samples plus the decoder's 512-sample delay, total 1536 samples/32 ms. Original stereo, protected vocal, legacy comparison and neutral recombination all receive the same delay. Separation's 80 ms buffer is additional. Controls remain per-source audition controls; no final window-following object architecture is claimed.
 

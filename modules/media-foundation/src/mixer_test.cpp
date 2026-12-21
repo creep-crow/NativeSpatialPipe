@@ -2,6 +2,7 @@
 // Differential reference deliberately retains the original sample-first loop.
 #ifdef _WIN32
 #include "decoder.h"
+#include "spatial_submit.h"
 #else
 #include "../include/nsp_decoder.h"
 #endif
@@ -209,7 +210,8 @@ static void optimizedCycle(SpatialMixer &mix, Buffers &buffers,
     memset(s.buffer, 0, n * 4);
   };
   for (uint32_t i = 0; i < mix.slotCount; i++)
-    prepare(mix.slots[i]);
+    if (mix.slots[i].inUse)
+      prepare(mix.slots[i]);
   uint32_t k = 0;
   while (k < n) {
     int64_t sample = cursor + k;
@@ -252,6 +254,7 @@ static void optimizedCycle(SpatialMixer &mix, Buffers &buffers,
     k += count;
   }
   mix.finishCycle();
+  mix.retireInactive();
 }
 static void differential(const std::vector<Frame> &frames, uint32_t period,
                          const char *label, bool drc = false) {
@@ -274,6 +277,8 @@ static void differential(const std::vector<Frame> &frames, uint32_t period,
     assert(reference.nonzero == nonzero);
     for (uint32_t i = 0; i < mix->slotCount; i++) {
       auto &s = mix->slots[i];
+      if (!s.inUse)
+        continue;
       auto found = reference.pcm.find(s.key);
       assert(found != reference.pcm.end());
       assert(memcmp(s.buffer, found->second.data(), period * 4) == 0);
@@ -664,8 +669,256 @@ static void benchmark() {
            channels, oldNs / 3e6, newNs / 3e6, double(oldNs) / newNs);
   }
 }
+static void churnTest() {
+  auto mix = std::make_unique<SpatialMixer>();
+  Buffers buffers;
+  constexpr uint32_t period = 480;
+  std::vector<int32_t> pcm(period, 100000);
+  uint8_t label = 24;
+  uint64_t retiredSlots = 0, nonzero = 0;
+  auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+    s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+    memset(s.buffer, 0, period * 4);
+  };
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+  uint64_t before = allocations.load();
+  for (uint32_t id = 1; id <= 1000; id++) {
+    uint64_t start = uint64_t(id - 1) * period;
+    NspObject obj{id, 0};
+    NspEvent ev{};
+    ev.id = id;
+    ev.flags = 1;
+    ev.sample_pos = start;
+    ev.pos[0] = (id % 3) ? 0.5 : -0.5;
+    ev.pos[1] = 1.0;
+    ev.pos[2] = 0.25;
+    ev.gain_db = 0.f;
+    ev.ramp = 0;
+    NspFrame f{pcm.data(), &label, &obj, &ev, 0, 48000, period, 1,
+               1,          1,      0,    1.f, 0, NSP_DIALOGUE_LEVEL_NONE};
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    auto resolve = [&](uint8_t lbl, uint32_t objId) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, objId), true, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    assert(mix->prepare(f, start, noFuture, resolve, fixed));
+    uint32_t event = 0;
+    assert(mix->render(f, start, event, 0, period, 0, nonzero));
+    mix->finishCycle();
+    retiredSlots += mix->retireInactive([](SpatialMixer::Slot &s) {
+      s.native = nullptr;
+    });
+    assert(mix->activeSlotCount() <= 2);
+    assert(mix->activePoseCount() <= SpatialMixer::maxPoses);
+  }
+  assert(allocations.load() == before);
+  assert(retiredSlots == 999);
+  assert(mix->activeSlotCount() == 1);
+  // Multi-frame in one cycle: frame A renders object 2001 and frame B switches
+  // to object 2002 in the same cycle. Object 2001 stays alive for the cycle
+  // and retires on the next cycle.
+  auto multiMix = std::make_unique<SpatialMixer>();
+  uint64_t multiRetired = 0;
+  auto multiPrepare = [&](SpatialMixer::Slot &s) {
+    s.buffer = buffers.data.data() + size_t(&s - multiMix->slots.data()) * 4096;
+    memset(s.buffer, 0, period * 4);
+    if (!s.native)
+      s.native = reinterpret_cast<void *>(uintptr_t(s.key));
+  };
+  auto multiResolve = [&](uint8_t lbl, uint32_t objId) -> SpatialMixer::Slot * {
+    auto *s = multiMix->slot(key(lbl, objId), true, lbl);
+    if (s && !s->buffer)
+      multiPrepare(*s);
+    return s;
+  };
+  NspObject objA{2001, 0}, objB{2002, 0};
+  NspFrame frameA{pcm.data(), &label, &objA, nullptr, 0, 48000, 240, 1,
+                  1,          0,      0,     1.f,     0, NSP_DIALOGUE_LEVEL_NONE};
+  NspFrame frameB{pcm.data(), &label, &objB, nullptr, 0, 48000, 240, 1,
+                  1,          0,      0,     1.f,     0, NSP_DIALOGUE_LEVEL_NONE};
+  before = allocations.load();
+  multiMix->beginCycle();
+  assert(multiMix->prepare(frameA, 0, noFuture, multiResolve, fixed));
+  uint32_t evA = 0, evB = 0;
+  assert(multiMix->render(frameA, 0, evA, 0, 240, 0, nonzero));
+  assert(multiMix->prepare(frameB, 240, noFuture, multiResolve, fixed));
+  assert(multiMix->render(frameB, 240, evB, 0, 240, 240, nonzero));
+  multiMix->finishCycle();
+  multiRetired += multiMix->retireInactive([](SpatialMixer::Slot &s) {
+    assert(s.native != nullptr);
+    s.native = nullptr;
+  });
+  assert(multiRetired == 0 && multiMix->activeSlotCount() == 2);
+  multiMix->beginCycle();
+  for (uint32_t i = 0; i < multiMix->slotCount; i++)
+    if (multiMix->slots[i].inUse)
+      multiPrepare(multiMix->slots[i]);
+  assert(multiMix->prepare(frameB, 240, noFuture, multiResolve, fixed));
+  assert(multiMix->render(frameB, 240, evB, 0, 240, 0, nonzero));
+  multiMix->finishCycle();
+  multiRetired += multiMix->retireInactive([](SpatialMixer::Slot &s) {
+    assert(s.native != nullptr);
+    s.native = nullptr;
+  });
+  assert(multiRetired == 1 && multiMix->activeSlotCount() == 1);
+  assert(allocations.load() == before);
+  puts("{\"case\":\"dynamic-object-churn-1000\",\"retiredSlots\":999,"
+       "\"kernelHeapAllocations\":0,\"passed\":true}");
+}
+static void prepareAtomicityTest() {
+  auto mix = std::make_unique<SpatialMixer>();
+  Buffers buffers;
+  auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+    s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+    memset(s.buffer, 0, 480 * 4);
+  };
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+  uint8_t baseLabels[2]{0, 24};
+  NspObject baseObj[1]{{42, 1}};
+  std::vector<int32_t> pcm(480 * 3, 0);
+  NspFrame baseFrame{pcm.data(), baseLabels, baseObj, nullptr, 0, 48000,
+                     480,        2,          1,       0,       0, 1.f,
+                     0,          NSP_DIALOGUE_LEVEL_NONE};
+  mix->beginCycle();
+  auto baseResolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+    auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+    if (s && !s->buffer)
+      prepareBuffer(*s);
+    return s;
+  };
+  assert(mix->prepare(baseFrame, 100, noFuture, baseResolve, fixed));
+  const uint32_t savedChannels = mix->channels;
+  const auto savedLabels = mix->knownLabels;
+  const auto savedIds = mix->knownIds;
+  const auto savedRoutes = mix->routes;
+  const uint64_t savedMappedStart = mix->mappedStart;
+  const uint64_t savedRouteBuilds = mix->routeBuilds;
+  const uint32_t savedActiveSlots = mix->activeSlotCount();
+  const uint32_t savedActivePoses = mix->activePoseCount();
+  // Case 1: channel 2 of a 3-channel frame is an object with missing ID.
+  uint8_t missingIdLabels[3]{1, 24, 24};
+  NspObject missingIdObjs[1]{{77, 1}};
+  NspFrame missingIdFrame{pcm.data(), missingIdLabels, missingIdObjs, nullptr,
+                          0,          48000,           480,           3,
+                          1,          0,               0,             1.f,
+                          0,          NSP_DIALOGUE_LEVEL_NONE};
+  uint32_t cleaned = 0;
+  uint64_t before = allocations.load();
+  assert(!mix->prepare(missingIdFrame, 200, noFuture, baseResolve, fixed,
+                       [&](SpatialMixer::Slot &) { cleaned++; }));
+  assert(allocations.load() == before);
+  assert(cleaned == 2);
+  assert(mix->channels == savedChannels);
+  assert(mix->knownLabels == savedLabels);
+  assert(mix->knownIds == savedIds);
+  assert(mix->mappedStart == savedMappedStart);
+  assert(mix->routeBuilds == savedRouteBuilds);
+  assert(mix->activeSlotCount() == savedActiveSlots);
+  assert(mix->activePoseCount() == savedActivePoses);
+  for (uint32_t ch = 0; ch < savedChannels; ch++) {
+    assert(mix->routes[ch].slot == savedRoutes[ch].slot);
+    assert(mix->routes[ch].pose == savedRoutes[ch].pose);
+  }
+  // Case 2: resolve() returns nullptr on channel 2 of a 3-channel frame.
+  uint8_t failResolveLabels[3]{2, 24, 24};
+  NspObject failResolveObjs[2]{{88, 1}, {99, 2}};
+  NspFrame failResolveFrame{pcm.data(), failResolveLabels, failResolveObjs,
+                            nullptr,    0,                 48000,
+                            480,        3,                 2,
+                            0,          0,                 1.f,
+                            0,          NSP_DIALOGUE_LEVEL_NONE};
+  cleaned = 0;
+  auto failingResolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+    if (id == 99)
+      return nullptr;
+    return baseResolve(lbl, id);
+  };
+  before = allocations.load();
+  assert(!mix->prepare(failResolveFrame, 300, noFuture, failingResolve, fixed,
+                       [&](SpatialMixer::Slot &) { cleaned++; }));
+  assert(allocations.load() == before);
+  assert(cleaned == 2);
+  assert(mix->channels == savedChannels);
+  assert(mix->knownLabels == savedLabels);
+  assert(mix->knownIds == savedIds);
+  assert(mix->mappedStart == savedMappedStart);
+  assert(mix->routeBuilds == savedRouteBuilds);
+  assert(mix->activeSlotCount() == savedActiveSlots);
+  assert(mix->activePoseCount() == savedActivePoses);
+  for (uint32_t ch = 0; ch < savedChannels; ch++) {
+    assert(mix->routes[ch].slot == savedRoutes[ch].slot);
+    assert(mix->routes[ch].pose == savedRoutes[ch].pose);
+  }
+  puts("{\"case\":\"prepare-atomicity-rollback\",\"kernelHeapAllocations\":0,"
+       "\"passed\":true}");
+}
+static void bedLabelTest() {
+  for (uint32_t label = 0; label <= 29; label++) {
+    uint8_t lbl = uint8_t(label);
+    if (label == 24) {
+      assert(!SpatialMixer::isKnownBedLabel(lbl));
+#ifdef _WIN32
+      assert(!SpatialSubmitter::isKnownBedLabel(lbl));
+#endif
+      continue;
+    }
+    assert(SpatialMixer::isKnownBedLabel(lbl));
+    auto pos = SpatialMixer::fixedPosition(lbl);
+#ifdef _WIN32
+    assert(SpatialSubmitter::isKnownBedLabel(lbl));
+    assert(SpatialSubmitter::fixedPosition(lbl) == pos);
+#endif
+    if (label == 3 || label == 23) {
+      assert((pos == std::array<double, 3>{0.0, 0.0, 0.0}));
+    } else {
+      assert(pos[0] != 0.0 || pos[1] != 0.0 || pos[2] != 0.0);
+    }
+  }
+  for (uint8_t invalid : {uint8_t(30), uint8_t(200), uint8_t(255)}) {
+    assert(!SpatialMixer::isKnownBedLabel(invalid));
+#ifdef _WIN32
+    assert(!SpatialSubmitter::isKnownBedLabel(invalid));
+#endif
+  }
+  auto mix = std::make_unique<SpatialMixer>();
+  Buffers buffers;
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+  std::vector<int32_t> pcm(480, 1000);
+  for (uint8_t invalid : {uint8_t(30), uint8_t(200)}) {
+    mix->beginCycle();
+    bool resolved = false;
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      if (lbl != 24 && !SpatialMixer::isKnownBedLabel(lbl))
+        return nullptr;
+      resolved = true;
+      auto *s = mix->slot(key(lbl, id), true, lbl);
+      if (s && !s->buffer)
+        s->buffer = buffers.data.data();
+      return s;
+    };
+    NspFrame f{pcm.data(), &invalid, nullptr, nullptr, 0, 48000, 480, 1,
+               0,          0,        0,       1.f,     0, NSP_DIALOGUE_LEVEL_NONE};
+    uint64_t before = allocations.load();
+    assert(!mix->prepare(f, invalid, noFuture, resolve,
+                         SpatialMixer::fixedPosition));
+    assert(allocations.load() == before);
+    assert(!resolved);
+    assert(mix->activeSlotCount() == 0);
+    assert(mix->channels == 0);
+  }
+  puts("{\"case\":\"bed-label-positions-and-rejection\","
+       "\"kernelHeapAllocations\":0,\"passed\":true}");
+}
 static void runAllTests() {
   ringTest();
+  churnTest();
+  prepareAtomicityTest();
+  bedLabelTest();
   primaryBedFallbackCoordinatesTest();
   bedGainAndMuteSentinelTest();
   dualLfeHeadroomTest();

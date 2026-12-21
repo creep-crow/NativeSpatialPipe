@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "../../audio-backends/src/tpdf_dither.h"
 #include "../include/nsp_spatial_control.h"
 #include "async_mft.h"
 #include "decoder.h"
@@ -63,6 +64,8 @@ struct TransformBase {
     double pan = 0, gain = 1;
   };
   std::array<Pose, 160> poses{};
+  std::array<std::uint64_t, 2> ditherState{spatial::TpdfChannelSeed(0),
+                                           spatial::TpdfChannelSeed(1)};
   TransformBase() {
     InterlockedIncrement(&alive);
     MFCreateAttributes(&attrs, 2);
@@ -421,9 +424,10 @@ struct TransformBase {
           l = std::clamp(l, -1., 1.);
           r = std::clamp(r, -1., 1.);
           if (bits == 16) {
-            reinterpret_cast<short *>(data)[n * 2] = (short)lrint(l * 32767);
+            reinterpret_cast<short *>(data)[n * 2] =
+                spatial::QuantizeInt16Tpdf(l, ditherState[0]);
             reinterpret_cast<short *>(data)[n * 2 + 1] =
-                (short)lrint(r * 32767);
+                spatial::QuantizeInt16Tpdf(r, ditherState[1]);
           } else {
             reinterpret_cast<float *>(data)[n * 2] = (float)l;
             reinterpret_cast<float *>(data)[n * 2 + 1] = (float)r;
