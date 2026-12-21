@@ -10,15 +10,44 @@
 #include "iasiodrv.h"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <fstream>
 #include <thread>
 
 namespace {
 void Expect(bool value, const char* text) { if (!value) throw std::runtime_error(text); }
+const auto kTestStartTime = std::chrono::steady_clock::now();
+void LogStage(const std::string& message) {
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - kTestStartTime).count();
+    std::ostringstream out;
+    out << "[asio-legacy " << std::fixed << std::setprecision(2) << elapsed << "s] " << message << '\n';
+    std::cout << out.str() << std::flush;
+}
+struct ThreadStopGuard {
+    std::atomic<bool>& stopFlag;
+    std::thread& worker;
+    ~ThreadStopGuard() noexcept {
+        stopFlag.store(true, std::memory_order_release);
+        if (worker.joinable()) worker.join();
+    }
+};
+template <class Pred>
+bool WaitUntil(Pred&& predicate, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
 long preferred=128, failCreate=0;
 double driverRate=48000;
 bool allow48k=true;
@@ -76,6 +105,7 @@ std::uint64_t TestAsioClockNs(){return testClockNs;}
 int main() {
     using namespace spatial;
     try {
+        LogStage("stage 1/10: AudioGapRamp and InterleavedPcmQueue precision");
         for(double rate:{44100.,48000.,96000.,192000.}) {
             AudioGapRamp ramp;ramp.Reset(rate);
             std::array<float,3> preAudio{.25f,-.125f,0.f};
@@ -100,6 +130,7 @@ int main() {
         InterleavedPcmQueue precision(2);
         precision.AppendFloat({1e-8F, -1e-8F});
         Expect(precision.Sample(0,0)==1e-8F && precision.Sample(0,1)==-1e-8F,"float PCM quantized before ASIO");
+        LogStage("stage 2/10: 16-channel mapping, pause, underrun, reset, diagnostics, failure cleanup");
         SpeakerLayout layout;
         for(int i=0;i<16;++i) { SpeakerDefinition speaker; speaker.name=L"S"+std::to_wstring(i); layout.speakers.push_back(speaker); }
         OutputRouteDefinition route; route.name=L"ASIO";route.endpointFilter=L"asio:test";
@@ -152,6 +183,7 @@ int main() {
         Expect(header.kind==3&&info.frames==128&&info.channels==16&&info.missing==0,"ASIO evidence header mismatch");
         std::array<float,128> channel{};for(int c=0;c<16;++c){recorded.read(reinterpret_cast<char*>(channel.data()),sizeof(channel));for(auto sample:channel)Expect(sample==(c+1)/32.f,"diagnostics differs from actual driver buffer");}
         recorded.close();Expect(std::filesystem::weakly_canonical(diagRoot).parent_path()==std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()),"unsafe cleanup");std::filesystem::remove_all(diagRoot);
+        LogStage("stage 3/10: silent start and clock-drift pacing");
         // Reproduce gradual depletion with a +500 ppm callback clock and a
         // QPC-paced worker. The corrected scheduling must retain every sample,
         // without changing the ASIO buffer size or interpolating at 48 kHz.
@@ -194,6 +226,7 @@ int main() {
         };
         Expect(clockRun(false)>100,"clock drift regression did not reproduce old starvation");
         Expect(clockRun(true)==0,"sample-clock pacing still starves");
+        LogStage("stage 4/10: synchronized underrun and HQ ASIO 44.1/48/96/192 kHz EOF/reset");
         {
             // In synchronized live mode a real underrun is elapsed output
             // time, not permission to play old source samples late afterwards.
@@ -240,9 +273,10 @@ int main() {
             Expect(std::abs(double(nonzero)-std::ceil(4096*rate/48000))<=1,"HQ EOF/reset skipped or replayed source frames");
             Expect(!driver.Stats()[0].starvationFrames&&driver.MinimumFramesAvailable(pcm)==0,"HQ EOF/reset failed to drain");
             driver.Pause();testClockNs=0;
-            std::cout<<"HQ ASIO "<<rate<<" Hz: EOF frames="<<nonzero<<", buffer reset passed\n";
+            std::cout<<"HQ ASIO "<<rate<<" Hz: EOF frames="<<nonzero<<", buffer reset passed\n"<<std::flush;
         }
         Expect(opens==releases,"HQ reset/EOF leaked driver");
+        LogStage("stage 5/10: legacy calibration and direct ClockRateServo verification");
         {
             SpeakerLayout calibrated;
             calibrated.speakers={{L"L",0,0,-6.020599913279624},{L"R",0,0,0}};
@@ -330,6 +364,7 @@ int main() {
         // Synthetic-signal AsioRenderer matrix: 1 kHz sine and linear ramp,
         // 48 kHz and 96 kHz, 64/128/256 buffer frames, full (50.67 ms) and
         // partial (half-buffer) underruns with advanceOnStarvation = false.
+        LogStage("stage 6/10: starvation clock-servo matrix (24 cells)");
         {
             constexpr double kTwoPi=6.28318530717958647692;
             const auto runCell=[&](int signalKind,double rate,long bufFrames,bool partialFault){
@@ -451,18 +486,25 @@ int main() {
                 driver.Pause();
                 testClockNs=0;
             };
+            unsigned matrixCell = 0;
             for(int signalKind:{0,1})
                 for(double rate:{48000.,96000.})
                     for(long bufFrames:{64L,128L,256L})
-                        for(bool partialFault:{false,true})
+                        for(bool partialFault:{false,true}){
+                            ++matrixCell;
                             runCell(signalKind,rate,bufFrames,partialFault);
+                            if(matrixCell%6==0){
+                                LogStage("stage 6/10 progress: completed "+std::to_string(matrixCell)+"/24 cells (last signal="+std::string(signalKind==0?"sine":"ramp")+" rate="+std::to_string(static_cast<int>(rate))+" buf="+std::to_string(bufFrames)+" partial="+std::to_string(partialFault?1:0)+")");
+                            }
+                        }
             preferred=128;driverRate=48000;testClockNs=0;
             Expect(opens==releases,"Starvation recovery matrix leaked driver");
-            std::cout<<"ASIO starvation clock-servo matrix (24 cells: sine/ramp x 48/96 kHz x 64/128/256 x full/partial) passed\n";
+            std::cout<<"ASIO starvation clock-servo matrix (24 cells: sine/ramp x 48/96 kHz x 64/128/256 x full/partial) passed\n"<<std::flush;
         }
         // Recovery path when a device reset arrives during a starvation stall
         // (both serviced stall with format change 48 kHz/128 -> 96 kHz/256 and
         // unserviced stall before Fill observes clockGapEpoch).
+        LogStage("stage 7/10: stall-during-reset recovery (serviced + unserviced)");
         {
             constexpr double kTwoPi=6.28318530717958647692;
             const auto runStallReset=[&](bool serviceDuringStall){
@@ -586,8 +628,9 @@ int main() {
             runStallReset(false);
             preferred=128;driverRate=48000;testClockNs=0;
             Expect(opens==releases,"Stall-reset recovery leaked driver");
-            std::cout<<"ASIO stall-during-reset recovery (serviced + unserviced, 48k/128 -> 96k/256) passed\n";
+            std::cout<<"ASIO stall-during-reset recovery (serviced + unserviced, 48k/128 -> 96k/256) passed\n"<<std::flush;
         }
+        LogStage("stage 8/10: prime/hold concurrent BufferSwitch handoff and reset-during-prime");
         {
             constexpr double kTwoPi = 6.283185307179586476925286766559;
             auto sineAt48k = [](std::uint64_t f) -> float {
@@ -660,23 +703,66 @@ int main() {
                         dev.Service(pcm, true, 0);
                         std::atomic<bool> cbStarted{false};
                         std::atomic<bool> handedOff{false};
+                        std::atomic<bool> stopCb{false};
+                        std::atomic<bool> cbExited{false};
+                        std::atomic<std::uint64_t> cbTicks{0};
+                        std::exception_ptr cbException;
                         std::thread cbThread([&] {
-                            while (!handedOff.load(std::memory_order_acquire)) {
-                                current->Tick(0);
-                                cbStarted.store(true, std::memory_order_release);
-                                bool anyNonZero = false;
-                                for (long f = 0; f < bufFrames; ++f) {
-                                    if (current->memory[0][f] != 0.f) { anyNonZero = true; break; }
+                            try {
+                                while (!handedOff.load(std::memory_order_acquire) &&
+                                       !stopCb.load(std::memory_order_acquire)) {
+                                    current->Tick(0);
+                                    cbTicks.fetch_add(1, std::memory_order_relaxed);
+                                    cbStarted.store(true, std::memory_order_release);
+                                    bool anyNonZero = false;
+                                    for (long f = 0; f < bufFrames; ++f) {
+                                        if (current->memory[0][f] != 0.f) { anyNonZero = true; break; }
+                                    }
+                                    if (anyNonZero) {
+                                        handedOff.store(true, std::memory_order_release);
+                                        break;
+                                    }
+                                    std::this_thread::yield();
                                 }
-                                if (anyNonZero) {
-                                    handedOff.store(true, std::memory_order_release);
-                                    break;
-                                }
+                            } catch (...) {
+                                cbException = std::current_exception();
                             }
+                            cbExited.store(true, std::memory_order_release);
                         });
-                        while (!cbStarted.load(std::memory_order_acquire)) std::this_thread::yield();
-                        dev.Prime(pcm);
-                        cbThread.join();
+                        {
+                            ThreadStopGuard guard{stopCb, cbThread};
+                            constexpr auto kWaitBudget = std::chrono::milliseconds(5000);
+                            if (!WaitUntil([&] {
+                                    return cbStarted.load(std::memory_order_acquire) ||
+                                           cbExited.load(std::memory_order_acquire);
+                                }, kWaitBudget)) {
+                                stopCb.store(true, std::memory_order_release);
+                                throw std::runtime_error(
+                                    "Timed out waiting for cbStarted during concurrent Prime handoff (rate=" +
+                                    std::to_string(static_cast<int>(rate)) + " bufFrames=" +
+                                    std::to_string(bufFrames) + " cbTicks=" +
+                                    std::to_string(cbTicks.load(std::memory_order_relaxed)) + ")");
+                            }
+                            if (cbException) std::rethrow_exception(cbException);
+                            dev.Prime(pcm);
+                            if (!WaitUntil([&] {
+                                    return handedOff.load(std::memory_order_acquire) ||
+                                           cbExited.load(std::memory_order_acquire);
+                                }, kWaitBudget)) {
+                                stopCb.store(true, std::memory_order_release);
+                                const auto st = dev.Stats()[0];
+                                throw std::runtime_error(
+                                    "Timed out waiting for handedOff after Prime (rate=" +
+                                    std::to_string(static_cast<int>(rate)) + " bufFrames=" +
+                                    std::to_string(bufFrames) + " cbTicks=" +
+                                    std::to_string(cbTicks.load(std::memory_order_relaxed)) +
+                                    " callbacks=" + std::to_string(st.callbacks) +
+                                    " starvationFrames=" + std::to_string(st.starvationFrames) + ")");
+                            }
+                        }
+                        if (cbException) std::rethrow_exception(cbException);
+                        Expect(handedOff.load(std::memory_order_acquire),
+                               "Concurrent BufferSwitch worker exited without observing audio handoff");
                         Expect(dev.Stats()[0].starvationFrames == 0, "Concurrent BufferSwitch during Prime caused starvation");
                         for (long f = 0; f < bufFrames; ++f) {
                             const float exp = expectedSine(static_cast<std::uint64_t>(f), rate);
@@ -789,23 +875,59 @@ int main() {
                     dev.Service(pcm, true, 0);
                     std::atomic<bool> resetSent{false};
                     std::atomic<bool> primeDone{false};
+                    std::atomic<bool> cbExited{false};
                     std::atomic<bool> nonZeroDuringReset{false};
+                    std::atomic<std::uint64_t> cbTicks{0};
+                    std::exception_ptr cbException;
                     std::thread cbThread([&] {
-                        current->callbacks.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
-                        resetSent.store(true, std::memory_order_release);
-                        while (!primeDone.load(std::memory_order_acquire)) {
-                            current->Tick(0);
-                            for (long f = 0; f < bufFrames; ++f) {
-                                if (current->memory[0][f] != 0.f || current->memory[2][f] != 0.f) {
-                                    nonZeroDuringReset.store(true, std::memory_order_relaxed);
+                        try {
+                            current->callbacks.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+                            resetSent.store(true, std::memory_order_release);
+                            while (!primeDone.load(std::memory_order_acquire)) {
+                                current->Tick(0);
+                                cbTicks.fetch_add(1, std::memory_order_relaxed);
+                                for (long f = 0; f < bufFrames; ++f) {
+                                    if (current->memory[0][f] != 0.f || current->memory[2][f] != 0.f) {
+                                        nonZeroDuringReset.store(true, std::memory_order_relaxed);
+                                    }
                                 }
+                                std::this_thread::yield();
                             }
+                        } catch (...) {
+                            cbException = std::current_exception();
                         }
+                        cbExited.store(true, std::memory_order_release);
                     });
-                    while (!resetSent.load(std::memory_order_acquire)) std::this_thread::yield();
-                    dev.Prime(pcm);
-                    primeDone.store(true, std::memory_order_release);
-                    cbThread.join();
+                    {
+                        ThreadStopGuard guard{primeDone, cbThread};
+                        constexpr auto kWaitBudget = std::chrono::milliseconds(5000);
+                        if (!WaitUntil([&] {
+                                return resetSent.load(std::memory_order_acquire) ||
+                                       cbExited.load(std::memory_order_acquire);
+                            }, kWaitBudget)) {
+                            primeDone.store(true, std::memory_order_release);
+                            throw std::runtime_error(
+                                "Timed out waiting for resetSent during concurrent Prime reset test (cbTicks=" +
+                                std::to_string(cbTicks.load(std::memory_order_relaxed)) + ")");
+                        }
+                        if (cbException) std::rethrow_exception(cbException);
+                        dev.Prime(pcm);
+                        primeDone.store(true, std::memory_order_release);
+                        if (!WaitUntil([&] {
+                                return cbExited.load(std::memory_order_acquire);
+                            }, kWaitBudget)) {
+                            const auto st = dev.Stats()[0];
+                            throw std::runtime_error(
+                                "Timed out waiting for concurrent reset worker to exit after primeDone (cbTicks=" +
+                                std::to_string(cbTicks.load(std::memory_order_relaxed)) +
+                                " resets=" + std::to_string(st.resets) +
+                                " nonZeroDuringReset=" +
+                                std::to_string(nonZeroDuringReset.load(std::memory_order_relaxed) ? 1 : 0) + ")");
+                        }
+                    }
+                    if (cbException) std::rethrow_exception(cbException);
+                    Expect(resetSent.load(std::memory_order_acquire),
+                           "Concurrent reset worker exited before signaling resetSent");
                     Expect(!nonZeroDuringReset.load(std::memory_order_relaxed),
                            "Reset during prime emitted non-zero audio before recovery");
                     // Additional callbacks while primed && resetPending before Service handles reset.
@@ -864,7 +986,9 @@ int main() {
             preferred = 128;
             driverRate = 48000;
             Expect(opens == releases, "Prime/hold signal tests leaked driver");
+            LogStage("stage 8/10 passed: prime/hold handoff and reset-during-prime");
         }
+        LogStage("stage 9/10: non-48 kHz and fractional delay spectral/reset tests");
         {
             // Verify HighQualitySinc is used for non-48 kHz rates and fractional
             // delays even with clockSync disabled, while integer-aligned 48 kHz
@@ -950,7 +1074,7 @@ int main() {
                 Expect(aliasRejectionDb > 80.0, "44.1 kHz without clockSync had poor alias rejection");
                 driver.Pause();
                 std::cout << "ASIO 44.1 kHz (clockSync=false): 19 kHz error=" << passbandDb
-                    << " dB, alias rejection=" << aliasRejectionDb << " dB\n";
+                    << " dB, alias rejection=" << aliasRejectionDb << " dB\n" << std::flush;
             }
 
             // 48 kHz -> 96 kHz without clockSync: passband flatness, image rejection,
@@ -1002,7 +1126,7 @@ int main() {
                 Expect(imageRejectionDb > 80.0, "96 kHz without clockSync had poor image rejection");
                 driver.Pause();
                 std::cout << "ASIO 96 kHz (clockSync=false): 19 kHz error=" << passbandDb
-                    << " dB, image rejection=" << imageRejectionDb << " dB\n";
+                    << " dB, image rejection=" << imageRejectionDb << " dB\n" << std::flush;
             }
 
             // 48 kHz half-sample fractional delay without clockSync: passband flatness,
@@ -1046,7 +1170,7 @@ int main() {
                 const double passbandDb = db(toneAmplitude(outCh0, 48000.0, 19000.0, 400) / 0.5);
                 Expect(std::abs(passbandDb) < 0.1, "Fractional 48 kHz without clockSync had passband droop");
                 driver.Pause();
-                std::cout << "ASIO 48 kHz half-sample delay (clockSync=false): 19 kHz error=" << passbandDb << " dB\n";
+                std::cout << "ASIO 48 kHz half-sample delay (clockSync=false): 19 kHz error=" << passbandDb << " dB\n" << std::flush;
             }
 
             // Mid-stream rate change from 44.1 kHz back to 48 kHz without clockSync
@@ -1100,9 +1224,10 @@ int main() {
                 const double passbandDb = db(toneAmplitude(out48k, 48000.0, 19000.0, 400) / 0.5);
                 Expect(std::abs(passbandDb) < 0.1, "Post-reset fractional 48 kHz fell back to linear interpolation");
                 driver.Pause();
-                std::cout << "ASIO 44.1->48 kHz reset (clockSync=false): 19 kHz error=" << passbandDb << " dB\n";
+                std::cout << "ASIO 44.1->48 kHz reset (clockSync=false): 19 kHz error=" << passbandDb << " dB\n" << std::flush;
             }
         }
+        LogStage("stage 10/10: unified armed/held/realStarvation clock-sync gating tests");
         {
             // Verify unified armed/held/resetPending/realStarvation gating under clockSync:
             // pre-prime silence and Hold(true) silence must not trigger clock re-anchoring
@@ -1238,10 +1363,11 @@ int main() {
                 dev.Pause();
             }
             testClockNs = 0;
-            std::cout << "ASIO unified armed/held/realStarvation clock-sync gating tests passed\n";
+            std::cout << "ASIO unified armed/held/realStarvation clock-sync gating tests passed\n" << std::flush;
         }
         Expect(opens==releases,"Non-48 kHz / fractional delay tests leaked driver");
-        std::cout<<"ASIO 16-channel callback mapping, silence, underrun, reset, stop and failure cleanup passed\n";
+        LogStage("all 10 stages completed");
+        std::cout<<"ASIO 16-channel callback mapping, silence, underrun, reset, stop and failure cleanup passed\n"<<std::flush;
         return 0;
-    } catch(const std::exception& e) { std::cerr<<e.what()<<'\n';return 1; }
+    } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'<<std::flush;return 1; }
 }

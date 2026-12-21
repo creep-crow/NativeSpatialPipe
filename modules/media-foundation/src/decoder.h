@@ -46,6 +46,8 @@ struct Decoder {
   decltype(&nsp_frame_release) releaseFrame = nullptr;
   decltype(&nsp_frame_view) viewFrame = nullptr;
   decltype(&nsp_frame_start) frameStart = nullptr;
+  decltype(&nsp_decoder_front_loudness) frontLoudness = nullptr;
+  decltype(&nsp_frame_loudness) frameLoudness = nullptr;
   ~Decoder() {
     close();
     if (dll)
@@ -84,6 +86,10 @@ struct Decoder {
           GetProcAddress(dll, "nsp_frame_view"));
       frameStart = reinterpret_cast<decltype(frameStart)>(
           GetProcAddress(dll, "nsp_frame_start"));
+      frontLoudness = reinterpret_cast<decltype(frontLoudness)>(
+          GetProcAddress(dll, "nsp_decoder_front_loudness"));
+      frameLoudness = reinterpret_cast<decltype(frameLoudness)>(
+          GetProcAddress(dll, "nsp_frame_loudness"));
     }
     if (!create || !destroy || !push || !front || !pop || !reset || !take ||
         !releaseFrame || !viewFrame || !frameStart)
