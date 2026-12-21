@@ -43,8 +43,8 @@
       0
     ],
     "limiter": {
-      "enabled": false,
-      "ceiling": 1,
+      "enabled": true,
+      "ceiling": 0.99,
       "releaseMs": 50,
       "lookaheadFrames": 0
     }
