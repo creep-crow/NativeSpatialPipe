@@ -1,11 +1,11 @@
 param(
     [string]$TargetDirectory = 'build/backend-relocation-20261022',
-    [string]$LlvmBin = 'work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin'
+    [string]$LlvmBin = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 $out = if ([IO.Path]::IsPathRooted($TargetDirectory)) { $TargetDirectory } else { Join-Path $root $TargetDirectory }
-$llvm = if ([IO.Path]::IsPathRooted($LlvmBin)) { $LlvmBin } else { Join-Path $root $LlvmBin }
+$llvm = & "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang++.exe'
 
 & "$root/tools/spatial-renderer/Build.ps1" -TargetDirectory (Join-Path $out 'lira') -LlvmBin $llvm
 if ($LASTEXITCODE) { throw 'LIRA build failed' }

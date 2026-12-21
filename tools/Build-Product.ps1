@@ -25,7 +25,7 @@ Build-Step 'modules/croksor/Build.ps1' @('-TargetDirectory','build/nsp-product/r
 $frontend=Join-Path $root 'build/nsp-product/web'
 New-Item -ItemType Directory -Force $frontend | Out-Null
 Copy-Item -Path "$root/modules/visualization-frontend/*" -Destination $frontend -Recurse -Force
-$readobj=Join-Path $root 'work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin/llvm-readobj.exe'
+$readobj=Join-Path (& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'llvm-readobj.exe') 'llvm-readobj.exe'
 function Assert-DllExports([string]$RelativePath,[string[]]$Names) {
  $dll=Join-Path $root $RelativePath
  $exports=& $readobj --coff-exports $dll
