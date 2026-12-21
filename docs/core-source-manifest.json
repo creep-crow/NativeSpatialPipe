@@ -80,13 +80,13 @@
     },
     {
       "path": "README.md",
-      "sha256": "455bbacabe5661445dba45a4d5b21ebdbd0365bcf940a34a99bd7061c431c3fc",
+      "sha256": "0a089fab12c8f38de3a69b690899afd7c84d678f4bfec3d7d01c8ab819f187a3",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "README.zh-CN.md",
-      "sha256": "8717f187f3e8b915fd083931dec00d3dc7b7990ee001a9bf21131e0cdf66ad3b",
+      "sha256": "708f6588d999e8fd0354092853b7f2a55d3cc7bf9b314f1f6a116d4d9d9cb31e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -404,7 +404,7 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "88fdf9c39351ff37ad338bc17339d11cdd97ed63cc2a4106bb76b23a9953e393",
+      "sha256": "ce5e9e6a88786f161dc866771f28041fd240b2ac13eca8e1b69de1e4889c39d7",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -412,7 +412,7 @@
       "path": "docs/user-guide.zh-CN.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "f20c12af7d45a8415909d9ec72939694f8cd4622591a79102fd1497c235129c0"
+      "sha256": "ffa9679922b58aba522e00c84052a1b83904f3970dbd5371e83e34609a524964"
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -1510,7 +1510,7 @@
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f"
+      "sha256": "cea2ba748d55af5863f0d2e97b1bc29c19a418ea5f912eef89e175d23277a704"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1534,7 +1534,7 @@
       "path": "modules/fsa-integration/native/fluent_menu.c",
       "sourcePath": "modules/fsa-integration/native/fluent_menu.c",
       "sourceSha256": "02456bbc0e6ae7af889ed809fbf96bdc04ba0f18d8e5c847aabb900b9ec5cf51",
-      "sha256": "adc0adca721695b82e8fbea45c06e509b5a377048c57e75d45c5add1de2c95aa",
+      "sha256": "ac4c34892c42def536839fab85ee788c53b18e407130e39dc87a7a50b6b4e8b1",
       "adaptations": [
         "Public submenu exposes only native HT support"
       ]
@@ -1543,7 +1543,7 @@
       "path": "modules/fsa-integration/native/fluent_menu.h",
       "sourcePath": "modules/fsa-integration/native/fluent_menu.h",
       "sourceSha256": "661cf08a2b95453c594e08d2156b78d28163be16b7f0e897ae0c83dafe1f179f",
-      "sha256": "661cf08a2b95453c594e08d2156b78d28163be16b7f0e897ae0c83dafe1f179f"
+      "sha256": "851941c27497ddefca498abf2c18af087f597cab4ecb7d2bbfc653168af4ea8f"
     },
     {
       "path": "modules/fsa-integration/native/icon_test.c",
@@ -1555,13 +1555,13 @@
       "path": "modules/fsa-integration/native/language.h",
       "sourcePath": "modules/fsa-integration/native/language.h",
       "sourceSha256": "e4b0a9604397e51dbd5fa845e7462d1c7de3e5045538d98cbac89e2888f7529a",
-      "sha256": "e4b0a9604397e51dbd5fa845e7462d1c7de3e5045538d98cbac89e2888f7529a"
+      "sha256": "8d29d0b93e6f1ae2d614c5c45ee615d35d774484d2cf221859cecbb5921d2002"
     },
     {
       "path": "modules/fsa-integration/native/language_test.c",
       "sourcePath": "modules/fsa-integration/native/language_test.c",
       "sourceSha256": "facf126792eb2080cdf2b8d44be4e068feb95c388cfb38682aeea4953b05d44a",
-      "sha256": "facf126792eb2080cdf2b8d44be4e068feb95c388cfb38682aeea4953b05d44a"
+      "sha256": "c9302273389b451468360decb04439734640fa53c0d141e940032417f191d473"
     },
     {
       "path": "modules/fsa-integration/native/main.c",
@@ -1579,7 +1579,7 @@
       "path": "modules/fsa-integration/native/menu_visibility_test.c",
       "sourcePath": "modules/fsa-integration/native/menu_visibility_test.c",
       "sourceSha256": "5082fca3361f9c9d65bc2b89c16a980eb12f6fba0db86e2a897cbaf7c1363309",
-      "sha256": "d623706cfb64dc7e0a49c0c286f97c2aaa2326de045fd24ecfb227bd5c9ad728",
+      "sha256": "8e26d987fb9f225cd9219a6efea5f83e75011c2de9c3b144388be9818d0f2809",
       "adaptations": [
         "Verify public HT-only submenu and availability states"
       ]
@@ -1660,7 +1660,7 @@
       "path": "modules/fsa-integration/native/popup_test.c",
       "sourcePath": "modules/fsa-integration/native/popup_test.c",
       "sourceSha256": "0f6b0b6cff06a40ebbd2534875ee256ee561219a193a7ec8cb37aa8820505bdd",
-      "sha256": "b9d97ffa2c6af1748532234439c0c95c68a20f7573c4c29d633aa6418057f077"
+      "sha256": "c250cb09a62e8e117e10a62ebe955d1b4c2976b44b41e4af9171b6697e2247d5"
     },
     {
       "path": "modules/fsa-integration/native/profile_store.h",
@@ -1726,13 +1726,13 @@
       "path": "modules/fsa-integration/native/web_host.h",
       "sourcePath": "modules/fsa-integration/native/web_host.h",
       "sourceSha256": "f6cb890d204b8ef7a9281ee01e17d54c2a239e407a1d99055de3ac232fc17b25",
-      "sha256": "f6cb890d204b8ef7a9281ee01e17d54c2a239e407a1d99055de3ac232fc17b25"
+      "sha256": "d59d2e00baee299a8c62fd56b5332efb84159ee97b8e6a97b36d436cface85ee"
     },
     {
       "path": "modules/fsa-integration/native/web_host_test.c",
       "sourcePath": "modules/fsa-integration/native/web_host_test.c",
       "sourceSha256": "dbe10c2887d58fc88548931bc103e323b56bd8e0136013e3279182ba46901a13",
-      "sha256": "dbe10c2887d58fc88548931bc103e323b56bd8e0136013e3279182ba46901a13"
+      "sha256": "ea7ba509b55f50eb933d761119673845ac1d4ee8222958101ed41b6cfd94ef4a"
     },
     {
       "path": "modules/inferno-windows/.dockerignore",

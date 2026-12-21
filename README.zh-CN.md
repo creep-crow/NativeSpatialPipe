@@ -31,7 +31,7 @@ Native Spatial Pipe（NSP）捕获空间音频对象及其元数据，与 PCM �
 1. 下载并运行 [Windows 安装器](https://github.com/BestGreed/NativeSpatialPipe/releases/latest)。
 2. 选择输出路径和设备，生成初始配置；升级时保留已有设置。
 3. 从桌面或开始菜单启动 **Final Spatial Audio (NSp)**。
-4. 通过托盘菜单管理会话，快速连续左键单击托盘图标三次可打开网页界面。
+4. 通过托盘菜单管理会话，并直接选择“打开网页界面”或“配置”（也可使用 `--web-ui` / `--config` 启动）。
 
 使用 ASIO 时先安装设备厂商驱动；使用 AoIP 时先准备接收端订阅；使用实验性 LSAC 时选择与回放配置匹配的滤波器。播放与路由配置见[用户手册](docs/user-guide.zh-CN.md)。
 
