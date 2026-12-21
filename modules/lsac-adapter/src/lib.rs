@@ -149,7 +149,7 @@ impl Filters {
         for c in 0..12 {
             let v = &mut self.x[c];
             v.fill(C::default());
-            for (dst, &src) in v.iter_mut().zip(&self.history[c]) {
+            for (dst, &src) in v[..keep].iter_mut().zip(&self.history[c]) {
                 dst.re = src;
             }
             for t in 0..self.n {
@@ -257,5 +257,87 @@ mod tests {
         assert_eq!(tail.len(), active.tail_frames() * 2);
 
         let _ = std::fs::remove_file(path);
+    }
+
+    fn assert_overlap_save_delay_continuity(taps: usize, peak_tap: usize, n: usize, blocks: usize) {
+        let path = write_test_filter(taps, peak_tap);
+        let mut filters = Filters::load(path.to_str().unwrap(), n).unwrap();
+
+        let total = blocks * n;
+        let ch0: Vec<f32> = (0..total).map(|i| ((i + 1) as f32) * 0.01).collect();
+        let ch1: Vec<f32> = (0..total).map(|i| -((i + 1) as f32) * 0.005).collect();
+        let mut input = vec![0.0f32; 12 * n];
+
+        for b in 0..blocks {
+            input.fill(0.0);
+            let base = b * n;
+            input[..n].copy_from_slice(&ch0[base..base + n]);
+            input[n..2 * n].copy_from_slice(&ch1[base..base + n]);
+
+            let out = filters.process(&input);
+            for t in 0..n {
+                let global_t = base + t;
+                let expected_l = if global_t >= peak_tap {
+                    ch0[global_t - peak_tap]
+                } else {
+                    0.0
+                };
+                let expected_r = if global_t >= peak_tap {
+                    ch1[global_t - peak_tap]
+                } else {
+                    0.0
+                };
+                assert!(
+                    (out[t] - expected_l).abs() < 1e-4,
+                    "left mismatch at n={n}, global_t={global_t}: got {}, expected {expected_l}",
+                    out[t]
+                );
+                assert!(
+                    (out[n + t] - expected_r).abs() < 1e-4,
+                    "right mismatch at n={n}, global_t={global_t}: got {}, expected {expected_r}",
+                    out[n + t]
+                );
+            }
+        }
+
+        let tail = filters.tail();
+        assert_eq!(tail.len(), (taps - 1) * 2);
+        for t in 0..(taps - 1) {
+            let global_t = total + t;
+            let expected_l = if global_t >= peak_tap && global_t - peak_tap < total {
+                ch0[global_t - peak_tap]
+            } else {
+                0.0
+            };
+            let expected_r = if global_t >= peak_tap && global_t - peak_tap < total {
+                ch1[global_t - peak_tap]
+            } else {
+                0.0
+            };
+            assert!(
+                (tail[2 * t] - expected_l).abs() < 1e-4,
+                "tail left mismatch at n={n}, t={t}: got {}, expected {expected_l}",
+                tail[2 * t]
+            );
+            assert!(
+                (tail[2 * t + 1] - expected_r).abs() < 1e-4,
+                "tail right mismatch at n={n}, t={t}: got {}, expected {expected_r}",
+                tail[2 * t + 1]
+            );
+        }
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn filters_process_preserves_history_when_block_exceeds_keep() {
+        // taps = 64 => keep = 63; n = 96 > keep exercises the self.n >= keep branch.
+        assert_overlap_save_delay_continuity(64, 40, 96, 4);
+    }
+
+    #[test]
+    fn filters_process_preserves_history_when_block_shorter_than_keep() {
+        // taps = 64 => keep = 63; n = 16 < keep exercises the shift + append branch.
+        assert_overlap_save_delay_continuity(64, 50, 16, 8);
     }
 }
