@@ -1,15 +1,118 @@
 """Transactional CTA audio override; explicit endpoint/monitor binding required."""
 
+import contextlib
+import errno
 import hashlib
 import json
+import os
 import re
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
-from windows import ROOT, atomic
+from windows import ROOT, atomic, atomic_bytes
 
 sys.path.insert(0, str(ROOT / "modules/pipeline-init"))
 from edid_probe import parse_edid
+
+_THREAD_LOCKS = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _backup_path(path):
+    path = Path(path)
+    return path.with_name(path.name + ".bak")
+
+
+def _lock_path(path):
+    path = Path(path)
+    return path.with_name("edid-plan.lock")
+
+
+def _write_journal(path, record):
+    path = Path(path)
+    atomic(path, record)
+    atomic(_backup_path(path), record)
+
+
+def _parse_journal(path):
+    raw = path.read_text(encoding="utf8")
+    if not raw.strip():
+        raise ValueError(f"Empty journal file: {path}")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid journal payload: {path}")
+    return data
+
+
+def _load_journal(path):
+    primary = Path(path)
+    backup = _backup_path(primary)
+    primary_error = None
+    try:
+        return _parse_journal(primary), False
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        primary_error = exc
+    try:
+        return _parse_journal(backup), True
+    except (OSError, UnicodeDecodeError, ValueError) as backup_error:
+        raise ValueError(
+            f"Unable to load EDID journal from {primary} ({primary_error}) "
+            f"or backup {backup} ({backup_error})"
+        ) from backup_error
+
+
+@contextlib.contextmanager
+def _transaction_lock(path):
+    lock_path = _lock_path(path)
+    if not lock_path.parent.exists():
+        yield
+        return
+    key = str(lock_path)
+    with _THREAD_LOCKS_GUARD:
+        thread_lock = _THREAD_LOCKS.setdefault(key, threading.Lock())
+    with thread_lock:
+        with open(lock_path, "a+b") as handle:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                handle.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (
+                            errno.EACCES,
+                            errno.EDEADLK,
+                            errno.EAGAIN,
+                        ):
+                            raise
+                        time.sleep(0.01)
+                try:
+                    yield
+                finally:
+                    handle.seek(0)
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
 
 
 def patch_audio(data, profile="both"):
@@ -159,9 +262,9 @@ def plan(endpoint, monitor, output, profile="both"):
         "after": analysis,
         "state": "planned",
     }
-    atomic(output / "edid-plan.json", record)
-    (output / "before.bin").write_bytes(before)
-    (output / "after.bin").write_bytes(after)
+    _write_journal(output / "edid-plan.json", record)
+    atomic_bytes(output / "before.bin", before)
+    atomic_bytes(output / "after.bin", after)
     return record
 
 
@@ -169,105 +272,115 @@ def mutate(path, restore=False):
     import winreg as w
 
     path = Path(path).resolve()
-    r = json.loads(path.read_text(encoding="utf8"))
-    if not re.fullmatch(r"[^\\/]+\\[^\\/]+", r["monitor"]):
-        raise ValueError("Invalid monitor instance")
-    wanted_sub = "\\".join(
-        (
-            "SYSTEM",
-            "CurrentControlSet",
-            "Enum",
-            "DISPLAY",
-            r["monitor"],
-            "Device Parameters",
-        )
-    )
-    if r["subkey"].lower() != wanted_sub.lower():
-        raise ValueError("Plan registry path mismatch")
-    if not isinstance(r["block"], int) or not 1 <= r["block"] <= 255:
-        raise ValueError("Invalid extension index")
-    for field in ("oldBlock", "newBlock"):
-        block = bytes.fromhex(r[field])
-        if len(block) != 128 or sum(block) % 256:
-            raise ValueError("Invalid planned EDID block")
-    if r["version"] != 1 or r["state"] not in (
-        ("applied", "applying", "restoring", "restored")
-        if restore
-        else ("planned", "applying", "applied")
-    ):
-        raise ValueError("Unexpected transaction state")
-    with w.OpenKey(w.HKEY_LOCAL_MACHINE, r["subkey"]) as key:
-        cached, kind = w.QueryValueEx(key, "EDID")
-        if kind != w.REG_BINARY:
-            raise ValueError("Cached EDID type must be REG_BINARY")
-        if hashlib.sha256(cached).hexdigest() != r["cachedSha256"]:
-            raise ValueError("Monitor EDID changed since plan")
-
-    def read_override(key, name):
-        try:
-            value, kind = w.QueryValueEx(key, name)
-        except FileNotFoundError:
-            return None
-        if kind != w.REG_BINARY:
-            raise ValueError("Override registry type must be REG_BINARY")
-        return value
-
-    if not restore:
-        binding = verify_binding(r["endpoint"], r["monitor"])
-        if isinstance(r.get("binding"), dict) and r["binding"] != binding:
-            raise ValueError("Endpoint/monitor binding changed since plan")
-    with w.CreateKeyEx(
-        w.HKEY_LOCAL_MACHINE,
-        "\\".join((r["subkey"], "EDID_OVERRIDE")),
-        0,
-        w.KEY_QUERY_VALUE | w.KEY_SET_VALUE,
-    ) as key:
-        name = str(r["block"])
-        current = read_override(key, name)
-        expected = (
-            bytes.fromhex(r["newBlock"])
-            if restore
-            else (bytes.fromhex(r["oldBlock"]) if r["oldBlockHadOverride"] else None)
-        )
-        original = bytes.fromhex(r["oldBlock"]) if r["oldBlockHadOverride"] else None
-        if restore and current == original:
-            r["state"] = "restored"
-            r["reloadRequired"] = True
-            atomic(path, r)
-            return r
-        if not restore and current == bytes.fromhex(r["newBlock"]):
-            r["state"] = "applied"
-            r["reloadRequired"] = True
-            atomic(path, r)
-            return r
-        if r["state"] == ("restored" if restore else "applied"):
-            raise ValueError("Override changed after completed transaction")
-        if current != expected:
-            raise ValueError("Override changed; refuse to overwrite another edit")
-        r["state"] = "restoring" if restore else "applying"
-        atomic(path, r)
-        # Durable intent includes old/new bytes before mutation. Recover can repeat
-        # either direction after checking the exact current block.
-        if restore and not r["oldBlockHadOverride"]:
-            w.DeleteValue(key, name)
-        else:
-            w.SetValueEx(
-                key,
-                name,
-                0,
-                w.REG_BINARY,
-                bytes.fromhex(r["oldBlock"] if restore else r["newBlock"]),
+    with _transaction_lock(path):
+        r, used_backup = _load_journal(path)
+        if not re.fullmatch(r"[^\\/]+\\[^\\/]+", r["monitor"]):
+            raise ValueError("Invalid monitor instance")
+        wanted_sub = "\\".join(
+            (
+                "SYSTEM",
+                "CurrentControlSet",
+                "Enum",
+                "DISPLAY",
+                r["monitor"],
+                "Device Parameters",
             )
-        w.FlushKey(key)
-        actual = read_override(key, name)
-        wanted = (
-            (bytes.fromhex(r["oldBlock"]) if r["oldBlockHadOverride"] else None)
-            if restore
-            else bytes.fromhex(r["newBlock"])
         )
-        if actual != wanted:
-            raise RuntimeError("Override readback mismatch")
-    r["state"] = "restored" if restore else "applied"
-    r["reloadRequired"] = True
-    atomic(path, r)
-    return r
+        if r["subkey"].lower() != wanted_sub.lower():
+            raise ValueError("Plan registry path mismatch")
+        if not isinstance(r["block"], int) or not 1 <= r["block"] <= 255:
+            raise ValueError("Invalid extension index")
+        for field in ("oldBlock", "newBlock"):
+            block = bytes.fromhex(r[field])
+            if len(block) != 128 or sum(block) % 256:
+                raise ValueError("Invalid planned EDID block")
+        if r["version"] != 1 or r["state"] not in (
+            ("applied", "applying", "restoring", "restored")
+            if restore
+            else ("planned", "applying", "applied")
+        ):
+            raise ValueError("Unexpected transaction state")
+        with w.OpenKey(w.HKEY_LOCAL_MACHINE, r["subkey"]) as key:
+            cached, kind = w.QueryValueEx(key, "EDID")
+            if kind != w.REG_BINARY:
+                raise ValueError("Cached EDID type must be REG_BINARY")
+            if hashlib.sha256(cached).hexdigest() != r["cachedSha256"]:
+                raise ValueError("Monitor EDID changed since plan")
+
+        def read_override(key, name):
+            try:
+                value, kind = w.QueryValueEx(key, name)
+            except FileNotFoundError:
+                return None
+            if kind != w.REG_BINARY:
+                raise ValueError("Override registry type must be REG_BINARY")
+            return value
+
+        if not restore:
+            binding = verify_binding(r["endpoint"], r["monitor"])
+            if isinstance(r.get("binding"), dict) and r["binding"] != binding:
+                raise ValueError("Endpoint/monitor binding changed since plan")
+        with w.CreateKeyEx(
+            w.HKEY_LOCAL_MACHINE,
+            "\\".join((r["subkey"], "EDID_OVERRIDE")),
+            0,
+            w.KEY_QUERY_VALUE | w.KEY_SET_VALUE,
+        ) as key:
+            name = str(r["block"])
+            current = read_override(key, name)
+            expected = (
+                bytes.fromhex(r["newBlock"])
+                if restore
+                else (
+                    bytes.fromhex(r["oldBlock"]) if r["oldBlockHadOverride"] else None
+                )
+            )
+            original = (
+                bytes.fromhex(r["oldBlock"]) if r["oldBlockHadOverride"] else None
+            )
+            if restore and current == original:
+                r["state"] = "restored"
+                r["reloadRequired"] = True
+                _write_journal(path, r)
+                return r
+            if not restore and current == bytes.fromhex(r["newBlock"]):
+                r["state"] = "applied"
+                r["reloadRequired"] = True
+                _write_journal(path, r)
+                return r
+            if r["state"] == ("restored" if restore else "applied"):
+                raise ValueError("Override changed after completed transaction")
+            if used_backup and r["state"] in ("applying", "restoring"):
+                raise ValueError(
+                    "Uncertain transaction state from backup journal; "
+                    "preserving existing override"
+                )
+            if current != expected:
+                raise ValueError("Override changed; refuse to overwrite another edit")
+            r["state"] = "restoring" if restore else "applying"
+            _write_journal(path, r)
+            # Durable intent includes old/new bytes before mutation. Recover can repeat
+            # either direction after checking the exact current block.
+            if restore and not r["oldBlockHadOverride"]:
+                w.DeleteValue(key, name)
+            else:
+                w.SetValueEx(
+                    key,
+                    name,
+                    0,
+                    w.REG_BINARY,
+                    bytes.fromhex(r["oldBlock"] if restore else r["newBlock"]),
+                )
+            w.FlushKey(key)
+            actual = read_override(key, name)
+            wanted = (
+                (bytes.fromhex(r["oldBlock"]) if r["oldBlockHadOverride"] else None)
+                if restore
+                else bytes.fromhex(r["newBlock"])
+            )
+            if actual != wanted:
+                raise RuntimeError("Override readback mismatch")
+        r["state"] = "restored" if restore else "applied"
+        r["reloadRequired"] = True
+        _write_journal(path, r)
+        return r
