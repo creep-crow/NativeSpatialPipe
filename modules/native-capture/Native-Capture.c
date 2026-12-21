@@ -31,6 +31,7 @@ typedef struct {
  NspCaptureLayout layout;uintptr_t vt[NSP_LAYOUT_VTABLES];int32_t blockOffset;
  Send send;void *link;HANDLE event,worker;DWORD worker_id;
  volatile LONG write_seq,read_seq,busy,stopping,concurrent,faults,send_errors;
+ volatile LONG64 backpressure_drops;
  uint64_t hits,copies,total,budget,budget_rejected,dropped,invalid,vt_miss,block_locate_miss,sent,wakes;
  uint32_t high,thread_count,tids[16];uintptr_t blocks[SOURCE_LIMIT];uint64_t sequences[SOURCE_LIMIT];uint32_t block_count;
 #ifdef NSP_PHASE_PROBE
@@ -62,7 +63,13 @@ static void capture_inner(Capture *c,uint8_t *endpoint,uint64_t start){
  uint8_t *b=endpoint+c->blockOffset;
  uintptr_t vt=*(uintptr_t*)b;uint32_t i;int matched=0;
  for(i=0;i<c->layout.vtableCount;i++)if(vt==c->vt[i]){matched=1;break;}
- if(!matched){c->vt_miss++;return;}
+ if(!matched){
+  c->vt_miss++;
+  int32_t found=locate_block(c,endpoint);
+  if(found==BLOCK_UNRESOLVED){c->block_locate_miss++;return;}
+  c->blockOffset=found;
+  b=endpoint+c->blockOffset;
+ }
  uint32_t count=*(uint32_t*)(b+c->layout.countOffset),index=*(uint32_t*)(b+c->layout.indexOffset);
  if(b[c->layout.flagOffset]!=1||count<1||count>OBJECTS||index>c->layout.maxBufferIndex){c->invalid++;return;}
  uint8_t *desc=*(uint8_t**)(b+c->layout.descPtrOffset);
@@ -109,7 +116,17 @@ static void capture_inner(Capture *c,uint8_t *endpoint,uint64_t start){
 }
 API void nsp_capture_packet(Capture *c,void *endpoint){
  if(acquire(&c->stopping))return;
- if(InterlockedCompareExchange(&c->busy,1,0)!=0){InterlockedIncrement(&c->concurrent);return;}
+ uint64_t spin_start=ns(c);
+ uint32_t spins=0;
+ while(InterlockedCompareExchange(&c->busy,1,0)!=0){
+  if(acquire(&c->stopping))return;
+  if(++spins<64){YieldProcessor();}
+  else{
+   if(ns(c)-spin_start>=4000000ULL){InterlockedIncrement(&c->concurrent);return;}
+   SwitchToThread();
+  }
+ }
+ if(acquire(&c->stopping)){InterlockedExchange(&c->busy,0);return;}
  uint64_t start=ns(c);c->hits++;
  __try {capture_inner(c,(uint8_t*)endpoint,start);} __except(EXCEPTION_EXECUTE_HANDLER){InterlockedIncrement(&c->faults);}
  uint64_t elapsed=ns(c)-start;c->callback_count++;c->callback_sum+=elapsed;if(elapsed>c->callback_max)c->callback_max=elapsed;
@@ -133,7 +150,24 @@ static DWORD WINAPI drain(void *arg){
   if(n<0||n>6000){InterlockedIncrement(&c->send_errors);break;}
   if(uniform)n+=snprintf(header+n,sizeof(header)-n,"\"framesUniform\":%u}",uniform);
   else {n+=snprintf(header+n,sizeof(header)-n,"\"frames\":[");for(uint32_t i=0;i<p->count;i++)n+=snprintf(header+n,sizeof(header)-n,"%s%u",i?",":"",p->frames[i]);n+=snprintf(header+n,sizeof(header)-n,"]}");}
-  if(n<0||n>=(int)sizeof(header)||c->send(c->link,header,(uint32_t)n,p->data,p->bytes)!=0){InterlockedIncrement(&c->send_errors);break;}
+  if(n<0||n>=(int)sizeof(header)){InterlockedIncrement(&c->send_errors);break;}
+  int rc=c->send(c->link,header,(uint32_t)n,p->data,p->bytes);
+  if(rc==-2){
+   uint64_t retry_start=ns(c);
+   for(int attempt=0;attempt<3&&rc==-2&&!acquire(&c->stopping);attempt++){
+    if(ns(c)-retry_start>=4000000ULL)break;
+    uint32_t cur_w=(uint32_t)acquire(&c->write_seq);
+    if(cur_w-r>=CAP-1){SwitchToThread();}
+    else{Sleep(1);}
+    rc=c->send(c->link,header,(uint32_t)n,p->data,p->bytes);
+   }
+   if(rc==-2){
+    InterlockedIncrement64(&c->backpressure_drops);
+    InterlockedExchange(&c->read_seq,(LONG)(r+1));
+    continue;
+   }
+  }
+  if(rc!=0){InterlockedIncrement(&c->send_errors);break;}
   c->sent++;InterlockedExchange(&c->read_seq,(LONG)(r+1));
  }
 #ifdef NSP_WORKER_MMCSS
@@ -173,7 +207,7 @@ API int nsp_capture_report(Capture *c,char *out,uint32_t cap){
  used+=snprintf(out+used,cap-used,"]}");
  return used;
 #else
- int n=snprintf(out,cap,"{\"hits\":%llu,\"copies\":%llu,\"sent\":%llu,\"queueDropped\":%llu,\"queueHighWater\":%u,\"queueRemaining\":%u,\"totalBytes\":%llu,\"budgetRejected\":%llu,\"invalidDescriptors\":%llu,\"vtableMiss\":%llu,\"blockLocateMiss\":%llu,\"blockOffset\":%d,\"concurrentRejected\":%ld,\"faults\":%ld,\"sendErrors\":%ld,\"schedulerStats\":{\"backend\":\"pure-c-worker\",\"threadId\":%lu,\"workerStopped\":true,\"notifications\":%llu},\"callbackMs\":{\"count\":%llu,\"mean\":%.9f,\"p50\":%.3f,\"p95\":%.3f,\"p99\":%.3f,\"max\":%.9f,\"overflow\":%llu},\"producerThreadIds\":[",c->hits,c->copies,c->sent,c->dropped,c->high,(uint32_t)c->write_seq-(uint32_t)c->read_seq,c->total,c->budget_rejected,c->invalid,c->vt_miss,c->block_locate_miss,c->blockOffset,c->concurrent,c->faults,c->send_errors,c->worker_id,c->wakes,c->callback_count,c->callback_count?(double)c->callback_sum/c->callback_count/1e6:0,percentile(c,50),percentile(c,95),percentile(c,99),c->callback_max/1e6,c->histogram[50000]);
+ int n=snprintf(out,cap,"{\"hits\":%llu,\"copies\":%llu,\"sent\":%llu,\"queueDropped\":%llu,\"backpressureDrops\":%lld,\"queueHighWater\":%u,\"queueRemaining\":%u,\"totalBytes\":%llu,\"budgetRejected\":%llu,\"invalidDescriptors\":%llu,\"vtableMiss\":%llu,\"blockLocateMiss\":%llu,\"blockOffset\":%d,\"concurrentRejected\":%ld,\"faults\":%ld,\"sendErrors\":%ld,\"schedulerStats\":{\"backend\":\"pure-c-worker\",\"threadId\":%lu,\"workerStopped\":true,\"notifications\":%llu},\"callbackMs\":{\"count\":%llu,\"mean\":%.9f,\"p50\":%.3f,\"p95\":%.3f,\"p99\":%.3f,\"max\":%.9f,\"overflow\":%llu},\"producerThreadIds\":[",c->hits,c->copies,c->sent,c->dropped,(long long)InterlockedCompareExchange64(&c->backpressure_drops,0,0),c->high,(uint32_t)c->write_seq-(uint32_t)c->read_seq,c->total,c->budget_rejected,c->invalid,c->vt_miss,c->block_locate_miss,c->blockOffset,c->concurrent,c->faults,c->send_errors,c->worker_id,c->wakes,c->callback_count,c->callback_count?(double)c->callback_sum/c->callback_count/1e6:0,percentile(c,50),percentile(c,95),percentile(c,99),c->callback_max/1e6,c->histogram[50000]);
  for(uint32_t i=0;i<c->thread_count;i++)n+=snprintf(out+n,cap-n,"%s%u",i?",":"",c->tids[i]);
  n+=snprintf(out+n,cap-n,"],\"workerCpuSeconds\":%.8f,\"workerTimesOk\":%d,\"workerTimesError\":%lu,\"workerCycles\":%llu,\"mmcss\":{\"registered\":%d,\"prioritySet\":%d,\"reverted\":%d,\"error\":%lu},\"blocks\":{",c->worker_cpu_seconds,c->worker_times_ok,c->worker_times_error,(unsigned long long)c->worker_cycles,c->mmcss_registered,c->mmcss_priority,c->mmcss_reverted,c->mmcss_error);for(uint32_t i=0;i<c->block_count;i++)n+=snprintf(out+n,cap-n,"%s\"0x%llx\":%llu",i?",":"",(unsigned long long)c->blocks[i],c->sequences[i]);n+=snprintf(out+n,cap-n,"}}");return n;
 #endif
