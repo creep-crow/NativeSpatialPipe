@@ -460,12 +460,12 @@
         },
         "periodFrames": {
           "type": "integer",
-          "minimum": 144,
+          "minimum": 128,
           "maximum": 1920,
           "default": 480
         }
       },
-      "description": "Explicit 48 kHz stereo render endpoint. periodFrames controls exclusive mode."
+      "description": "Explicit 44.1/48 kHz stereo render endpoint. periodFrames controls exclusive mode."
     },
     "aoip": {
       "type": [

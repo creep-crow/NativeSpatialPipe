@@ -310,7 +310,7 @@ pub const Config = struct {
         } else if (wasapi) {
             const settings = self.wasapi orelse return error.WasapiConfigRequired;
             if (!std.mem.eql(u8, settings.mode, "shared") and !std.mem.eql(u8, settings.mode, "exclusive")) return error.InvalidWasapiMode;
-            if (settings.periodFrames < 144 or settings.periodFrames > 1920) return error.InvalidWasapiPeriod;
+            if (settings.periodFrames < 128 or settings.periodFrames > 1920) return error.InvalidWasapiPeriod;
             try absolute(settings.dllPath);
             if (!validRenderEndpoint(settings.endpointId)) return error.InvalidWasapiEndpoint;
             if (self.sampleRate != 48000 or !self.lsacEnabled()) return error.WasapiRequiresLsac48000;

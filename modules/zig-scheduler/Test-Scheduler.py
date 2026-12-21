@@ -64,6 +64,44 @@ def cli(home, *args, **kwargs):
     )
 
 
+def is_windows_elevated():
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def run_icacls(*args):
+    result = subprocess.run(
+        ["icacls.exe", *args],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        **FLAGS,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"icacls.exe {' '.join(args)} failed ({result.returncode}): "
+            f"{result.stderr or result.stdout}"
+        )
+
+
+def stage_trusted_install_subtree(path):
+    """Match Invoke-InstallLayoutStage.ps1 owner and ACL inheritance on staged subtrees."""
+    if not is_windows_elevated():
+        return
+    resolved = Path(path).resolve()
+    install_root = INSTALL_ROOT.resolve()
+    if not resolved.is_relative_to(install_root) or resolved == install_root:
+        raise AssertionError(
+            f"Refusing to alter ACL outside staged install root: {resolved}"
+        )
+    run_icacls(str(resolved), "/setowner", "*S-1-5-32-544", "/T", "/Q")
+    run_icacls(str(resolved), "/reset", "/T", "/Q")
+
+
 class SchedulerTests(unittest.TestCase):
     def test_endpoint_reconfirmation_requires_same_native_baseline(self):
         helper = ROOT / "tools/zig-scheduler/Confirm-EndpointRestore.ps1"
@@ -264,68 +302,88 @@ try {
 """,
                 encoding="utf-8",
             )
-            backend = subprocess.Popen(
-                [
-                    str(EXE),
-                    "serve",
-                    "--root",
-                    temp,
-                    "--home",
-                    str(home),
-                    "--port",
-                    "0",
-                    "--telemetry-port",
-                    str(free_port()),
-                ],
-                **FLAGS,
-            )
-            try:
-                runtime = wait_for(
-                    lambda: json.loads((home / "runtime.json").read_text()), backend
-                )
-                request = Request(
-                    runtime["url"] + "/api/backend/start-session",
-                    data=json.dumps(
-                        dict(ownerPid=os.getpid(), endpoint="fixture")
-                    ).encode(),
-                    headers={"Authorization": "Bearer " + runtime["token"]},
+            backend_stderr = home / "backend.stderr.log"
+            with backend_stderr.open("wb") as stderr_file:
+                backend = subprocess.Popen(
+                    [
+                        str(EXE),
+                        "serve",
+                        "--root",
+                        temp,
+                        "--home",
+                        str(home),
+                        "--port",
+                        "0",
+                        "--telemetry-port",
+                        str(free_port()),
+                    ],
+                    stderr=stderr_file,
+                    **FLAGS,
                 )
                 try:
-                    with urlopen(request, timeout=10) as response:
-                        started = json.load(response)
-                except HTTPError as error:
-                    with error:
-                        self.fail(error.read().decode())
-                output = Path(started["session"]["outputDirectory"]) / "observed"
-                wait_for(lambda: (output / "ready.txt").exists(), backend)
-
-                def state():
-                    return json.loads((home / "session.json").read_text())["state"]
-
-                self.assertEqual(state(), "starting")
-                (output / "signal").touch()
-                try:
-                    wait_for(lambda: state() == "running", backend)
-                except AssertionError as error:
-                    log = (
-                        output.parent.with_suffix(".log")
-                        .read_bytes()
-                        .decode(errors="replace")
+                    runtime = wait_for(
+                        lambda: json.loads((home / "runtime.json").read_text()), backend
                     )
-                    self.fail(f"{error}; state={state()}; orchestrator={log}")
-                self.assertEqual(
-                    cli(home, "request", "--action", "stop-session").returncode, 0
-                )
-                wait_for(lambda: state() == "stopped", backend)
-            finally:
-                if backend.poll() is None:
-                    cli(home, "request", "--action", "stop-session")
-                    cli(home, "request", "--action", "exit")
+                    request = Request(
+                        runtime["url"] + "/api/backend/start-session",
+                        data=json.dumps(
+                            dict(ownerPid=os.getpid(), endpoint="fixture")
+                        ).encode(),
+                        headers={"Authorization": "Bearer " + runtime["token"]},
+                    )
                     try:
-                        backend.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        backend.kill()
-                        backend.wait(timeout=5)
+                        with urlopen(request, timeout=10) as response:
+                            started = json.load(response)
+                    except HTTPError as error:
+                        with error:
+                            self.fail(error.read().decode())
+                    output = Path(started["session"]["outputDirectory"]) / "observed"
+                    wait_for(lambda: (output / "ready.txt").exists(), backend)
+
+                    def state():
+                        return json.loads((home / "session.json").read_text())["state"]
+
+                    def read_text_or_missing(path):
+                        try:
+                            return path.read_bytes().decode(errors="replace")
+                        except OSError as exc:
+                            return f"<unreadable: {exc}>"
+
+                    def failure_diagnostics():
+                        session_text = read_text_or_missing(home / "session.json")
+                        try:
+                            session_state = json.loads(session_text).get("state")
+                        except ValueError:
+                            session_state = "<invalid-json>"
+                        log = read_text_or_missing(output.parent.with_suffix(".log"))
+                        err = read_text_or_missing(backend_stderr)
+                        return (
+                            f"state={session_state}; session={session_text}; "
+                            f"orchestrator={log}; backend_stderr={err}"
+                        )
+
+                    self.assertEqual(state(), "starting")
+                    (output / "signal").touch()
+                    try:
+                        wait_for(lambda: state() == "running", backend)
+                    except AssertionError as error:
+                        self.fail(f"{error}; {failure_diagnostics()}")
+                    self.assertEqual(
+                        cli(home, "request", "--action", "stop-session").returncode, 0
+                    )
+                    try:
+                        wait_for(lambda: state() == "stopped", backend)
+                    except AssertionError as error:
+                        self.fail(f"{error}; {failure_diagnostics()}")
+                finally:
+                    if backend.poll() is None:
+                        cli(home, "request", "--action", "stop-session")
+                        cli(home, "request", "--action", "exit")
+                        try:
+                            backend.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            backend.kill()
+                            backend.wait(timeout=5)
 
     def test_explicit_start_recovers_retired_fault_only_after_live_stop_proof(self):
         target = subprocess.Popen([sys.executable, "-c", "pass"], **FLAGS)
@@ -1168,6 +1226,49 @@ if(Test-Path -LiteralPath $fault){exit 2}
     def test_full_timing_native_fixture(self):
         self.fixture(True)
 
+    def write_missing_live_export_bridge(self, target_dir):
+        # Keep the missing-export negative case independent of stale build
+        # directories: telemetry-objects may legitimately hold today's DLL.
+        # Change only this copied fixture's export name; it is never invoked.
+        export = b"nsp_pipeline_create_live\0"
+        bridge_bytes = bytearray(BRIDGE.read_bytes())
+        pe = struct.unpack_from("<I", bridge_bytes, 0x3C)[0]
+        self.assertEqual(bridge_bytes[pe : pe + 4], b"PE\0\0")
+        section_count = struct.unpack_from("<H", bridge_bytes, pe + 6)[0]
+        optional_size = struct.unpack_from("<H", bridge_bytes, pe + 20)[0]
+        optional = pe + 24
+        self.assertEqual(struct.unpack_from("<H", bridge_bytes, optional)[0], 0x20B)
+        sections = optional + optional_size
+
+        def file_offset(rva):
+            for index in range(section_count):
+                size, address, raw_size, raw_offset = struct.unpack_from(
+                    "<IIII", bridge_bytes, sections + index * 40 + 8
+                )
+                if address <= rva < address + max(size, raw_size):
+                    return raw_offset + rva - address
+            self.fail(f"Unmapped PE RVA {rva}")
+
+        table = file_offset(struct.unpack_from("<I", bridge_bytes, optional + 112)[0])
+        name_count = struct.unpack_from("<I", bridge_bytes, table + 24)[0]
+        names = file_offset(struct.unpack_from("<I", bridge_bytes, table + 32)[0])
+        matches = []
+        for index in range(name_count):
+            offset = file_offset(
+                struct.unpack_from("<I", bridge_bytes, names + index * 4)[0]
+            )
+            if bridge_bytes[offset : offset + len(export)] == export:
+                matches.append(offset)
+        self.assertEqual(len(matches), 1, "Expected one PE export name")
+        # Preserve the PE export table's lexical order for other lookups.
+        bridge_bytes[matches[0] + len(export) - 2] = ord("f")
+        legacy_bridge = target_dir / "missing-live-export.dll"
+        legacy_bridge.write_bytes(bridge_bytes)
+        for dependency in BRIDGE.parent.glob("*.dll"):
+            if dependency != BRIDGE:
+                shutil.copy2(dependency, target_dir / dependency.name)
+        return legacy_bridge
+
     def test_default_live_bridge_reaches_telemetry_and_missing_export_is_reported(self):
         # Native fixture target only. Occupy telemetry so a compatible default
         # must pass bridge creation but cannot activate Hook/capture.
@@ -1177,48 +1278,13 @@ if(Test-Path -LiteralPath $fault){exit 2}
             base = Path(temp)
             sample = base / "sample.bin"
             sample.write_bytes(bytes(140 * (32 + 1920)))
-            # Keep the missing-export negative case independent of stale build
-            # directories: telemetry-objects may legitimately hold today's DLL.
-            # Change only this copied fixture's export name; it is never invoked.
-            export = b"nsp_pipeline_create_live\0"
-            bridge_bytes = bytearray(BRIDGE.read_bytes())
-            pe = struct.unpack_from("<I", bridge_bytes, 0x3C)[0]
-            self.assertEqual(bridge_bytes[pe : pe + 4], b"PE\0\0")
-            section_count = struct.unpack_from("<H", bridge_bytes, pe + 6)[0]
-            optional_size = struct.unpack_from("<H", bridge_bytes, pe + 20)[0]
-            optional = pe + 24
-            self.assertEqual(struct.unpack_from("<H", bridge_bytes, optional)[0], 0x20B)
-            sections = optional + optional_size
-
-            def file_offset(rva):
-                for index in range(section_count):
-                    size, address, raw_size, raw_offset = struct.unpack_from(
-                        "<IIII", bridge_bytes, sections + index * 40 + 8
-                    )
-                    if address <= rva < address + max(size, raw_size):
-                        return raw_offset + rva - address
-                self.fail(f"Unmapped PE RVA {rva}")
-
-            table = file_offset(
-                struct.unpack_from("<I", bridge_bytes, optional + 112)[0]
-            )
-            name_count = struct.unpack_from("<I", bridge_bytes, table + 24)[0]
-            names = file_offset(struct.unpack_from("<I", bridge_bytes, table + 32)[0])
-            matches = []
-            for index in range(name_count):
-                offset = file_offset(
-                    struct.unpack_from("<I", bridge_bytes, names + index * 4)[0]
-                )
-                if bridge_bytes[offset : offset + len(export)] == export:
-                    matches.append(offset)
-            self.assertEqual(len(matches), 1, "Expected one PE export name")
-            # Preserve the PE export table's lexical order for other lookups.
-            bridge_bytes[matches[0] + len(export) - 2] = ord("f")
-            legacy_bridge = base / "missing-live-export.dll"
-            legacy_bridge.write_bytes(bridge_bytes)
-            for dependency in BRIDGE.parent.glob("*.dll"):
-                if dependency != BRIDGE:
-                    shutil.copy2(dependency, base / dependency.name)
+            legacy_bridge = self.write_missing_live_export_bridge(base)
+            # Python 3.13+ TemporaryDirectory passes mode 0o700 on Windows, which
+            # creates a protected DACL granting full access to OWNER RIGHTS/user SID
+            # instead of inheriting INSTALL_ROOT's install-layout ACL. Align the
+            # staged fixture subtree with the same owner + inheritance reset used by
+            # Invoke-InstallLayoutStage.ps1 for the normal bridge library.
+            stage_trusted_install_subtree(base)
             source = subprocess.Popen(
                 [
                     str(ROOT / "build/native-hook-managed-v2/nsp_fixture_host.exe"),
@@ -1267,11 +1333,89 @@ if(Test-Path -LiteralPath $fault){exit 2}
                         if old:
                             self.assertIn("nsp_pipeline_create_live", result.stderr)
                             self.assertIn("missing-live-export.dll", result.stderr)
+                            self.assertNotIn("UntrustedModuleAcl", result.stderr)
                         else:
                             self.assertIn("TelemetryStart", result.stderr)
                             self.assertNotIn("MissingNativeExport", result.stderr)
+                            self.assertNotIn("UntrustedModuleAcl", result.stderr)
                         self.assertFalse((output / "hook-session.json").exists())
                         self.assertFalse((output / "ready.txt").exists())
+            finally:
+                source.stdin.write("quit\n")
+                source.stdin.flush()
+                source.wait(timeout=5)
+                source.stdin.close()
+                source.stdout.close()
+                source.stderr.close()
+
+    def test_untrusted_bridge_directory_acl_rejected_before_load(self):
+        if not is_windows_elevated():
+            self.skipTest("Elevated Windows token required to enforce module ACL guard")
+        with tempfile.TemporaryDirectory(
+            dir=INSTALL_ROOT / "build", prefix="zig-untrusted-bridge-"
+        ) as temp:
+            base = Path(temp)
+            sample = base / "sample.bin"
+            sample.write_bytes(bytes(140 * (32 + 1920)))
+            legacy_bridge = self.write_missing_live_export_bridge(base)
+            # Start from an admin-owned subtree and explicitly add a non-admin write
+            # ACE (BUILTIN\Users Modify) so the rejection is guaranteed to be
+            # UntrustedModuleAcl before LoadLibraryExW / export lookup.
+            stage_trusted_install_subtree(base)
+            run_icacls(str(base), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q")
+            source = subprocess.Popen(
+                [
+                    str(ROOT / "build/native-hook-managed-v2/nsp_fixture_host.exe"),
+                    str(ROOT / "build/capture-fixture/nsp_fixture.dll"),
+                    str(sample),
+                    "1",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                **FLAGS,
+            )
+            try:
+                self.assertEqual(source.stdout.readline().strip(), "ready")
+                with socket.socket() as occupied:
+                    occupied.bind(("127.0.0.1", 0))
+                    occupied.listen()
+                    output = base / "rejected"
+                    result = subprocess.run(
+                        [
+                            str(EXE),
+                            "host",
+                            "--root",
+                            str(INSTALL_ROOT),
+                            "--out",
+                            str(output),
+                            "--pid",
+                            str(source.pid),
+                            "--owner-pid",
+                            str(os.getpid()),
+                            "--stop-file",
+                            str(base / "stop"),
+                            "--fixture",
+                            "--python",
+                            sys.executable,
+                            "--telemetry-port",
+                            str(occupied.getsockname()[1]),
+                            "--render-bridge-dll",
+                            str(legacy_bridge),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        **FLAGS,
+                    )
+                    self.assertEqual(result.returncode, 20, result.stderr)
+                    self.assertIn("UntrustedModuleAcl", result.stderr)
+                    self.assertNotIn("nsp_pipeline_create_live", result.stderr)
+                    self.assertNotIn("MissingNativeExport", result.stderr)
+                    self.assertNotIn("TelemetryStart", result.stderr)
+                    self.assertFalse((output / "hook-session.json").exists())
+                    self.assertFalse((output / "ready.txt").exists())
             finally:
                 source.stdin.write("quit\n")
                 source.stdin.flush()
