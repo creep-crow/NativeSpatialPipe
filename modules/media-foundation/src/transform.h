@@ -498,13 +498,18 @@ struct TransformBase {
     NspFrame frame{};
     int ready = decoder.front(decoder.context, &frame);
     if (ready > 0) {
-      if (!async->haveOutput && spatial) {
-        // Arm before checking: a concurrent capacity recovery cannot be lost.
-        async->progress->armed.store(true, std::memory_order_release);
-        if (spatial->capacity(frame.samples)) {
-          async->progress->armed.store(false, std::memory_order_relaxed);
+      if (!async->haveOutput) {
+        if (!spatialEnabled) {
           if (SUCCEEDED(async->event(METransformHaveOutput)))
             async->haveOutput = true;
+        } else if (spatial) {
+          // Arm before checking: a concurrent capacity recovery cannot be lost.
+          async->progress->armed.store(true, std::memory_order_seq_cst);
+          if (spatial->capacity(frame.samples)) {
+            async->progress->armed.store(false, std::memory_order_relaxed);
+            if (SUCCEEDED(async->event(METransformHaveOutput)))
+              async->haveOutput = true;
+          }
         }
       }
       return;

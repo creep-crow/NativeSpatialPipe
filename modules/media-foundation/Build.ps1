@@ -47,5 +47,9 @@ try {
   if($LASTEXITCODE){throw 'Queue ownership regression host build failed'}
   & "$out/NspQueueTest.exe"
   if($LASTEXITCODE){throw 'Queue ownership regression tests failed'}
+  & "$llvm/clang++.exe" -std=c++20 -O2 -static-libstdc++ -static-libgcc modules/media-foundation/src/recovery_test.cpp -o "$out/NspRecoveryTest.exe" -lmf -lmfplat -lmfuuid -lole32 -luuid -lavrt
+  if($LASTEXITCODE){throw 'Recovery regression host build failed'}
+  & "$out/NspRecoveryTest.exe"
+  if($LASTEXITCODE){throw 'Recovery regression tests failed'}
  }
 } finally { Pop-Location }

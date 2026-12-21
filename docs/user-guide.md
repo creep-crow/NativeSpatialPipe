@@ -81,11 +81,12 @@ adjust your devices and wiring.
 | Diagnostics | Enable recording, statistics or snapshots for troubleshooting and check disk space. |
 | Backend defaults | Set startup defaults and restart the corresponding backend service. |
 
-Select Validate and save, then apply changes:
+Select Save & Apply Live or Save Only:
 
-1. Ordinary playback and DSP: stop and restart NSp.
-2. Output backend or AoIP parameters: exit and reopen FSA, then start NSp.
-3. Backend startup defaults: restart the corresponding backend service.
+1. Common DSP and Channel Calibration (bypass, master gain, per-channel trim, delay, and limiter): select Save & Apply Live to write `playback.json` and update the running session lock-free with zero audio dropouts. If no session is running, Save & Apply Live saves `playback.json` for the next session start.
+2. Structural playback settings (renderer, layout, routing, sample rate, capture, or upmix): select Save Only, then stop and restart NSp.
+3. Output backend or AoIP parameters: select Save Only, exit and reopen FSA, then start NSp.
+4. Backend startup defaults: select Save Only and restart the corresponding backend service.
 
 For a revision conflict, reload, reapply edits and save. Apply advanced JSON to
 the form before saving. Use FSA for start/stop, endpoint modes and emergency stop.
