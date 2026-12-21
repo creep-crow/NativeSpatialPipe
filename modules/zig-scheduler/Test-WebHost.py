@@ -138,12 +138,12 @@ def main():
                 checks.append("host-origin-and-cross-site-protection")
                 initial = get("/api/web/config/playback")
                 paths = initial["formDefaults"]
-                pcm = root / "build/pcm-capture-v1"
+                pcm_dir = root / "build/pcm-capture-v1"
                 for key, name in [
                     ("captureDll", "NSP.PcmCapture.dll"),
                     ("ingressDll", "NSP.PcmIngress.dll"),
                 ]:
-                    expected = pcm / name
+                    expected = pcm_dir / name
                     supplied = paths["pcmCapture"][key]
                     assert (Path(supplied) if supplied else None) == (
                         expected if expected.is_file() else None
@@ -536,14 +536,17 @@ def main():
                 checks.append(
                     "non-714-layout-wasapi-asio-roundtrip-and-validate-playback"
                 )
-                for pcm, archive in (
+                for record_pcm, archive in (
                     (False, False),
                     (True, False),
                     (False, True),
                     (True, True),
                 ):
                     current = get("/api/web/config/playback")
-                    config["recording"] = {"pcm": pcm, "telemetrySnapshots": archive}
+                    config["recording"] = {
+                        "pcm": record_pcm,
+                        "telemetrySnapshots": archive,
+                    }
                     code, body, _ = request(
                         "PUT",
                         "/api/web/config/playback",
@@ -595,8 +598,8 @@ def main():
                     **unified,
                     "pcmCapture": {
                         "enabled": True,
-                        "captureDll": str(pcm / "NSP.PcmCapture.dll"),
-                        "ingressDll": str(pcm / "NSP.PcmIngress.dll"),
+                        "captureDll": str(pcm_dir / "NSP.PcmCapture.dll"),
+                        "ingressDll": str(pcm_dir / "NSP.PcmIngress.dll"),
                     },
                 }
                 code, body, _ = request(

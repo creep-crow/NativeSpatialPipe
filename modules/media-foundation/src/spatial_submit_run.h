@@ -91,6 +91,7 @@ inline void SpatialSubmitter::run() {
     static constexpr DWORD backoffs[5] = {20, 40, 80, 160, 200};
     releaseAudioObjects();
     mix = SpatialMixer{};
+    mix.drcEnabled = applyDrc;
     haveCursor = false;
     underrunHeld = 0;
     HRESULT rhr = AUDCLNT_E_DEVICE_INVALIDATED;
@@ -166,6 +167,7 @@ inline void SpatialSubmitter::run() {
       }
       if (SUCCEEDED(hr)) {
         mix = SpatialMixer{};
+        mix.drcEnabled = applyDrc;
         haveOrigin = haveCursor = false;
         underrunHeld = 0;
         activeRendered = false;
@@ -437,7 +439,8 @@ inline void SpatialSubmitter::run() {
         UINT32 offset = UINT32(UINT64(sample) - active.start),
                count = std::min(targetCount - rendered, f.samples - offset);
         if (!mix.render(f, active.start, active.event, offset, count,
-                        outputBase + rendered, blockNonzero)) {
+                        outputBase + rendered, blockNonzero,
+                        &active.loudness)) {
           hr = MF_E_INVALID_STREAM_DATA;
           break;
         }

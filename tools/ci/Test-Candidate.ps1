@@ -8,6 +8,8 @@ Start-Transcript build/ci-logs/contracts.txt
 try {
  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
  if($LASTEXITCODE){throw 'LLVM toolchain resolver regression tests failed'}
+ & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-PrepareWindows.ps1
+ if($LASTEXITCODE){throw 'Windows toolchain preparation cleanup regression tests failed'}
  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-InstallLayoutStage.ps1 -Python $Python
  if($LASTEXITCODE){throw 'Disposable install-layout staging regression tests failed'}
  $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { 'work/rust/cargo' }
