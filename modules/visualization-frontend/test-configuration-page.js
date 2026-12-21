@@ -471,5 +471,33 @@ try{
  assert.equal(sampleRateInput.attrs['aria-invalid'],'true');
  assert.ok(sampleRateInput.parentElement.querySelector('.field-error'));
  assert.equal(focusedElement,sampleRateInput);
+ // WASAPI exclusive periodFrames boundary contract: 127/1921 rejected with 128..1920 guidance; 128 and 143 accepted.
+ input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
+ input('wasapi.mode').value='exclusive';input('wasapi.mode').listeners.change();
+ const periodInput=input('wasapi.periodFrames');
+ const periodHint=periodInput.parentElement.querySelector('small');
+ assert.ok(periodHint&&periodHint.textContent.includes('128–1920')&&!periodHint.textContent.includes('144'));
+ for(const badPeriod of [127,1921]){
+  focusedElement=null;
+  periodInput.value=String(badPeriod);periodInput.listeners.input();
+  nextPutError={error:'InvalidWasapiPeriod',field:'wasapi.periodFrames',expected:'128..1920'};
+  await element('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(periodInput.attrs['aria-invalid'],'true');
+  const periodErr=periodInput.parentElement.querySelector('.field-error');
+  assert.ok(periodErr&&periodErr.textContent.includes('128')&&periodErr.textContent.includes('1920')&&periodErr.textContent.includes('128..1920')&&!periodErr.textContent.includes('144'));
+  assert.equal(focusedElement,periodInput);
+  if(process.env.NSP_SCHEDULER_TEST_EXE){
+   assert.throws(()=>validatePlayback({...playback,outputBackend:'wasapi',outputLayout:'7.1.4',sampleRate:48000,lsac:{enabled:true,filterFile:'D:/filters/notebook.nbf'},wasapi:{dllPath:'D:/NSP.WasapiOutput.dll',endpointId:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',mode:'exclusive',periodFrames:badPeriod}}));
+  }
+ }
+ for(const goodPeriod of [128,143]){
+  periodInput.value=String(goodPeriod);periodInput.listeners.input();
+  assert.equal(periodInput.attrs['aria-invalid'],undefined);
+  assert.equal(periodInput.parentElement.querySelector('.field-error'),null);
+  await element('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(playback.wasapi.periodFrames,goodPeriod);
+  const checked=validatePlayback(playback);
+  if(checked)assert.equal(checked.valid,true);
+ }
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, and backend tab');
 }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}

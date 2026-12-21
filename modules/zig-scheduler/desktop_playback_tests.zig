@@ -72,8 +72,15 @@ test "FSA JSON selects explicit shared WASAPI endpoint without ASIO driver" {
     value.wasapi.?.mode = "exclusive";
     value.wasapi.?.periodFrames = 128;
     try value.validate();
+    value.wasapi.?.periodFrames = 143;
+    try value.validate();
     value.wasapi.?.periodFrames = 480;
     try value.validate();
+    value.wasapi.?.periodFrames = 1920;
+    try value.validate();
+    value.wasapi.?.periodFrames = 1921;
+    try std.testing.expectError(error.InvalidWasapiPeriod, value.validate());
+    value.wasapi.?.periodFrames = 480;
     value.wasapi.?.mode = "invalid";
     try std.testing.expectError(error.InvalidWasapiMode, value.validate());
     value.wasapi.?.mode = "shared";
