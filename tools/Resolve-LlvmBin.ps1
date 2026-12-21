@@ -1,9 +1,14 @@
 param(
     [string]$Root = '',
     [string]$LlvmBin = '',
-    [string]$Tool = 'clang.exe'
+    [Alias('Tools')][string[]]$Tool = @('clang.exe')
 )
 $ErrorActionPreference = 'Stop'
+
+$requiredTools = @($Tool | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() } | Select-Object -Unique)
+if ($requiredTools.Count -eq 0) {
+    throw 'At least one LLVM toolchain binary name must be specified via -Tool.'
+}
 
 $resolvedRoot = if ([string]::IsNullOrWhiteSpace($Root)) {
     (Resolve-Path "$PSScriptRoot/..").Path
@@ -18,13 +23,23 @@ function Resolve-CandidatePath([string]$Candidate) {
     return Join-Path $resolvedRoot $Candidate
 }
 
+function Get-MissingTools([string]$Directory, [string[]]$Tools) {
+    foreach ($name in $Tools) {
+        $toolPath = Join-Path $Directory $name
+        if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) {
+            $name
+        }
+    }
+}
+
 if (-not [string]::IsNullOrWhiteSpace($LlvmBin)) {
     $explicitDir = Resolve-CandidatePath $LlvmBin
-    $explicitTool = Join-Path $explicitDir $Tool
-    if (Test-Path -LiteralPath $explicitTool -PathType Leaf) {
+    $missing = @(Get-MissingTools $explicitDir $requiredTools)
+    if ($missing.Count -eq 0) {
         return (Resolve-Path -LiteralPath $explicitDir).Path
     }
-    throw "LLVM toolchain binary '$Tool' not found in explicit -LlvmBin directory: $explicitDir"
+    $missingList = $missing -join ', '
+    throw "LLVM toolchain directory '$explicitDir' specified via -LlvmBin is missing required tool(s): $missingList"
 }
 
 $candidates = @()
@@ -35,11 +50,12 @@ $candidates += Join-Path $resolvedRoot 'work/rust-bootstrap/llvm-fast/llvm-mingw
 $candidates += Join-Path $resolvedRoot 'work/lsac-toolchain/llvm-mingw-20261006-ucrt-x86_64/bin'
 
 foreach ($candidate in $candidates) {
-    $toolPath = Join-Path $candidate $Tool
-    if (Test-Path -LiteralPath $toolPath -PathType Leaf) {
+    $missing = @(Get-MissingTools $candidate $requiredTools)
+    if ($missing.Count -eq 0) {
         return (Resolve-Path -LiteralPath $candidate).Path
     }
 }
 
+$requiredList = $requiredTools -join ', '
 $searched = $candidates -join ', '
-throw "LLVM toolchain binary '$Tool' not found. Checked: $searched. Pass -LlvmBin, set NSP_LLVM_BIN, or run tools/ci/Prepare-Windows.ps1."
+throw "LLVM toolchain directory containing required tool(s) ($requiredList) not found. Checked: $searched. Pass -LlvmBin, set NSP_LLVM_BIN, or run tools/ci/Prepare-Windows.ps1."

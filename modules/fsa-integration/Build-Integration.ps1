@@ -1,7 +1,7 @@
 param([string]$Installation='',[switch]$SkipHookBuild,[switch]$FsaOnly,[string]$LlvmBin='', [string]$TelemetryPython='',[switch]$MediaFoundation)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
-$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang.exe','llvm-windres.exe'
 $clang=Join-Path $llvm 'clang.exe'
 $destination=Join-Path $root 'build/fsa-integration'
 $bin=Join-Path $destination 'bin'

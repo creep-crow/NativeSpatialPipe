@@ -1,7 +1,7 @@
 param([switch]$TestFixtures)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
-$clang=Join-Path (& "$root/tools/Resolve-LlvmBin.ps1" -Root $root) 'clang.exe'
+$clang=Join-Path (& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'clang.exe') 'clang.exe'
 $out=Join-Path $root 'build/native-capture'
 New-Item -ItemType Directory -Force -Path $out|Out-Null
 & $clang -O2 -fms-extensions -shared -Wall -Wextra "$PSScriptRoot/Native-Capture.c" -o "$out/nsp_native_capture.dll"

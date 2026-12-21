@@ -1,7 +1,7 @@
 param([string]$TargetDirectory='build/pcm-capture-v1',[string]$LlvmBin='',[string]$Python='',[string]$Table='modules/native-capture/profiles/capture-profiles.json',[switch]$Test)
 $ErrorActionPreference='Stop';$root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=if([IO.Path]::IsPathRooted($TargetDirectory)){$TargetDirectory}else{Join-Path $root $TargetDirectory}
-$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang++.exe'
 $table=if([IO.Path]::IsPathRooted($Table)){$Table}else{Join-Path $root $Table}
 if(-not $Python){$command=Get-Command python -ErrorAction SilentlyContinue;if($command){$Python=$command.Source}}
 if(-not $Python -or -not(Test-Path -LiteralPath $Python)){throw 'Python is required to generate profile.generated.h; pass -Python'}

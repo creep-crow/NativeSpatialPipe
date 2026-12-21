@@ -5,7 +5,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 $out = if ([IO.Path]::IsPathRooted($TargetDirectory)) { $TargetDirectory } else { Join-Path $root $TargetDirectory }
-$llvm = & "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
+$llvm = & "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang++.exe'
 
 & "$root/tools/spatial-renderer/Build.ps1" -TargetDirectory (Join-Path $out 'lira') -LlvmBin $llvm
 if ($LASTEXITCODE) { throw 'LIRA build failed' }

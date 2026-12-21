@@ -41,7 +41,7 @@ try {
 }finally{
  Remove-Item -LiteralPath $verify -Recurse -Force
 }
-$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang.exe','libunwind.dll'
 $env:PATH="$llvm;$env:PATH"
 $cargoOptions=@()
 if($Features){$cargoOptions+=@('--features',$Features)}

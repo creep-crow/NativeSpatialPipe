@@ -11,7 +11,7 @@ $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 Push-Location $root
 try {
- $llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
+ $llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang.exe','clang++.exe','libunwind.dll'
  $rust=(Resolve-Path -LiteralPath $RustBin).Path
  $env:CARGO_HOME=(Resolve-Path -LiteralPath $CargoHome).Path
  $out=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDirectory)

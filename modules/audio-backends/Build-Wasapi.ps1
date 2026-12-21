@@ -2,7 +2,7 @@ param([string]$TargetDirectory='build/audio-backends/wasapi-exclusive-v1',[strin
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=if([IO.Path]::IsPathRooted($TargetDirectory)){$TargetDirectory}else{Join-Path $root $TargetDirectory}
-$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang++.exe'
 New-Item -ItemType Directory -Force $out|Out-Null
 if($DiagnosticTrace -and $TargetDirectory -eq 'build/audio-backends/wasapi-exclusive-v1'){throw 'Use a separate diagnostic output directory'}
 $traceFlags=@()

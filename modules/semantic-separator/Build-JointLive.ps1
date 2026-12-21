@@ -6,7 +6,7 @@ if(!$OpenVino){$OpenVino=if($Cpu){'work/joint-cpu-deps/openvino'}else{'work/npu-
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=if([IO.Path]::IsPathRooted($TargetDirectory)){$TargetDirectory}else{Join-Path $root $TargetDirectory}
 $ov=if([IO.Path]::IsPathRooted($OpenVino)){$OpenVino}else{Join-Path $root $OpenVino}
-$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang++.exe'
 $ortHeaders=if([IO.Path]::IsPathRooted($OrtInclude)){$OrtInclude}else{Join-Path $root $OrtInclude}
 $ortDlls=if([IO.Path]::IsPathRooted($OrtRuntime)){$OrtRuntime}else{Join-Path $root $OrtRuntime}
 New-Item -ItemType Directory -Force $out|Out-Null

@@ -2,7 +2,7 @@ param([string]$TargetDirectory='build/browser-identity-v1',[string]$LlvmBin='',[
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=if([IO.Path]::IsPathRooted($TargetDirectory)){$TargetDirectory}else{Join-Path $root $TargetDirectory}
-$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang++.exe'
 $table=if([IO.Path]::IsPathRooted($Table)){$Table}else{Join-Path $root $Table}
 # binding_core.h shares the generated PCM profile table with the capture module.
 if(-not $Python){$command=Get-Command python -ErrorAction SilentlyContinue;if($command){$Python=$command.Source}}

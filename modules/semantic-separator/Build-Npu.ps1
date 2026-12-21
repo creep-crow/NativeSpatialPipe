@@ -1,6 +1,6 @@
 param([string]$TargetDirectory='build/semantic-vocal-npu',[switch]$Diagnostics)
 $ErrorActionPreference='Stop';$root=(Resolve-Path "$PSScriptRoot/../..").Path;$out=Join-Path $root $TargetDirectory
-$ov=Join-Path $root 'work/npu-python/openvino';$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root
+$ov=Join-Path $root 'work/npu-python/openvino';$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'clang++.exe'
 New-Item -ItemType Directory -Force $out|Out-Null
 $flags=@('-std=c++20','-O2','-DNSP_VOCAL_OPENVINO','-DUNICODE','-D_UNICODE','-I',"$ov/include",'-I',"$PSScriptRoot/vendor",'-static-libstdc++','-static-libgcc')
 if($Diagnostics){$flags+='-DNSP_NPU_DIAGNOSTICS'}
