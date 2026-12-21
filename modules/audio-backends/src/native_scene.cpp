@@ -183,7 +183,7 @@ std::vector<float> NativeSpatialScene::Render(const NativePacket& p) {
             const float extent=std::max({1.f,std::abs(s.x),height,std::abs(s.z)});
             events.push_back({0,s.lane,flags,bed,
                 s.x/extent,v.type==131072 ? -1.f : -s.z/extent,
-                height/extent,s.gain,0});
+                height/extent,s.gain,p.header.frames});
             s.renderStarted=true;
         }
         bool nonzero = false;
