@@ -1,7 +1,7 @@
 //! Control-thread JSON and lock-free block snapshots; no file IO on audio threads.
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 static GAIN: AtomicU64 = AtomicU64::new(0);
 static LIVE: OnceLock<Mutex<Weak<Meter>>> = OnceLock::new();
@@ -15,10 +15,19 @@ pub struct Meter {
     pub hold: AtomicU64,
     pub percent: AtomicU64,
     pub frames: AtomicU64,
-    pub master: f64,
-    pub ceiling: f64,
-    pub ahead: u32,
+    pub master: AtomicU64,
+    pub ceiling: AtomicU64,
+    pub ahead: AtomicU32,
+    pub use_true_peak: AtomicBool,
     pub loudness_gain: [AtomicU64; 2],
+}
+impl Meter {
+    pub fn update_config(&self, master: f64, ceiling: f64, ahead: u32, use_true_peak: bool) {
+        self.master.store(master.to_bits(), Relaxed);
+        self.ceiling.store(ceiling.to_bits(), Relaxed);
+        self.ahead.store(ahead, Relaxed);
+        self.use_true_peak.store(use_true_peak, Relaxed);
+    }
 }
 fn value(x: &AtomicU64) -> f64 {
     f64::from_bits(x.load(Relaxed))
@@ -33,9 +42,10 @@ pub fn gain() -> f64 {
 }
 pub fn register(master: f64, ceiling: f64, ahead: u32) -> Arc<Meter> {
     let meter = Arc::new(Meter {
-        master,
-        ceiling,
-        ahead,
+        master: AtomicU64::new(master.to_bits()),
+        ceiling: AtomicU64::new(ceiling.to_bits()),
+        ahead: AtomicU32::new(ahead),
+        use_true_peak: AtomicBool::new(ahead >= crate::output_processing::TRUE_PEAK_GROUP_DELAY),
         ..Meter::default()
     });
     *LIVE.get_or_init(|| Mutex::new(Weak::new())).lock().unwrap() = Arc::downgrade(&meter);
@@ -45,7 +55,7 @@ pub fn status() -> String {
     let meter = LIVE.get().and_then(|m| m.lock().ok()?.upgrade());
     if let Some(m) = meter {
         let db = |x: f64| 20. * x.max(1e-6).log10();
-        let detector = if m.ahead >= crate::output_processing::TRUE_PEAK_GROUP_DELAY {
+        let detector = if m.use_true_peak.load(Relaxed) {
             "linked-true-peak-4x"
         } else {
             "linked-sample-peak"
@@ -54,9 +64,9 @@ pub fn status() -> String {
             "{{\"gainDb\":{},\"appliedGainDb\":{},\"masterDb\":{},\"ceilingDbfs\":{},\"lookaheadMs\":{},\"prePeakDbfs\":{},\"postPeakDbfs\":{},\"peakHoldDbfs\":{},\"reductionDb\":{},\"maxReductionDb\":{},\"limitedPercent\":{},\"frames\":{},\"loudnessGainDb\":[{},{}],\"detector\":\"{}\"}}",
             gain(),
             value(&m.gain),
-            db(m.master),
-            db(m.ceiling),
-            m.ahead as f64 / 48.,
+            db(value(&m.master)),
+            db(value(&m.ceiling)),
+            m.ahead.load(Relaxed) as f64 / 48.,
             db(value(&m.pre)),
             db(value(&m.post)),
             db(value(&m.hold)),

@@ -91,3 +91,37 @@ export function migrateLayout(value,oldId,newId){
  value.outputProcessing??={};value.outputProcessing.trim=next.map(c=>old.includes(c)?trims[old.indexOf(c)]:1);value.outputProcessing.delayFrames=next.map(c=>old.includes(c)?delays[old.indexOf(c)]:0);
  value.outputLayout=newId;value.channelOrder='olr';value.routing={physicalChannels:physical};return value;
 }
+
+function canonicalize(value){
+ if(Array.isArray(value))return value.map(canonicalize);
+ if(value&&typeof value==='object'){
+  const sorted={};
+  for(const key of Object.keys(value).sort()){
+   if(value[key]!==undefined)sorted[key]=canonicalize(value[key]);
+  }
+  return sorted;
+ }
+ return value;
+}
+
+function stripLiveDspFields(config){
+ const copy=finish(prepare(config,'playback'));
+ delete copy.master;
+ if(copy.outputProcessing){
+  delete copy.outputProcessing.bypass;
+  delete copy.outputProcessing.trim;
+  delete copy.outputProcessing.delayFrames;
+  delete copy.outputProcessing.limiter;
+  if(Object.keys(copy.outputProcessing).length===0)delete copy.outputProcessing;
+ }
+ if(copy.lsac){
+  delete copy.lsac.gain;
+  delete copy.lsac.limiter;
+ }
+ return canonicalize(copy);
+}
+
+export function hasStructuralChanges(savedConfig,nextConfig){
+ if(!savedConfig||!nextConfig)return false;
+ return JSON.stringify(stripLiveDspFields(savedConfig))!==JSON.stringify(stripLiveDspFields(nextConfig));
+}
