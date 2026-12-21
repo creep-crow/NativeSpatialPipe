@@ -3,7 +3,23 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join,resolve} from 'node:path';
+function normalizeWindowsPath(value){
+ return String(value??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
+}
+function assertResolvedInstallModule(actual,relativePath){
+ const exe=process.env.NSP_SCHEDULER_TEST_EXE;
+ assert.ok(exe,'NSP_SCHEDULER_TEST_EXE must be set');
+ const root=dirname(dirname(dirname(resolve(exe))));
+ const actualNorm=normalizeWindowsPath(actual);
+ const expectedNorm=normalizeWindowsPath(join(root,relativePath));
+ if(/^[a-z]:\\/i.test(expectedNorm)){
+  assert.equal(actualNorm,expectedNorm);
+ }else{
+  const suffix=`\\${normalizeWindowsPath(relativePath)}`;
+  assert.ok(actualNorm.endsWith(suffix),`Expected ${actual} to end with ${suffix}`);
+ }
+}
 function validatePlayback(config){
  const exe=process.env.NSP_SCHEDULER_TEST_EXE;
  if(!exe)return null;
@@ -11,12 +27,22 @@ function validatePlayback(config){
  try{
   const file=join(dir,'playback.json');
   writeFileSync(file,JSON.stringify(config),'utf8');
-  const parsed=JSON.parse(execFileSync(exe,['validate-playback','--playback-config',file],{encoding:'utf8'}));
+  const parsed=JSON.parse(execFileSync(exe,['validate-playback','--playback-config',file],{encoding:'utf8',stdio:['ignore','pipe','pipe']}));
   assert.equal(parsed.valid,true);
   return parsed;
  }finally{
   rmSync(dir,{recursive:true,force:true});
  }
+}
+function assertValidatePlaybackError(config,expectedError){
+ assert.throws(
+  ()=>validatePlayback(config),
+  err=>{
+   const output=`${err?.stderr??''}\n${err?.stdout??''}\n${err?.message??''}`;
+   assert.match(output,new RegExp(`\\b${expectedError}\\b`),`Expected ${expectedError}, got: ${output.trim()}`);
+   return true;
+  }
+ );
 }
 class Element {
  constructor(tag='div'){this.tag=tag;this.tagName=tag.toUpperCase();this.children=[];this.dataset={};this.listeners={};this.value='';this.checked=false;this.hidden=false;this.open=false;this.attrs={};this.focused=false;}
@@ -280,11 +306,11 @@ try{
   const routing=Array.from({length:count},(_,i)=>count-1-i);
   element('rawConfig').value=JSON.stringify({
    renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:layout,
-   bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+   driver:'asio:{fixture}',
    channelOrder:'olr',sampleRate:48000,master:1,
    outputProcessing:{bypass:false,trim:trims,delayFrames:delays,limiter:{enabled:false,ceiling:1,releaseMs:50,lookaheadFrames:0}},
    routing:{physicalChannels:routing},
-   wasapi:{dllPath:'D:/NSP.WasapiOutput.dll',endpointId:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',mode:'shared',periodFrames:480},
+   wasapi:{endpointId:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',mode:'shared',periodFrames:480},
    lsac:{enabled:false,filterFile:'D:/filters/notebook.nbf'}
   });
   element('rawConfig').listeners.input();await element('fromJson').onclick();
@@ -314,6 +340,10 @@ try{
    assert.equal(wasapiValidated.outputLayout,'7.1.4');
    assert.equal(wasapiValidated.deviceOutputLayout,'2.0');
    assert.equal(wasapiValidated.sourceChannels,2);
+   assertResolvedInstallModule(wasapiValidated.playback.bridgeDll,'build/nsp-product/runtime/release/nsp_croksor.dll');
+   assertResolvedInstallModule(wasapiValidated.playback.wasapi.dllPath,'build/audio-backends/wasapi-exclusive-v1/NSP.WasapiOutput.dll');
+   assert.equal(wasapiValidated.playback.asioDll,'');
+   assert.equal(wasapiValidated.playback.rendererDll,'');
   }
   await element('reload').onclick();
   assert.equal(input('lsac.trim.0').value,'0.77');assert.equal(input('lsac.delayFrames.1').value,'6');
@@ -344,6 +374,10 @@ try{
    assert.deepEqual(asioValidated.effectiveOutputProcessing.trim,trims);
    assert.deepEqual(asioValidated.effectiveOutputProcessing.delayFrames,delays);
    assert.deepEqual(asioValidated.physicalChannelIndices,routing);
+   assertResolvedInstallModule(asioValidated.playback.bridgeDll,'build/nsp-product/runtime/release/nsp_croksor.dll');
+   assertResolvedInstallModule(asioValidated.playback.asioDll,'build/backend-relocation-20261022/asio/NSP.AsioOutput.dll');
+   assert.equal(asioValidated.playback.wasapi.dllPath,'');
+   assert.equal(asioValidated.playback.rendererDll,'');
   }
   await element('reload').onclick();
   assert.equal(input('outputLayout').value,layout);
@@ -487,7 +521,10 @@ try{
   assert.ok(periodErr&&periodErr.textContent.includes('128')&&periodErr.textContent.includes('1920')&&periodErr.textContent.includes('128..1920')&&!periodErr.textContent.includes('144'));
   assert.equal(focusedElement,periodInput);
   if(process.env.NSP_SCHEDULER_TEST_EXE){
-   assert.throws(()=>validatePlayback({...playback,outputBackend:'wasapi',outputLayout:'7.1.4',sampleRate:48000,lsac:{enabled:true,filterFile:'D:/filters/notebook.nbf'},wasapi:{dllPath:'D:/NSP.WasapiOutput.dll',endpointId:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',mode:'exclusive',periodFrames:badPeriod}}));
+   assertValidatePlaybackError(
+    {...playback,outputBackend:'wasapi',outputLayout:'7.1.4',sampleRate:48000,lsac:{enabled:true,filterFile:'D:/filters/notebook.nbf'},wasapi:{endpointId:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',mode:'exclusive',periodFrames:badPeriod}},
+    'InvalidWasapiPeriod'
+   );
   }
  }
  for(const goodPeriod of [128,143]){
@@ -497,7 +534,17 @@ try{
   await element('configForm').listeners.submit({preventDefault(){}});
   assert.equal(playback.wasapi.periodFrames,goodPeriod);
   const checked=validatePlayback(playback);
-  if(checked)assert.equal(checked.valid,true);
+  if(checked){
+   assert.equal(checked.valid,true);
+   assertResolvedInstallModule(checked.playback.bridgeDll,'build/nsp-product/runtime/release/nsp_croksor.dll');
+   assertResolvedInstallModule(checked.playback.wasapi.dllPath,'build/audio-backends/wasapi-exclusive-v1/NSP.WasapiOutput.dll');
+   assert.equal(checked.playback.wasapi.periodFrames,goodPeriod);
+  }
+ }
+ if(process.env.NSP_SCHEDULER_TEST_EXE){
+  assertValidatePlaybackError({...playback,bridgeDll:'D:/bridge.dll'},'UntrustedModulePath');
+  assertValidatePlaybackError({...playback,asioDll:'D:/asio.dll'},'UntrustedModulePath');
+  assertValidatePlaybackError({...playback,wasapi:{...playback.wasapi,dllPath:'D:/NSP.WasapiOutput.dll'}},'UntrustedModulePath');
  }
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, and backend tab');
 }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
