@@ -49,7 +49,15 @@ int main(void){
     s.extreme=2;assert(extra_visible(&s,107) && extra_visible(&s,109));assert(!extra_visible(&s,108));
     s.extreme=4;assert(extra_visible(&s,108) && extra_visible(&s,110));assert(!extra_visible(&s,107));
     s.available=0;assert(!extra_visible(&s,108) && !extra_visible(&s,110));
-    assert(extra_visible(&s,100) && extra_visible(&s,105) && extra_visible(&s,106) && extra_visible(&s,300));
-    puts("PASS independent HT availability, hidden rows and interaction, route lock, existing enumeration groups and other entries");
+    assert(extra_visible(&s,100) && extra_visible(&s,105) && extra_visible(&s,106) && extra_visible(&s,FSA_CMD_WEB_UI) && extra_visible(&s,FSA_CMD_WEB_CONFIG) && extra_visible(&s,300));
+    assert(row(FSA_CMD_WEB_UI)==MAIN_WEB_ROW && row(FSA_CMD_WEB_CONFIG)==MAIN_WEB_ROW+1 && row(300)==MAIN_ADVANCED_ROW);
+    main.state.nsp_locked=1;main.state.available=0;
+    assert(enabled(&main,row(FSA_CMD_WEB_UI)) && enabled(&main,row(FSA_CMD_WEB_CONFIG)));
+    assert(!wcscmp(main_label(&main.state,row(FSA_CMD_WEB_UI)),fsa_text(FSA_EN,TXT_WEB_UI)));
+    assert(!wcscmp(main_label(&main.state,row(FSA_CMD_WEB_CONFIG)),fsa_text(FSA_EN,TXT_WEB_CONFIG)));
+    main.state.language=FSA_ZH;
+    assert(!wcscmp(main_label(&main.state,row(FSA_CMD_WEB_UI)),fsa_text(FSA_ZH,TXT_WEB_UI)));
+    assert(!wcscmp(main_label(&main.state,row(FSA_CMD_WEB_CONFIG)),fsa_text(FSA_ZH,TXT_WEB_CONFIG)));
+    puts("PASS independent HT availability, hidden rows and interaction, Web UI entries, route lock, existing enumeration groups and other entries");
     return 0;
 }

@@ -8,6 +8,8 @@ typedef struct { int selected,automatic,startup; unsigned available; FSA_Languag
 #define FSA_EDID_BUSY 4u
 #define FSA_MENU_ROUTE_LOCK 8u
 #define FSA_MENU_LOCK_PENDING 16u
+#define FSA_CMD_WEB_UI 210
+#define FSA_CMD_WEB_CONFIG 211
 #define FSA_CMD_CAPTURE_LAYOUT 415
 #define FSA_CMD_CAPTURE_IMPORT 416
 static inline const wchar_t *fsa_locked_nsp_label(int frontend){
