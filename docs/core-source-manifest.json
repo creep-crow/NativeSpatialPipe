@@ -4307,7 +4307,7 @@
       "path": "modules/pipeline-init/edid.py",
       "sourcePath": "modules/pipeline-init/edid.py",
       "sourceSha256": "3246c57e30349cfa058ea0f3438d91e41ff5b253ae73f0c36aefde53fb6e0904",
-      "sha256": "c9b14056317d1acc6edfbee3aca05fd5b5499b087ed70568b9c85c9bae319bad"
+      "sha256": "422f9e93a310a2e6e9bacba5584518a4c1afcf17e43a50e21a69ecaf15c5bf5b"
     },
     {
       "path": "modules/pipeline-init/edid_menu.py",
@@ -4385,7 +4385,7 @@
       "path": "modules/pipeline-init/test_edid_transactions.py",
       "sourcePath": "modules/pipeline-init/test_edid_transactions.py",
       "sourceSha256": "a6ae7bb90c87658f6b762acb97d0aad7db47050932fb4159e44ec742fb624f9b",
-      "sha256": "5f2586c0f192070af881227219021fcd3d40f822b662b61f9bc609589bb07660"
+      "sha256": "0de04893fdc2b6682b6df6fc4082a774b04a79514182dc86a62371e39fed3b74"
     },
     {
       "path": "modules/pipeline-init/test_pipeline.py",
@@ -4403,7 +4403,7 @@
       "path": "modules/pipeline-init/windows.py",
       "sourcePath": "modules/pipeline-init/windows.py",
       "sourceSha256": "115615f7e1d470afa64678085958a87689edad2d716524a50977330331b1c99a",
-      "sha256": "cb052914b080e7219b4938b4c13f4f6e0831122c9af3caeaa4c5dad689b58faa"
+      "sha256": "5aa3791c9da53416c7991e5e259c15d8df87331017e6ea9e4fa04ede56f2c594"
     },
     {
       "path": "modules/semantic-separator/Build-DeadlineProbe.ps1",
