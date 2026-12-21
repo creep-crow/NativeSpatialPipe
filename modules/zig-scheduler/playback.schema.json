@@ -384,6 +384,24 @@
       "default": "7.1.4",
       "description": "Height-bearing renderer output geometry. 2.0 is accepted only as a legacy LSAC profile alias. roar-custom-6dof is reserved."
     },
+    "preservedOutputLayout": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "5.1.2",
+        "5.1.4",
+        "7.1.2",
+        "7.1.4",
+        "7.1.6",
+        "9.1.4",
+        "9.1.6",
+        null
+      ],
+      "default": null,
+      "description": "Inactive multi-channel outputLayout preserved while outputBackend is wasapi so switching back restores the original layout, calibration, and routing."
+    },
     "roarCustomLayout": {
       "anyOf": [
         {
@@ -706,6 +724,32 @@
               "type": "null"
             }
           ]
+        },
+        "trim": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 16
+          }
+        },
+        "delayFrames": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 48000
+          }
         }
       },
       "additionalProperties": false
@@ -916,9 +960,6 @@
                 "fixed",
                 "unified"
               ]
-            },
-            "channelOrder": {
-              "const": "olr"
             }
           }
         },

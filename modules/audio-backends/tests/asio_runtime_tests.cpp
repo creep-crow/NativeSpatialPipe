@@ -75,17 +75,20 @@ int main() {
     try {
         for(double rate:{44100.,48000.,96000.,192000.}) {
             AudioGapRamp ramp;ramp.Reset(rate);
+            std::array<float,3> preAudio{.25f,-.125f,0.f};
+            Expect(!ramp.Process(preAudio,false)&&preAudio[0]==0&&preAudio[1]==0&&preAudio[2]==0,"Pre-audio silence reported active or non-zero");
             std::array<float,3> frame{.25f,-.125f,0.f};
-            for(unsigned n=0;n<400;++n){ramp.Process(frame,true);Expect(frame[0]==.25f&&frame[1]==-.125f&&frame[2]==0,"Healthy PCM changed by the gap ramp");}
+            for(unsigned n=0;n<400;++n){Expect(ramp.Process(frame,true),"Healthy PCM reported inactive");Expect(frame[0]==.25f&&frame[1]==-.125f&&frame[2]==0,"Healthy PCM changed by the gap ramp");}
             const auto length=unsigned(std::lround(rate*.002));float previous=.25f;
             for(unsigned n=0;n<length+5;++n){
-                ramp.Process(frame,false);
+                const bool active=ramp.Process(frame,false);
+                Expect(active==(n+1<length),"Gap fade-out active state mismatch");
                 Expect(frame[0]>=0&&frame[0]<=previous&&previous-frame[0]<.4f/length,"Gap fade-out has a hard edge");
                 Expect(frame[1]==-frame[0]/2&&frame[2]==0,"Gap fade-out changed relative channel gain");previous=frame[0];
             }
             Expect(frame[0]==0,"Gap ramp repeated a held sample indefinitely");
             for(unsigned n=0;n<length+5;++n){
-                frame={.25f,-.125f,0.f};ramp.Process(frame,true);
+                frame={.25f,-.125f,0.f};Expect(ramp.Process(frame,true),"Gap fade-in reported inactive");
                 Expect(frame[0]>=previous&&frame[0]<=.25f&&frame[0]-previous<.4f/length,"Gap fade-in has a hard edge");
                 Expect(frame[1]==-frame[0]/2&&frame[2]==0,"Gap fade-in split channels");previous=frame[0];
             }

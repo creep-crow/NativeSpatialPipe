@@ -208,8 +208,26 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
   kiss_fftr(m_FFTForward, m_TotalLeft,  (kiss_fft_cpx*)m_FreqLeft);
   kiss_fftr(m_FFTForward, m_TotalRight, (kiss_fft_cpx*)m_FreqRight);
 
+  //! locate front left, center, and right channel indices for center image control
+  int idxFL = -1;
+  int idxFC = -1;
+  int idxFR = -1;
+  const std::vector<AE_DSP_CHANNEL_PRESENT> &ids = chn_id[m_ChannelSetup];
+  for (unsigned c = 0; c < m_Channels - 1 && c < ids.size(); ++c)
+  {
+    if (ids[c] == AE_DSP_PRSNT_CH_FL)
+      idxFL = static_cast<int>(c);
+    else if (ids[c] == AE_DSP_PRSNT_CH_FC)
+      idxFC = static_cast<int>(c);
+    else if (ids[c] == AE_DSP_PRSNT_CH_FR)
+      idxFR = static_cast<int>(c);
+  }
+  const bool applyCenterImage = (idxFL >= 0 && idxFC >= 0 && idxFR >= 0);
+  const float centerGain = m_CenterImage;
+  const float sideGain = static_cast<float>(sqrt(Max(0.0, 1.0 - sqr(static_cast<double>(m_CenterImage)))) * 0.7071067811865475244);
+
   //! compute multichannel output signal in the spectral domain
-  for (unsigned int f = 1; f < m_BufferSizeHalf; ++f)
+  for (unsigned int f = 0; f <= m_BufferSizeHalf; ++f)
   {
     //! get Lt/Rt amplitudes & phases
     double ampL   = amplitude(m_FreqLeft[f]);
@@ -251,6 +269,15 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
       m_Signal[c][f] = polar(amp_total*((1-x)*(1-y)*a[q][p] + x*(1-y)*a[q][p+1] + (1-x)*y*a[q+1][p] + x*y*a[q+1][p+1]), phase_of[1+(int)sign(chn_xsf[m_ChannelSetup][c])]);
     }
 
+    //! apply center image redistribution before LFE redirection
+    if (applyCenterImage && centerGain < 1.0f)
+    {
+      const cplx centerBin = m_Signal[idxFC][f];
+      m_Signal[idxFC][f] = centerBin * centerGain;
+      m_Signal[idxFL][f] += centerBin * sideGain;
+      m_Signal[idxFR][f] += centerBin * sideGain;
+    }
+
     //! optionally redirect bass
     if (m_UseLFE && f < m_HighCutoff)
     {
@@ -261,6 +288,13 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
       //! subtract the signal from the other channels
       for (unsigned c = 0; c < m_Channels-1; ++c)
         m_Signal[c][f] *= (1-lfe_level);
+    }
+
+    //! kiss_fftri expects purely real DC and Nyquist bins
+    if (f == 0 || f == m_BufferSizeHalf)
+    {
+      for (unsigned c = 0; c < m_Channels; ++c)
+        m_Signal[c][f] = cplx(m_Signal[c][f].real(), 0);
     }
   }
 
@@ -357,7 +391,7 @@ void CFreeSurroundDecoder::SetFocus(float v)
 
 void CFreeSurroundDecoder::SetCenterImage(float v)
 {
-  m_CenterImage = v;
+  m_CenterImage = static_cast<float>(Max(0.0, Min(1.0, static_cast<double>(v))));
 }
 
 void CFreeSurroundDecoder::SetFrontSeparation(float v)

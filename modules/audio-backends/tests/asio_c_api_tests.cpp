@@ -2,6 +2,8 @@
 #include "asio_test_driver.h"
 #include "asio_output_c.h"
 #include "asio_format.h"
+#include "tpdf_dither.h"
+#include <algorithm>
 #include <atomic>
 #include <thread>
 #include <limits>
@@ -317,7 +319,175 @@ int main(){
             }
             preferred = 128;
             driverRate = 48000;
+            // 4. 16-bit ASIO output: pre-prime and steady hold silence stay exact zero (no TPDF dither),
+            //    while hold entry/exit ramp segments use normal 16-bit output conversion.
+            {
+                driverSampleType = ASIOSTInt16LSB;
+                nsp_asio_config cfg16{};
+                cfg16.struct_size = sizeof(cfg16);
+                cfg16.abi_version = 1;
+                cfg16.driver_id_utf8 = "asio:test";
+                cfg16.source_channels = 2;
+                cfg16.output_channels = 2;
+                cfg16.source_channel_indices = sineSources;
+                cfg16.physical_channels = sinePhysical;
+                cfg16.device_buffer_frames = 128;
+                cfg16.device_sample_rate = 48000.;
+                nsp_asio_handle sh = nullptr;
+                Expect(nsp_asio_open(&cfg16, &sh) == 0 && sh, "16-bit ASIO open failed");
+                Expect(nsp_asio_start(sh) == 0, "16-bit ASIO start failed");
+                for (unsigned tick = 0; tick < 2; ++tick) {
+                    current->Tick(tick & 1);
+                    const auto* ch0 = reinterpret_cast<const std::int16_t*>(current->memory[tick & 1].data());
+                    const auto* ch1 = reinterpret_cast<const std::int16_t*>(current->memory[2 + (tick & 1)].data());
+                    for (long f = 0; f < 128; ++f) {
+                        Expect(ch0[f] == 0 && ch1[f] == 0, "16-bit pre-prime silence was not exact zero");
+                    }
+                }
+                Expect(nsp_asio_submit(sh, 0, sinePcm.data(), 16384) == 0, "16-bit submit failed");
+                Expect(nsp_asio_prime(sh) == 0, "16-bit prime failed");
+                Expect(nsp_asio_hold(sh, 1) == 0, "16-bit pre-audio hold(1) failed");
+                for (unsigned tick = 0; tick < 2; ++tick) {
+                    Expect(nsp_asio_service(sh) == 0, "16-bit pre-audio hold service failed");
+                    current->Tick(tick & 1);
+                    const auto* ch0 = reinterpret_cast<const std::int16_t*>(current->memory[tick & 1].data());
+                    const auto* ch1 = reinterpret_cast<const std::int16_t*>(current->memory[2 + (tick & 1)].data());
+                    for (long f = 0; f < 128; ++f) {
+                        Expect(ch0[f] == 0 && ch1[f] == 0, "16-bit pre-audio hold silence was not exact zero");
+                    }
+                }
+                Expect(nsp_asio_hold(sh, 0) == 0, "16-bit hold(0) before playback failed");
+                const std::uint64_t preHoldFrames = 256;
+                double prev = 0.0;
+                for (unsigned tick = 0; tick < 2; ++tick) {
+                    Expect(nsp_asio_service(sh) == 0, "16-bit active service failed");
+                    current->Tick(tick & 1);
+                    const auto* ch0 = reinterpret_cast<const std::int16_t*>(current->memory[tick & 1].data());
+                    const auto* ch1 = reinterpret_cast<const std::int16_t*>(current->memory[2 + (tick & 1)].data());
+                    for (long f = 0; f < 128; ++f) {
+                        const auto outIdx = static_cast<std::uint64_t>(tick) * 128 + f;
+                        const double expL = expectedSine(outIdx, 48000.) * 32768.0;
+                        const double expR = -expL;
+                        Expect(std::abs(static_cast<double>(ch0[f]) - std::clamp(expL, -32768.0, 32767.0)) <= 2.0 &&
+                               std::abs(static_cast<double>(ch1[f]) - std::clamp(expR, -32768.0, 32767.0)) <= 2.0,
+                               "16-bit active playback mismatch");
+                        prev = static_cast<double>(ch0[f]) / 32768.0;
+                    }
+                }
+                Expect(std::abs(prev) > 0.5, "16-bit hold entry did not land mid-sine");
+                Expect(nsp_asio_hold(sh, 1) == 0, "16-bit mid-sine hold(1) failed");
+                constexpr unsigned rampFrames = 96;
+                bool sawFadeOutNonZero = false;
+                for (unsigned tick = 0; tick < 4; ++tick) {
+                    Expect(nsp_asio_service(sh) == 0, "16-bit hold service failed");
+                    current->Tick(tick & 1);
+                    const auto* ch0 = reinterpret_cast<const std::int16_t*>(current->memory[tick & 1].data());
+                    const auto* ch1 = reinterpret_cast<const std::int16_t*>(current->memory[2 + (tick & 1)].data());
+                    for (long f = 0; f < 128; ++f) {
+                        const unsigned holdIdx = tick * 128U + static_cast<unsigned>(f);
+                        const double v = static_cast<double>(ch0[f]) / 32768.0;
+                        Expect(std::abs(v - prev) <= 0.15, "16-bit hold fade-out step exceeded 15% FS");
+                        if (holdIdx < rampFrames && ch0[f] != 0) sawFadeOutNonZero = true;
+                        if (holdIdx >= rampFrames) {
+                            Expect(ch0[f] == 0 && ch1[f] == 0, "16-bit steady hold silence was altered by dither");
+                        }
+                        prev = v;
+                    }
+                }
+                Expect(sawFadeOutNonZero, "16-bit hold fade-out produced no ramp samples");
+                Expect(nsp_asio_hold(sh, 0) == 0, "16-bit mid-sine hold(0) failed");
+                bool sawFadeInNonZero = false;
+                for (unsigned tick = 0; tick < 3; ++tick) {
+                    Expect(nsp_asio_service(sh) == 0, "16-bit resume service failed");
+                    current->Tick(tick & 1);
+                    const auto* ch0 = reinterpret_cast<const std::int16_t*>(current->memory[tick & 1].data());
+                    const auto* ch1 = reinterpret_cast<const std::int16_t*>(current->memory[2 + (tick & 1)].data());
+                    for (long f = 0; f < 128; ++f) {
+                        const unsigned resIdx = tick * 128U + static_cast<unsigned>(f);
+                        const double v = static_cast<double>(ch0[f]) / 32768.0;
+                        Expect(std::abs(v - prev) <= 0.15, "16-bit hold fade-in step exceeded 15% FS");
+                        if (resIdx < rampFrames && ch0[f] != 0) sawFadeInNonZero = true;
+                        if (resIdx >= rampFrames) {
+                            const double expL = expectedSine(preHoldFrames + resIdx, 48000.) * 32768.0;
+                            const double expR = -expL;
+                            Expect(std::abs(static_cast<double>(ch0[f]) - std::clamp(expL, -32768.0, 32767.0)) <= 2.0 &&
+                                   std::abs(static_cast<double>(ch1[f]) - std::clamp(expR, -32768.0, 32767.0)) <= 2.0,
+                                   "16-bit post-resume steady sine mismatch");
+                        }
+                        prev = v;
+                    }
+                }
+                Expect(sawFadeInNonZero, "16-bit hold fade-in produced no ramp samples");
+                Expect(nsp_asio_stop(sh) == 0 && nsp_asio_close(&sh) == 0 && !sh, "16-bit ASIO cleanup failed");
+                driverSampleType = ASIOSTFloat32LSB;
+            }
             Expect(opens == releases, "C API prime/hold signal tests leaked driver");
+        }
+        // 16-bit TPDF dither: saturation, idle silence, -80 dBFS harmonic suppression, -98 dBFS tone recovery.
+        std::uint64_t dither=spatial::TpdfChannelSeed(0);
+        for(int i=0;i<1024;++i){
+            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true,&dither);
+            Expect(integer==32767,"Dithered Int16 positive saturation failed");
+            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,-2.5,true,&dither);
+            Expect(integer==-32768,"Dithered Int16 negative saturation failed");
+        }
+        integer=12345;
+        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,0.0,true,nullptr);
+        Expect(integer==0,"Idle silence was not exact zero");
+        constexpr double sampleRate=48000.0;
+        constexpr std::size_t toneFrames=48000;
+        auto measureBinDbfs=[&](const std::vector<double>& signal,double freqHz){
+            double re=0.0,im=0.0;
+            const double w=2.0*3.14159265358979323846*freqHz/sampleRate;
+            for(std::size_t n=0;n<signal.size();++n){
+                re+=signal[n]*std::cos(w*static_cast<double>(n));
+                im+=signal[n]*std::sin(w*static_cast<double>(n));
+            }
+            const double mag=2.0*std::hypot(re,im)/static_cast<double>(signal.size());
+            return 20.0*std::log10(std::max(mag,1e-15));
+        };
+        {
+            const double amp80=std::pow(10.0,-80.0/20.0);
+            std::vector<double> dithered(toneFrames);
+            std::uint64_t state=spatial::TpdfChannelSeed(0);
+            for(std::size_t n=0;n<toneFrames;++n){
+                const double x=amp80*std::sin(2.0*3.14159265358979323846*997.0*static_cast<double>(n)/sampleRate);
+                std::int16_t q=0;
+                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,true,&state);
+                dithered[n]=static_cast<double>(q)/32768.0;
+            }
+            const double f1=measureBinDbfs(dithered,997.0);
+            const double h3=measureBinDbfs(dithered,2991.0)-f1;
+            const double h5=measureBinDbfs(dithered,4985.0)-f1;
+            Expect(std::abs(f1-(-80.0))<0.5,"Dithered -80 dBFS fundamental level mismatch");
+            Expect(h3<-45.0,"Dithered Int16 H3 harmonic spur not suppressed");
+            Expect(h5<-45.0,"Dithered Int16 H5 harmonic spur not suppressed");
+        }
+        {
+            const double amp98=std::pow(10.0,-98.0/20.0);
+            std::vector<double> dithered(toneFrames);
+            std::uint64_t state=spatial::TpdfChannelSeed(1);
+            bool unditheredNonZero=false;
+            for(std::size_t n=0;n<toneFrames;++n){
+                const double x=amp98*std::sin(2.0*3.14159265358979323846*997.0*static_cast<double>(n)/sampleRate);
+                std::int16_t raw=0,q=0;
+                spatial::WriteAsioSample(&raw,ASIOSTInt16LSB,x,true,nullptr);
+                if(raw!=0)unditheredNonZero=true;
+                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,true,&state);
+                dithered[n]=static_cast<double>(q)/32768.0;
+            }
+            Expect(!unditheredNonZero,"Undithered -98 dBFS baseline was expected to quantize to zero");
+            const double f1=measureBinDbfs(dithered,997.0);
+            double noiseSum=0.0;
+            int noiseBins=0;
+            for(int hz=980;hz<=1014;++hz){
+                if(std::abs(hz-997)<=2)continue;
+                noiseSum+=measureBinDbfs(dithered,static_cast<double>(hz));
+                ++noiseBins;
+            }
+            const double noiseFloor=noiseSum/static_cast<double>(noiseBins);
+            Expect(std::abs(f1-(-98.0))<2.0,"Dithered -98 dBFS tone level mismatch");
+            Expect(f1-noiseFloor>20.0,"Dithered -98 dBFS tone did not rise above noise floor");
         }
         std::cout<<"ASIO C ABI: C layout/calls, config/PCM ownership, thread/lifecycle guards, fault latch and cleanup passed\n";
         return 0;
