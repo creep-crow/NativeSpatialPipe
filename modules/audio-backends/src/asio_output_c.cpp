@@ -152,22 +152,24 @@ int32_t nsp_asio_get_stats(nsp_asio_handle h,nsp_asio_stats* out){return Guard([
 });}
 int32_t nsp_asio_stop(nsp_asio_handle h){return Guard([&]{
     if(auto e=Check(h,true))return e;
-    struct StopGuard {
-        nsp_asio_handle handle;
-        ~StopGuard() noexcept {
-            handle->stopped=true;
-            handle->scheduling.reset();
-        }
-    } guard{h};
-    return DeviceCall(h,[&]{h->device.Stop();});
+    return DeviceCall(h,[&]{
+        struct StopGuard {
+            nsp_asio_handle handle;
+            ~StopGuard() noexcept { handle->stopped=true; handle->scheduling.reset(); }
+        } cleanup{h};
+        h->device.Stop();
+    });
 });}
 int32_t nsp_asio_close(nsp_asio_handle* h){return Guard([&]() -> int32_t {
     if(!h)return Fail(NSP_ASIO_INVALID,"Null handle pointer");
     if(!*h)return NSP_ASIO_OK;
     if(auto e=Check(*h,true))return e;
-    if((*h)->device.IsStarted()&&!(*h)->faulted)return Fail(NSP_ASIO_STATE,"Stop device before close");
+    if((*h)->device.IsStarted()&&!(*h)->faulted&&!(*h)->stopped)return Fail(NSP_ASIO_STATE,"Stop device before close");
     delete *h;*h=nullptr;return NSP_ASIO_OK;
 });}
+#ifdef SPATIAL_AUDIO_ASIO_TESTING
+extern "C" uint32_t nsp_asio_test_has_scheduling(nsp_asio_handle h){return h&&h->scheduling?1u:0u;}
+#endif
 uint32_t nsp_asio_last_error(char* out,uint32_t capacity){
     const auto length=std::strlen(errorText);
     if(out&&capacity){const auto count=std::min(length,static_cast<std::size_t>(capacity-1));std::memcpy(out,errorText,count);out[count]=0;}

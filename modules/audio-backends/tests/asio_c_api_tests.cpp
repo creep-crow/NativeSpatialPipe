@@ -8,6 +8,7 @@
 extern "C" uint32_t nsp_asio_c_config_size(void);
 extern "C" uint32_t nsp_asio_c_stats_size(void);
 extern "C" int32_t nsp_asio_c_open(const nsp_asio_config*,nsp_asio_handle*);
+extern "C" uint32_t nsp_asio_test_has_scheduling(nsp_asio_handle);
 int main(){
     try {
         Expect(nsp_asio_c_config_size()==sizeof(nsp_asio_config)&&nsp_asio_c_stats_size()==sizeof(nsp_asio_stats),"C/C++ structure mismatch");
@@ -124,7 +125,7 @@ int main(){
         // Format transition test: 12-channel 7.1.4 with NSP_ASIO_REOPEN_ON_RESET
         // transitioning from 48 kHz / 128 frames to 96 kHz / 256 frames.
         {
-            driverRate=48000;preferred=128;failStop=false;
+            driverRate=48000;preferred=128;failStop=0;
             auto resetConfig=config;
             resetConfig.device_sample_rate=48000;
             resetConfig.device_buffer_frames=128;
@@ -198,7 +199,7 @@ int main(){
         }
         // Faulted stop and reopen test: IASIO::stop() returns ASE_HWMalfunction.
         {
-            driverRate=48000;preferred=128;failStop=false;
+            driverRate=48000;preferred=128;failStop=0;
             auto faultConfig=config;
             faultConfig.device_sample_rate=48000;
             faultConfig.device_buffer_frames=128;
@@ -219,11 +220,11 @@ int main(){
             }
             // Drain ring before enabling failStop so Stop() does not wait for callbacks.
             for(unsigned tick=0;tick<4;++tick)current->Tick();
-            failStop=true;
+            failStop=1;
             Expect(nsp_asio_stop(h)==NSP_ASIO_DEVICE_ERROR,"Faulted stop did not report device error");
             Expect(nsp_asio_get_stats(h,&stats)==NSP_ASIO_OK&&stats.faulted&&stats.stopped&&!stats.started,"Faulted stop did not clear started state");
             Expect(nsp_asio_close(&h)==NSP_ASIO_OK&&!h&&opens==releases,"Faulted close leaked handle or singleton");
-            failStop=false;
+            failStop=0;
             // Fresh open and playback cycle must succeed immediately.
             Expect(nsp_asio_open(&faultConfig,&h)==NSP_ASIO_OK&&h,"Reopen after faulted close failed");
             Expect(nsp_asio_start(h)==NSP_ASIO_OK,"Restart after faulted close failed");
@@ -236,6 +237,25 @@ int main(){
             Expect(freshAudio,"Fresh session after faulted close did not produce audio");
             Expect(nsp_asio_stop(h)==NSP_ASIO_OK&&nsp_asio_close(&h)==NSP_ASIO_OK&&!h&&opens==releases,"Fresh session cleanup leaked");
         }
+        // Injected stop error must clear started state, reset scheduling, allow close and reopen.
+        Expect(nsp_asio_open(&config,&h)==0&&h,"Stop-fault open failed");
+        Expect(nsp_asio_start(h)==0,"Stop-fault start failed");
+        Expect(nsp_asio_test_has_scheduling(h)==1,"Scheduling not active before stop fault");
+        failStop=1;
+        const auto stopsBeforeFault=stops;
+        Expect(nsp_asio_stop(h)==NSP_ASIO_DEVICE_ERROR,"Injected stop error was hidden");
+        char stopError[128]{};
+        Expect(nsp_asio_last_error(stopError,sizeof(stopError))>1&&std::strstr(stopError,"stop")!=nullptr,"Stop error detail missing");
+        Expect(nsp_asio_get_stats(h,&stats)==0&&!stats.started&&stats.stopped&&stats.faulted,"Stop fault left started or unstopped");
+        Expect(nsp_asio_test_has_scheduling(h)==0,"Scheduling leaked after failed stop");
+        Expect(nsp_asio_stop(h)==0&&stops==stopsBeforeFault+1,"Repeated stop after fault not idempotent");
+        Expect(nsp_asio_close(&h)==0&&!h&&opens==releases,"Close failed or leaked after stop error");
+        failStop=0;
+        Expect(nsp_asio_open(&config,&h)==0&&h&&nsp_asio_start(h)==0,"Reopen after stop error failed");
+        current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr);
+        Expect(nsp_asio_service(h)==NSP_ASIO_DEVICE_ERROR,"Faulted device service did not fail");
+        Expect(nsp_asio_close(&h)==0&&!h&&opens==releases,"Close rejected faulted device");
+        Expect(nsp_asio_open(&config,&h)==0&&h&&nsp_asio_stop(h)==0&&nsp_asio_close(&h)==0&&!h&&opens==releases,"Reopen after faulted close failed");
         float floating{};std::int16_t integer{};
         spatial::WriteAsioSample(&floating,ASIOSTFloat32LSB,2.5,true);
         Expect(floating==2.5f,"Float format silently limited output");

@@ -13,10 +13,10 @@
 
 namespace {
 void Expect(bool value, const char* text) { if (!value) throw std::runtime_error(text); }
-long preferred=128, failCreate=0;
+long preferred=128, failCreate=0, failStop=0;
 double driverRate=48000;
 std::uint64_t testClockNs=0;
-bool slowStart=false, failStop=false, earlyResetOnCreate=false;
+bool slowStart=false, earlyResetOnCreate=false;
 double earlyResetRate=96000;
 int opens=0, releases=0, disposes=0, stops=0;
 class FakeDriver : public IASIO {

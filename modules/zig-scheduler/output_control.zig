@@ -122,20 +122,31 @@ pub fn Worker(comptime Backend: type) type {
             if (self.owned == null) return true;
             self.phase = .executing;
             self.mutex.unlock();
-            var first_err: ?anyerror = null;
+            var stop_err: ?anyerror = null;
+            var stop_detail = std.mem.zeroes([256:0]u8);
             self.backend.stop() catch |e| {
-                first_err = e;
+                stop_err = e;
+                stop_detail = self.errorDetail(e);
             };
             // Only this worker accesses started while outside mutex.
             self.started = false;
-            const close_err: ?anyerror = blk: {
-                self.backend.close() catch |e| break :blk e;
-                break :blk null;
+            var close_err: ?anyerror = null;
+            var close_detail = std.mem.zeroes([256:0]u8);
+            self.backend.close() catch |e| {
+                close_err = e;
+                close_detail = self.errorDetail(e);
             };
-            if (first_err == null) first_err = close_err;
             self.mutex.lock();
-            self.failure = first_err;
-            self.detail = self.errorDetail(first_err);
+            if (stop_err) |e| {
+                self.failure = e;
+                self.detail = stop_detail;
+            } else if (close_err) |e| {
+                self.failure = e;
+                self.detail = close_detail;
+            } else if (!self.closing) {
+                self.failure = null;
+                self.detail = std.mem.zeroes([256:0]u8);
+            }
             if (close_err != null) {
                 self.phase = .cleanup_failed;
                 return false;
@@ -254,6 +265,7 @@ pub fn Worker(comptime Backend: type) type {
                     break :blk null;
                 };
                 self.mutex.lock();
+                if (cmd.op == .stop) self.started = false;
                 if (failure == null) switch (cmd.op) {
                     .open => {
                         self.owned = cmd.generation;
@@ -261,9 +273,7 @@ pub fn Worker(comptime Backend: type) type {
                     .start => {
                         self.started = true;
                     },
-                    .stop => {
-                        self.started = false;
-                    },
+                    .stop => {},
                     .close => {
                         self.owned = null;
                     },

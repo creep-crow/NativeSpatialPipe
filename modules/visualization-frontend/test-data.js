@@ -22,4 +22,102 @@ const stereoCaps=read('fixtures/capabilities.json');stereoCaps.routes[0].maxChan
 const stereoLayout=read('fixtures/layout.json');stereoLayout.layoutId='nsp-layout20';stereoLayout.layoutRevision='ideal20-v1';stereoLayout.channels=stereoLayout.channels.slice(0,2);validate(stereoLayout);
 const stereo=read('fixtures/live-six-axis.json');stereo.layoutRevision='ideal20-v1';stereo.taps['render-ready'].channels=stereo.taps['render-ready'].channels.slice(0,2);validate(stereo);
 stereoCaps.routes[0].maxChannels=3;assert.throws(()=>validate(stereoCaps));
-console.log(`PASS ${positives} contract fixtures; ${negatives} invalid messages rejected; field-order independence`);
+
+// Valid payloads must not construct any Error objects on the compiled fast path.
+function countErrors(fn){
+  const OriginalError=globalThis.Error;
+  let constructed=0;
+  function CountingError(...args){constructed++;return new OriginalError(...args);}
+  CountingError.prototype=OriginalError.prototype;
+  Object.setPrototypeOf(CountingError,OriginalError);
+  globalThis.Error=CountingError;
+  try{fn();}finally{globalThis.Error=OriginalError;}
+  return constructed;
+}
+function scaleSnapshot(objectCount){
+  const m=read('fixtures/live-six-axis.json');
+  const template=m.taps['decoded-input'].objects[0];
+  m.taps['decoded-input'].objects=[];
+  for(let i=0;i<objectCount;i++){
+    const o=structuredClone(template);
+    o.objectKey.slot=i+1;
+    o.sourceIdent=100+i;
+    m.taps['decoded-input'].objects.push(o);
+  }
+  return m;
+}
+assert.equal(countErrors(()=>validate(read('fixtures/live-six-axis.json'))),0,'live-six-axis validation must construct 0 Error objects');
+assert.equal(countErrors(()=>validate(scaleSnapshot(128))),0,'128-object snapshot validation must construct 0 Error objects');
+
+// Negative contract tests against the full schema (fallback diagnostics preserved).
+function rejectWith(mutator,message){
+  const m=read('fixtures/live-six-axis.json');
+  mutator(m);
+  assert.throws(()=>validate(m),{message});
+  negatives++;
+}
+rejectWith(m=>{m.messageType='unknown-type';},/^\$: 数据不符合契约$/);
+rejectWith(m=>{delete m.sessionId;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.unexpectedField=1;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.toString=1;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.constructor=1;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{Object.defineProperty(m,'__proto__',{value:1,enumerable:true,configurable:true,writable:true});},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.taps['decoded-input'].objects[0].applicationName=123;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.taps['render-ready'].channels[0].meter.meanSquare='bad';},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.taps['decoded-input'].objects[0].spatial.position=[1,2];},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.taps['decoded-input'].objects[0].spatial.position=[1,2,3,4];},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.sessionId='';},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.sessionId='x'.repeat(129);},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.streamEpoch=-1;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.coverage['render-ready'].ratio=1.1;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.coverage['render-ready'].ratio=Number.NaN;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.coverage['render-ready'].ratio=Infinity;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.telemetrySeq=1.5;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.telemetrySeq=Number.MAX_SAFE_INTEGER+1;},/^\$: 数据不符合契约$/);
+
+// Direct sub-schema tests verifying exact ${path} diagnostics and non-disjoint oneOf handling.
+const directValidate=createValidator({
+  type:'object',
+  required:['req','num','int','str','arr','nullable'],
+  properties:{
+    req:{type:'boolean'},
+    num:{type:'number',minimum:0,maximum:10},
+    int:{type:'integer',minimum:0,maximum:5},
+    str:{type:'string',minLength:2,maxLength:4},
+    arr:{type:'array',minItems:1,maxItems:2,items:{type:'integer'}},
+    nullable:{anyOf:[{type:'string'},{type:'null'}]},
+  },
+});
+const baseDirect=()=>({req:true,num:5,int:2,str:'ab',arr:[1],nullable:null});
+assert.equal(countErrors(()=>directValidate(baseDirect())),0);
+assert.equal(countErrors(()=>directValidate({...baseDirect(),nullable:'ok'})),0);
+assert.throws(()=>directValidate({num:5,int:2,str:'ab',arr:[1],nullable:null}),{message:/^\$: 缺少字段$/});
+assert.throws(()=>directValidate({...baseDirect(),extra:1}),{message:/^\$: 未知字段$/});
+assert.throws(()=>directValidate({...baseDirect(),toString:1}),{message:/^\$: 未知字段$/});
+assert.throws(()=>directValidate({...baseDirect(),constructor:1}),{message:/^\$: 未知字段$/});
+assert.throws(()=>directValidate(JSON.parse('{"req":true,"num":5,"int":2,"str":"ab","arr":[1],"nullable":null,"__proto__":1}')),{message:/^\$: 未知字段$/});
+assert.throws(()=>directValidate({...baseDirect(),nullable:42}),{message:/^\$\.nullable: 数据不符合契约$/});
+assert.throws(()=>directValidate({...baseDirect(),num:-1}),{message:/^\$\.num: 小于最小值$/});
+assert.throws(()=>directValidate({...baseDirect(),num:11}),{message:/^\$\.num: 超出上限$/});
+assert.throws(()=>directValidate({...baseDirect(),num:Number.NaN}),{message:/^\$\.num: 类型错误$/});
+assert.throws(()=>directValidate({...baseDirect(),num:Infinity}),{message:/^\$\.num: 类型错误$/});
+assert.throws(()=>directValidate({...baseDirect(),int:2**53}),{message:/^\$\.int: 类型错误$/});
+assert.throws(()=>directValidate({...baseDirect(),int:1.5}),{message:/^\$\.int: 类型错误$/});
+assert.throws(()=>directValidate({...baseDirect(),str:'a'}),{message:/^\$\.str: 长度错误$/});
+assert.throws(()=>directValidate({...baseDirect(),str:'abcde'}),{message:/^\$\.str: 长度错误$/});
+assert.throws(()=>directValidate({...baseDirect(),arr:[]}),{message:/^\$\.arr: 长度错误$/});
+assert.throws(()=>directValidate({...baseDirect(),arr:[1,2,3]}),{message:/^\$\.arr: 长度错误$/});
+assert.throws(()=>directValidate({...baseDirect(),arr:[1,'x']}),{message:/^\$\.arr\[1\]: 类型错误$/});
+
+const nonDisjointOneOf=createValidator({
+  oneOf:[
+    {type:'object',required:['kind'],properties:{kind:{enum:['shared']},a:{type:'integer'}}},
+    {type:'object',required:['kind'],properties:{kind:{enum:['shared']},b:{type:'integer'}}},
+  ],
+});
+assert.equal(countErrors(()=>nonDisjointOneOf({kind:'shared',a:1})),0);
+assert.equal(countErrors(()=>nonDisjointOneOf({kind:'shared',b:2})),0);
+assert.throws(()=>nonDisjointOneOf({kind:'shared'}),{message:/^\$: 数据不符合契约$/});
+assert.throws(()=>nonDisjointOneOf({kind:'other'}),{message:/^\$: 数据不符合契约$/});
+
+console.log(`PASS ${positives} contract fixtures; ${negatives} invalid messages rejected; field-order independence; 0 Error allocations on valid payloads`);
