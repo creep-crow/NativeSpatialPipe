@@ -51,11 +51,11 @@ def _load_journal(path):
     backup = _backup_path(primary)
     primary_error = None
     try:
-        return _parse_journal(primary)
+        return _parse_journal(primary), False
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         primary_error = exc
     try:
-        return _parse_journal(backup)
+        return _parse_journal(backup), True
     except (OSError, UnicodeDecodeError, ValueError) as backup_error:
         raise ValueError(
             f"Unable to load EDID journal from {primary} ({primary_error}) "
@@ -273,7 +273,7 @@ def mutate(path, restore=False):
 
     path = Path(path).resolve()
     with _transaction_lock(path):
-        r = _load_journal(path)
+        r, used_backup = _load_journal(path)
         if not re.fullmatch(r"[^\\/]+\\[^\\/]+", r["monitor"]):
             raise ValueError("Invalid monitor instance")
         wanted_sub = "\\".join(
@@ -350,6 +350,11 @@ def mutate(path, restore=False):
                 return r
             if r["state"] == ("restored" if restore else "applied"):
                 raise ValueError("Override changed after completed transaction")
+            if used_backup and r["state"] in ("applying", "restoring"):
+                raise ValueError(
+                    "Uncertain transaction state from backup journal; "
+                    "preserving existing override"
+                )
             if current != expected:
                 raise ValueError("Override changed; refuse to overwrite another edit")
             r["state"] = "restoring" if restore else "applying"

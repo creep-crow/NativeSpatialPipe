@@ -532,6 +532,115 @@ class Transactions(unittest.TestCase):
         self.assertEqual(self.reg.values, before)
         self.assertEqual(self.reg.events, events_before)
 
+    def test_stale_restoring_backup_does_not_delete_external_matching_override(self):
+        r = self.plan()
+        backup = self.path.with_name(self.path.name + ".bak")
+        edid.mutate(self.path)
+
+        real_atomic = edid.atomic
+
+        def fail_restored_backup(target, value):
+            if Path(target) == backup and value["state"] == "restored":
+                raise OSError("backup write failed")
+            real_atomic(target, value)
+
+        with patch.object(edid, "atomic", side_effect=fail_restored_backup):
+            with self.assertRaises(OSError):
+                edid.mutate(self.path, True)
+
+        self.assertNotIn("1", self.values)
+        self.assertEqual(self.state(), "restored")
+        self.assertEqual(json.loads(backup.read_text("utf-8"))["state"], "restoring")
+
+        # External program writes a new matching override and primary journal is lost.
+        self.values["1"] = (bytes.fromhex(r["newBlock"]), 3)
+        self.path.write_bytes(b"")
+        before = copy.deepcopy(self.reg.values)
+        deletes_before = len([e for e in self.reg.events if e[0] == "delete"])
+
+        with self.assertRaisesRegex(ValueError, "Uncertain transaction state"):
+            edid.mutate(self.path, True)
+        self.assertEqual(self.reg.values, before)
+        self.assertEqual(
+            len([e for e in self.reg.events if e[0] == "delete"]), deletes_before
+        )
+
+    def test_stale_applying_backup_does_not_reapply_after_external_removal(self):
+        self.plan()
+        backup = self.path.with_name(self.path.name + ".bak")
+        real_atomic = edid.atomic
+
+        def fail_applied_backup(target, value):
+            if Path(target) == backup and value["state"] == "applied":
+                raise OSError("backup write failed")
+            real_atomic(target, value)
+
+        with patch.object(edid, "atomic", side_effect=fail_applied_backup):
+            with self.assertRaises(OSError):
+                edid.mutate(self.path)
+
+        self.assertIn("1", self.values)
+        self.assertEqual(self.state(), "applied")
+        self.assertEqual(json.loads(backup.read_text("utf-8"))["state"], "applying")
+
+        # External program removes the override and primary journal is lost.
+        del self.values["1"]
+        self.path.write_bytes(b"")
+        before = copy.deepcopy(self.reg.values)
+        sets_before = len([e for e in self.reg.events if e[0] == "set"])
+
+        with self.assertRaisesRegex(ValueError, "Uncertain transaction state"):
+            edid.mutate(self.path)
+        self.assertEqual(self.reg.values, before)
+        self.assertEqual(
+            len([e for e in self.reg.events if e[0] == "set"]), sets_before
+        )
+
+    def test_transitional_backup_still_finalizes_idempotently_when_at_target_state(
+        self,
+    ):
+        self.plan()
+        backup = self.path.with_name(self.path.name + ".bak")
+        real_atomic = edid.atomic
+
+        def fail_applied_backup(target, value):
+            if Path(target) == backup and value["state"] == "applied":
+                raise OSError("backup write failed")
+            real_atomic(target, value)
+
+        with patch.object(edid, "atomic", side_effect=fail_applied_backup):
+            with self.assertRaises(OSError):
+                edid.mutate(self.path)
+
+        self.path.write_bytes(b"")
+        sets_before = len([e for e in self.reg.events if e[0] == "set"])
+        applied = edid.mutate(self.path)
+        self.assertEqual(applied["state"], "applied")
+        self.assertEqual(self.state(), "applied")
+        self.assertEqual(json.loads(backup.read_text("utf-8"))["state"], "applied")
+        self.assertEqual(
+            len([e for e in self.reg.events if e[0] == "set"]), sets_before
+        )
+
+        def fail_restored_backup(target, value):
+            if Path(target) == backup and value["state"] == "restored":
+                raise OSError("backup write failed")
+            real_atomic(target, value)
+
+        with patch.object(edid, "atomic", side_effect=fail_restored_backup):
+            with self.assertRaises(OSError):
+                edid.mutate(self.path, True)
+
+        self.path.write_bytes(b"")
+        deletes_before = len([e for e in self.reg.events if e[0] == "delete"])
+        restored = edid.mutate(self.path, True)
+        self.assertEqual(restored["state"], "restored")
+        self.assertEqual(self.state(), "restored")
+        self.assertEqual(json.loads(backup.read_text("utf-8"))["state"], "restored")
+        self.assertEqual(
+            len([e for e in self.reg.events if e[0] == "delete"]), deletes_before
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
