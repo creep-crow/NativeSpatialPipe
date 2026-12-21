@@ -77,4 +77,16 @@ const followsSession=finish({renderer:'roar',sourcePolicy:'unified',pcmCapture:{
 assert.equal(followsSession.pcmCapture.inputEndpointId,undefined);
 const independent=finish({renderer:'roar',sourcePolicy:'fixed',pcmCapture:{...pcm,enabled:true}});
 assert.equal(independent.pcmCapture.inputEndpointId,pcm.inputEndpointId);
+const legacyWasapi=prepare({outputBackend:'wasapi',outputLayout:'7.1.4',lsac:{enabled:true,filterFile:'C:/f.nbf'},outputProcessing:{trim:[0.8,0.9],delayFrames:[3,6]}},'playback');
+assert.deepEqual(legacyWasapi.lsac.trim,[0.8,0.9]);
+assert.deepEqual(legacyWasapi.lsac.delayFrames,[3,6]);
+const toggledLira=finish({renderer:'lira',positionMapping:{mode:'scaled',reference:2.5},roarCustomLayout:{version:1,measurementFile:'C:/m.json'}},{preserveInactive:true});
+assert.equal(toggledLira.mode,null);
+assert.deepEqual(toggledLira.positionMapping,{mode:'scaled',reference:2.5});
+assert.deepEqual(toggledLira.roarCustomLayout,{version:1,measurementFile:'C:/m.json'});
+const preservedWasapi=prepare({outputBackend:'wasapi',outputLayout:'7.1.4',preservedOutputLayout:'9.1.6',lsac:{enabled:true,filterFile:'C:/f.nbf'}},'playback');
+assert.equal(preservedWasapi.outputProcessing.trim.length,16);
+assert.equal(preservedWasapi.routing.physicalChannels.length,16);
+assert.equal(finish(structuredClone(preservedWasapi)).preservedOutputLayout,'9.1.6');
+assert.equal(finish({...structuredClone(preservedWasapi),outputBackend:'asio'}).preservedOutputLayout,undefined);
 console.log('PASS backend source selection, PCM disable, session endpoint following and dependent settings');
