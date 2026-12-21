@@ -84,6 +84,9 @@ struct LiveRouteStatus {
     capacity_drops: AtomicU64,
     recycled_routes: AtomicU64,
     stale_source_drops: AtomicU64,
+    backpressure_drops: AtomicU64,
+    discontinuities: AtomicU64,
+    resync_count: AtomicU64,
     leases: [AtomicU64; 16],
     packet_shapes: Option<[AtomicU64; 16]>,
 }
@@ -93,6 +96,9 @@ impl LiveRouteStatus {
             capacity_drops: AtomicU64::new(0),
             recycled_routes: AtomicU64::new(0),
             stale_source_drops: AtomicU64::new(0),
+            backpressure_drops: AtomicU64::new(0),
+            discontinuities: AtomicU64::new(0),
+            resync_count: AtomicU64::new(0),
             leases: std::array::from_fn(|_| AtomicU64::new(0)),
             packet_shapes: None,
         }
@@ -106,6 +112,9 @@ impl LiveRouteStatus {
             "capacityDrops": self.capacity_drops.load(Ordering::Acquire),
             "recycledRoutes": self.recycled_routes.load(Ordering::Acquire),
             "staleSourceDrops": self.stale_source_drops.load(Ordering::Acquire),
+            "backpressureDrops": self.backpressure_drops.load(Ordering::Acquire),
+            "discontinuities": self.discontinuities.load(Ordering::Acquire),
+            "resyncCount": self.resync_count.load(Ordering::Acquire),
             "registeredSlots": leases.iter().filter(|&&lease| lease != 0).count(),
             "slotLimit": count,
             "leases": leases,
@@ -189,7 +198,7 @@ impl PriorityRoutes {
     ) -> Result<Option<(usize, bool)>, String> {
         self.use_filtered = false;
         self.filtered_count = 0;
-        let block = validate(d, payload.len(), frames, None, None)?;
+        let (block, _) = validate(d, payload.len(), frames, None, None)?;
         let mut dynamic_objects = 0;
         let mut supported_objects = 0u32;
         let mut unsupported_objects = 0u32;
@@ -302,9 +311,8 @@ impl PriorityRoutes {
             .last
             .is_some_and(|last| last.checked_add(1) != Some(d.sequence))
         {
-            return Err(format!(
-                "Source sequence discontinuity in block 0x{block:x}"
-            ));
+            self.live.discontinuities.fetch_add(1, Ordering::Relaxed);
+            self.live.resync_count.fetch_add(1, Ordering::Relaxed);
         }
         if old.block.is_some() && d.capture_qpc_ns < old.last_ns {
             return Err("Source clock moved backwards".into());
@@ -486,7 +494,7 @@ fn validate(
     frames: u32,
     block: Option<u64>,
     last: Option<u64>,
-) -> Result<u64, &'static str> {
+) -> Result<(u64, bool), &'static str> {
     let id = d
         .block
         .strip_prefix("0x")
@@ -504,13 +512,11 @@ fn validate(
     if block.is_some_and(|b| b != id) {
         return Err("Multiple streams are not supported by this receiver");
     }
-    if last.is_some_and(|s| s.checked_add(1) != Some(d.sequence)) {
-        return Err("Sequence discontinuity");
-    }
+    let discontinuity = last.is_some_and(|s| s.checked_add(1) != Some(d.sequence));
     if d.capture_qpc_ns > d.copy_done_qpc_ns || d.copy_done_qpc_ns > d.send_qpc_ns {
         return Err("Invalid source timestamps");
     }
-    Ok(id)
+    Ok((id, discontinuity))
 }
 fn now(hz: u64) -> u64 {
     let mut q = 0;
@@ -582,6 +588,9 @@ struct Statistics {
     thread_id: u32,
     decision: Histogram,
     routes: Option<PriorityRoutes>,
+    backpressure_drops: AtomicU64,
+    discontinuities: AtomicU64,
+    resync_count: AtomicU64,
 }
 impl Statistics {
     fn new() -> Self {
@@ -600,6 +609,9 @@ impl Statistics {
             thread_id: 0,
             decision: Histogram::new(),
             routes: None,
+            backpressure_drops: AtomicU64::new(0),
+            discontinuities: AtomicU64::new(0),
+            resync_count: AtomicU64::new(0),
         }
     }
 }
@@ -706,8 +718,13 @@ fn run(
                         bytes.len(),
                     )
                 } else {
+                    let (block, discontinuity) = validate(&d, nd, frames, stats.block, stats.last)?;
+                    if discontinuity {
+                        stats.discontinuities.fetch_add(1, Ordering::Relaxed);
+                        stats.resync_count.fetch_add(1, Ordering::Relaxed);
+                    }
                     (
-                        validate(&d, nd, frames, stats.block, stats.last)?,
+                        block,
                         pipeline,
                         d.sequence,
                         true,
@@ -756,6 +773,22 @@ fn run(
                 } else {
                     0
                 };
+                if rc == -2 {
+                    stats.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+                    if let Some(routes) = stats.routes.as_ref() {
+                        routes
+                            .live
+                            .backpressure_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    stats.block = Some(block);
+                    stats.first.get_or_insert(d.sequence);
+                    stats.last = Some(d.sequence);
+                    ready.store(0, Ordering::Release);
+                    next = (next + 1) % CAP;
+                    received.fetch_add(1, Ordering::Release);
+                    continue;
+                }
                 if rc != 0 {
                     return Err(format!("Native submit failed: {rc}"));
                 }
@@ -1199,7 +1232,7 @@ pub unsafe extern "C" fn nsp_receiver_finish(p: *mut c_void, out: *mut u8, len: 
             for (name,h) in ["ownedCopyToSend","sendToAcquire","descriptorParse","nativeSubmit","captureToSubmit","captureToCopy"].iter().zip(&stats.hist) { stages.insert((*name).into(),h.json()); }
             if stats.routes.is_some() {stages.insert("priorityDecision".into(),stats.decision.json());}
             let routes=stats.routes.as_ref().map(|pool|pool.routes[..pool.count].iter().enumerate().filter(|(_,r)|r.block.is_some()).map(|(i,r)|serde_json::json!({"pipelineIndex":i,"block":r.block.map(|b|format!("0x{b:x}")),"firstSourceSequence":r.first,"lastSourceSequence":r.last,"everDynamic":r.ever_dynamic,"submittedBlocks":r.submitted,"filteredBlocks":r.filtered,"unsupportedBlocks":r.unsupported})).collect::<Vec<_>>());
-            c.report = Some(serde_json::to_vec(&serde_json::json!({"backend":"rust-shared-memory-borrow","received":c.received.load(Ordering::Acquire),"passed":stats.error.is_none(),"errors":stats.error.iter().collect::<Vec<_>>(),"threadStopped":true,"threadId":stats.thread_id,"block":stats.block.map(|b|format!("0x{b:x}")),"firstSequence":stats.first,"lastSequence":stats.last,"timing":{"units":"ms","stages":stages},"tails":stats.tails,"tailOverflow":stats.tails_overflow,"receiverPcmCopies":0,"streams":routes,"recycledRoutes":stats.routes.as_ref().map_or(0, |r| r.recycled_routes),"capacityDrops":stats.routes.as_ref().map_or(0, |r| r.capacity_drops),"staleSourceDrops":stats.routes.as_ref().map_or(0, |r| r.live.stale_source_drops.load(Ordering::Acquire)),"policy":match stats.routes.as_ref() { Some(r) if r.submit_all => "unified-all-streams", Some(_) => "prefer-observed-dynamic", None => "strict-single-stream" }})).unwrap());
+            c.report = Some(serde_json::to_vec(&serde_json::json!({"backend":"rust-shared-memory-borrow","received":c.received.load(Ordering::Acquire),"passed":stats.error.is_none(),"errors":stats.error.iter().collect::<Vec<_>>(),"threadStopped":true,"threadId":stats.thread_id,"block":stats.block.map(|b|format!("0x{b:x}")),"firstSequence":stats.first,"lastSequence":stats.last,"timing":{"units":"ms","stages":stages},"tails":stats.tails,"tailOverflow":stats.tails_overflow,"receiverPcmCopies":0,"streams":routes,"recycledRoutes":stats.routes.as_ref().map_or(0, |r| r.recycled_routes),"capacityDrops":stats.routes.as_ref().map_or(0, |r| r.capacity_drops),"staleSourceDrops":stats.routes.as_ref().map_or(0, |r| r.live.stale_source_drops.load(Ordering::Acquire)),"backpressureDrops":stats.backpressure_drops.load(Ordering::Acquire),"discontinuities":stats.discontinuities.load(Ordering::Acquire)+stats.routes.as_ref().map_or(0, |r| r.live.discontinuities.load(Ordering::Acquire)),"resyncCount":stats.resync_count.load(Ordering::Acquire)+stats.routes.as_ref().map_or(0, |r| r.live.resync_count.load(Ordering::Acquire)),"policy":match stats.routes.as_ref() { Some(r) if r.submit_all => "unified-all-streams", Some(_) => "prefer-observed-dynamic", None => "strict-single-stream" }})).unwrap());
         }
         let bytes = c.report.as_ref().unwrap();
         if !out.is_null() && len > bytes.len() { unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(),out,bytes.len()); *out.add(bytes.len())=0; } }
@@ -1381,11 +1414,154 @@ mod tests {
         for frames in [r#""framesUniform":480"#, r#""frames":[480,480]"#] {
             let text = packet(frames);
             let d: Descriptor = serde_json::from_str(&text).unwrap();
-            assert_eq!(validate(&d, 3904, 480, Some(0x123), Some(1)), Ok(0x123));
+            assert_eq!(
+                validate(&d, 3904, 480, Some(0x123), Some(1)),
+                Ok((0x123, false))
+            );
             assert!(validate(&d, 3903, 480, None, None).is_err());
             assert!(validate(&d, 3904, 480, Some(0x456), None).is_err());
-            assert!(validate(&d, 3904, 480, None, Some(2)).is_err());
+            assert_eq!(validate(&d, 3904, 480, None, Some(2)), Ok((0x123, true)));
+            assert_eq!(validate(&d, 3904, 480, None, Some(0)), Ok((0x123, true)));
         }
+    }
+
+    #[test]
+    fn priority_route_resyncs_across_single_sequence_gap() {
+        let mut routes = PriorityRoutes::new([1; 16], 4, 1_000_000);
+        routes.submit_all = true;
+        for seq in (0u64..10).chain(11u64..=30) {
+            assert_eq!(
+                route_packet(&mut routes, 0x100, seq, 100 + seq),
+                Some((0, true))
+            );
+        }
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+        assert_eq!(routes.routes[0].last, Some(30));
+    }
+
+    #[test]
+    fn receiver_run_recovers_from_backpressure_burst_and_fails_on_fatal() {
+        struct StubSink {
+            calls: AtomicU64,
+            accepted: AtomicU64,
+            mode: i32, // -2 = 10-block backpressure burst, -1 = fatal on call 2
+        }
+        unsafe extern "C" fn stub_submit(
+            ctx: *mut c_void,
+            _seq: u64,
+            _count: u32,
+            _data: *const u8,
+            _len: usize,
+        ) -> i32 {
+            let sink = unsafe { &*(ctx as *const StubSink) };
+            let n = sink.calls.fetch_add(1, Ordering::Relaxed);
+            if sink.mode == -2 && (2..12).contains(&n) {
+                return -2;
+            }
+            if sink.mode == -1 && n == 2 {
+                return -1;
+            }
+            sink.accepted.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        // Allocate an in-memory ring buffer matching the exact NSP v1 wire layout.
+        let mut ring = vec![0u8; RING];
+        let header_words = [0x3150534eu32, 1, CAP as u32, SLOT as u32];
+        for (i, word) in header_words.iter().enumerate() {
+            ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+
+        let write_slot = |ring: &mut [u8], slot_idx: usize, seq: u64| {
+            let base = 16 + (slot_idx % CAP) * SLOT;
+            let hdr = format!(
+                r#"{{"block":"0x123","sequence":{seq},"count":1,"captureQpcNs":{seq},"copyDoneQpcNs":{seq},"sendQpcNs":{seq},"framesUniform":480}}"#
+            );
+            let payload_len = 32 + 480 * 4;
+            ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
+            ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+            ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr.as_bytes());
+            let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
+            ready.store(1, Ordering::Release);
+        };
+
+        // 1. Backpressure burst (-2 for 10 blocks) + sequence drop (skip seq=10):
+        //    push 15 packets (fits in CAP=16 slots), then stop cleanly.
+        let seqs: Vec<u64> = (0u64..10).chain(11u64..16).collect();
+        for (idx, &seq) in seqs.iter().enumerate() {
+            write_slot(&mut ring, idx, seq);
+        }
+        let sink = StubSink {
+            calls: AtomicU64::new(0),
+            accepted: AtomicU64::new(0),
+            mode: -2,
+        };
+        let map = Arc::new(Mapping {
+            handle: 0,
+            event: 0,
+            view: ring.as_ptr() as usize,
+        });
+        let stopping = Arc::new(AtomicBool::new(true));
+        let received = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let stats = run(
+            Arc::new(AtomicI32::new(-1)),
+            Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            map,
+            stopping,
+            received.clone(),
+            failed.clone(),
+            std::ptr::from_ref(&sink) as usize,
+            Submission::Plain(stub_submit),
+            480,
+            1_000_000_000,
+            false,
+            false,
+            Statistics::new(),
+        );
+        assert!(stats.error.is_none(), "unexpected error: {:?}", stats.error);
+        assert!(!failed.load(Ordering::Acquire));
+        assert_eq!(received.load(Ordering::Acquire), 15);
+        assert_eq!(stats.backpressure_drops.load(Ordering::Acquire), 10);
+        assert_eq!(stats.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(stats.resync_count.load(Ordering::Acquire), 1);
+        assert_eq!(sink.accepted.load(Ordering::Relaxed), 5);
+
+        // 2. Fatal -1 submit must still fail closed.
+        for idx in 0..4u64 {
+            write_slot(&mut ring, idx as usize, idx);
+        }
+        let fatal_sink = StubSink {
+            calls: AtomicU64::new(0),
+            accepted: AtomicU64::new(0),
+            mode: -1,
+        };
+        let map = Arc::new(Mapping {
+            handle: 0,
+            event: 0,
+            view: ring.as_ptr() as usize,
+        });
+        let stopping = Arc::new(AtomicBool::new(true));
+        let received = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let stats = run(
+            Arc::new(AtomicI32::new(-1)),
+            Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            map,
+            stopping,
+            received,
+            failed.clone(),
+            std::ptr::from_ref(&fatal_sink) as usize,
+            Submission::Plain(stub_submit),
+            480,
+            1_000_000_000,
+            false,
+            false,
+            Statistics::new(),
+        );
+        assert!(stats.error.is_some());
+        assert!(failed.load(Ordering::Acquire));
     }
     #[test]
     fn reject_ambiguous_and_variable_frames() {

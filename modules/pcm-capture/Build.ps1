@@ -22,6 +22,10 @@ if($Test){
  if($LASTEXITCODE){throw 'PCM ingress test build failed'}
  & "$out/ingress-test.exe"
  if($LASTEXITCODE){throw 'PCM ingress test failed'}
+ & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE "$PSScriptRoot/test_pcm_ingress_recovery.cpp" "$root/modules/audio-backends/src/sinc_resampler.cpp" -lavrt -static-libstdc++ -static-libgcc -o "$out/test-pcm-ingress-recovery.exe"
+ if($LASTEXITCODE){throw 'PCM ingress recovery test build failed'}
+ & "$out/test-pcm-ingress-recovery.exe"
+ if($LASTEXITCODE){throw 'PCM ingress recovery test failed'}
  & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE "$PSScriptRoot/profile_select_test.cpp" -static-libstdc++ -static-libgcc -o "$out/profile-select-test.exe"
  if($LASTEXITCODE){throw 'PCM profile test build failed'}
  & "$out/profile-select-test.exe"

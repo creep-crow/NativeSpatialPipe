@@ -121,7 +121,7 @@ int32_t nsp_asio_submit(nsp_asio_handle h,uint64_t first,const float* samples,ui
 });}
 int32_t nsp_asio_prime(nsp_asio_handle h){return Guard([&]() -> int32_t {
     if(auto e=Check(h))return e;
-    if(!h->device.IsStarted()||h->primed||!h->queue.EndFrame())return Fail(NSP_ASIO_STATE,"Prime requires started device, PCM and an unprimed session");
+    if(h->primed||!h->queue.EndFrame())return Fail(NSP_ASIO_STATE,"Prime requires PCM and an unprimed session");
     return DeviceCall(h,[&]{h->device.Prime(h->queue);h->primed=true;});
 });}
 int32_t nsp_asio_service(nsp_asio_handle h){return Guard([&]{

@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#if defined(_WIN32)
 #include <windows.h>
 #include <wrl/client.h>
+#endif
 #include <string>
 #include <stdexcept>
 #include <utility>
 #include <algorithm>
 #include <cwctype>
 namespace spatial {
-using Microsoft::WRL::ComPtr;
 inline std::wstring Lowercase(std::wstring s) { std::transform(s.begin(),s.end(),s.begin(),towlower); return s; }
+#if defined(_WIN32)
+using Microsoft::WRL::ComPtr;
 inline void ThrowIfFailed(HRESULT hr,const char* what) { if (FAILED(hr)) throw std::runtime_error(std::string(what)+" HRESULT="+std::to_string(static_cast<unsigned>(hr))); }
 class ComApartment {
 public:
@@ -30,4 +33,5 @@ public:
     WinHandle(const WinHandle&)=delete;
     WinHandle& operator=(const WinHandle&)=delete;
 };
+#endif
 }
