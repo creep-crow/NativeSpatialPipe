@@ -1,8 +1,7 @@
 param([string]$Installation='',[switch]$SkipHookBuild,[switch]$FsaOnly,[string]$LlvmBin='', [string]$TelemetryPython='',[switch]$MediaFoundation)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
-$llvm=if($LlvmBin){$LlvmBin}else{Join-Path $root 'work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin'}
-if(-not(Test-Path "$llvm/clang.exe")){$llvm=Join-Path $root 'work/lsac-toolchain/llvm-mingw-20261006-ucrt-x86_64/bin'}
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang.exe','llvm-windres.exe'
 $clang=Join-Path $llvm 'clang.exe'
 $destination=Join-Path $root 'build/fsa-integration'
 $bin=Join-Path $destination 'bin'

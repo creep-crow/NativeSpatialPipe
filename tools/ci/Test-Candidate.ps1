@@ -6,6 +6,8 @@ New-Item -ItemType Directory -Force build/ci-logs | Out-Null
 New-Item -ItemType Directory -Force build/zig-scheduler | Out-Null
 Start-Transcript build/ci-logs/contracts.txt
 try {
+ & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
+ if($LASTEXITCODE){throw 'LLVM toolchain resolver regression tests failed'}
  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product
  if($LASTEXITCODE){throw 'Zig unit tests failed'}
  $env:NSP_SCHEDULER_TEST_EXE=Join-Path $root 'build/nsp-product/nsp-scheduler.exe'

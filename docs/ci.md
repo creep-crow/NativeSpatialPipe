@@ -24,7 +24,7 @@ During `tools/ci/Test-Candidate.ps1`, it runs Zig units, scheduler and web
 contracts, Python `unittest` suites across `modules/pipeline-init`,
 `modules/telemetry`, `modules/croksor`, `tools/edid-probe`, and
 `modules/visualization-contract`, synthetic profile extraction, `test-contrast.js`,
-all 21 offline frontend JavaScript tests via `npm run test:offline` (excluding
+all 22 offline frontend JavaScript tests via `npm run test:offline` (excluding
 `test-navigation-fixture.js` and replay-dependent `test-spatial-pattern.js`),
 and `node --test modules/browser-identity/atomic-file.test.mjs`. It also runs the
 source/boundary (`tools/ci/Verify-Candidate.py`) and Markdown checks before and
