@@ -4790,7 +4790,7 @@
       "path": "modules/visualization-frontend/navigation-core.js",
       "sourcePath": "modules/visualization-frontend/navigation-core.js",
       "sourceSha256": "aeb91d6f571fc821a7abefc2ee45a3cec927c1aed7898ad82fa9e0d001c02cee",
-      "sha256": "aeb91d6f571fc821a7abefc2ee45a3cec927c1aed7898ad82fa9e0d001c02cee"
+      "sha256": "2e75a224486677db466574d222ff4cec9837dc88acaf64036c85113492fc4e70"
     },
     {
       "path": "modules/visualization-frontend/navigation-forecast.js",
@@ -4947,7 +4947,7 @@
       "path": "modules/visualization-frontend/test-registration.js",
       "sourcePath": "modules/visualization-frontend/test-registration.js",
       "sourceSha256": "e6b0df6fc99931629ccdea317c8fa91c51d6bee310b222144e00d2105f24bbf6",
-      "sha256": "e6b0df6fc99931629ccdea317c8fa91c51d6bee310b222144e00d2105f24bbf6"
+      "sha256": "4ef398f294a2bbee404dc007857688f008c0d6a2644c64164ef677bd7f55fe71"
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
