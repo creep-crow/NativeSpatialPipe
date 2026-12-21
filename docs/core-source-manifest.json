@@ -1333,7 +1333,7 @@
       "path": "modules/fsa-integration/Build-Integration.ps1",
       "sourcePath": "modules/fsa-integration/Build-Integration.ps1",
       "sourceSha256": "30bf81e24dcea3eabcf8fb9f80e91ea809f2f5073342aef285afdb44b8fbeebe",
-      "sha256": "b3263e0b9d08db6a2c548ae937fd4a3258e1af6f502a685fb443e13ed3a31d42",
+      "sha256": "ff71f72c9baf2065bad879b0d79df7137d4935e9cc1f0a07a868cfb84b2f3173",
       "adaptations": [
         "Omit private enumeration builder and local installation default"
       ]
@@ -1642,7 +1642,7 @@
       "path": "modules/fsa-integration/native/popup_test.c",
       "sourcePath": "modules/fsa-integration/native/popup_test.c",
       "sourceSha256": "0f6b0b6cff06a40ebbd2534875ee256ee561219a193a7ec8cb37aa8820505bdd",
-      "sha256": "0f6b0b6cff06a40ebbd2534875ee256ee561219a193a7ec8cb37aa8820505bdd"
+      "sha256": "b9d97ffa2c6af1748532234439c0c95c68a20f7573c4c29d633aa6418057f077"
     },
     {
       "path": "modules/fsa-integration/native/profile_store.h",
