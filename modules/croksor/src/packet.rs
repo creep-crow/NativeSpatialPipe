@@ -2071,8 +2071,19 @@ impl Pipeline {
         }
         #[cfg(feature = "aoip-output")]
         if let Some(m) = &self.aoip {
-            self.report.push_str(&format!(",\"aoipOutput\":{{\"mode\":\"native-pool\",\"fault\":{},\"acceptedBlocks\":{},\"recycledBlocks\":{},\"sentPackets\":{},\"drained\":{},\"txLatencyNs\":4000000,\"clockMatching\":\"not-yet-implemented\"}}",
-                m.fault.load(Ordering::Acquire),m.accepted.load(Ordering::Relaxed),m.recycled.load(Ordering::Relaxed),m.sent.load(Ordering::Relaxed),m.drained.load(Ordering::Acquire)));
+            self.report.push_str(&format!(
+                ",\"aoipOutput\":{{\"mode\":\"native-pool\",\"fault\":{},\"acceptedBlocks\":{},\"recycledBlocks\":{},\"sentPackets\":{},\"overflows\":{},\"underflows\":{},\"silencePackets\":{},\"drained\":{},\"txLatencyNs\":4000000,\"clockMatching\":\"asrc-pi\",\"mmcssRegistered\":{},\"mmcssReverted\":{}}}",
+                m.fault.load(Ordering::Acquire),
+                m.accepted.load(Ordering::Relaxed),
+                m.recycled.load(Ordering::Relaxed),
+                m.sent.load(Ordering::Relaxed),
+                m.overflows.load(Ordering::Relaxed),
+                m.underflows.load(Ordering::Relaxed),
+                m.silence_packets.load(Ordering::Relaxed),
+                m.drained.load(Ordering::Acquire),
+                m.mmcss_registered.load(Ordering::Acquire),
+                m.mmcss_reverted.load(Ordering::Acquire),
+            ));
         }
         self.report.push_str(&format!(
             ",\"outputLayout\":\"{}\",\"outputChannels\":{}",

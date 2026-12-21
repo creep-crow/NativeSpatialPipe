@@ -2,13 +2,23 @@
 //! bounded channel; only the network thread touches Source or flow cursors.
 use super::{
     Block,
-    network::{MAX_FLOWS, Prepared, Source},
+    network::{Error, MAX_FLOWS, Prepared, Source},
 };
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError},
 };
+
+const SAMPLE_RATE_HZ: f64 = 48_000.0;
+const TIMELINE_HISTORY: usize = 64;
+const ASRC_MAX_PPM: f64 = 150e-6;
+const ASRC_MAX_SLEW_PER_SEC: f64 = 20e-6;
+const PI_ZETA: f64 = 0.9;
+const PI_OMEGA_N: f64 = 0.1;
+const PI_LPF_TAU_SEC: f64 = 0.5;
+const PI_KP: f64 = 2.0 * PI_ZETA * PI_OMEGA_N / SAMPLE_RATE_HZ;
+const PI_KI: f64 = PI_OMEGA_N * PI_OMEGA_N / SAMPLE_RATE_HZ;
 
 pub enum Message {
     Block {
@@ -39,7 +49,10 @@ pub struct Metrics {
     pub drained: AtomicBool,
     pub silence_packets: AtomicU64,
     pub underflows: AtomicU64,
+    pub overflows: AtomicU64,
     pub clock_jumps: AtomicU64,
+    pub mmcss_registered: AtomicBool,
+    pub mmcss_reverted: AtomicBool,
 }
 // Output fault codes: 1=handoff unavailable, 2=pool contract,
 // 4=invalid anchor range, 5=unsupported format. Recoverable source gaps and
@@ -80,10 +93,12 @@ impl Publisher {
             block,
         }) {
             Ok(()) => Ok(()),
-            Err(
-                TrySendError::Full(Message::RoutedBlock { block, .. })
-                | TrySendError::Disconnected(Message::RoutedBlock { block, .. }),
-            ) => {
+            Err(TrySendError::Full(Message::RoutedBlock { block, .. })) => {
+                recycle(block);
+                self.metrics.overflows.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(TrySendError::Disconnected(Message::RoutedBlock { block, .. })) => {
                 recycle(block);
                 self.metrics.fail(1);
                 Ok(())
@@ -111,10 +126,12 @@ impl Publisher {
             block,
         }) {
             Ok(()) => Ok(()),
-            Err(
-                TrySendError::Full(Message::Block { block, .. })
-                | TrySendError::Disconnected(Message::Block { block, .. }),
-            ) => {
+            Err(TrySendError::Full(Message::Block { block, .. })) => {
+                recycle(block);
+                self.metrics.overflows.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(TrySendError::Disconnected(Message::Block { block, .. })) => {
                 recycle(block);
                 self.metrics.fail(1);
                 Ok(())
@@ -128,16 +145,32 @@ struct Flow {
     started: bool,
     next_ts: Option<u64>,
 }
+#[derive(Clone, Copy)]
+struct TimelineSegment {
+    net_ts: u64,
+    frames: usize,
+    src_pos: f64,
+    step: f64,
+}
 pub struct Adapter {
     source: Source,
     rx: Receiver<Message>,
     metrics: Arc<Metrics>,
     prebuffer: usize,
     channels: usize,
-    capacity: usize,
     flows: [Option<Flow>; MAX_FLOWS],
     prepared: [Option<(Option<Prepared>, u64)>; MAX_FLOWS],
     anchor: Option<(u64, u64)>,
+    timeline: [Option<TimelineSegment>; TIMELINE_HISTORY],
+    timeline_head: usize,
+    timeline_next_net: Option<u64>,
+    timeline_next_src: f64,
+    asrc_ratio: f64,
+    pi_error_lpf: f64,
+    pi_integral: f64,
+    pi_packets: u64,
+    input_frame_offset: u64,
+    seen_overflows: u64,
     epoch: u64,
 }
 impl Adapter {
@@ -157,12 +190,140 @@ impl Adapter {
             metrics,
             prebuffer,
             channels,
-            capacity,
             flows: std::array::from_fn(|_| None),
             prepared: [None; MAX_FLOWS],
             anchor: None,
+            timeline: [None; TIMELINE_HISTORY],
+            timeline_head: 0,
+            timeline_next_net: None,
+            timeline_next_src: 0.0,
+            asrc_ratio: 1.0,
+            pi_error_lpf: 0.0,
+            pi_integral: 0.0,
+            pi_packets: 0,
+            input_frame_offset: 0,
+            seen_overflows: 0,
             epoch: 0,
         })
+    }
+    fn reset_asrc_state(&mut self) {
+        self.timeline.fill(None);
+        self.timeline_head = 0;
+        self.timeline_next_net = None;
+        self.timeline_next_src = 0.0;
+        self.asrc_ratio = 1.0;
+        self.pi_error_lpf = 0.0;
+        self.pi_integral = 0.0;
+        self.pi_packets = 0;
+    }
+    fn anchor_timeline(&mut self, net_ts: u64, src_cursor: u64) {
+        self.reset_asrc_state();
+        self.timeline_next_net = Some(net_ts);
+        self.timeline_next_src = src_cursor as f64;
+    }
+    fn find_segment(&self, net_ts: u64, frames: usize) -> Option<TimelineSegment> {
+        self.timeline
+            .iter()
+            .flatten()
+            .copied()
+            .find(|seg| seg.net_ts == net_ts && seg.frames == frames)
+    }
+    fn lookup_or_extrapolate_src_pos(&self, net_ts: u64) -> Option<f64> {
+        for seg in self.timeline.iter().flatten() {
+            if net_ts >= seg.net_ts && net_ts < seg.net_ts + seg.frames as u64 {
+                return Some(seg.src_pos + ((net_ts - seg.net_ts) as f64) * seg.step);
+            }
+        }
+        if let Some(next_net) = self.timeline_next_net {
+            if net_ts >= next_net {
+                return Some(
+                    self.timeline_next_src + ((net_ts - next_net) as f64) * self.asrc_ratio,
+                );
+            }
+        }
+        None
+    }
+    fn record_segment(&mut self, seg: TimelineSegment) {
+        self.timeline[self.timeline_head] = Some(seg);
+        self.timeline_head = (self.timeline_head + 1) % TIMELINE_HISTORY;
+        self.timeline_next_net = Some(seg.net_ts + seg.frames as u64);
+        self.timeline_next_src = seg.src_pos + (seg.frames as f64) * seg.step;
+    }
+    fn sync_timeline_to_oldest(&mut self, oldest: u64) {
+        let oldest_f = oldest as f64;
+        for slot in self.timeline.iter_mut() {
+            if slot.is_some_and(|seg| seg.src_pos < oldest_f) {
+                *slot = None;
+            }
+        }
+        if self.timeline_next_src < oldest_f {
+            self.timeline_next_src = oldest_f;
+        }
+        self.prepared.fill(None);
+    }
+    fn update_pi(&mut self, frames: usize) {
+        if self.source.is_finished() {
+            return;
+        }
+        self.pi_packets = self.pi_packets.saturating_add(1);
+        if self.pi_packets < 2 {
+            return;
+        }
+        let dt = (frames as f64) / SAMPLE_RATE_HZ;
+        let fill = (self.source.next_frame() as f64) - self.timeline_next_src;
+        let error = fill - (self.prebuffer as f64);
+        let alpha = dt / (PI_LPF_TAU_SEC + dt);
+        self.pi_error_lpf += alpha * (error - self.pi_error_lpf);
+        let prop = PI_KP * self.pi_error_lpf;
+        let unclamped = prop + self.pi_integral;
+        let saturated_high = unclamped >= ASRC_MAX_PPM && self.pi_error_lpf > 0.0;
+        let saturated_low = unclamped <= -ASRC_MAX_PPM && self.pi_error_lpf < 0.0;
+        if !saturated_high && !saturated_low {
+            self.pi_integral = (self.pi_integral + PI_KI * self.pi_error_lpf * dt)
+                .clamp(-ASRC_MAX_PPM, ASRC_MAX_PPM);
+        }
+        let desired = (prop + self.pi_integral).clamp(-ASRC_MAX_PPM, ASRC_MAX_PPM);
+        let current = self.asrc_ratio - 1.0;
+        let max_step = ASRC_MAX_SLEW_PER_SEC * dt;
+        let next = (current + (desired - current).clamp(-max_step, max_step))
+            .clamp(-ASRC_MAX_PPM, ASRC_MAX_PPM);
+        self.asrc_ratio = 1.0 + next;
+    }
+    fn push_block(&mut self, first: u64, frames: usize, tail: bool, block: Box<Block>) {
+        let current_overflows = self.metrics.overflows.load(Ordering::Acquire);
+        let mut adjusted = first.wrapping_sub(self.input_frame_offset);
+        if first >= self.input_frame_offset
+            && adjusted > self.source.next_frame()
+            && current_overflows > self.seen_overflows
+        {
+            self.input_frame_offset = first - self.source.next_frame();
+            adjusted = self.source.next_frame();
+            self.seen_overflows = current_overflows;
+        }
+        match self.source.push(adjusted, frames, tail, block) {
+            Ok(()) => {}
+            Err(rejected) if rejected.error == Error::QueueFull => {
+                self.metrics.overflows.fetch_add(1, Ordering::Relaxed);
+                self.seen_overflows = self.metrics.overflows.load(Ordering::Acquire);
+                if let Some(oldest) = self.source.evict_oldest() {
+                    self.sync_timeline_to_oldest(oldest);
+                    if let Err(retry) = self.source.push(adjusted, frames, tail, rejected.block) {
+                        recycle(retry.block);
+                        self.metrics.fail(2);
+                        self.source.abort();
+                    }
+                } else {
+                    recycle(rejected.block);
+                    self.metrics.fail(2);
+                    self.source.abort();
+                }
+            }
+            Err(rejected) => {
+                recycle(rejected.block);
+                self.metrics.fail(2);
+                self.source.abort();
+            }
+        }
     }
     fn update(&self) {
         let (accepted, recycled, _) = self.source.counts();
@@ -191,11 +352,7 @@ impl Adapter {
                         recycle(block);
                         continue;
                     }
-                    if let Err(rejected) = self.source.push(first, frames, tail, block) {
-                        recycle(rejected.block);
-                        self.metrics.fail(2);
-                        self.source.abort();
-                    }
+                    self.push_block(first, frames, tail, block);
                 }
                 Ok(Message::RoutedBlock {
                     epoch,
@@ -208,11 +365,7 @@ impl Adapter {
                         recycle(block);
                         continue;
                     }
-                    if let Err(rejected) = self.source.push(first, frames, tail, block) {
-                        recycle(rejected.block);
-                        self.metrics.fail(2);
-                        self.source.abort();
-                    }
+                    self.push_block(first, frames, tail, block);
                 }
                 Ok(Message::Finish) => self.source.finish(),
                 Ok(Message::SelectEpoch { epoch }) => {
@@ -232,9 +385,12 @@ impl Adapter {
         self.update();
     }
     fn reset(&mut self) {
-        self.source = Source::new(self.channels, self.capacity).unwrap();
+        self.source.reset_in_place();
         self.prepared.fill(None);
         self.anchor = None;
+        self.reset_asrc_state();
+        self.input_frame_offset = 0;
+        self.seen_overflows = self.metrics.overflows.load(Ordering::Acquire);
         for flow in self.flows.iter_mut().flatten() {
             flow.index = self.source.add_flow(0).unwrap();
             flow.started = false;
@@ -297,34 +453,68 @@ impl Adapter {
                 return self.silence(flow, timestamp, frames, payload);
             }
             if let Some((network, source)) = self.anchor {
-                let target = source as i128 + timestamp as i128 - network as i128;
-                if !(0..=u64::MAX as i128).contains(&target) {
+                if timestamp < network {
                     return self.fail(4, "AoIP timestamp before anchor");
                 }
-                if self.source.seek(index, target as u64).is_err() {
+                let target = if let Some(pos) = self.lookup_or_extrapolate_src_pos(timestamp) {
+                    pos.floor() as u64
+                } else {
+                    let target = source as i128 + timestamp as i128 - network as i128;
+                    if !(0..=u64::MAX as i128).contains(&target) {
+                        return self.fail(4, "AoIP timestamp before anchor");
+                    }
+                    target as u64
+                };
+                if self.source.seek(index, target).is_err() {
                     return self.silence(flow, timestamp, frames, payload);
                 }
             } else {
-                self.anchor = Some((timestamp, self.source.cursor(index).unwrap()));
+                let cursor = self.source.cursor(index).unwrap();
+                self.anchor = Some((timestamp, cursor));
+                self.anchor_timeline(timestamp, cursor);
             }
             self.flows[flow].as_mut().unwrap().started = true;
         }
-        let available = self.source.available(index).unwrap();
-        if available == 0 && self.source.is_finished() {
-            return self.silence(flow, timestamp, frames, payload);
-        }
-        if available < frames as u64 && !self.source.is_finished() {
-            self.metrics.underflows.fetch_add(1, Ordering::Relaxed);
-            self.rebuffer();
+        let existing = self.find_segment(timestamp, frames);
+        let (src_pos, step, is_new_segment) = if let Some(seg) = existing {
+            (seg.src_pos, seg.step, false)
+        } else {
+            let src_pos = self
+                .lookup_or_extrapolate_src_pos(timestamp)
+                .unwrap_or(self.source.cursor(index).unwrap() as f64);
+            (src_pos, self.asrc_ratio, true)
+        };
+        if self.source.is_finished() && src_pos >= self.source.next_frame() as f64 {
+            let _ = self.source.seek(index, self.source.next_frame());
+            self.update();
             return self.silence(flow, timestamp, frames, payload);
         }
         let packet = match self
             .source
-            .prepare_s24_tail(index, frames, channels, payload)
+            .prepare_s24_resampled(index, src_pos, step, frames, channels, payload, true)
         {
             Ok(p) => p,
+            Err(Error::SourceUnavailable) if !self.source.is_finished() => {
+                self.metrics.underflows.fetch_add(1, Ordering::Relaxed);
+                self.rebuffer();
+                return self.silence(flow, timestamp, frames, payload);
+            }
+            Err(Error::SourceUnavailable) => {
+                let _ = self.source.seek(index, self.source.next_frame());
+                self.update();
+                return self.silence(flow, timestamp, frames, payload);
+            }
             Err(_) => return self.fail(2, "AoIP packet mapping or PCM invalid"),
         };
+        if is_new_segment {
+            self.record_segment(TimelineSegment {
+                net_ts: timestamp,
+                frames,
+                src_pos,
+                step,
+            });
+            self.update_pi(frames);
+        }
         self.prepared[flow] = Some((Some(packet), timestamp + frames as u64));
         Ok(true)
     }
@@ -353,6 +543,7 @@ impl Adapter {
         }
         self.prepared.fill(None);
         self.anchor = None;
+        self.reset_asrc_state();
     }
     pub fn commit(&mut self, flow: usize) {
         if let Some((packet, next)) = self.prepared.get_mut(flow).and_then(Option::take) {
@@ -535,5 +726,336 @@ mod tests {
         assert!(rx.try_recv().is_ok());
         assert_eq!(p.metrics.fault.load(Ordering::Acquire), 0);
         assert_eq!(p.metrics.silence_packets.load(Ordering::Acquire), 2);
+    }
+
+    fn decode_s24(bytes: &[u8]) -> i32 {
+        (((bytes[0] as i32) << 24) | ((bytes[1] as i32) << 16) | ((bytes[2] as i32) << 8)) >> 8
+    }
+
+    fn run_clock_skew_case(
+        channels: usize,
+        flow0_map: &[Option<usize>],
+        flow1_map: &[Option<usize>],
+        ppm: f64,
+    ) {
+        const BLOCK_FRAMES: usize = 480;
+        const FPP: usize = 32;
+        const PREBUFFER: usize = 960;
+        const TOTAL_SECONDS: usize = 600;
+        const TOTAL_NET_PACKETS: usize = (TOTAL_SECONDS * 48_000) / FPP;
+
+        let (tx, rx) = sync_channel(32);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(channels, 32, PREBUFFER, rx, metrics.clone()).unwrap();
+        let mut template = vec![0.0f32; BLOCK_FRAMES * channels];
+        for f in 0..BLOCK_FRAMES {
+            // 1000 Hz sine (exact 10 cycles per 480 frames at 48 kHz) and periodic ramp.
+            let sine = (2.0 * std::f64::consts::PI * 1000.0 * (f as f64) / 48_000.0).sin() * 0.5;
+            let ramp = ((f as f64) / 240.0 - 1.0) * 0.25;
+            for c in 0..channels {
+                template[f * channels + c] = if c % 2 == 0 { sine as f32 } else { ramp as f32 };
+            }
+        }
+        let (free_tx, free_rx) = sync_channel(40);
+        for _ in 0..40 {
+            free_tx
+                .send(Box::new(Block {
+                    channels,
+                    data: template.clone(),
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+
+        let mut payload0 = vec![0u8; FPP * flow0_map.len() * 3];
+        let mut payload1 = vec![0u8; FPP * flow1_map.len() * 3];
+        // Register both flows before audio starts so both observe the same anchor.
+        assert!(
+            adapter
+                .prepare(0, 0, FPP, flow0_map, 3, &mut payload0)
+                .unwrap()
+        );
+        assert!(
+            adapter
+                .prepare(1, 0, FPP, flow1_map, 3, &mut payload1)
+                .unwrap()
+        );
+
+        let mut next_input_frame: u64 = 0;
+
+        // Pre-fill target prebuffer (2 blocks = 960 frames) so playback starts cleanly without initial silence.
+        for _ in 0..2 {
+            let blk = free_rx.try_recv().unwrap();
+            publisher
+                .publish(next_input_frame, BLOCK_FRAMES, false, blk)
+                .unwrap();
+            next_input_frame += BLOCK_FRAMES as u64;
+        }
+
+        // Host produces at 48_000 * (1 + ppm * 1e-6) frames/sec relative to PTP network clock.
+        let host_rate = 1.0 + ppm * 1e-6;
+        let mut host_accum: f64 = 0.0;
+        let mut net_ts: u64 = 0;
+        let mut max_steady_fill_err: f64 = 0.0;
+
+        for pkt in 0..TOTAL_NET_PACKETS {
+            host_accum += (FPP as f64) * host_rate;
+            while host_accum >= BLOCK_FRAMES as f64 {
+                host_accum -= BLOCK_FRAMES as f64;
+                let blk = free_rx.try_recv().expect("free pool must not exhaust");
+                publisher
+                    .publish(next_input_frame, BLOCK_FRAMES, false, blk)
+                    .unwrap();
+                next_input_frame += BLOCK_FRAMES as u64;
+            }
+            assert!(
+                adapter
+                    .prepare(0, net_ts, FPP, flow0_map, 3, &mut payload0)
+                    .unwrap()
+            );
+            assert!(
+                adapter
+                    .prepare(1, net_ts, FPP, flow1_map, 3, &mut payload1)
+                    .unwrap()
+            );
+            // Verify 0-frame inter-flow phase alignment: channel 0 (flow0[0]) and channel 8 (flow1[0])
+            // carry identical even-channel sine waveforms and must match bit-for-bit.
+            for frame_idx in 0..FPP {
+                let s0 = decode_s24(&payload0[frame_idx * flow0_map.len() * 3..]);
+                let s1 = decode_s24(&payload1[frame_idx * flow1_map.len() * 3..]);
+                assert_eq!(
+                    s0, s1,
+                    "inter-flow phase skew at pkt {pkt} frame {frame_idx}"
+                );
+            }
+            adapter.commit(0);
+            adapter.commit(1);
+            net_ts += FPP as u64;
+
+            // After convergence (last 5 minutes), verify steady fill within +/-1 block (480 frames).
+            if pkt >= TOTAL_NET_PACKETS / 2 {
+                let fill = (adapter.source.next_frame() as f64) - adapter.timeline_next_src;
+                let err = (fill - PREBUFFER as f64).abs();
+                if err > max_steady_fill_err {
+                    max_steady_fill_err = err;
+                }
+            }
+        }
+
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.silence_packets.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+        assert!(
+            max_steady_fill_err <= BLOCK_FRAMES as f64,
+            "steady fill error {max_steady_fill_err} exceeded 1 block for {channels}ch at {ppm} ppm"
+        );
+
+        // Finish and verify clean EOF drain within 500 ms (24_000 frames = 750 packets).
+        publisher.tx.send(Message::Finish).unwrap();
+        let mut drain_packets = 0usize;
+        while !metrics.drained.load(Ordering::Acquire) && drain_packets < 750 {
+            assert!(
+                adapter
+                    .prepare(0, net_ts, FPP, flow0_map, 3, &mut payload0)
+                    .unwrap()
+            );
+            assert!(
+                adapter
+                    .prepare(1, net_ts, FPP, flow1_map, 3, &mut payload1)
+                    .unwrap()
+            );
+            adapter.commit(0);
+            adapter.commit(1);
+            net_ts += FPP as u64;
+            drain_packets += 1;
+        }
+        assert!(
+            metrics.drained.load(Ordering::Acquire),
+            "EOF failed to drain within 500 ms for {channels}ch at {ppm} ppm"
+        );
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn clock_skew_neg_100ppm_12ch_and_16ch_ten_minutes() {
+        let map_8: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_4: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+        let map_8b: [Option<usize>; 8] = std::array::from_fn(|i| Some(8 + i));
+        run_clock_skew_case(12, &map_8, &map_4, -100.0);
+        run_clock_skew_case(16, &map_8, &map_8b, -100.0);
+    }
+
+    #[test]
+    fn clock_skew_neg_50ppm_12ch_and_16ch_ten_minutes() {
+        let map_8: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_4: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+        let map_8b: [Option<usize>; 8] = std::array::from_fn(|i| Some(8 + i));
+        run_clock_skew_case(12, &map_8, &map_4, -50.0);
+        run_clock_skew_case(16, &map_8, &map_8b, -50.0);
+    }
+
+    #[test]
+    fn clock_skew_pos_50ppm_12ch_and_16ch_ten_minutes() {
+        let map_8: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_4: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+        let map_8b: [Option<usize>; 8] = std::array::from_fn(|i| Some(8 + i));
+        run_clock_skew_case(12, &map_8, &map_4, 50.0);
+        run_clock_skew_case(16, &map_8, &map_8b, 50.0);
+    }
+
+    #[test]
+    fn clock_skew_pos_100ppm_12ch_and_16ch_ten_minutes() {
+        let map_8: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_4: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+        let map_8b: [Option<usize>; 8] = std::array::from_fn(|i| Some(8 + i));
+        run_clock_skew_case(12, &map_8, &map_4, 100.0);
+        run_clock_skew_case(16, &map_8, &map_8b, 100.0);
+    }
+
+    #[test]
+    fn source_queue_full_evicts_oldest_without_fault() {
+        let (tx, rx) = sync_channel(16);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(2, 2, 32, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(8);
+        let mut pcm = [0u8; 32 * 2 * 3];
+        adapter
+            .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
+            .unwrap();
+        for i in 0..4u64 {
+            let b = Box::new(Block {
+                channels: 2,
+                data: vec![0.25 + (i as f32) * 0.1; 32 * 2],
+                recycle: free_tx.clone(),
+            });
+            publisher.publish(i * 32, 32, false, b).unwrap();
+        }
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 2);
+        // Two oldest blocks were evicted and recycled immediately.
+        assert!(free_rx.try_recv().is_ok());
+        assert!(free_rx.try_recv().is_ok());
+        assert!(
+            adapter
+                .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap()
+        );
+        assert!(pcm.iter().any(|&b| b != 0));
+        adapter.commit(0);
+    }
+
+    #[test]
+    fn burst_overflow_recovers_without_fault_or_block_leak() {
+        const CHANNELS: usize = 12;
+        const BLOCK_FRAMES: usize = 480;
+        const FPP: usize = 32;
+        const PREBUFFER: usize = 960;
+        const POOL_SIZE: usize = 64;
+
+        let (tx, rx) = sync_channel(32);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(CHANNELS, 32, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        for _ in 0..POOL_SIZE {
+            free_tx
+                .send(Box::new(Block {
+                    channels: CHANNELS,
+                    data: vec![0.25; BLOCK_FRAMES * CHANNELS],
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+        let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+        let mut payload_a = vec![0u8; FPP * 8 * 3];
+        let mut payload_b = vec![0u8; FPP * 4 * 3];
+
+        // Register flows before burst.
+        adapter
+            .prepare(0, 0, FPP, &map_a, 3, &mut payload_a)
+            .unwrap();
+        adapter
+            .prepare(1, 0, FPP, &map_b, 3, &mut payload_b)
+            .unwrap();
+
+        // Inject a 48-block burst faster than the 32-slot channel drains.
+        let mut first = 0u64;
+        for _ in 0..48 {
+            let mut blk = free_rx.try_recv().unwrap();
+            blk.data.fill(0.25);
+            publisher.publish(first, BLOCK_FRAMES, false, blk).unwrap();
+            first += BLOCK_FRAMES as u64;
+        }
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert!(metrics.overflows.load(Ordering::Acquire) > 0);
+
+        // Resume nominal 48 kHz pacing for 5 seconds (7500 packets of 32 frames).
+        let mut net_ts = 0u64;
+        let mut first_nonzero_packet: Option<usize> = None;
+        for pkt in 0..7500 {
+            if pkt % (BLOCK_FRAMES / FPP) == 0 {
+                let mut blk = free_rx.try_recv().unwrap();
+                blk.data.fill(0.5);
+                publisher.publish(first, BLOCK_FRAMES, false, blk).unwrap();
+                first += BLOCK_FRAMES as u64;
+            }
+            adapter
+                .prepare(0, net_ts, FPP, &map_a, 3, &mut payload_a)
+                .unwrap();
+            adapter
+                .prepare(1, net_ts, FPP, &map_b, 3, &mut payload_b)
+                .unwrap();
+            if first_nonzero_packet.is_none()
+                && payload_a.iter().any(|&b| b != 0)
+                && payload_b.iter().any(|&b| b != 0)
+            {
+                first_nonzero_packet = Some(pkt);
+            }
+            adapter.commit(0);
+            adapter.commit(1);
+            net_ts += FPP as u64;
+        }
+        // 50 ms at 48 kHz / 32 fpp = 75 packets.
+        assert!(
+            first_nonzero_packet.is_some_and(|p| p < 75),
+            "valid PCM did not resume within 50 ms: {first_nonzero_packet:?}"
+        );
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+        // Finish and drain so all blocks return to the free pool.
+        publisher.tx.send(Message::Finish).unwrap();
+        let mut guard = 0;
+        while !metrics.drained.load(Ordering::Acquire) && guard < 2000 {
+            adapter
+                .prepare(0, net_ts, FPP, &map_a, 3, &mut payload_a)
+                .unwrap();
+            adapter
+                .prepare(1, net_ts, FPP, &map_b, 3, &mut payload_b)
+                .unwrap();
+            adapter.commit(0);
+            adapter.commit(1);
+            net_ts += FPP as u64;
+            guard += 1;
+        }
+        assert!(metrics.drained.load(Ordering::Acquire));
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, POOL_SIZE, "leaked recycled blocks");
     }
 }
