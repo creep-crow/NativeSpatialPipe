@@ -2,6 +2,7 @@
 #include "asio_test_driver.h"
 #include "asio_output_c.h"
 #include "asio_format.h"
+#include "sinc_resampler.h"
 #include "tpdf_dither.h"
 #include <algorithm>
 #include <atomic>
@@ -273,10 +274,17 @@ int main(){
                 return static_cast<float>(std::sin(kTwoPi * 1000.0 * static_cast<double>(f) / 48000.0));
             };
             auto expectedSine = [&](std::uint64_t outFrame, double rate) -> float {
-                const double pos = static_cast<double>(outFrame) * (48000.0 / rate);
-                const auto a = static_cast<std::uint64_t>(pos);
-                const double frac = pos - std::floor(pos);
-                return static_cast<float>(sineAt48k(a) * (1.0 - frac) + sineAt48k(a + 1) * frac);
+                if (std::abs(rate - 48000.0) <= 0.1) return sineAt48k(outFrame);
+                const double step = 48000.0 / rate;
+                const double pos = static_cast<double>(outFrame) * step;
+                float out[1]{};
+                float frame[1]{};
+                spatial::HighQualitySinc::Sample(pos, step, 1, [&](std::int64_t f) -> const float* {
+                    if (f < 0) return nullptr;
+                    frame[0] = sineAt48k(static_cast<std::uint64_t>(f));
+                    return frame;
+                }, out);
+                return out[0];
             };
             std::vector<float> sinePcm(16384 * 2);
             for (std::uint64_t f = 0; f < 16384; ++f) {

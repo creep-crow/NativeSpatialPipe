@@ -61,7 +61,11 @@ int main() {
   assert(freed == SpatialSubmitter::maxFrames &&
          submit->credits == SpatialSubmitter::maxFrames);
   assert(!freedOnConsumer && submit->capacity(1));
-  constexpr UINT64 count = 200000;
+  constexpr UINT64 count = 1000000;
+  constexpr UINT32 payloadSamples = 480;
+  constexpr size_t tightCredits = 16;
+  view.samples = payloadSamples;
+  submit->credits.store(tightCredits, std::memory_order_seq_cst);
   UINT64 first = context.next;
   std::thread consumer([&] {
     consumerThread = GetCurrentThreadId();
@@ -73,7 +77,7 @@ int main() {
         assert(submit->retireActive());
         i++;
         pending = true;
-        if (i % 64 == 0) {
+        if (i % 4 == 0) {
           SetEvent(submit->recycleEvent);
           submit->notifyCapacity();
           pending = false;
@@ -87,26 +91,35 @@ int main() {
         std::this_thread::yield();
       }
     }
-    if (pending)
+    if (pending) {
       SetEvent(submit->recycleEvent);
+      submit->notifyCapacity();
+    }
   });
+  UINT64 timeouts = 0;
   for (UINT64 i = 0; i < count; i++) {
-    while (!submit->capacity(1)) {
-      signal->armed = true;
-      if (submit->capacity(1)) {
-        signal->armed = false;
+    while (!submit->capacity(payloadSamples)) {
+      signal->armed.store(true, std::memory_order_seq_cst);
+      if (submit->capacity(payloadSamples)) {
+        signal->armed.store(false, std::memory_order_relaxed);
         break;
       }
-      assert(WaitForSingleObject(signal->event, 5000) == WAIT_OBJECT_0);
+      DWORD waited = WaitForSingleObject(signal->event, 500);
+      if (waited != WAIT_OBJECT_0)
+        timeouts++;
+      assert(waited == WAIT_OBJECT_0);
     }
     assert(submit->enqueue(view) == S_OK);
   }
   consumer.join();
   submit->stop();
-  assert(freed == first + count && !freedOnConsumer);
+  assert(timeouts == 0 && freed == first + count && !freedOnConsumer);
   assert(submit->queue.producerSize() == 0 &&
          submit->retired.producerSize() == 0);
-  puts("{\"ownershipCreditsBounded\":true,\"capacityWakePassed\":true,"
-       "\"consumerFrees\":0,\"framesReclaimed\":208192,"
-       "\"concurrentSequencePassed\":true}");
+  printf("{\"ownershipCreditsBounded\":true,\"capacityWakePassed\":true,"
+         "\"consumerFrees\":0,\"watchdogTimeouts\":%llu,\"framesReclaimed\":%llu,"
+         "\"payloadSamples\":%u,\"tightCredits\":%zu,"
+         "\"concurrentSequencePassed\":true}\n",
+         (unsigned long long)timeouts, (unsigned long long)freed.load(),
+         payloadSamples, tightCredits);
 }
