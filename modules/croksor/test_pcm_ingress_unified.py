@@ -92,12 +92,23 @@ def _wait_until(predicate, timeout_s: float = 5.0) -> bool:
     return predicate()
 
 
+def _build_tone_buffer(channels: int, first_frame: int, amplitude: float):
+    buf = (ctypes.c_float * (480 * channels))()
+    for frame in range(480):
+        phase = 2.0 * math.pi * 440.0 * (first_frame + frame) / 48000.0
+        val = amplitude * math.sin(phase)
+        base = frame * channels
+        for ch in range(channels):
+            buf[base + ch] = val
+    return buf
+
+
 @unittest.skipUnless(
     sys.platform == "win32" and INGRESS_DLL.is_file() and CROKSOR_DLL.is_file(),
     "Requires built Windows NSP.PcmIngress.dll and nsp_croksor.dll",
 )
 class PcmIngressUnifiedRenderTests(unittest.TestCase):
-    def test_14ch_16ch_and_subsequent_audio_render_end_to_end(self) -> None:
+    def _run_unified_session(self, out_name: str, scenario) -> tuple[dict, bytes]:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateFileMappingW.argtypes = [
             ctypes.c_void_p,
@@ -183,7 +194,7 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
         self.assertTrue(submit_leased_addr)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            out_path = Path(tmpdir) / "unified-pcm-14-16.f32"
+            out_path = Path(tmpdir) / out_name
             pipeline = croksor_lib.nsp_pipeline_create_unified_v3(
                 64,
                 0,
@@ -200,7 +211,9 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
             )
             self.assertTrue(pipeline)
 
-            mapping_name = f"Local\\NSP-Unified-14-16-{os.getpid()}-{time.time_ns()}"
+            mapping_name = (
+                f"Local\\NSP-Unified-{out_name}-{os.getpid()}-{time.time_ns()}"
+            )
             event_name = f"{mapping_name}-ready"
             ring_bytes = ctypes.sizeof(PcmRing)
             mapping = kernel32.CreateFileMappingW(
@@ -233,19 +246,45 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
                 )
                 self.assertTrue(ingress)
 
+                def read_ingress_stats() -> dict:
+                    buf = ctypes.create_string_buffer(4096)
+                    ingress_lib.nsp_pcm_ingress_stats(ingress, buf, len(buf))
+                    return json.loads(buf.value.decode("utf-8"))
+
+                def read_unified_stats() -> dict:
+                    buf = ctypes.create_string_buffer(16384)
+                    written = croksor_lib.nsp_pipeline_unified_stats(
+                        pipeline, buf, len(buf)
+                    )
+                    self.assertGreater(written, 0)
+                    return json.loads(buf.raw[:written].decode("utf-8"))
+
+                def wait_for(
+                    description: str, predicate, timeout_s: float = 5.0
+                ) -> None:
+                    if not _wait_until(predicate, timeout_s=timeout_s):
+                        self.fail(
+                            f"Timed out waiting for {description}; "
+                            f"ingress={read_ingress_stats()}, "
+                            f"unified={read_unified_stats()}"
+                        )
+
                 slot_index = 0
 
-                def publish_block(
+                def stage_block(
                     generation: int,
                     sample_rate: int,
                     channels: int,
                     mask: int,
                     first_frame: int,
                     amplitude: float,
-                ) -> None:
+                ) -> PcmSlot:
                     nonlocal slot_index
                     slot = ring.blocks[slot_index % PCM_SLOTS]
-                    self.assertTrue(_wait_until(lambda: slot.ready == 0))
+                    wait_for(
+                        f"ring slot {slot_index % PCM_SLOTS} free",
+                        lambda: slot.ready == 0,
+                    )
                     desc = slot.descriptor
                     desc.size = ctypes.sizeof(PcmDescriptor)
                     desc.sourcePid = os.getpid()
@@ -257,58 +296,43 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
                     desc.frames = 480
                     desc.streamId = 100
                     desc.firstSourceFrame = first_frame
-                    for frame in range(480):
-                        phase = 2.0 * math.pi * 440.0 * (first_frame + frame) / 48000.0
-                        val = amplitude * math.sin(phase)
-                        base = frame * channels
-                        for ch in range(channels):
-                            slot.pcm[base + ch] = val
+                    tone = _build_tone_buffer(channels, first_frame, amplitude)
+                    ctypes.memmove(slot.pcm, tone, ctypes.sizeof(tone))
+                    slot_index += 1
+                    return slot
+
+                def publish_block(
+                    generation: int,
+                    sample_rate: int,
+                    channels: int,
+                    mask: int,
+                    first_frame: int,
+                    amplitude: float,
+                ) -> None:
+                    slot = stage_block(
+                        generation, sample_rate, channels, mask, first_frame, amplitude
+                    )
                     slot.ready = 1
                     kernel32.SetEvent(event)
-                    slot_index += 1
 
-                # 1. Synthetic 14-channel (9.1.6-14ch) input.
-                for block in range(2):
-                    publish_block(1, 48000, 14, 0x2D6FF, block * 480, 0.2)
-                # 2. Synthetic 16-channel (9.1.6-16ch) input.
-                for block in range(2):
-                    publish_block(2, 48000, 16, 0x3F6FF, block * 480, 0.2)
-                # 3. Unsupported speaker mask (0x40000) rejected without killing worker.
-                publish_block(3, 48000, 1, 0x40000, 0, 0.2)
-                # 4. Subsequent stereo PCM audio continues cleanly.
-                for block in range(2):
-                    publish_block(4, 48000, 2, 0x3, block * 480, 0.25)
+                def publish_burst(
+                    blocks: list[tuple[int, int, int, int, int, float]],
+                ) -> None:
+                    self.assertLessEqual(len(blocks), PCM_SLOTS)
+                    staged = [stage_block(*spec) for spec in blocks]
+                    # Mark slots ready in reverse order so PcmIngress cannot begin
+                    # consuming slot 0 until every block in the burst is staged.
+                    for slot in reversed(staged):
+                        slot.ready = 1
+                    kernel32.SetEvent(event)
 
-                def read_ingress_stats() -> dict:
-                    buf = ctypes.create_string_buffer(4096)
-                    ingress_lib.nsp_pcm_ingress_stats(ingress, buf, len(buf))
-                    return json.loads(buf.value.decode("utf-8"))
-
-                self.assertTrue(
-                    _wait_until(lambda: read_ingress_stats()["submittedBlocks"] >= 6)
+                scenario(
+                    publish_block,
+                    publish_burst,
+                    read_ingress_stats,
+                    read_unified_stats,
+                    wait_for,
                 )
-                istats = read_ingress_stats()
-                self.assertEqual(istats["error"], 0, istats)
-                self.assertEqual(istats["submittedBlocks"], 6, istats)
-                self.assertEqual(istats["downmixedBlocks"], 4, istats)
-                self.assertEqual(istats["unsupported"], 1, istats)
-
-                def read_unified_stats() -> dict:
-                    buf = ctypes.create_string_buffer(16384)
-                    written = croksor_lib.nsp_pipeline_unified_stats(
-                        pipeline, buf, len(buf)
-                    )
-                    self.assertGreater(written, 0)
-                    return json.loads(buf.raw[:written].decode("utf-8"))
-
-                self.assertTrue(
-                    _wait_until(lambda: read_unified_stats()["pcmBlocks"] >= 6)
-                )
-                ustats = read_unified_stats()
-                self.assertFalse(ustats["rendererFailed"], ustats)
-                self.assertEqual(ustats["queueRejected"], 0, ustats)
-                self.assertGreaterEqual(ustats["pcmBlocks"], 6, ustats)
-                self.assertGreaterEqual(ustats["pcmBlocksByLane"][0], 6, ustats)
             finally:
                 if ingress:
                     ingress_lib.nsp_pcm_ingress_close(ingress)
@@ -323,12 +347,161 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
 
             self.assertGreater(report_len, 0)
             report = json.loads(report_buf.value.decode("utf-8"))
-            self.assertTrue(report["passed"], report)
-            pcm_bytes = out_path.read_bytes()
-            self.assertGreaterEqual(len(pcm_bytes), 6 * 480 * 12 * 4)
-            samples = struct.unpack(f"<{len(pcm_bytes) // 4}f", pcm_bytes)
-            self.assertTrue(all(math.isfinite(s) for s in samples))
-            self.assertTrue(any(abs(s) > 1e-4 for s in samples))
+            return report, out_path.read_bytes()
+
+    def test_14ch_16ch_and_subsequent_audio_render_end_to_end(self) -> None:
+        def scenario(
+            publish_block,
+            _publish_burst,
+            read_ingress_stats,
+            read_unified_stats,
+            wait_for,
+        ) -> None:
+            # 1. Synthetic 14-channel (9.1.6-14ch) input: wait for both blocks to
+            #    render before switching generations (a new lease purges queued blocks).
+            for block in range(2):
+                publish_block(1, 48000, 14, 0x2D6FF, block * 480, 0.2)
+            wait_for(
+                "14ch ingress submission (2 blocks)",
+                lambda: read_ingress_stats()["submittedBlocks"] >= 2,
+            )
+            wait_for(
+                "14ch unified render (2 blocks)",
+                lambda: read_unified_stats()["pcmBlocks"] >= 2,
+            )
+            istats = read_ingress_stats()
+            ustats = read_unified_stats()
+            self.assertEqual(istats["error"], 0, istats)
+            self.assertEqual(istats["submittedBlocks"], 2, istats)
+            self.assertEqual(istats["downmixedBlocks"], 2, istats)
+            self.assertEqual(ustats["discardedBlocks"], 0, ustats)
+            self.assertGreaterEqual(ustats["pcmBlocksByLane"][0], 2, ustats)
+
+            # 2. Synthetic 16-channel (9.1.6-16ch) input: wait for both blocks to render.
+            for block in range(2):
+                publish_block(2, 48000, 16, 0x3F6FF, block * 480, 0.2)
+            wait_for(
+                "16ch ingress submission (4 blocks)",
+                lambda: read_ingress_stats()["submittedBlocks"] >= 4,
+            )
+            wait_for(
+                "16ch unified render (4 blocks)",
+                lambda: read_unified_stats()["pcmBlocks"] >= 4,
+            )
+            istats = read_ingress_stats()
+            ustats = read_unified_stats()
+            self.assertEqual(istats["error"], 0, istats)
+            self.assertEqual(istats["submittedBlocks"], 4, istats)
+            self.assertEqual(istats["downmixedBlocks"], 4, istats)
+            self.assertEqual(ustats["discardedBlocks"], 0, ustats)
+            self.assertGreaterEqual(ustats["pcmBlocksByLane"][0], 4, ustats)
+
+            # 3. Unsupported speaker mask (0x40000) rejected without killing worker.
+            publish_block(3, 48000, 1, 0x40000, 0, 0.2)
+            wait_for(
+                "unsupported speaker mask rejection",
+                lambda: read_ingress_stats()["unsupported"] >= 1,
+            )
+
+            # 4. Subsequent stereo PCM audio continues cleanly.
+            for block in range(2):
+                publish_block(4, 48000, 2, 0x3, block * 480, 0.25)
+            wait_for(
+                "stereo ingress submission (6 blocks)",
+                lambda: read_ingress_stats()["submittedBlocks"] >= 6,
+            )
+            istats = read_ingress_stats()
+            self.assertEqual(istats["error"], 0, istats)
+            self.assertEqual(istats["submittedBlocks"], 6, istats)
+            self.assertEqual(istats["downmixedBlocks"], 4, istats)
+            self.assertEqual(istats["unsupported"], 1, istats)
+
+            wait_for(
+                "stereo unified render (6 blocks)",
+                lambda: read_unified_stats()["pcmBlocks"] >= 6,
+            )
+            ustats = read_unified_stats()
+            self.assertFalse(ustats["rendererFailed"], ustats)
+            self.assertEqual(ustats["queueRejected"], 0, ustats)
+            self.assertEqual(ustats["discardedBlocks"], 0, ustats)
+            self.assertGreaterEqual(ustats["pcmBlocks"], 6, ustats)
+            self.assertGreaterEqual(ustats["pcmBlocksByLane"][0], 6, ustats)
+
+        report, pcm_bytes = self._run_unified_session("unified-pcm-14-16.f32", scenario)
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["inputPacketsConsumed"], 6, report)
+        self.assertEqual(report["ingressDiscarded"], 0, report)
+        self.assertGreaterEqual(len(pcm_bytes), 6 * 480 * 12 * 4)
+        samples = struct.unpack(f"<{len(pcm_bytes) // 4}f", pcm_bytes)
+        self.assertTrue(all(math.isfinite(s) for s in samples))
+        self.assertTrue(any(abs(s) > 1e-4 for s in samples))
+
+    def test_rapid_source_switch_discards_unrendered_previous_generation(self) -> None:
+        def scenario(
+            _publish_block,
+            publish_burst,
+            read_ingress_stats,
+            read_unified_stats,
+            wait_for,
+        ) -> None:
+            # Stage a single burst containing 6 blocks of gen 1 (14ch), 2 blocks of
+            # gen 2 (16ch), and 2 blocks of gen 3 (stereo). PcmIngress increments the
+            # source lease on each switch, so unified_input.rs purges unrendered queued
+            # blocks from earlier generations while rendering the latest generation.
+            burst: list[tuple[int, int, int, int, int, float]] = []
+            for block in range(6):
+                burst.append((1, 48000, 14, 0x2D6FF, block * 480, 0.2))
+            for block in range(2):
+                burst.append((2, 48000, 16, 0x3F6FF, block * 480, 0.2))
+            for block in range(2):
+                burst.append((3, 48000, 2, 0x3, block * 480, 0.25))
+            publish_burst(burst)
+
+            wait_for(
+                "rapid switch ingress submission (10 blocks)",
+                lambda: read_ingress_stats()["submittedBlocks"] >= 10,
+            )
+            istats = read_ingress_stats()
+            self.assertEqual(istats["error"], 0, istats)
+            self.assertEqual(istats["submittedBlocks"], 10, istats)
+            self.assertEqual(istats["downmixedBlocks"], 8, istats)
+            self.assertEqual(istats["unsupported"], 0, istats)
+
+            def all_accounted() -> bool:
+                ustats = read_unified_stats()
+                return (
+                    ustats["pcmBlocks"] >= 2
+                    and ustats["pcmBlocks"] + ustats["discardedBlocks"] >= 10
+                )
+
+            wait_for(
+                "rapid switch unified drain (latest rendered, stale discarded)",
+                all_accounted,
+            )
+            ustats = read_unified_stats()
+            self.assertFalse(ustats["rendererFailed"], ustats)
+            self.assertEqual(ustats["queueRejected"], 0, ustats)
+            self.assertGreater(ustats["discardedBlocks"], 0, ustats)
+            self.assertGreaterEqual(ustats["pcmBlocks"], 2, ustats)
+            self.assertLess(ustats["pcmBlocks"], 10, ustats)
+            self.assertEqual(
+                ustats["pcmBlocks"] + ustats["discardedBlocks"], 10, ustats
+            )
+            self.assertEqual(ustats["pcmBlocksByLane"][0], ustats["pcmBlocks"], ustats)
+
+        report, pcm_bytes = self._run_unified_session(
+            "unified-pcm-rapid-switch.f32", scenario
+        )
+        self.assertTrue(report["passed"], report)
+        self.assertGreater(report["ingressDiscarded"], 0, report)
+        self.assertGreaterEqual(report["inputPacketsConsumed"], 2, report)
+        self.assertEqual(
+            report["inputPacketsConsumed"] + report["ingressDiscarded"], 10, report
+        )
+        self.assertGreaterEqual(len(pcm_bytes), 2 * 480 * 12 * 4)
+        samples = struct.unpack(f"<{len(pcm_bytes) // 4}f", pcm_bytes)
+        self.assertTrue(all(math.isfinite(s) for s in samples))
+        self.assertTrue(any(abs(s) > 1e-4 for s in samples))
 
 
 if __name__ == "__main__":
