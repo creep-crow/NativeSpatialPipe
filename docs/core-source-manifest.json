@@ -1205,7 +1205,7 @@
     },
     {
       "path": "modules/freesurround/README.md",
-      "sha256": "f24eeb49ac875bd02da548efe2f902d6d7cf4df8a00158763dff4dc74a6d25ff",
+      "sha256": "44384bb849a91ff2e4f081dd65485b1ec3a2da269f851ea0f625028df8d4d6d8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1214,6 +1214,12 @@
       "sourcePath": "modules/freesurround/freesurround.cpp",
       "sourceSha256": "66990f731aa75c364bca636dce54c3a0e9e25d184e4d71f7e8492d0380adde49",
       "sha256": "66990f731aa75c364bca636dce54c3a0e9e25d184e4d71f7e8492d0380adde49"
+    },
+    {
+      "path": "modules/freesurround/test_fidelity.cpp",
+      "sha256": "e1654b2502b1ed85d342005b9915c2b612cb6c3181b5e5dd2707809a29678f64",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/freesurround/vendor/ChannelMaps.cpp",
@@ -1231,7 +1237,7 @@
       "path": "modules/freesurround/vendor/FreeSurroundDecoder.cpp",
       "sourcePath": "modules/freesurround/vendor/FreeSurroundDecoder.cpp",
       "sourceSha256": "46fa7ceb81022339c0048f230144dcf330c157e1a6266e5c72fd700c82013625",
-      "sha256": "46fa7ceb81022339c0048f230144dcf330c157e1a6266e5c72fd700c82013625"
+      "sha256": "ed13eb49d77f3bcd30be8c7d9aaab8f24c6b6ce00e1629f465dc9dbc0fc270b3"
     },
     {
       "path": "modules/freesurround/vendor/FreeSurroundDecoder.h",
