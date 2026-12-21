@@ -150,7 +150,6 @@ impl Spatial {
         let discontinuity = self.last.is_some_and(|v| v.checked_add(1) != Some(seq));
         if discontinuity {
             self.discontinuities.fetch_add(1, Ordering::Relaxed);
-            self.resync_count.fetch_add(1, Ordering::Relaxed);
         }
         for slot in 0..count {
             input.property(slot).map_err(str::to_string)?;
@@ -186,6 +185,7 @@ impl Spatial {
                     *sample *= gain;
                 }
             }
+            self.resync_count.fetch_add(1, Ordering::Relaxed);
         }
         self.last = Some(seq);
         Ok(())
@@ -298,5 +298,146 @@ mod tests {
         let mut output = vec![0.0f32; 480 * 12];
         let err = spatial.process_into(0, 1, &bad, &mut output).unwrap_err();
         assert!(err.contains("Nonfinite"));
+    }
+
+    unsafe extern "C" fn failing_process(
+        _handle: *mut c_void,
+        _seq: u64,
+        _count: u32,
+        _frames: u32,
+        _props: *const u8,
+        _pcm: *const u8,
+        _out: *mut f32,
+    ) -> i32 {
+        -1
+    }
+
+    #[test]
+    fn spatial_does_not_increment_resync_count_when_recovery_fails() {
+        let mut spatial = stub_spatial(480);
+        let good = make_packet(480, 0.5);
+        let mut output = vec![0.0f32; 480 * 12];
+        spatial.process_into(0, 1, &good, &mut output).unwrap();
+
+        // Simulate renderer failure on a skipped sequence.
+        spatial.process = failing_process;
+        let err = spatial.process_into(2, 1, &good, &mut output).unwrap_err();
+        assert!(err.contains("stub spatial error"));
+        assert_eq!(spatial.discontinuities(), 1);
+        assert_eq!(spatial.resync_count(), 0);
+        assert_eq!(spatial.last, Some(0));
+    }
+
+    fn make_sine_packet(n: usize, seq: u64, gain: f32, flags: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(32 + n * 4);
+        for field in [1u32, n as u32, 1u32, flags] {
+            bytes.extend(field.to_le_bytes());
+        }
+        for field in [0.3f32, 0.6, -0.8, gain] {
+            bytes.extend(field.to_le_bytes());
+        }
+        for frame in 0..n {
+            let phase = (seq as usize * n + frame) as f32 * 0.03;
+            let sample = 0.25 * phase.sin();
+            bytes.extend(sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn real_spatial_renderer_path() -> Option<std::path::PathBuf> {
+        if let Ok(path) = std::env::var("NSP_SPATIAL_RENDERER_DLL") {
+            let p = std::path::PathBuf::from(path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir.parent()?.parent()?;
+        let candidate = root.join("build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll");
+        candidate.is_file().then_some(candidate)
+    }
+
+    #[test]
+    fn spatial_real_renderer_recovers_from_gap_and_rejects_fatal_inputs() {
+        let Some(dll_path) = real_spatial_renderer_path() else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "NSP.SpatialRenderer.dll must be built before running CI croksor tests"
+            );
+            return;
+        };
+        let path_str = dll_path.to_str().expect("renderer path must be UTF-8");
+
+        // 1. Consecutive packets -> skip one packet -> subsequent consecutive packets -> flush.
+        let mut spatial =
+            Spatial::new_layout(480, path_str, 714).expect("real spatial renderer should load");
+        let mut output = vec![0.0f32; 480 * 12];
+        let mut post_gap_energy = 0.0f32;
+        for seq in (0u64..4).chain(5u64..=10) {
+            let packet = make_sine_packet(480, seq, 0.5, 7);
+            spatial
+                .process_into(seq, 1, &packet, &mut output)
+                .unwrap_or_else(|e| panic!("real renderer seq {seq} should succeed: {e}"));
+            assert!(output.iter().all(|s| s.is_finite()));
+            if seq == 5 {
+                // Fade-in starts at exact zero on the first frame after resync.
+                assert!(output[..12].iter().all(|&s| s == 0.0));
+                assert_eq!(spatial.discontinuities(), 1);
+                assert_eq!(spatial.resync_count(), 1);
+            }
+            if seq >= 7 {
+                // After the 512-frame inherent delay, rendered output must carry non-zero energy.
+                post_gap_energy += output.iter().map(|s| s.abs()).sum::<f32>();
+            }
+        }
+        assert!(
+            post_gap_energy > 0.1,
+            "expected non-zero rendered energy after discontinuity recovery, got {post_gap_energy}"
+        );
+        assert_eq!(spatial.discontinuities(), 1);
+        assert_eq!(spatial.resync_count(), 1);
+        let tail = spatial
+            .finish()
+            .expect("flush should succeed after recoverable discontinuity");
+        assert_eq!(tail.len(), 512 * 12);
+        assert!(tail.iter().all(|s| s.is_finite()));
+
+        // 2. Truly invalid input (negative gain) on a discontinuity must fail fatally in C++
+        //    without incrementing resync_count, and must latch r->failed = true.
+        let mut fatal_spatial =
+            Spatial::new_layout(480, path_str, 714).expect("real spatial renderer should load");
+        let good = make_sine_packet(480, 0, 0.5, 7);
+        fatal_spatial
+            .process_into(0, 1, &good, &mut output)
+            .expect("initial packet should succeed");
+        let bad_gain = make_sine_packet(480, 2, -1.0, 7);
+        let err = fatal_spatial
+            .process_into(2, 1, &bad_gain, &mut output)
+            .expect_err("negative gain must fail fatally in real renderer");
+        assert!(!err.is_empty());
+        assert_eq!(fatal_spatial.discontinuities(), 1);
+        assert_eq!(fatal_spatial.resync_count(), 0);
+        // Subsequent valid packet and flush must also fail because r->failed is latched.
+        let next_good = make_sine_packet(480, 3, 0.5, 7);
+        assert!(
+            fatal_spatial
+                .process_into(3, 1, &next_good, &mut output)
+                .is_err()
+        );
+        assert!(fatal_spatial.finish().is_err());
+
+        // 3. Nonfinite PCM on a discontinuity must fail before resync_count increments.
+        let mut nan_spatial =
+            Spatial::new_layout(480, path_str, 714).expect("real spatial renderer should load");
+        nan_spatial
+            .process_into(0, 1, &good, &mut output)
+            .expect("initial packet should succeed");
+        let bad_pcm = make_packet(480, f32::NAN);
+        let err = nan_spatial
+            .process_into(2, 1, &bad_pcm, &mut output)
+            .expect_err("nonfinite PCM must fail fatally");
+        assert!(err.contains("Nonfinite"));
+        assert_eq!(nan_spatial.discontinuities(), 1);
+        assert_eq!(nan_spatial.resync_count(), 0);
     }
 }

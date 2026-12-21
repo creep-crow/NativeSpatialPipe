@@ -523,7 +523,6 @@ impl Engine {
             .is_some_and(|last| last.checked_add(1) != Some(seq));
         if discontinuity {
             self.discontinuities.fetch_add(1, Ordering::Relaxed);
-            self.resync_count.fetch_add(1, Ordering::Relaxed);
         }
         let mut compact_source = [[0u8; SLOTS]; crate::unified_input::PCM];
         if let Some((storage, prepared, budget_drops)) = &mut self.compact {
@@ -977,6 +976,7 @@ impl Engine {
                     *sample *= i as f32 / fade as f32;
                 }
             }
+            self.resync_count.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(tap) = object_tap.filter(|tap| tap.active() && count != 0) {
             if count > SLOTS {

@@ -38,9 +38,8 @@ int nsp_spatial_process(void* handle,uint64_t sequence,uint32_t objects,uint32_t
         error.clear();
         if(!r||r->failed||r->sealed||!properties||!planar||!output||objects<1||objects>160||frames<1||frames>4096)
             throw std::runtime_error("Invalid spatial renderer input/state");
-        // NSP remains strict: never enter the legacy scene's gap recovery path.
-        if(r->last && (*r->last==UINT64_MAX || sequence!=*r->last+1))
-            throw std::runtime_error("Sequence discontinuity: rebuild native pipeline");
+        // Allow recoverable sequence discontinuity resync via NativeSpatialScene::Render;
+        // fatal input, property, nonfinite PCM, and state errors still fail closed.
         spatial::NativePacketHeader h;h.stream=1;h.sequence=sequence;h.captureNs=1;
         h.objects=objects;h.frames=frames;h.bytes=objects*(32+frames*4);
         std::vector<uint8_t> bytes(h.bytes);

@@ -562,7 +562,7 @@
       "path": "modules/audio-backends/src/audio_platform.h",
       "sourcePath": "modules/audio-backends/src/audio_platform.h",
       "sourceSha256": "27b28a62df307b5afea67658c79e86be9a4fc9eba75e8c30b6dc42b1343fe14a",
-      "sha256": "27b28a62df307b5afea67658c79e86be9a4fc9eba75e8c30b6dc42b1343fe14a"
+      "sha256": "efbf4ee3c54e35d93c87d25d43ce3233512bfdecf8ddbccc38790cb8618e79a3"
     },
     {
       "path": "modules/audio-backends/src/audio_queue.h",
@@ -628,7 +628,7 @@
       "path": "modules/audio-backends/src/native_scene.cpp",
       "sourcePath": "modules/audio-backends/src/native_scene.cpp",
       "sourceSha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288",
-      "sha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288"
+      "sha256": "8618baa132e9280d1b6409596e58dc09a6851aafd3ba2b4e674779acbbecac30"
     },
     {
       "path": "modules/audio-backends/src/native_scene.h",
@@ -664,13 +664,13 @@
       "path": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourcePath": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourceSha256": "9edbefb89a24b61837af7b33bc2c69207f7d2c28caaead18f6f968c83cbd7c9d",
-      "sha256": "9edbefb89a24b61837af7b33bc2c69207f7d2c28caaead18f6f968c83cbd7c9d"
+      "sha256": "c262506301101179f799f63f3f0577448532815246063b5da55c0704d49dc654"
     },
     {
       "path": "modules/audio-backends/src/spatial_renderer_c.h",
       "sourcePath": "modules/audio-backends/src/spatial_renderer_c.h",
       "sourceSha256": "0f04888ac14578e950e0342c3420855f9db44792724c7d76247042788415d6d1",
-      "sha256": "0f04888ac14578e950e0342c3420855f9db44792724c7d76247042788415d6d1"
+      "sha256": "dcb326334ecefea55c319a3d3d4aad970bb848ebfc384483a468cb9b94cc703d"
     },
     {
       "path": "modules/audio-backends/src/speaker_identity.cpp",
@@ -973,7 +973,7 @@
       "path": "modules/croksor/Test-SpatialRenderer.py",
       "sourcePath": "modules/croksor/Test-SpatialRenderer.py",
       "sourceSha256": "75955f758d034b819c7b87ddf1813a9995289eb2ab00e6f357df154d338f01ad",
-      "sha256": "589b6ffceb6d3b307fb0342c4894b949b116499a28808f556fce8275c51e6141"
+      "sha256": "b692f213784f9f05c2c921270c668d2967499cdd2e2ee3d1e43ce9d44e07255a"
     },
     {
       "path": "modules/croksor/Test-ZeroGain.py",
@@ -1147,7 +1147,7 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "384895f45cd551f4d2731192465b03060fc6f3e1414e94219a1b5f3d89f209ca"
+      "sha256": "0f62bb95bd5954760dd76cc583665ca428c44279841a1ba86e87d58148f1df6f"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
@@ -1171,11 +1171,17 @@
       "path": "modules/croksor/src/render/spatial_input.rs",
       "sourcePath": "modules/croksor/src/render/spatial_input.rs",
       "sourceSha256": "998f84b234a01aa3c2a29377f8ba2c780064cfd1c8cd054df885b05630e53edc",
-      "sha256": "a55e0caac9b95477af2a2f4dd133b05f252182e7097fb2ed5d739da77eccef61"
+      "sha256": "6e5b2ce837608be1fb2933ede0b9480edd869ad8e82b9fdfe2fa8625114ad16a"
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
       "sha256": "dcc197a02f97d25a6dcd658abba27b8f42a5d4b733887116e3abacb26e41b653",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/croksor/test_lira_discontinuity.py",
+      "sha256": "a4441bd29ac6cbbdf2cbb88467717c61a173f07c253f61492f8588fb49cbe1ee",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
