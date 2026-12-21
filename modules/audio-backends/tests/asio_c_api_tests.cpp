@@ -2,6 +2,7 @@
 #include "asio_test_driver.h"
 #include "asio_output_c.h"
 #include "asio_format.h"
+#include <atomic>
 #include <thread>
 #include <limits>
 extern "C" uint32_t nsp_asio_c_config_size(void);
@@ -127,6 +128,177 @@ int main(){
         Expect(floating==1.f,"Legacy format behavior changed");
         spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true);
         Expect(integer==32767,"Integer format did not saturate");
+        {
+            constexpr double kTwoPi = 6.283185307179586476925286766559;
+            auto sineAt48k = [](std::uint64_t f) -> float {
+                return static_cast<float>(std::sin(kTwoPi * 1000.0 * static_cast<double>(f) / 48000.0));
+            };
+            auto expectedSine = [&](std::uint64_t outFrame, double rate) -> float {
+                const double pos = static_cast<double>(outFrame) * (48000.0 / rate);
+                const auto a = static_cast<std::uint64_t>(pos);
+                const double frac = pos - std::floor(pos);
+                return static_cast<float>(sineAt48k(a) * (1.0 - frac) + sineAt48k(a + 1) * frac);
+            };
+            std::vector<float> sinePcm(16384 * 2);
+            for (std::uint64_t f = 0; f < 16384; ++f) {
+                const float s = sineAt48k(f);
+                sinePcm[f * 2] = s;
+                sinePcm[f * 2 + 1] = -s;
+            }
+            uint32_t sineSources[]{0, 1};
+            int32_t sinePhysical[]{0, 1};
+            for (double rate : {48000., 96000.}) {
+                const unsigned rampFrames = static_cast<unsigned>(std::lround(rate * 0.002));
+                Expect(rampFrames == (rate == 48000. ? 96U : 192U), "Unexpected C API 2ms ramp length");
+                for (long bufFrames : {64L, 128L, 256L}) {
+                    preferred = bufFrames;
+                    driverRate = rate;
+                    nsp_asio_config cfg{};
+                    cfg.struct_size = sizeof(cfg);
+                    cfg.abi_version = 1;
+                    cfg.driver_id_utf8 = "asio:test";
+                    cfg.source_channels = 2;
+                    cfg.output_channels = 2;
+                    cfg.source_channel_indices = sineSources;
+                    cfg.physical_channels = sinePhysical;
+                    cfg.device_buffer_frames = static_cast<int32_t>(bufFrames);
+                    cfg.device_sample_rate = rate;
+                    // 1. Prime-then-start through C API (pre-start prime allowed once PCM is submitted).
+                    {
+                        nsp_asio_handle sh = nullptr;
+                        Expect(nsp_asio_open(&cfg, &sh) == 0 && sh, "C API prime-then-start open failed");
+                        Expect(nsp_asio_prime(sh) == NSP_ASIO_STATE, "C API empty-queue pre-start prime accepted");
+                        Expect(nsp_asio_submit(sh, 0, sinePcm.data(), 8192) == 0, "C API prime-then-start submit failed");
+                        Expect(nsp_asio_prime(sh) == 0, "C API pre-start prime rejected");
+                        Expect(nsp_asio_prime(sh) == NSP_ASIO_STATE, "C API duplicate pre-start prime accepted");
+                        Expect(nsp_asio_start(sh) == 0, "C API prime-then-start start failed");
+                        for (unsigned tick = 0; tick < 4; ++tick) {
+                            Expect(nsp_asio_service(sh) == 0, "C API prime-then-start service failed");
+                            current->Tick(tick & 1);
+                            const auto& ch0 = current->memory[tick & 1];
+                            const auto& ch1 = current->memory[2 + (tick & 1)];
+                            for (long f = 0; f < bufFrames; ++f) {
+                                const auto outIdx = static_cast<std::uint64_t>(tick) * bufFrames + f;
+                                const float exp = expectedSine(outIdx, rate);
+                                Expect(std::abs(ch0[f] - exp) < 1e-5f && std::abs(ch1[f] + exp) < 1e-5f,
+                                       "C API prime-then-start sine mismatch");
+                            }
+                        }
+                        nsp_asio_stats st{}; st.struct_size = sizeof(st);
+                        Expect(nsp_asio_get_stats(sh, &st) == 0 && st.starvation_frames == 0 && st.primed && st.started,
+                               "C API prime-then-start stats mismatch");
+                        Expect(nsp_asio_stop(sh) == 0 && nsp_asio_close(&sh) == 0 && !sh, "C API prime-then-start cleanup failed");
+                    }
+                    // 2. Start-then-prime with concurrent BufferSwitch during nsp_asio_prime.
+                    {
+                        nsp_asio_handle sh = nullptr;
+                        Expect(nsp_asio_open(&cfg, &sh) == 0 && sh, "C API start-then-prime open failed");
+                        Expect(nsp_asio_start(sh) == 0, "C API start-then-prime start failed");
+                        Expect(nsp_asio_submit(sh, 0, sinePcm.data(), 8192) == 0, "C API start-then-prime submit failed");
+                        std::atomic<bool> cbStarted{false};
+                        std::atomic<bool> handedOff{false};
+                        std::thread cbThread([&] {
+                            while (!handedOff.load(std::memory_order_acquire)) {
+                                current->Tick(0);
+                                cbStarted.store(true, std::memory_order_release);
+                                bool anyNonZero = false;
+                                for (long f = 0; f < bufFrames; ++f) {
+                                    if (current->memory[0][f] != 0.f) { anyNonZero = true; break; }
+                                }
+                                if (anyNonZero) {
+                                    handedOff.store(true, std::memory_order_release);
+                                    break;
+                                }
+                            }
+                        });
+                        while (!cbStarted.load(std::memory_order_acquire)) std::this_thread::yield();
+                        Expect(nsp_asio_prime(sh) == 0, "C API start-then-prime prime failed");
+                        cbThread.join();
+                        nsp_asio_stats st{}; st.struct_size = sizeof(st);
+                        Expect(nsp_asio_get_stats(sh, &st) == 0 && st.starvation_frames == 0,
+                               "C API concurrent BufferSwitch during prime caused starvation");
+                        for (long f = 0; f < bufFrames; ++f) {
+                            const float exp = expectedSine(static_cast<std::uint64_t>(f), rate);
+                            Expect(std::abs(current->memory[0][f] - exp) < 1e-5f &&
+                                   std::abs(current->memory[2][f] + exp) < 1e-5f,
+                                   "C API start-then-prime handoff produced partial or shifted buffer");
+                        }
+                        Expect(nsp_asio_stop(sh) == 0 && nsp_asio_close(&sh) == 0 && !sh, "C API start-then-prime cleanup failed");
+                    }
+                    // 3. Mid-sine nsp_asio_hold(1) / nsp_asio_hold(0) ramp continuity and zero-drift resume.
+                    {
+                        nsp_asio_handle sh = nullptr;
+                        Expect(nsp_asio_open(&cfg, &sh) == 0 && sh, "C API hold test open failed");
+                        Expect(nsp_asio_submit(sh, 0, sinePcm.data(), 16384) == 0, "C API hold test submit failed");
+                        Expect(nsp_asio_prime(sh) == 0 && nsp_asio_start(sh) == 0, "C API hold test prime/start failed");
+                        const std::uint64_t preHoldFrames = static_cast<std::uint64_t>(bufFrames) * 2;
+                        float prev = 0.f;
+                        for (unsigned tick = 0; tick < 2; ++tick) {
+                            Expect(nsp_asio_service(sh) == 0, "C API pre-hold service failed");
+                            current->Tick(tick & 1);
+                            const auto& ch0 = current->memory[tick & 1];
+                            for (long f = 0; f < bufFrames; ++f) {
+                                const auto outIdx = static_cast<std::uint64_t>(tick) * bufFrames + f;
+                                Expect(std::abs(ch0[f] - expectedSine(outIdx, rate)) < 1e-5f, "C API pre-hold sine mismatch");
+                                prev = ch0[f];
+                            }
+                        }
+                        Expect(std::abs(prev) > 0.5f, "C API hold entry did not land mid-sine");
+                        nsp_asio_stats st{}; st.struct_size = sizeof(st);
+                        Expect(nsp_asio_get_stats(sh, &st) == 0, "C API pre-hold stats failed");
+                        const auto heldBuffered = st.buffered_source_frames;
+                        Expect(nsp_asio_hold(sh, 1) == 0, "C API hold(1) failed");
+                        const unsigned holdTicks = (rampFrames + static_cast<unsigned>(bufFrames) - 1) / static_cast<unsigned>(bufFrames) + 2;
+                        for (unsigned tick = 0; tick < holdTicks; ++tick) {
+                            Expect(nsp_asio_service(sh) == 0, "C API hold service failed");
+                            current->Tick(tick & 1);
+                            const auto& ch0 = current->memory[tick & 1];
+                            const auto& ch1 = current->memory[2 + (tick & 1)];
+                            for (long f = 0; f < bufFrames; ++f) {
+                                const unsigned holdIdx = tick * static_cast<unsigned>(bufFrames) + static_cast<unsigned>(f);
+                                const float v = ch0[f];
+                                Expect(std::abs(v - prev) <= 0.15f, "C API hold entry/mute step exceeded 15% FS");
+                                Expect(std::abs(ch1[f] + v) < 1e-6f, "C API hold ramp split channel phase");
+                                if (holdIdx >= rampFrames) {
+                                    Expect(v == 0.f && ch1[f] == 0.f, "C API held callback did not reach exact zero after 2 ms");
+                                }
+                                prev = v;
+                            }
+                        }
+                        Expect(nsp_asio_get_stats(sh, &st) == 0 && st.starvation_frames == 0 && st.buffered_source_frames == heldBuffered,
+                               "C API hold advanced source or counted starvation");
+                        Expect(nsp_asio_hold(sh, 0) == 0, "C API hold(0) failed");
+                        const unsigned resumeTicks = (rampFrames + static_cast<unsigned>(bufFrames) - 1) / static_cast<unsigned>(bufFrames) + 2;
+                        for (unsigned tick = 0; tick < resumeTicks; ++tick) {
+                            Expect(nsp_asio_service(sh) == 0, "C API resume service failed");
+                            current->Tick(tick & 1);
+                            const auto& ch0 = current->memory[tick & 1];
+                            const auto& ch1 = current->memory[2 + (tick & 1)];
+                            for (long f = 0; f < bufFrames; ++f) {
+                                const unsigned resIdx = tick * static_cast<unsigned>(bufFrames) + static_cast<unsigned>(f);
+                                const float v = ch0[f];
+                                Expect(std::abs(v - prev) <= 0.15f, "C API hold resume step exceeded 15% FS");
+                                Expect(std::abs(ch1[f] + v) < 1e-6f, "C API hold resume split channel phase");
+                                if (resIdx >= rampFrames) {
+                                    const float exp = expectedSine(preHoldFrames + resIdx, rate);
+                                    Expect(std::abs(v - exp) < 1e-5f, "C API post-resume steady sine drifted from source");
+                                }
+                                prev = v;
+                            }
+                        }
+                        const auto totalOut = preHoldFrames + static_cast<std::uint64_t>(resumeTicks) * bufFrames;
+                        const auto expectedConsumed = static_cast<std::uint64_t>(std::floor(static_cast<double>(totalOut) * (48000.0 / rate)));
+                        Expect(nsp_asio_get_stats(sh, &st) == 0 && st.starvation_frames == 0 &&
+                               st.buffered_source_frames == st.submitted_frames - expectedConsumed,
+                               "C API post-resume source drift or starvation detected");
+                        Expect(nsp_asio_stop(sh) == 0 && nsp_asio_close(&sh) == 0 && !sh, "C API hold test cleanup failed");
+                    }
+                }
+            }
+            preferred = 128;
+            driverRate = 48000;
+            Expect(opens == releases, "C API prime/hold signal tests leaked driver");
+        }
         std::cout<<"ASIO C ABI: C layout/calls, config/PCM ownership, thread/lifecycle guards, fault latch and cleanup passed\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

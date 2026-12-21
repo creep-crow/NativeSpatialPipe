@@ -508,7 +508,7 @@
       "path": "modules/audio-backends/src/asio_backend.cpp",
       "sourcePath": "modules/audio-backends/src/asio_backend.cpp",
       "sourceSha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76",
-      "sha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76"
+      "sha256": "fade215ac4855854111bb0926fef7c24c76f8b5724180aaecc1b44d41afca1cb"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -544,7 +544,7 @@
       "path": "modules/audio-backends/src/asio_output_c.cpp",
       "sourcePath": "modules/audio-backends/src/asio_output_c.cpp",
       "sourceSha256": "ac7827a4bc4048042dce99f43c93becf35554a9becfe825861841857fd444052",
-      "sha256": "ac7827a4bc4048042dce99f43c93becf35554a9becfe825861841857fd444052"
+      "sha256": "ab24707a0bcf2ec6efcf45a7eb04ed7b76aa8d65c9d7ca874dc1e114cae1c710"
     },
     {
       "path": "modules/audio-backends/src/asio_output_c.h",
@@ -556,7 +556,7 @@
       "path": "modules/audio-backends/src/audio_gap_ramp.h",
       "sourcePath": "modules/audio-backends/src/audio_gap_ramp.h",
       "sourceSha256": "8860e92322fc15958ffaddc3074a28afa9987fecbf21de6968b550323c3cbcfa",
-      "sha256": "8860e92322fc15958ffaddc3074a28afa9987fecbf21de6968b550323c3cbcfa"
+      "sha256": "9499331838c42e675fd88834c1c12f0d14cf4531eef17251eaaab8e97c22270f"
     },
     {
       "path": "modules/audio-backends/src/audio_platform.h",
@@ -706,7 +706,7 @@
       "path": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourceSha256": "579e849ba33a4864b206b1c2c21c68838a725e9579114cd3de90e4e629015696",
-      "sha256": "579e849ba33a4864b206b1c2c21c68838a725e9579114cd3de90e4e629015696"
+      "sha256": "4ce095f33219136defe1cbc9e69bca65dc990053dc5fa045be751e31c6c8ac3d"
     },
     {
       "path": "modules/audio-backends/tests/asio_c_header_test.c",
@@ -736,7 +736,7 @@
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourceSha256": "55961a7d424aa69943ace8613d6b2466511590f3f3de02eca11036b6449340e0",
-      "sha256": "55961a7d424aa69943ace8613d6b2466511590f3f3de02eca11036b6449340e0"
+      "sha256": "e3ba6a2662ea532e061a229c7e01740f8d48df7989fccda8d016fc2306b2c0af"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",

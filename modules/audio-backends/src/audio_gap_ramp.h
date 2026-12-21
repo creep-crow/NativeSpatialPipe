@@ -14,6 +14,7 @@ class AudioGapRamp {
     bool heard_{},missing_{},transition_{};
 public:
     void Reset(double rate) {last_.fill(0);edge_.fill(0);length_=std::max(1U,unsigned(std::lround(rate*.002)));progress_=0;heard_=missing_=transition_=false;}
+    bool InGap() const noexcept { return missing_ || transition_; }
     void Process(std::span<float> frame,bool have) noexcept {
         if(!heard_) {
             if(!have){std::fill(frame.begin(),frame.end(),0.f);return;}
