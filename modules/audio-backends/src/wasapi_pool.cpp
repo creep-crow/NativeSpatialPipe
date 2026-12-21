@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <string>
 #include <limits>
+#include "tpdf_dither.h"
 #include "wasapi_trace.h"
 using Release = void (*)(void*);
 struct Lease {const float* pcm{};UINT32 frames{},offset{};void* token{};Release release{};};
@@ -24,6 +25,7 @@ struct WasapiPool {
   UINT32 requestedPeriodFrames=480,deviceFrames=0,deviceBits=32,validBits=32;
   bool deviceFloat=true;
   REFERENCE_TIME devicePeriod=0,streamLatency=0;
+  std::array<std::uint64_t,2> ditherState{spatial::TpdfChannelSeed(0),spatial::TpdfChannelSeed(1)};
   std::array<float,8192> staging{};
   std::array<Lease,64> queue{};
   // The device clock may consume a lease later than the Rust pool can afford
@@ -168,8 +170,12 @@ struct WasapiPool {
       }
       if(at<frames){std::memset(output+at*2,0,(frames-at)*2*sizeof(float));silence+=frames-at;}
       if(!deviceFloat){
+        const UINT32 activeSamples=at*2;
         for(UINT32 i=0;i<frames*2;i++){
-          if(deviceBits==16){int16_t value=(int16_t)lrintf(output[i]*32767.f);memcpy(bytes+i*2,&value,2);}
+          if(deviceBits==16){
+            int16_t value=i<activeSamples?spatial::QuantizeInt16Tpdf(output[i],ditherState[i&1]):0;
+            memcpy(bytes+i*2,&value,2);
+          }
           else if(validBits==24){
             int32_t value=(int32_t)llround((double)output[i]*8388607.);
             if(deviceBits==32){value=(int32_t)((int64_t)value*256);memcpy(bytes+i*4,&value,4);}
