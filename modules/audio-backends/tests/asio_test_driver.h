@@ -13,7 +13,7 @@
 
 namespace {
 void Expect(bool value, const char* text) { if (!value) throw std::runtime_error(text); }
-long preferred=128, failCreate=0;
+long preferred=128, failCreate=0, failStop=0;
 double driverRate=48000;
 std::uint64_t testClockNs=0;
 bool slowStart=false;
@@ -37,7 +37,7 @@ public:
         if(slowStart) { Sleep(500);callbacks.bufferSwitch(0,ASIOTrue); }
         return ASE_OK;
     }
-    ASIOError stop() override { running=false; ++stops; return ASE_OK; }
+    ASIOError stop() override { running=false; ++stops; return failStop ? ASE_HWMalfunction : ASE_OK; }
     ASIOError getChannels(long* i,long* o) override { *i=0;*o=32;return ASE_OK; }
     ASIOError getLatencies(long* i,long* o) override { *i=*o=0;return ASE_OK; }
     ASIOError getBufferSize(long* a,long* b,long* p,long* g) override { *a=64;*b=256;*p=preferred;*g=64;return ASE_OK; }

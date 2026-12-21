@@ -218,8 +218,19 @@ inline void SpatialSubmitter::run() {
       memset(buffer, 0, n * 4);
       return true;
     };
+    auto retireSlot = [&](Slot &s) {
+      if (s.native) {
+        auto *object = static_cast<ISpatialAudioObject *>(s.native);
+        HRESULT eos = object->SetEndOfStream(0);
+        if (SUCCEEDED(hr) && FAILED(eos))
+          hr = eos;
+        object->Release();
+        s.native = nullptr;
+      }
+    };
     for (UINT32 i = 0; i < mix.slotCount && SUCCEEDED(hr); i++)
-      prepareBuffer(mix.slots[i]);
+      if (mix.slots[i].inUse)
+        prepareBuffer(mix.slots[i]);
     UINT32 k = 0;
     while (k < n && SUCCEEDED(hr) && haveCursor) {
       INT64 sample = cursor + k;
@@ -268,6 +279,8 @@ inline void SpatialSubmitter::run() {
         return true;
       };
       auto resolve = [&](UINT8 label, UINT32 objectId) -> Slot * {
+        if (label != 24 && !isKnownBedLabel(label))
+          return nullptr;
         UINT32 type = staticType(label);
         bool dynamic = label == 24 || !(type & mask);
         UINT32 id = label == 24 ? objectId : 0x80000000u + label;
@@ -277,7 +290,7 @@ inline void SpatialSubmitter::run() {
         return s && prepareBuffer(*s) ? s : nullptr;
       };
       if (!mix.prepare(f, active.start, future, resolve,
-                       SpatialSubmitter::fixedPosition)) {
+                       SpatialSubmitter::fixedPosition, retireSlot)) {
         if (generation.load(std::memory_order_acquire) == epoch &&
             SUCCEEDED(hr))
           hr = MF_E_INVALIDMEDIATYPE;
@@ -294,8 +307,12 @@ inline void SpatialSubmitter::run() {
     }
     mix.finishCycle();
     bool superseded = generation.load(std::memory_order_acquire) != epoch;
+    if (SUCCEEDED(hr) && !superseded)
+      mix.retireInactive(retireSlot);
     for (UINT32 i = 0; i < mix.slotCount && SUCCEEDED(hr); i++) {
       auto &s = mix.slots[i];
+      if (!s.inUse)
+        continue;
       if (!s.buffer && !prepareBuffer(s))
         break;
       if (superseded) {

@@ -3,6 +3,7 @@
 #include "asio_backend.h"
 #include "diagnostics.h"
 #include "asio_format.h"
+#include "tpdf_dither.h"
 #include "clock_sync.h"
 #include "audio_gap_ramp.h"
 #include "sinc_resampler.h"
@@ -153,6 +154,7 @@ struct AsioRenderer::Impl {
     std::vector<long> types;
     std::vector<int> bytes;
     std::vector<double> gains;
+    std::vector<std::uint64_t> ditherStates;
     std::vector<float> producerFrame, callbackFrame;
     std::array<float,32> sincFrame{};
     ClockRateServo clockServo;
@@ -209,9 +211,11 @@ struct AsioRenderer::Impl {
         if (channels == 0 || channels > 32 || channels > static_cast<std::size_t>(outputs))
             throw std::runtime_error("ASIO：驱动输出声道数不足以容纳此布局。");
         buffers.assign(channels, {}); types.resize(channels); bytes.resize(channels); gains.resize(channels);
+        ditherStates.resize(channels);
         producerFrame.resize(channels); callbackFrame.resize(channels);
         std::set<long> unique;
         for (std::size_t i = 0; i < channels; ++i) {
+            ditherStates[i] = TpdfChannelSeed(i);
             const long physical = route.physicalChannels.empty() ? static_cast<long>(i) : route.physicalChannels.at(i);
             if (physical < 0 || physical >= outputs || !unique.insert(physical).second)
                 throw std::runtime_error("ASIO：物理输出通道超出范围或重复。");
@@ -313,9 +317,11 @@ struct AsioRenderer::Impl {
             if (!have) ++missing;
             const bool ramp=clockSync&&countStarvation.load(std::memory_order_relaxed)&&!silence;
             if(ramp)gapRamp.Process(callbackFrame,have);
+            const bool activeSample = have || ramp;
             for (std::size_t c = 0; c < channels; ++c) {
                 auto* dest = static_cast<unsigned char*>(buffers[c].buffers[index]) + static_cast<std::size_t>(f) * bytes[c];
-                WriteAsioSample(dest, types[c], (have||ramp) ? callbackFrame[c] : 0, !config.legacyOutputClamp);
+                WriteAsioSample(dest, types[c], activeSample ? callbackFrame[c] : 0, !config.legacyOutputClamp,
+                                activeSample ? &ditherStates[c] : nullptr);
             }
         }
 #ifdef NSP_ASIO_NETWORK_RETURN_TEST
@@ -502,9 +508,10 @@ void AsioRenderer::Stop() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (p.ring->Available() && std::chrono::steady_clock::now() < deadline) WaitForSingleObject(p.wake.Get(), 10);
     Sleep(static_cast<DWORD>(std::clamp(p.outputLatency * 1000.0 / p.rate, 0.0, 1000.0)));
-    p.active.store(false);
-    Check(p.driver->api->stop(), "stop");
+    p.active.store(false, std::memory_order_release);
+    const auto result = p.driver->api->stop();
     p.started = false;
+    Check(result, "stop");
 }
 std::vector<EndpointRenderStats> AsioRenderer::Stats() const {
     const auto& p = *impl_;
