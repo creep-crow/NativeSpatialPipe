@@ -4601,7 +4601,7 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "e0b3a32aac3a39b32056a46502f1da1f0bebe3f01b548f3a3b19b94bd1f5f368"
+      "sha256": "70e238ea623921258a638dd6afeb767454c6ee528c8128550ff18a557c5ae0b3"
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -4643,7 +4643,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "80e7b8201e25f395d6c97dbed343875e50042b19318867c41c0b813efe7ae496",
+      "sha256": "ff96a320a9600b6ab1477b0f4813e3a5798e9a6173b459ff30a8ba4f85088271",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -5085,7 +5085,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "09de525181cef0a701d83a4ac97cbd2d20eebe47fb149841462c70952eb49574"
+      "sha256": "c6c2a170978eddfe777dacb841ccd20624b4de7081ba2dcdd64c71a2269810c8"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -5157,7 +5157,7 @@
       "path": "modules/zig-scheduler/common.zig",
       "sourcePath": "modules/zig-scheduler/common.zig",
       "sourceSha256": "d652f24c1ce24b9b8bd3d69b0254fbfd3397c4fd2b74ec356fae2bd5f6abfddd",
-      "sha256": "c30a1359a8b26925705c58c0b77874c033dfeb37603775abb730de80409246fd"
+      "sha256": "08746564b9a347d5778785ac1441da0ce2604dece8332c2a7dd97b5ba7b2692c"
     },
     {
       "path": "modules/zig-scheduler/control.zig",
@@ -5199,7 +5199,7 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "1b4987f95bd1c324e4e1a4c0e9b69661ecebb2502a1ab68fecf1e80b84009e51"
+      "sha256": "35fff7ffe3318b31fcafce8c80936867587fcc8cb3c244cb3409595a1bf87cc2"
     },
     {
       "path": "modules/zig-scheduler/host_teardown.zig",
