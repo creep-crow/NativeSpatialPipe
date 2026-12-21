@@ -13,7 +13,7 @@
 
 namespace {
 void Expect(bool value, const char* text) { if (!value) throw std::runtime_error(text); }
-long preferred=128, failCreate=0, failStop=0;
+long preferred=128, failCreate=0, failStop=0, driverSampleType=ASIOSTFloat32LSB;
 double driverRate=48000;
 std::uint64_t testClockNs=0;
 bool slowStart=false, earlyResetOnCreate=false;
@@ -48,7 +48,7 @@ public:
     ASIOError getClockSources(ASIOClockSource*,long* n) override { *n=0;return ASE_OK; }
     ASIOError setClockSource(long) override { return ASE_NotPresent; }
     ASIOError getSamplePosition(ASIOSamples*,ASIOTimeStamp*) override { return ASE_NotPresent; }
-    ASIOError getChannelInfo(ASIOChannelInfo* i) override { i->type=ASIOSTFloat32LSB;return ASE_OK; }
+    ASIOError getChannelInfo(ASIOChannelInfo* i) override { i->type=driverSampleType;return ASE_OK; }
     ASIOError createBuffers(ASIOBufferInfo* out,long n,long size,ASIOCallbacks* cb) override {
         if (failCreate) return ASE_InvalidMode;
         callbacks=*cb; memory.assign(n*2,std::vector<float>(size,123));

@@ -13,7 +13,7 @@ using SubmitLeased=int(*)(void*,uint64_t,uint32_t,const unsigned char*,size_t,ui
 struct PcmIngress {
  HANDLE mapping=nullptr,event=nullptr,stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);PcmRing*ring=nullptr;
  void*pipeline=nullptr;Submit submit=nullptr;SubmitLeased submitLeased=nullptr;std::thread worker;
- std::atomic<uint64_t>received{0},submitted{0},frames{0},gaps{0},unsupported{0};std::atomic<int>error{0};
+ std::atomic<uint64_t>received{0},submitted{0},frames{0},gaps{0},unsupported{0},backpressureDrops{0};std::atomic<int>error{0};
  std::array<unsigned char,8*(32+480*4)> packet{};
  uint32_t fill=0,channels=0,mask=0,generation=0;uint64_t stream=0,expected=0,lease=0;
  std::atomic<uint32_t>browserPid{0},tabId{0},windowId{0},bindingGeneration{0};std::atomic<uint64_t>sourceKeyHi{0},sourceKeyLo{0};
@@ -42,6 +42,7 @@ struct PcmIngress {
     const size_t size=channels*(32+480*4);
     int code=submitLeased?submitLeased(pipeline,submitted.load(),channels,packet.data(),size,0,lease)
                          :submit(pipeline,submitted.load(),channels,packet.data(),size);
+    if(code==-2){backpressureDrops++;fill=0;continue;}
     if(code){error=code;return false;}submitted++;frames+=480;fill=0;
    }
   }return true;
@@ -71,5 +72,5 @@ extern "C" __declspec(dllexport) void*nsp_pcm_ingress_open(const wchar_t*name,co
 extern "C" __declspec(dllexport) void*nsp_pcm_ingress_open_leased(const wchar_t*name,const wchar_t*event,void*pipeline,SubmitLeased submit){
  return open_ingress(name,event,pipeline,nullptr,submit);
 }
-extern "C" __declspec(dllexport) void nsp_pcm_ingress_stats(void*ctx,char*out,uint32_t n){if(!ctx||!out)return;auto*p=(PcmIngress*)ctx;snprintf(out,n,"{\"receivedPackets\":%llu,\"submittedBlocks\":%llu,\"submittedFrames\":%llu,\"discontinuities\":%llu,\"unsupported\":%llu,\"error\":%d,\"browserPid\":%u,\"tabId\":%u,\"windowId\":%u,\"bindingGeneration\":%u,\"sourceKeyHi\":\"%016llx\",\"sourceKeyLo\":\"%016llx\",\"presentationClockSynchronized\":false,\"outputPolicy\":\"host-configured render input\"}",p->received.load(),p->submitted.load(),p->frames.load(),p->gaps.load(),p->unsupported.load(),p->error.load(),p->browserPid.load(),p->tabId.load(),p->windowId.load(),p->bindingGeneration.load(),p->sourceKeyHi.load(),p->sourceKeyLo.load());}
+extern "C" __declspec(dllexport) void nsp_pcm_ingress_stats(void*ctx,char*out,uint32_t n){if(!ctx||!out)return;auto*p=(PcmIngress*)ctx;snprintf(out,n,"{\"receivedPackets\":%llu,\"submittedBlocks\":%llu,\"submittedFrames\":%llu,\"discontinuities\":%llu,\"unsupported\":%llu,\"backpressureDrops\":%llu,\"error\":%d,\"browserPid\":%u,\"tabId\":%u,\"windowId\":%u,\"bindingGeneration\":%u,\"sourceKeyHi\":\"%016llx\",\"sourceKeyLo\":\"%016llx\",\"presentationClockSynchronized\":false,\"outputPolicy\":\"host-configured render input\"}",p->received.load(),p->submitted.load(),p->frames.load(),p->gaps.load(),p->unsupported.load(),p->backpressureDrops.load(),p->error.load(),p->browserPid.load(),p->tabId.load(),p->windowId.load(),p->bindingGeneration.load(),p->sourceKeyHi.load(),p->sourceKeyLo.load());}
 extern "C" __declspec(dllexport) void nsp_pcm_ingress_close(void*ctx){delete (PcmIngress*)ctx;}

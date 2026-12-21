@@ -60,7 +60,7 @@ std::vector<float> NativeSpatialScene::Render(const NativePacket& p) {
     if (!streams_.contains(p.header.stream) && streams_.size() >= 16)
         throw std::runtime_error("Native spatial stream limit (16) exceeded");
     auto& stream = streams_[p.header.stream];
-    if (stream.seen && p.header.sequence != stream.sequence + 1) {
+    if (stream.seen && (stream.sequence == ~std::uint64_t{0} || p.header.sequence != stream.sequence + 1)) {
         ++stats_.gaps; stats_.retires += stream.slots.size(); stream.slots.clear();
         stream.renderer.reset();
     }
