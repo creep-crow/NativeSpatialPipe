@@ -42,6 +42,20 @@ int main() {
             device.Stop();
         }
         Expect(opens==releases,"Device instance leaked");
+        {
+            AsioRenderer device(config);
+            device.Start();
+            Expect(device.IsStarted(),"Device did not start before stop fault");
+            failStop=1;
+            bool stopThrew=false;
+            try { device.Stop(); } catch(const std::runtime_error&) { stopThrew=true; }
+            failStop=0;
+            Expect(stopThrew && !device.IsStarted(),"AsioRenderer::Stop did not throw or left started true");
+            const auto stopsAfterFault=stops;
+            device.Stop();
+            Expect(stops==stopsAfterFault,"Second AsioRenderer::Stop was not idempotent");
+        }
+        Expect(opens==releases,"Device instance leaked after stop fault");
         std::cout<<"PCM-only ASIO device: validation, mapping, silent start, queue contract and cleanup passed\n";
         return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n';return 1; }
