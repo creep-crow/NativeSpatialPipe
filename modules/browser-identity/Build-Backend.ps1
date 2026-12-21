@@ -1,8 +1,8 @@
-param([string]$TargetDirectory='build/browser-identity-v1',[string]$LlvmBin='work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin',[string]$Python='',[string]$Table='modules/native-capture/profiles/capture-profiles.json')
+param([string]$TargetDirectory='build/browser-identity-v1',[string]$LlvmBin='',[string]$Python='',[string]$Table='modules/native-capture/profiles/capture-profiles.json')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=if([IO.Path]::IsPathRooted($TargetDirectory)){$TargetDirectory}else{Join-Path $root $TargetDirectory}
-$llvm=if([IO.Path]::IsPathRooted($LlvmBin)){$LlvmBin}else{Join-Path $root $LlvmBin}
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
 $table=if([IO.Path]::IsPathRooted($Table)){$Table}else{Join-Path $root $Table}
 # binding_core.h shares the generated PCM profile table with the capture module.
 if(-not $Python){$command=Get-Command python -ErrorAction SilentlyContinue;if($command){$Python=$command.Source}}

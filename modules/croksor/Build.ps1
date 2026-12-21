@@ -1,4 +1,4 @@
-param([string]$LlvmBin='work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin',[string]$TargetDirectory='build/roar-native',[string]$Features='')
+param([string]$LlvmBin='',[string]$TargetDirectory='build/roar-native',[string]$Features='')
 $ErrorActionPreference='Stop'
 $project=if($PSScriptRoot){$PSScriptRoot}else{(Resolve-Path 'modules/croksor').Path}
 $root=(Resolve-Path "$project/../..").Path
@@ -41,8 +41,7 @@ try {
 }finally{
  Remove-Item -LiteralPath $verify -Recurse -Force
 }
-$llvm=if([IO.Path]::IsPathRooted($LlvmBin)){$LlvmBin}else{Join-Path $root $LlvmBin}
-if(-not(Test-Path "$llvm/clang.exe")){throw 'Portable LLVM/MinGW is missing'}
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
 $env:PATH="$llvm;$env:PATH"
 $cargoOptions=@()
 if($Features){$cargoOptions+=@('--features',$Features)}

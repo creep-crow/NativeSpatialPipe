@@ -1,6 +1,6 @@
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
-$clang=Join-Path $root 'work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin/clang.exe'
+$clang=Join-Path (& "$root/tools/Resolve-LlvmBin.ps1" -Root $root) 'clang.exe'
 foreach($mode in @('normal','mmcss')){
  $out=Join-Path $root ('build/capture-scheduler-'+$mode)
  New-Item -ItemType Directory -Force -Path $out|Out-Null

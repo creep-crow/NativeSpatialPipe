@@ -1,8 +1,7 @@
 param([switch]$TestFixtures,[switch]$Managed=$true,[ValidateSet('Auto','Legacy','Lnl20261102')][string]$AudiodgProfile='Auto')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
-$clang=Join-Path $root 'work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin/clang.exe'
-if(-not(Test-Path -LiteralPath $clang)){$clang=Join-Path $root 'work/lsac-toolchain/llvm-mingw-20261006-ucrt-x86_64/bin/clang.exe'}
+$clang=Join-Path (& "$root/tools/Resolve-LlvmBin.ps1" -Root $root) 'clang.exe'
 $mh=Join-Path $root 'work/minhook'
 $out=Join-Path $root 'build/native-hook'
 $hookName='nsp_native_hook.dll'

@@ -1,8 +1,8 @@
-param([string]$TargetDirectory='build/audio-backends/wasapi-exclusive-v1',[string]$LlvmBin='work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin',[switch]$DiagnosticTrace)
+param([string]$TargetDirectory='build/audio-backends/wasapi-exclusive-v1',[string]$LlvmBin='',[switch]$DiagnosticTrace)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=if([IO.Path]::IsPathRooted($TargetDirectory)){$TargetDirectory}else{Join-Path $root $TargetDirectory}
-$llvm=if([IO.Path]::IsPathRooted($LlvmBin)){$LlvmBin}else{Join-Path $root $LlvmBin}
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
 New-Item -ItemType Directory -Force $out|Out-Null
 if($DiagnosticTrace -and $TargetDirectory -eq 'build/audio-backends/wasapi-exclusive-v1'){throw 'Use a separate diagnostic output directory'}
 $traceFlags=@()

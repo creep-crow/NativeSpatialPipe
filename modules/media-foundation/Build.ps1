@@ -1,6 +1,6 @@
 param(
  [switch]$Tests,[string]$Python="python.exe",
- [string]$LlvmBin='work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin',
+ [string]$LlvmBin='',
  [string]$RustBin='work/rust/rustup/toolchains/1.97.1-x86_64-pc-windows-gnullvm/bin',
  [string]$CargoHome='work/rust/cargo',
  [string]$MinHookDirectory='work/minhook',
@@ -11,7 +11,7 @@ $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 Push-Location $root
 try {
- $llvm=(Resolve-Path -LiteralPath $LlvmBin).Path
+ $llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
  $rust=(Resolve-Path -LiteralPath $RustBin).Path
  $env:CARGO_HOME=(Resolve-Path -LiteralPath $CargoHome).Path
  $out=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDirectory)

@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=Join-Path $root $TargetDirectory
 $ov=Join-Path $root 'work/npu-python/openvino'
-$llvm=Join-Path $root 'work/lsac-toolchain/llvm-mingw-20261006-ucrt-x86_64/bin'
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root
 New-Item -ItemType Directory -Force $out|Out-Null
 $flags=@();if($ExperimentalDirect48){$flags+='-DNSP_EXPERIMENTAL_DIRECT48'}
 if($MatureFs){$flags+='-DNSP_JOINT_MATURE_FS'}

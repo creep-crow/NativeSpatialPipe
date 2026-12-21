@@ -1,4 +1,4 @@
-param([string]$TargetDirectory='', [switch]$Cpu, [switch]$DirectML, [switch]$OrtCpu, [switch]$Gpu, [switch]$PortableNpu, [string]$OpenVino='', [string]$OrtInclude='work/joint-cpu-deps/dml-sdk', [string]$OrtRuntime='work/joint-cpu-deps/dml/onnxruntime/capi', [string]$LlvmBin='work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin')
+param([string]$TargetDirectory='', [switch]$Cpu, [switch]$DirectML, [switch]$OrtCpu, [switch]$Gpu, [switch]$PortableNpu, [string]$OpenVino='', [string]$OrtInclude='work/joint-cpu-deps/dml-sdk', [string]$OrtRuntime='work/joint-cpu-deps/dml/onnxruntime/capi', [string]$LlvmBin='')
 $ErrorActionPreference='Stop'
 if((@($Cpu,$DirectML,$OrtCpu,$Gpu,$PortableNpu) | Where-Object {$_}).Count -gt 1){throw 'Choose one Joint inference backend'}
 if(!$TargetDirectory){$TargetDirectory=if($DirectML){'build/semantic-joint480-directml'}elseif($OrtCpu){'build/semantic-joint480-ort-cpu'}elseif($Gpu){'build/semantic-joint480-gpu'}elseif($PortableNpu){'build/semantic-joint480-npu'}elseif($Cpu){'build/semantic-joint480-cpu'}else{'build/semantic-joint480-live'}}
@@ -6,7 +6,7 @@ if(!$OpenVino){$OpenVino=if($Cpu){'work/joint-cpu-deps/openvino'}else{'work/npu-
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=if([IO.Path]::IsPathRooted($TargetDirectory)){$TargetDirectory}else{Join-Path $root $TargetDirectory}
 $ov=if([IO.Path]::IsPathRooted($OpenVino)){$OpenVino}else{Join-Path $root $OpenVino}
-$llvm=if([IO.Path]::IsPathRooted($LlvmBin)){$LlvmBin}else{Join-Path $root $LlvmBin}
+$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin
 $ortHeaders=if([IO.Path]::IsPathRooted($OrtInclude)){$OrtInclude}else{Join-Path $root $OrtInclude}
 $ortDlls=if([IO.Path]::IsPathRooted($OrtRuntime)){$OrtRuntime}else{Join-Path $root $OrtRuntime}
 New-Item -ItemType Directory -Force $out|Out-Null
