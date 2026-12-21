@@ -1063,13 +1063,13 @@
       "path": "modules/croksor/src/dsp/limiter_control.rs",
       "sourcePath": "modules/croksor/src/dsp/limiter_control.rs",
       "sourceSha256": "7a57bf6be728e42bd161154a320753950a609f682e840bf422b330ae29dfae0a",
-      "sha256": "8dd6375204f8a41aaa7cee899a9b3231499bb9bd25a4d622c8982e111701c3f1"
+      "sha256": "9684196c2a7edad8ed92048cc94f7e6b8f7aedf5824a9365f0eee93093728ccf"
     },
     {
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "ccb4bc67d05f12542ac3768b6ed82ebc04aa8cbbfd52867b4b90885e64a1b11a"
+      "sha256": "d24fc9874684fec2a0c503b8f125c705fc67391af4f68b69858e148c64ca4d2b"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",

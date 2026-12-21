@@ -652,6 +652,194 @@ mod tests {
         let _meter = crate::limiter_control::register(1.0, 0.8, TRUE_PEAK_GROUP_DELAY);
         assert!(crate::limiter_control::status().contains("\"detector\":\"linked-true-peak-4x\""));
     }
+
+    #[test]
+    fn live_lookahead_crossing_true_peak_threshold_updates_detector_smoothing_tail_and_status() {
+        let _guard = GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::limiter_control::set_gain(0.);
+
+        let cfg = Config {
+            channels: 2,
+            master: 1.0,
+            limiter: 1,
+            ceiling: 0.8,
+            lookahead_frames: 96,
+            release_ms: 50.0,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let meter = crate::limiter_control::register(cfg.master, cfg.ceiling, cfg.lookahead_frames);
+        p.meter = Some(meter);
+        let live = p.attach_live_control();
+
+        assert!(p.use_true_peak);
+        assert_eq!(p.peak_window, 96 - TRUE_PEAK_GROUP_DELAY);
+        assert_eq!(p.smooth_len, (96 - TRUE_PEAK_GROUP_DELAY) as usize + 1);
+        assert!(crate::limiter_control::status().contains("\"detector\":\"linked-true-peak-4x\""));
+
+        let make_12khz_sine = |frames: usize, start_frame: usize| -> Vec<f32> {
+            // 12 kHz sine at 45 deg phase: raw peak = 0.764 (< 0.8 ceiling),
+            // 4x true peak = 0.764 * sqrt(2) = 1.080 (+2.6 dB above 0.8 ceiling).
+            let true_amp = 0.764_f64 * std::f64::consts::SQRT_2;
+            let mut buf = Vec::with_capacity(frames * 2);
+            for n in 0..frames {
+                let idx = (start_frame + n) as f64;
+                let s = (true_amp
+                    * (std::f64::consts::FRAC_PI_2 * idx + std::f64::consts::FRAC_PI_4).sin())
+                    as f32;
+                buf.push(s);
+                buf.push(s);
+            }
+            buf
+        };
+
+        let mut block = make_12khz_sine(512, 0);
+        p.process(&mut block).unwrap();
+        assert!(block.iter().all(|x| x.is_finite() && x.abs() <= 0.800001));
+
+        // 1) Cross 6-frame threshold downward: 96 -> 3 (true-peak 4x -> sample-peak).
+        let mut next = cfg;
+        next.lookahead_frames = 3;
+        live.publish(next).unwrap();
+        let mut down_block = vec![0.9_f32; 512 * 2];
+        p.process(&mut down_block).unwrap();
+        assert!(!p.use_true_peak);
+        assert_eq!(p.lookahead, 3);
+        assert_eq!(p.peak_window, 3);
+        assert_eq!(p.smooth_len, 0);
+        assert_eq!(p.smooth_pos, 0);
+        assert!(down_block.iter().all(|x| x.is_finite()));
+        assert!(down_block[300 * 2..].iter().all(|x| x.abs() <= 0.800001));
+        assert!(crate::limiter_control::status().contains("\"detector\":\"linked-sample-peak\""));
+
+        // 2) Cross exact 6-frame threshold upward: 3 -> 6 (sample-peak -> true-peak 4x, smooth_len = 0).
+        next.lookahead_frames = TRUE_PEAK_GROUP_DELAY;
+        live.publish(next).unwrap();
+        let mut eq6_block = make_12khz_sine(512, 1024);
+        p.process(&mut eq6_block).unwrap();
+        assert!(p.use_true_peak);
+        assert_eq!(p.lookahead, TRUE_PEAK_GROUP_DELAY);
+        assert_eq!(p.peak_window, 0);
+        assert_eq!(p.smooth_len, 0);
+        assert!(eq6_block.iter().all(|x| x.is_finite()));
+        assert!(crate::limiter_control::status().contains("\"detector\":\"linked-true-peak-4x\""));
+
+        // 3) Cross exact 6-frame threshold downward: 6 -> 5 (true-peak 4x -> sample-peak).
+        next.lookahead_frames = TRUE_PEAK_GROUP_DELAY - 1;
+        live.publish(next).unwrap();
+        let mut eq5_block = vec![0.5_f32; 512 * 2];
+        p.process(&mut eq5_block).unwrap();
+        assert!(!p.use_true_peak);
+        assert_eq!(p.lookahead, 5);
+        assert_eq!(p.peak_window, 5);
+        assert_eq!(p.smooth_len, 0);
+        assert!(eq5_block.iter().all(|x| x.is_finite()));
+        assert!(crate::limiter_control::status().contains("\"detector\":\"linked-sample-peak\""));
+
+        // 4) Stress max lookahead boundary (4800) and back to 48 without out-of-bounds.
+        next.lookahead_frames = LIVE_MAX_LOOKAHEAD_FRAMES as u32;
+        live.publish(next).unwrap();
+        let mut max_block = vec![0.3_f32; 128 * 2];
+        p.process(&mut max_block).unwrap();
+        assert!(p.use_true_peak);
+        assert_eq!(
+            p.peak_window,
+            LIVE_MAX_LOOKAHEAD_FRAMES as u32 - TRUE_PEAK_GROUP_DELAY
+        );
+        assert_eq!(
+            p.smooth_len,
+            LIVE_MAX_LOOKAHEAD_FRAMES - TRUE_PEAK_GROUP_DELAY as usize + 1
+        );
+        assert!(p.smooth_pos < p.smooth_len);
+        assert!(max_block.iter().all(|x| x.is_finite()));
+        assert!(crate::limiter_control::status().contains("\"detector\":\"linked-true-peak-4x\""));
+
+        // 5) Settle at 48 frames (above 6-frame threshold) and verify 4x true-peak limiting + tail length.
+        next.lookahead_frames = 48;
+        live.publish(next).unwrap();
+        let mut up_block = make_12khz_sine(1536, 2048);
+        p.process(&mut up_block).unwrap();
+        assert!(p.use_true_peak);
+        assert_eq!(p.lookahead, 48);
+        assert_eq!(p.peak_window, 42);
+        assert_eq!(p.smooth_len, 43);
+        assert!(p.smooth_pos < p.smooth_len);
+        assert!(up_block.iter().all(|x| x.is_finite()));
+        assert!(crate::limiter_control::status().contains("\"detector\":\"linked-true-peak-4x\""));
+        let mut hist = [0.0_f64; TRUE_PEAK_TAPS_PER_PHASE];
+        let mut out_true_peak = 0.0_f64;
+        for f in 0..1536 {
+            let tp = true_peak_4x_sample(&mut hist, up_block[f * 2] as f64);
+            if f >= 512 {
+                out_true_peak = out_true_peak.max(tp);
+            }
+        }
+        assert!(
+            out_true_peak <= 0.8 + 0.005,
+            "4x true peak exceeded ceiling after live switch: {out_true_peak}"
+        );
+
+        p.finish();
+        let mut tail = vec![0.0_f32; 16 * 2];
+        let mut drained = 0usize;
+        loop {
+            let n = p.drain(&mut tail).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(tail[..n * 2].iter().all(|x| x.is_finite()));
+            drained += n;
+        }
+        assert_eq!(drained, 48);
+    }
+
+    #[test]
+    fn live_switch_down_below_threshold_drains_exact_delay_plus_lookahead_tail() {
+        let _guard = GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::limiter_control::set_gain(0.);
+
+        let cfg = Config {
+            channels: 2,
+            master: 1.0,
+            limiter: 1,
+            ceiling: 0.8,
+            lookahead_frames: 96,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let meter = crate::limiter_control::register(cfg.master, cfg.ceiling, cfg.lookahead_frames);
+        p.meter = Some(meter);
+        let live = p.attach_live_control();
+
+        let mut warmup = vec![0.25_f32; 256 * 2];
+        p.process(&mut warmup).unwrap();
+
+        let mut next = cfg;
+        next.delay_frames[0] = 10;
+        next.delay_frames[1] = 4;
+        next.lookahead_frames = 3;
+        live.publish(next).unwrap();
+
+        let mut active = vec![0.25_f32; 512 * 2];
+        p.process(&mut active).unwrap();
+        assert!(!p.use_true_peak);
+        assert_eq!(p.max_delay, 10);
+        assert_eq!(p.lookahead, 3);
+        assert!(crate::limiter_control::status().contains("\"detector\":\"linked-sample-peak\""));
+
+        p.finish();
+        let mut tail = vec![0.0_f32; 8 * 2];
+        let mut drained = 0usize;
+        loop {
+            let n = p.drain(&mut tail).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(tail[..n * 2].iter().all(|x| x.is_finite()));
+            drained += n;
+        }
+        assert_eq!(drained, 13);
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -1113,12 +1301,14 @@ impl Processor {
             new_effective_lookahead
         } else {
             new_lookahead
-        };
+        }
+        .min(self.peaks.len().saturating_sub(1) as u32);
         let new_smooth_len = if limiter_active && new_effective_lookahead > 0 {
             (new_effective_lookahead as usize + 1).min(self.smooth_buf.len())
         } else {
             0
         };
+        let was_limiter_active = self.config.limiter != 0 && !was_bypassed;
         if was_bypassed != now_bypassed {
             self.target_bypass_mix = if now_bypassed { 1.0 } else { 0.0 };
             if was_bypassed && !now_bypassed {
@@ -1168,6 +1358,7 @@ impl Processor {
         if new_lookahead != self.lookahead
             || next.limiter != self.config.limiter
             || new_use_true_peak != self.use_true_peak
+            || new_peak_window != self.peak_window
             || new_smooth_len != self.smooth_len
         {
             self.prev_lookahead = self.lookahead;
@@ -1175,13 +1366,16 @@ impl Processor {
             self.peak_head = 0;
             self.peak_count = 0;
             self.tp_history.fill(0.0);
-            self.smooth_buf[..new_smooth_len].fill(1.0);
-            self.smooth_pos = 0;
-            self.smooth_sum = new_smooth_len as f64;
-            if !limiter_active {
+            let smooth_seed = if limiter_active && was_limiter_active {
+                self.release_gain.clamp(0.0, 1.0)
+            } else {
                 self.release_gain = 1.0;
                 self.envelope = 1.0;
-            }
+                1.0
+            };
+            self.smooth_buf[..new_smooth_len].fill(smooth_seed);
+            self.smooth_pos = 0;
+            self.smooth_sum = smooth_seed * new_smooth_len as f64;
         }
 
         self.max_delay = new_max_delay;
@@ -1195,6 +1389,14 @@ impl Processor {
             (-1.0 / (next.release_ms * 0.001 * 48000.)).exp()
         };
         self.config = next;
+        if let Some(m) = self.meter.as_ref() {
+            m.update_config(
+                self.config.master,
+                self.config.ceiling,
+                self.lookahead,
+                self.use_true_peak,
+            );
+        }
     }
 
     pub fn enable_live_control(&mut self, master_is_ceiling: bool) {
