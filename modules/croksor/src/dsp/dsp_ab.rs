@@ -363,8 +363,8 @@ impl Ab {
                 }
             }
             if energy.iter().all(|e| *e > 1e-9) {
-                for b in 0..4 {
-                    self.energy[b] += energy[b];
+                for (dst, src) in self.energy.iter_mut().zip(energy) {
+                    *dst += src;
                 }
                 self.frames += n as u64;
                 if self.frames >= 480000 {

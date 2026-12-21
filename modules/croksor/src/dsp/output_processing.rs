@@ -521,8 +521,12 @@ impl Processor {
                         self.envelope = self
                             .envelope
                             .min(self.config.ceiling / delayed_peak.max(self.config.ceiling));
-                        for ch in 0..channels {
-                            output[ch] = (self.pending[read + ch] as f64 * self.envelope) as f32;
+                        for (dst, &src) in output
+                            .iter_mut()
+                            .take(channels)
+                            .zip(&self.pending[read..read + channels])
+                        {
+                            *dst = (src as f64 * self.envelope) as f32;
                         }
                     }
                 } else {

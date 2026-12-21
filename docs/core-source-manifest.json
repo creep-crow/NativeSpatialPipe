@@ -1030,7 +1030,7 @@
       "path": "modules/croksor/src/dsp/dsp_ab.rs",
       "sourcePath": "modules/croksor/src/dsp/dsp_ab.rs",
       "sourceSha256": "8b65dafd5e7e04165b09b463e95d90d2a446a6a6c855281b1a9d657bca6e1d45",
-      "sha256": "8015c241773079e080386350ba8e5e63510fb90643c3d7dd742526f531fccd97"
+      "sha256": "1de4dcbbc6610d9788db63a2c2deb72e4dd27f2e8b866e5d30a64939458e4be4"
     },
     {
       "path": "modules/croksor/src/dsp/freesurround.rs",
@@ -1060,7 +1060,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "0a2f303ad1964c532c42ba28045df197d2a70f8b31923e7df4b97314f9776261"
+      "sha256": "a86d9efe4c8ce00d15afe710f25c1993cef99a68f84bdc0c21b2ff351c28ba68"
     },
     {
       "path": "modules/croksor/src/dsp/semantic.rs",
@@ -1102,7 +1102,7 @@
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "f7a5bb9ef4580bd8963cf2b28565c712c7791fc3d12dc62e4ed21e0bc2726028"
+      "sha256": "819c9b52ee30db59c3dc8aad5f3dcdd9692b178a9a2b146504bfefc401a24869"
     },
     {
       "path": "modules/croksor/src/lib.rs",

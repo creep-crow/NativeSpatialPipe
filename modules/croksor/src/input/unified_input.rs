@@ -292,7 +292,7 @@ impl PrimaryIngress {
         self.same[self.lane] += 1;
         self.consumed[self.lane] = Some(main.seq);
         batch[self.lane] = Some(main);
-        for lane in 0..LANES {
+        for (lane, slot_out) in batch.iter_mut().enumerate() {
             if lane == self.lane {
                 continue;
             }
@@ -331,7 +331,7 @@ impl PrimaryIngress {
                 } else {
                     self.previous[lane] += 1;
                 }
-                batch[lane] = Some(packet);
+                *slot_out = Some(packet);
             }
         }
         Poll::Batch(batch)
