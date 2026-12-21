@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {visuallyHideLabel,syncToggleButton,syncToggleGroup,ensureStatusRegion,announceStatus} from './a11y.js';
+
+// Mock-DOM element without classList (mirrors test-configuration-page.js).
+class MockElement {
+  constructor(tag='div'){
+    this.tag=tag;
+    this.children=[];
+    this.hidden=false;
+    this.attrs={};
+    this.textContent='';
+  }
+  append(...children){this.children.push(...children);}
+  setAttribute(key,value){this.attrs[key]=value;}
+  querySelector(selector){
+    for(const child of this.children){
+      if(child.tag===selector)return child;
+      const nested=child.querySelector(selector);
+      if(nested)return nested;
+    }
+    return null;
+  }
+}
+
+// Browser-like element with classList.
+class ClassListElement {
+  constructor(){
+    this.hidden=false;
+    this.attrs={};
+    this.textContent='';
+    this._classes=new Set();
+    this.classList={
+      add:token=>this._classes.add(token),
+      toggle:(token,force)=>{
+        const next=force===undefined?!this._classes.has(token):Boolean(force);
+        if(next)this._classes.add(token);
+        else this._classes.delete(token);
+        return next;
+      },
+      contains:token=>this._classes.has(token),
+    };
+  }
+  setAttribute(key,value){this.attrs[key]=value;}
+}
+
+// 1. visuallyHideLabel works on mock DOM without classList and clears hidden.
+const cell=new MockElement('td');
+const span=new MockElement('span');
+span.hidden=true;
+cell.append(span);
+assert.equal(visuallyHideLabel(cell),span);
+assert.equal(span.hidden,false);
+assert.equal(span.className,'sr-only');
+visuallyHideLabel(cell);
+assert.equal(span.className,'sr-only');
+
+// 2. visuallyHideLabel works on classList elements.
+const realSpan=new ClassListElement();
+realSpan.hidden=true;
+visuallyHideLabel(realSpan);
+assert.equal(realSpan.hidden,false);
+assert.equal(realSpan.classList.contains('sr-only'),true);
+
+// 3. syncToggleButton and syncToggleGroup work on both mock DOM and classList DOM.
+const mockA=new MockElement('button');
+const mockB=new MockElement('button');
+syncToggleGroup([mockA,mockB],button=>button===mockA,'active');
+assert.equal(mockA.className,'active');
+assert.equal(mockA.attrs['aria-pressed'],'true');
+assert.equal(mockB.className,'');
+assert.equal(mockB.attrs['aria-pressed'],'false');
+
+syncToggleGroup([mockA,mockB],mockB,'active');
+assert.equal(mockA.className,'');
+assert.equal(mockA.attrs['aria-pressed'],'false');
+assert.equal(mockB.className,'active');
+assert.equal(mockB.attrs['aria-pressed'],'true');
+
+const realBtn=new ClassListElement();
+syncToggleButton(realBtn,true,'selected');
+assert.equal(realBtn.classList.contains('selected'),true);
+assert.equal(realBtn.attrs['aria-pressed'],'true');
+syncToggleButton(realBtn,false,'selected');
+assert.equal(realBtn.classList.contains('selected'),false);
+assert.equal(realBtn.attrs['aria-pressed'],'false');
+
+// 4. ensureStatusRegion and announceStatus apply role="status", aria-live="polite", and synchronous translation.
+const statusEl=new MockElement('div');
+ensureStatusRegion(statusEl);
+assert.equal(statusEl.attrs.role,'status');
+assert.equal(statusEl.attrs['aria-live'],'polite');
+
+const announced=announceStatus(statusEl,'画面已暂停 · 数据继续接收');
+assert.equal(announced,'View paused · Data reception continues');
+assert.equal(statusEl.textContent,'View paused · Data reception continues');
+
+assert.equal(announceStatus(statusEl,''),'');
+assert.equal(statusEl.textContent,'');
+
+// 5. Static HTML & CSS contract checks.
+const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
+const configHtml=readFileSync(new URL('./configuration.html',import.meta.url),'utf8');
+const styleCss=readFileSync(new URL('./style.css',import.meta.url),'utf8');
+
+assert.ok(styleCss.includes('.sr-only{'),'style.css defines .sr-only');
+assert.ok(!indexHtml.includes('aria-label="NSp 首页"'),'.brand link omits mismatched aria-label');
+assert.ok(indexHtml.includes('data-mode="navigation" aria-pressed="true"'),'navigation mode button has initial aria-pressed="true"');
+assert.ok(indexHtml.includes('data-mode="spectrum" aria-pressed="false"'),'spectrum mode button has initial aria-pressed="false"');
+assert.ok(indexHtml.includes('data-window="0" class="active" aria-pressed="true"'),'live window button has initial aria-pressed="true"');
+assert.ok(indexHtml.includes('data-window="600" aria-pressed="false"'),'10m window button has initial aria-pressed="false"');
+assert.ok(indexHtml.includes('data-window="3600" aria-pressed="false"'),'1h window button has initial aria-pressed="false"');
+assert.ok(indexHtml.includes('<div id="pausedBadge" role="status" aria-live="polite"></div>'),'#pausedBadge is a persistent polite live region');
+assert.ok(configHtml.includes('<span id="dirtyState" role="status" aria-live="polite"></span>'),'#dirtyState is a persistent polite live region');
+
+console.log('PASS shared a11y helpers, mock-DOM compatibility, toggle synchronization, live status translation, and HTML/CSS contracts');
