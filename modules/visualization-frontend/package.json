@@ -7,6 +7,7 @@
     "test:contrast": "node test-contrast.js",
     "test:configuration": "node test-configuration.js",
     "test:configuration-page": "node test-configuration-page.js",
+    "test:a11y": "node test-a11y.js",
     "test:navigation": "node test-navigation.js",
     "test:registration": "node test-registration.js",
     "test:navigation-core": "node test-navigation-core.js",
