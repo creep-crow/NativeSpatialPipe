@@ -44,6 +44,8 @@ struct SpatialMixer {
     Slot *slot = nullptr;
     PoseEntry *pose = nullptr;
     std::array<float, 3> fixed{};
+    bool dynamicPosition = false;
+    float scale = 1.f;
   };
   struct NoopSlotCleanup {
     void operator()(Slot &) const {}
@@ -56,6 +58,74 @@ struct SpatialMixer {
   uint32_t slotCount = 0, poseCount = 0, channels = 0;
   uint64_t mappedStart = UINT64_MAX, cycleIndex = 0;
   uint64_t mappingChecks = 0, routeBuilds = 0, positionCalculations = 0;
+  bool drcEnabled = false;
+  double drcFromGain = 1., drcGain = 1.;
+  int64_t drcAt = 0;
+  uint32_t drcRamp = 0;
+  uint64_t drcAppliedStart = UINT64_MAX;
+  static constexpr bool isKnownBedLabel(uint8_t label) {
+    return label <= 29 && label != 24;
+  }
+  static std::array<double, 3> fixedPosition(uint8_t label) {
+    switch (label) {
+    case 0:
+      return {-1, 1, 0};
+    case 1:
+      return {1, 1, 0};
+    case 2:
+      return {0, 1, 0};
+    case 4:
+      return {-1, 0, 0};
+    case 5:
+      return {1, 0, 0};
+    case 6:
+      return {-1, 1, 1};
+    case 7:
+      return {1, 1, 1};
+    case 8:
+      return {-1, 0, 1};
+    case 9:
+      return {1, 0, 1};
+    case 10:
+      return {-1, -1, 1};
+    case 11:
+      return {1, -1, 1};
+    case 12:
+      return {-.5, 1, 0};
+    case 13:
+      return {.5, 1, 0};
+    case 14:
+      return {-1, -1, 0};
+    case 15:
+      return {1, -1, 0};
+    case 16:
+      return {0, -1, 0};
+    case 17:
+      return {0, 0, 1};
+    case 18:
+      return {-1, -.5, 0};
+    case 19:
+      return {1, -.5, 0};
+    case 20:
+      return {-1, .5, 0};
+    case 21:
+      return {1, .5, 0};
+    case 22:
+      return {0, 1, 1};
+    case 25:
+      return {-1, 1, .5};
+    case 26:
+      return {1, 1, .5};
+    case 27:
+      return {0, 1, .5};
+    case 28:
+      return {-1, -.5, .5};
+    case 29:
+      return {1, -.5, .5};
+    default:
+      return {0, 0, 0};
+    }
+  }
   uint32_t activeSlotCount() const {
     uint32_t count = 0;
     for (uint32_t i = 0; i < slotCount; i++)
@@ -80,6 +150,12 @@ struct SpatialMixer {
   static double gainAt(const Pose &p, int64_t sample) {
     double t = blend(sample, p.at, p.ramp);
     return p.fromGain + (p.gain - p.fromGain) * t;
+  }
+  double drcGainAt(int64_t sample) const {
+    if (!drcEnabled)
+      return 1.;
+    double t = blend(sample, drcAt, drcRamp);
+    return drcFromGain + (drcGain - drcFromGain) * t;
   }
   static std::array<float, 3> windowsPosition(const std::array<double, 3> &p) {
     return {float(p[0]), float(p[2]), float(-p[1])};
@@ -218,7 +294,7 @@ struct SpatialMixer {
       p.position = (e.flags & 1)
                        ? std::array<double, 3>{e.pos[0], e.pos[1], e.pos[2]}
                        : p.from;
-      p.gain = pow(10., e.gain_db / 20.);
+      p.gain = e.gain_db <= -128.f ? 0. : pow(10., e.gain_db / 20.);
       p.at = e.sample_pos;
       p.ramp = e.ramp;
       p.size = {e.size[0], e.size[1], e.size[2]};
@@ -318,26 +394,46 @@ struct SpatialMixer {
           rollback();
           return false;
         }
-        PoseEntry *p = nullptr;
-        if (label == 24) {
-          p = findPose(id);
-          if (!p) {
-            int idx = pickPoseIndex();
-            if (idx < 0) {
-              rollback();
-              return false;
-            }
-            savedPoses[savedPoseCount++] = {uint32_t(idx), poses[idx]};
-            if (uint32_t(idx) == poseCount)
-              poseCount++;
-            poses[idx] = PoseEntry{};
-            poses[idx].id = id;
-            poses[idx].inUse = true;
-            poses[idx].lastActiveCycle = cycleIndex;
-            p = &poses[idx];
+        bool isObject = label == 24;
+        uint32_t poseId = isObject ? id : (NSP_BED_EVENT_ID_FLAG | ch);
+        PoseEntry *p = findPose(poseId);
+        if (!p) {
+          int idx = pickPoseIndex();
+          if (idx < 0) {
+            rollback();
+            return false;
           }
+          savedPoses[savedPoseCount++] = {uint32_t(idx), poses[idx]};
+          if (uint32_t(idx) == poseCount)
+            poseCount++;
+          poses[idx] = PoseEntry{};
+          poses[idx].id = poseId;
+          poses[idx].inUse = true;
+          poses[idx].lastActiveCycle = cycleIndex;
+          p = &poses[idx];
         }
-        nextRoutes[ch] = {s, p, windowsPosition(fixed(label))};
+        nextRoutes[ch] = {s, p, windowsPosition(fixed(label)), isObject, 1.f};
+      }
+      Slot *lfeSlot = nullptr;
+      bool hasLfe = false, hasLfe2 = false;
+      for (uint32_t ch = 0; ch < nextChannels; ch++) {
+        if (nextLabels[ch] == 3 && !nextRoutes[ch].slot->dynamic) {
+          hasLfe = true;
+          lfeSlot = nextRoutes[ch].slot;
+        }
+      }
+      if (hasLfe) {
+        for (uint32_t ch = 0; ch < nextChannels; ch++) {
+          if (nextLabels[ch] == 23 && nextRoutes[ch].slot == lfeSlot)
+            hasLfe2 = true;
+        }
+      }
+      if (hasLfe && hasLfe2) {
+        for (uint32_t ch = 0; ch < nextChannels; ch++) {
+          if ((nextLabels[ch] == 3 || nextLabels[ch] == 23) &&
+              nextRoutes[ch].slot == lfeSlot)
+            nextRoutes[ch].scale = 0.5f;
+        }
       }
       channels = nextChannels;
       for (uint32_t ch = 0; ch < channels; ch++) {
@@ -345,7 +441,8 @@ struct SpatialMixer {
         knownIds[ch] = nextIds[ch];
         routes[ch] = nextRoutes[ch];
         if (routes[ch].pose) {
-          routes[ch].pose->slot = int(routes[ch].slot - slots.data());
+          if (routes[ch].dynamicPosition)
+            routes[ch].pose->slot = int(routes[ch].slot - slots.data());
           routes[ch].pose->lastActiveCycle = cycleIndex;
         }
       }
@@ -356,7 +453,19 @@ struct SpatialMixer {
   }
   bool render(const NspFrame &f, uint64_t start, uint32_t &event,
               uint32_t sourceOffset, uint32_t count, uint32_t destination,
-              uint64_t &nonzero) {
+              uint64_t &nonzero, const NspFrameLoudness *loudness = nullptr) {
+    if (drcEnabled && drcAppliedStart != start) {
+      double current = drcGainAt(int64_t(start));
+      double target = (loudness && loudness->drc_gain > 0.f &&
+                       std::isfinite(loudness->drc_gain))
+                          ? double(loudness->drc_gain)
+                          : 1.;
+      drcFromGain = current;
+      drcGain = target;
+      drcAt = int64_t(start);
+      drcRamp = loudness ? loudness->drc_ramp_duration : 0u;
+      drcAppliedStart = start;
+    }
     uint32_t done = 0;
     while (done < count) {
       uint64_t at = start + sourceOffset + done;
@@ -381,18 +490,25 @@ struct SpatialMixer {
           float value = src[size_t(i) * f.channels] / 8388608.f;
           if (r.pose)
             value *= gainAt(r.pose->value, at + i);
+          if (drcEnabled)
+            value *= drcGainAt(at + i);
+          if (r.scale != 1.f)
+            value *= r.scale;
           dst[i] += value;
           nonzero += value != 0;
         }
         if (s.dynamic) {
-          if (s.positionPending && s.pendingPose != r.pose)
-            finishPosition(s);
-          s.positioned = true;
-          if (r.pose) {
+          if (r.dynamicPosition) {
+            if (s.positionPending && s.pendingPose != r.pose)
+              finishPosition(s);
+            s.positioned = true;
             s.positionPending = true;
             s.pendingPose = r.pose;
             s.lastPositionSample = at + span - 1;
           } else {
+            if (s.positionPending)
+              finishPosition(s);
+            s.positioned = true;
             s.position = r.fixed;
             s.positionPending = false;
           }

@@ -52,7 +52,7 @@ struct TransformBase {
   std::mutex mutex;
   bool draining = false, discontinuity = true;
   UINT32 bits = 16;
-  bool preview = false, spatialEnabled = false;
+  bool preview = false, spatialEnabled = false, applyDrc = false;
   std::unique_ptr<SpatialSubmitter> spatial;
   IUnknown *boundClock = nullptr;
   std::wstring boundEndpoint;
@@ -75,6 +75,7 @@ struct TransformBase {
     sibling(cfg, L"nsp-mft.ini");
     preview = GetPrivateProfileIntW(L"testing", L"pcmPreview", 0, cfg) != 0;
     spatialEnabled = GetPrivateProfileIntW(L"spatial", L"enabled", 0, cfg) != 0;
+    applyDrc = GetPrivateProfileIntW(L"spatial", L"applyDrc", 0, cfg) != 0;
     asynchronous = configuredAsync();
     if (asynchronous) {
       if (attrs) {
@@ -590,7 +591,7 @@ struct TransformBase {
       return S_FALSE;
     }
     auto next = std::make_unique<SpatialSubmitter>(
-        decoder, async ? async->progress : nullptr);
+        decoder, async ? async->progress : nullptr, applyDrc);
     hr = next->bind(clock, endpoint, offset);
     if (FAILED(hr)) {
       identity->Release();

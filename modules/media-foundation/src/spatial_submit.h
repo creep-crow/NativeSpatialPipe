@@ -22,6 +22,7 @@ struct SpatialSubmitter {
   struct Held {
     NspOwnedFrame *owner = nullptr;
     NspFrame view{};
+    NspFrameLoudness loudness{1.f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
     UINT64 start = 0, generation = 0;
     UINT32 event = 0;
   };
@@ -44,6 +45,7 @@ struct SpatialSubmitter {
   Held active{};
   bool haveActive = false;
   std::shared_ptr<ProgressSignal> progress;
+  bool applyDrc = false;
   std::unique_ptr<SpatialMixer> mixer = std::make_unique<SpatialMixer>();
   std::atomic<HRESULT> error{S_OK};
   std::atomic<UINT64> submitted{0}, nonzero{0}, consumedSamples{0},
@@ -52,8 +54,11 @@ struct SpatialSubmitter {
       minCycleCursorStep{UINT64_MAX}, maxAbsDrift{0};
   std::function<HRESULT(IMMDeviceEnumerator **)> createEnumerator;
   explicit SpatialSubmitter(Decoder &d,
-                            std::shared_ptr<ProgressSignal> signal = {})
-      : decoder(d), progress(std::move(signal)) {}
+                            std::shared_ptr<ProgressSignal> signal = {},
+                            bool drc = false)
+      : decoder(d), progress(std::move(signal)), applyDrc(drc) {
+    mixer->drcEnabled = applyDrc;
+  }
   ~SpatialSubmitter() { stop(); }
   void notifyCapacity() {
     if (progress)
@@ -121,6 +126,7 @@ struct SpatialSubmitter {
     credits = maxFrames;
     generation = 0;
     *mixer = SpatialMixer{};
+    mixer->drcEnabled = applyDrc;
     endpoint = device;
     clockOffset = offset;
     stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -161,7 +167,10 @@ struct SpatialSubmitter {
       return E_FAIL;
     credits.fetch_sub(1, std::memory_order_relaxed);
     queuedSamples.fetch_add(view.samples, std::memory_order_relaxed);
-    Held frame{owner, view, decoder.frameStart(owner),
+    NspFrameLoudness loudness{1.f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
+    if (decoder.frameLoudness)
+      decoder.frameLoudness(owner, &loudness);
+    Held frame{owner, view, loudness, decoder.frameStart(owner),
                generation.load(std::memory_order_acquire)};
     if (!queue.push(frame)) {
       queuedSamples.fetch_sub(view.samples, std::memory_order_relaxed);
@@ -221,71 +230,10 @@ struct SpatialSubmitter {
     }
   }
   static constexpr bool isKnownBedLabel(UINT8 label) {
-    return label <= 29 && label != 24;
+    return SpatialMixer::isKnownBedLabel(label);
   }
   static std::array<double, 3> fixedPosition(UINT8 label) {
-    switch (label) {
-    case 0:
-      return {-1, 1, 0};
-    case 1:
-      return {1, 1, 0};
-    case 2:
-      return {0, 1, 0};
-    case 3:
-      return {0, 1, -1};
-    case 4:
-      return {-1, 0, 0};
-    case 5:
-      return {1, 0, 0};
-    case 6:
-      return {-1, 1, 1};
-    case 7:
-      return {1, 1, 1};
-    case 8:
-      return {-1, 0, 1};
-    case 9:
-      return {1, 0, 1};
-    case 10:
-      return {-1, -1, 1};
-    case 11:
-      return {1, -1, 1};
-    case 12:
-      return {-.5, 1, 0};
-    case 13:
-      return {.5, 1, 0};
-    case 14:
-      return {-1, -1, 0};
-    case 15:
-      return {1, -1, 0};
-    case 16:
-      return {0, -1, 0};
-    case 17:
-      return {0, 0, 1};
-    case 18:
-      return {-1, -.5, 0};
-    case 19:
-      return {1, -.5, 0};
-    case 20:
-      return {-1, .5, 0};
-    case 21:
-      return {1, .5, 0};
-    case 22:
-      return {0, 1, 1};
-    case 23:
-      return {0, 1, -1};
-    case 25:
-      return {-1, 1, .5};
-    case 26:
-      return {1, 1, .5};
-    case 27:
-      return {0, 1, .5};
-    case 28:
-      return {-1, -.5, .5};
-    case 29:
-      return {1, -.5, .5};
-    default:
-      return {0, 0, 0};
-    }
+    return SpatialMixer::fixedPosition(label);
   }
   static double blend(INT64 now, INT64 at, UINT32 duration) {
     return duration ? std::clamp((double)(now - at) / duration, 0., 1.) : 1.;

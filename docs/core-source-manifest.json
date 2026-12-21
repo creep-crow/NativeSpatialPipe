@@ -3476,7 +3476,7 @@
       "path": "modules/media-foundation/decoder/src/lib.rs",
       "sourcePath": "modules/media-foundation/decoder/src/lib.rs",
       "sourceSha256": "859583640cf709dfbf69a814968998dac90cbb02b279c2db30861cc8a42440da",
-      "sha256": "4b6bf99e92f49de8fb6fc512d520c4d9266107d508498bf363a0af82bf2ad1f4"
+      "sha256": "89d71996caad789970acb7e139c2f77c903f9623d8d3e85a3d196258e4e8d38e"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/ORIGINS.json",
@@ -3950,7 +3950,7 @@
       "path": "modules/media-foundation/include/nsp_decoder.h",
       "sourcePath": "modules/media-foundation/include/nsp_decoder.h",
       "sourceSha256": "abc9224c8136f78436cb2b7f2966bb12133d7b9c103f38217ef90e637d5b88a0",
-      "sha256": "abc9224c8136f78436cb2b7f2966bb12133d7b9c103f38217ef90e637d5b88a0"
+      "sha256": "6c8232ca01df148cc6c42315cb2cbf42f1e961273f9e9f929174466ec7e88126"
     },
     {
       "path": "modules/media-foundation/include/nsp_spatial_control.h",
@@ -3962,7 +3962,7 @@
       "path": "modules/media-foundation/nsp-mft.example.ini",
       "sourcePath": "modules/media-foundation/nsp-mft.example.ini",
       "sourceSha256": "f613f220de5e265753703bb531883e7e767f25c11fa8f1d752110542fac14ac8",
-      "sha256": "f613f220de5e265753703bb531883e7e767f25c11fa8f1d752110542fac14ac8"
+      "sha256": "d32b383cbbf85946bd690d39773ca0b5e2414e74102f796df136e689b7ec1586"
     },
     {
       "path": "modules/media-foundation/src/async_mft.h",
@@ -3974,7 +3974,7 @@
       "path": "modules/media-foundation/src/decoder.h",
       "sourcePath": "modules/media-foundation/src/decoder.h",
       "sourceSha256": "ecdb3a791bc7a6722b6d11c1474566f119f738e9d094790afa0734a0c541d587",
-      "sha256": "ecdb3a791bc7a6722b6d11c1474566f119f738e9d094790afa0734a0c541d587"
+      "sha256": "157e2039fa6a33bd3a94792a5023d098773fc2f93f6ac9bef2698ea2bac8918c"
     },
     {
       "path": "modules/media-foundation/src/films_tv_persistent.h",
@@ -3992,7 +3992,7 @@
       "path": "modules/media-foundation/src/mixer_test.cpp",
       "sourcePath": "modules/media-foundation/src/mixer_test.cpp",
       "sourceSha256": "40f4a6a7ff4bc76cd71eb4944342ecb134ddf40272c106637f023d91666a67e6",
-      "sha256": "183750b1d1c53a3fd77cabf65c873ed4955fc10c8538c8fb1177ffc9de05889c"
+      "sha256": "cf48f92ad8cd993149f625226892673018bc756e01b9f2d7d08b443e6be7ef4b"
     },
     {
       "path": "modules/media-foundation/src/progress_signal.h",
@@ -4040,19 +4040,19 @@
       "path": "modules/media-foundation/src/spatial_mixer.h",
       "sourcePath": "modules/media-foundation/src/spatial_mixer.h",
       "sourceSha256": "c061fdaa42fb9c931b266ddc020f619ac87e49e97c2abfab41542d10ce6dba0c",
-      "sha256": "e10beda41819f128e90c5542947a28acd95f832230442d3e83a5c22667cbdaab"
+      "sha256": "f742901eb905a12c6937245848c99afac7d2af26fbe0fa6b57dacf1d25da7b09"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit.h",
       "sourceSha256": "f0c9afb330353ae31a3d505b4363a6cbba02ac08ecaaa31db550cd5c7915e82c",
-      "sha256": "9ff52f858ff1cc46ea0f13ffc45295b8dc1f33b3159e75a1f39081ff0d33a8be"
+      "sha256": "6cecd80b5430cd38e92977a4c82efa873883fcd7b2b358fa7911269c5f6c0625"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit_run.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit_run.h",
       "sourceSha256": "6d0d6ee8724c4145e8ccfc7cb2e7ac82d372528b16c77f99500a860cbdd4f9fa",
-      "sha256": "9df52673c03ff961da542f41b3eab1eaf3bbd7665ae7ebf794833921cf887bee"
+      "sha256": "536b4f04b91859dd06ec471aea2e309669339ebd4963e971ec46e04e4476d948"
     },
     {
       "path": "modules/media-foundation/src/spatial_test.cpp",
@@ -4076,7 +4076,7 @@
       "path": "modules/media-foundation/src/transform.h",
       "sourcePath": "modules/media-foundation/src/transform.h",
       "sourceSha256": "208d8253dd0c19997dfee6523f11623c5136d6ba58e43833625417e574db8d99",
-      "sha256": "70ae05cec0bb788500b86a2ec0c520ed539f8ea9eebd70fa2bc49c8e617fb3bc"
+      "sha256": "a644eb99f9effcc173c7b093b6299e4b229f888caaeeeaa3cc2122034ad8e657"
     },
     {
       "path": "modules/native-capture/Build-CaptureScheduler.ps1",
