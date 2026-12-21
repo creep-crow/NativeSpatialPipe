@@ -10,10 +10,10 @@ Build-Step 'modules/native-capture/Build-NativeHook.ps1' @('-Managed','-TestFixt
 Build-Step 'modules/native-capture/Build-NativeCapture.ps1'
 Build-Step 'modules/native-capture/Build-NativeSend.ps1'
 Build-Step 'modules/native-capture/Build-CaptureScheduler.ps1'
-Build-Step 'modules/native-receiver/Build.ps1' @('-TargetDirectory','build/nsp-product/receiver')
+Build-Step 'modules/native-receiver/Build.ps1' @('-TargetDirectory','build/nsp-product/receiver','-Test')
 Build-Step 'modules/telemetry/Build-Meter.ps1'
 Build-Step 'modules/audio-backends/Build.ps1'
-if($MediaFoundation){Build-Step 'modules/media-foundation/Build.ps1' @('-Python',$Python)}
+if($MediaFoundation){Build-Step 'modules/media-foundation/Build.ps1' @('-Python',$Python,'-Tests')}
 if($PcmCapture -or $BrowserIdentity -or $WasapiUpmix){Build-Step 'modules/pcm-capture/Build.ps1' @('-Python',$Python,'-Test')}
 if($BrowserIdentity){Build-Step 'modules/browser-identity/Build-Backend.ps1' @('-Python',$Python)}
 if($Wasapi -or $WasapiUpmix){Build-Step 'modules/audio-backends/Build-Wasapi.ps1'}
@@ -21,7 +21,7 @@ if($WasapiUpmix){
  Build-Step 'modules/freesurround/Build.ps1' @('-TargetDirectory','build/freesurround-mature480','-Window','480','-HalfHop')
  Build-Step 'modules/semantic-separator/Build-JointLive.ps1' @('-Cpu')
 }
-Build-Step 'modules/croksor/Build.ps1' @('-TargetDirectory','build/nsp-product/runtime','-Features','aoip-output')
+Build-Step 'modules/croksor/Build.ps1' @('-TargetDirectory','build/nsp-product/runtime','-Features','aoip-output','-Test')
 $frontend=Join-Path $root 'build/nsp-product/web'
 New-Item -ItemType Directory -Force $frontend | Out-Null
 Copy-Item -Path "$root/modules/visualization-frontend/*" -Destination $frontend -Recurse -Force

@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "test": "node test-data.js",
+    "test:offline": "node test-data.js && node test-configuration.js && node test-configuration-page.js && node test-i18n.js && node test-navigation.js && node test-registration.js && node test-navigation-core.js && node test-navigation-forecast.js && node test-navigation-sparse.js && node test-visual-space.js && node test-weak-field.js && node test-cloud-field.js && node test-voice-visual.js && node test-voice-labels.js && node test-toilet-follow.js && node test-toilet-occlusion.js && node test-transient-visual.js && node test-view-camera.js && node test-view-sources.js",
     "test:configuration": "node test-configuration.js",
     "test:configuration-page": "node test-configuration-page.js",
     "test:navigation": "node test-navigation.js",

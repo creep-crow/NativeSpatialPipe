@@ -1,4 +1,4 @@
-param([string]$LlvmBin='work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin',[string]$TargetDirectory='build/roar-native',[string]$Features='')
+param([string]$LlvmBin='work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin',[string]$TargetDirectory='build/roar-native',[string]$Features='',[switch]$Test)
 $ErrorActionPreference='Stop'
 $project=if($PSScriptRoot){$PSScriptRoot}else{(Resolve-Path 'modules/croksor').Path}
 $root=(Resolve-Path "$project/../..").Path
@@ -49,3 +49,7 @@ if($Features){$cargoOptions+=@('--features',$Features)}
 & "$env:CARGO_HOME/bin/cargo.exe" +1.97.1-x86_64-pc-windows-gnullvm --config "$root/tools/aoip/cargo-official-index.toml" build --release --locked --offline --manifest-path "$project/Cargo.toml" @cargoOptions
 if($LASTEXITCODE){throw 'ROAR bridge build failed'}
 Copy-Item -LiteralPath "$llvm/libunwind.dll" -Destination "$env:CARGO_TARGET_DIR/release/libunwind.dll" -Force
+if($Test){
+ & "$env:CARGO_HOME/bin/cargo.exe" +1.97.1-x86_64-pc-windows-gnullvm --config "$root/tools/aoip/cargo-official-index.toml" test --release --locked --offline --manifest-path "$project/Cargo.toml" @cargoOptions
+ if($LASTEXITCODE){throw 'ROAR bridge tests failed'}
+}
