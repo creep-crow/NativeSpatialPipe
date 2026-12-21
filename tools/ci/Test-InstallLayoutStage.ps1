@@ -1,7 +1,22 @@
+param(
+    [string]$Python
+)
+
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path "$PSScriptRoot/../..").Path
 $stageHelper = Join-Path $repoRoot 'tools/ci/Invoke-InstallLayoutStage.ps1'
+
+function Resolve-PythonExecutable([string]$ExplicitPython) {
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPython)) {
+        return $ExplicitPython
+    }
+    foreach ($candidate in @('python.exe', 'python', 'python3')) {
+        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+    }
+    throw 'Unable to locate a Python executable for the staged telemetry import smoke check.'
+}
 
 function Get-SecuritySnapshot([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
@@ -199,6 +214,69 @@ try {
         $afterFailure = Get-SecuritySnapshot $item.Path
         Assert-SecurityUnchanged -Before $baseline[$item.Label] -After $afterFailure -Label "$($item.Label) (after failure)"
     }
+
+    # 4. Default manifest import-only smoke check: stage the real repository using
+    #    Invoke-InstallLayoutStage.ps1's default RelativePaths and import
+    #    modules/telemetry/standalone.py without calling main() or starting any
+    #    service so missing staged dependencies fail with the exact filename.
+    $pythonExe = Resolve-PythonExecutable $Python
+    $repoRootBaseline = Get-SecuritySnapshot $repoRoot
+    $observed['DefaultSmokeStage'] = $null
+    $importSmokeCode = @'
+import importlib.util
+import pathlib
+import sys
+
+standalone = pathlib.Path(sys.argv[1]).resolve()
+stage_root = pathlib.Path(sys.argv[2]).resolve()
+sys.path.insert(0, str(standalone.parent))
+spec = importlib.util.spec_from_file_location("nsp_telemetry_standalone_smoke", standalone)
+if spec is None or spec.loader is None:
+    raise RuntimeError(f"Failed to create import spec for {standalone}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+if not callable(getattr(mod, "main", None)) or not callable(getattr(mod, "run", None)):
+    raise RuntimeError("Imported standalone.py is missing expected entrypoints")
+import engine
+contract_path = pathlib.Path(engine.contract.__file__).resolve()
+try:
+    contract_path.relative_to(stage_root)
+except ValueError as exc:
+    raise RuntimeError(f"Contract resolved outside stage root: {contract_path}") from exc
+'@
+
+    $smokeScriptPath = Join-Path $testSandbox 'telemetry-import-smoke.py'
+    [IO.File]::WriteAllText($smokeScriptPath, $importSmokeCode, [Text.UTF8Encoding]::new($false))
+
+    & $stageHelper -RepoRoot $repoRoot -StageParent $stageParent -Action {
+        param($stageRoot)
+        $observed['DefaultSmokeStage'] = $stageRoot
+        $stagedStandalone = Join-Path $stageRoot 'modules/telemetry/standalone.py'
+        if (-not (Test-Path -LiteralPath $stagedStandalone -PathType Leaf)) {
+            throw "Expected staged telemetry entrypoint '$stagedStandalone' to exist."
+        }
+        $prevErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $smokeOutput = & $pythonExe -I -B $smokeScriptPath $stagedStandalone $stageRoot 2>&1
+            $smokeExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevErrorAction
+        }
+        if ($smokeExit -ne 0) {
+            $details = ($smokeOutput | ForEach-Object { "$_" }) -join [Environment]::NewLine
+            throw "Staged telemetry import smoke check failed (exit $smokeExit):`n$details"
+        }
+    }
+
+    if (-not $observed['DefaultSmokeStage']) {
+        throw 'Default manifest telemetry import smoke check did not execute.'
+    }
+    if (Test-Path -LiteralPath $observed['DefaultSmokeStage']) {
+        throw "Disposable stage directory '$($observed['DefaultSmokeStage'])' was not cleaned up after default manifest smoke check."
+    }
+    $repoRootAfterSmoke = Get-SecuritySnapshot $repoRoot
+    Assert-SecurityUnchanged -Before $repoRootBaseline -After $repoRootAfterSmoke -Label 'Repository root (after default manifest smoke check)'
 
     Write-Output 'Invoke-InstallLayoutStage.ps1 regression tests passed.'
 } finally {

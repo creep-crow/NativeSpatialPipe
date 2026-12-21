@@ -5602,7 +5602,8 @@
       "path": "tools/ci/Invoke-InstallLayoutStage.ps1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "56b362e33c4d7e4ba35e4fb79484b983b992c2b0b1dc2af1ac5796917ecad7c4"
+      "sha256": "36fd501594b646a98a8c7c3b8271797a7692050f7907824543a3ffde159923a2",
+      "bytes": 5148
     },
     {
       "path": "tools/ci/Lint-Windows.ps1",
@@ -5625,15 +5626,17 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "aaea57a3d453d3706fbe47b995cd086f62edc469fcf9a9b97a886e1b0d270467",
+      "sha256": "d116c0011a8c68bc5c23b8315801dccc33e2eabb055c0e53cedba01d17fb5fd0",
       "origin": "public-maintained",
-      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 5359
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "7a19f4793d07d040c3fac86def8de3b9262de846e3d01f108008f0fad29394a9"
+      "sha256": "2b7be0a3452ef5ff5f961c0dfee0ea959a439b62f8a0a8ddbede2112b45227ea",
+      "bytes": 13021
     },
     {
       "path": "tools/ci/Test-WebHostUser.ps1",

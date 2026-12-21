@@ -14,6 +14,8 @@ param(
         'build/capture-scheduler-mmcss',
         'build/capture-fixture',
         'modules/telemetry',
+        'modules/visualization-contract/contract.py',
+        'contracts/output-layouts.json',
         'tools/zig-scheduler'
     ),
     [string]$StageParent = [IO.Path]::GetTempPath()
