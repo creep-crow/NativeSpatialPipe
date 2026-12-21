@@ -185,7 +185,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
     if (err == error.AoipRequires48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
     if (err == error.WasapiConfigRequired or err == error.InvalidWasapiEndpoint) return .{ .code = code, .field = "wasapi.endpointId", .expected = "{0.0.0.00000000}.{GUID}" };
     if (err == error.InvalidWasapiMode) return .{ .code = code, .field = "wasapi.mode", .expected = "shared | exclusive" };
-    if (err == error.InvalidWasapiPeriod) return .{ .code = code, .field = "wasapi.periodFrames", .expected = "144..1920" };
+    if (err == error.InvalidWasapiPeriod) return .{ .code = code, .field = "wasapi.periodFrames", .expected = "128..1920" };
     if (err == error.WasapiRequiresLsac48000) return .{ .code = code, .field = "sampleRate", .expected = "48000 with LSAC enabled" };
     if (err == error.InvalidPcmInputEndpoint or err == error.PcmInputEqualsOutput) return .{ .code = code, .field = "pcmCapture.inputEndpointId", .expected = "Valid WASAPI render endpoint ID distinct from output endpoint" };
     if (err == error.PcmCaptureDisabled or err == error.BrowserIdentityRequiresPcm) return .{ .code = code, .field = "pcmCapture.enabled", .expected = "true" };
@@ -656,6 +656,9 @@ fn drivers(stream: std.net.Stream) !void {
     }
     try send(stream, 200, .{ .drivers = result.items });
 }
+fn staticRoutePath(path: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, path, '?')) |query| path[0..query] else path;
+}
 fn handle(ctx: Context, stream: std.net.Stream) !void {
     var io = try SocketIO.init(stream, 2000);
     var buffer: [73728]u8 = undefined;
@@ -708,15 +711,30 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         }
     }
     if (!host_ok or !origin_ok) return send(stream, 403, .{ .@"error" = "OriginRejected" });
-    if (std.mem.eql(u8, method, "GET")) {
-        if (std.mem.eql(u8, path, "/ui-language.js")) return backend.sendResponse(stream, 200, "text/javascript; charset=utf-8", if (std.mem.eql(u8, ctx.language, "zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";");
-        if (std.mem.eql(u8, path, "/api/web/bootstrap")) return send(stream, 200, .{ .token = ctx.token, .language = ctx.language, .control = false, .pid = c.GetCurrentProcessId(), .ownerPid = ctx.owner, .elevated = false, .configs = .{ "playback", "backend" } });
-        if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
-        if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
-        if (std.mem.startsWith(u8, path, "/api/web/config/")) return getConfig(ctx, path[16..], stream);
-        if (std.mem.startsWith(u8, path, "/api/")) return send(stream, 404, .{ .@"error" = "NotFound" });
-        const file = backend.staticFile(ctx.root, path) catch return send(stream, 404, .{ .@"error" = "NotFound" });
+    const is_get = std.mem.eql(u8, method, "GET");
+    const is_head = std.mem.eql(u8, method, "HEAD");
+    if (is_get or is_head) {
+        if (std.mem.eql(u8, path, "/ui-language.js")) {
+            const body = if (std.mem.eql(u8, ctx.language, "zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";";
+            if (is_head) return backend.sendHead(stream, 200, "text/javascript; charset=utf-8", body.len);
+            return backend.sendResponse(stream, 200, "text/javascript; charset=utf-8", body);
+        }
+        if (is_get) {
+            if (std.mem.eql(u8, path, "/api/web/bootstrap")) return send(stream, 200, .{ .token = ctx.token, .language = ctx.language, .control = false, .pid = c.GetCurrentProcessId(), .ownerPid = ctx.owner, .elevated = false, .configs = .{ "playback", "backend" } });
+            if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
+            if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
+            if (std.mem.startsWith(u8, path, "/api/web/config/")) return getConfig(ctx, path[16..], stream);
+        }
+        if (std.mem.startsWith(u8, path, "/api/")) {
+            if (is_head) return backend.sendHead(stream, 405, "application/json; charset=utf-8", 0);
+            return send(stream, 404, .{ .@"error" = "NotFound" });
+        }
+        const file = backend.staticFile(ctx.root, staticRoutePath(path)) catch {
+            if (is_head) return backend.sendHead(stream, 404, "application/json; charset=utf-8", 0);
+            return send(stream, 404, .{ .@"error" = "NotFound" });
+        };
         defer a.free(file.body);
+        if (is_head) return backend.sendHead(stream, 200, file.mime, file.body.len);
         return backend.sendResponse(stream, 200, file.mime, file.body);
     }
     const is_put_config = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/api/web/config/");

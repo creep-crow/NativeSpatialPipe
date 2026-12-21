@@ -19,7 +19,7 @@ const errorGuidance={
  UnknownField:{field:null,message:'配置包含后端不识别的字段，请检查完整 JSON 中的字段名。'},
  AoipRequires48000:{field:'sampleRate',message:'使用原生 AoIP 输出时，设备采样率必须为 48000 Hz。'},
  WasapiRequiresLsac48000:{field:'sampleRate',message:'使用 WASAPI 输出时，设备采样率必须为 48000 Hz 且需启用 LSAC。'},
- InvalidWasapiPeriod:{field:'wasapi.periodFrames',message:'WASAPI 独占周期必须在 144 至 1920 帧之间。'},
+ InvalidWasapiPeriod:{field:'wasapi.periodFrames',message:'WASAPI 独占周期必须在 128 至 1920 帧之间。'},
  InvalidWasapiMode:{field:'wasapi.mode',message:'WASAPI 输出模式必须选择共享或独占。'},
  InvalidWasapiEndpoint:{field:'wasapi.endpointId',message:'请输入有效的 WASAPI 输出端点 ID（格式为 {0.0.0.00000000}.{GUID}）。'},
  WasapiConfigRequired:{field:'wasapi.endpointId',message:'选择 WASAPI 输出时，必须提供输出端点 ID 和 WASAPI 输出 DLL 路径。'},
@@ -361,7 +361,7 @@ function render(){
   field(body,'wasapi.endpointId','WASAPI 输出端点 ID','text',null,'共享模式，当前支持 48 kHz 双声道；保留端点 APO 处理。不会改变默认输入端点。');
   const wasapiMode=field(body,'wasapi.mode','WASAPI 输出模式','text',[{value:'shared',label:'共享'},{value:'exclusive',label:'独占'}]);
   if(!wasapiMode.value)wasapiMode.value='shared';
-  const wasapiPeriod=field(body,'wasapi.periodFrames','WASAPI 独占周期（帧）','integer',null,'范围 144–1920 帧，默认 480。');
+  const wasapiPeriod=field(body,'wasapi.periodFrames','WASAPI 独占周期（帧）','integer',null,'范围 128–1920 帧，默认 480。');
   if(wasapiPeriod.value==='')wasapiPeriod.value='480';
   const updateWasapiPeriod=()=>{wasapiPeriod.disabled=wasapiMode.value!=='exclusive';};
   wasapiMode.addEventListener('change',updateWasapiPeriod);updateWasapiPeriod();

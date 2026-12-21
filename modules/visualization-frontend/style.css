@@ -40,9 +40,35 @@ html[data-ui-language="pending"] body{visibility:hidden}
   :root{--text-muted:#e6f4f4;--text-on-active:#e6f4f4;--border-control:#9de6d4;--border-control-active:#c8f7ea;--surface-scrim:rgba(11,16,21,0.92)}
 }
 @media(forced-colors:active){
-  button,.file-button,.actions .config-link,#objectSelect,#endpoint,.connection input[type=text],.channel,.navigation-controls select,.view-switch,#sceneFullscreen,.configuration header nav a,.configuration input:not([type=checkbox]),.configuration select,.configuration textarea{border-color:ButtonBorder}
+  button,.file-button,.actions .config-link,#objectSelect,#endpoint,.connection input[type=text],.channel,.navigation-controls select,.view-switch,#sceneFullscreen,.live-bar,.signal-path-details summary,.configuration header nav a,.configuration input:not([type=checkbox]),.configuration select,.configuration textarea{border-color:ButtonBorder}
   button.active,.channel.selected{border-color:Highlight}
   :focus-visible{outline:2px solid Highlight;outline-offset:3px}
 }
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);clip-path:inset(50%);white-space:nowrap;border:0}
 #pausedBadge:empty{padding:0;background:transparent;pointer-events:none}
+.source-tag.measured i,.live-dot.measured{background:#34d399;box-shadow:0 0 8px rgba(52,211,153,.7)}
+.live-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px;padding:10px 16px;border:1px solid var(--line);background:#11171f;border-radius:8px;margin:0 0 12px;font-size:12px}
+.live-bar.connected{border-color:#264a41}
+.live-bar.offline{border-color:#5a4b32}
+.live-bar-info{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}
+.live-bar-dot{width:8px;height:8px;border-radius:50%;background:#dec68e;flex:none}
+.live-bar.connected .live-bar-dot{background:#34d399;box-shadow:0 0 8px rgba(52,211,153,.7)}
+.live-bar.offline .live-bar-dot{background:#e5a95c}
+.live-bar b{color:#dce7e7;font-weight:500}
+.live-bar-sep{color:var(--text-muted)}
+#liveEndpoint{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:#b8d0cf;word-break:break-all}
+.live-bar-detail{color:var(--text-muted);font-size:11px}
+.live-bar-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.live-bar-actions button{padding:5px 10px;font-size:11px;white-space:nowrap}
+#liveReconnect,#liveConnectLive{background:#1b3831;border-color:var(--border-control-active);color:#baf1e2}
+#liveReconnect:hover,#liveConnectLive:hover{background:#244a41;color:#ffffff}
+.signal-path-details{margin-top:10px}
+.signal-path-details summary{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border:1px solid var(--border-control);border-radius:6px;background:#0e161c;color:#c6d4d5;font-size:11px;cursor:pointer;list-style:none}
+.signal-path-details summary::-webkit-details-marker{display:none}
+.signal-path-details summary>span:first-child::before{content:"▸ ";color:var(--text-muted)}
+.signal-path-details[open] summary>span:first-child::before{content:"▾ "}
+.signal-path-details summary:hover{background:#17242c;color:#ffffff}
+.signal-path-details summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+#signalPathDiagMeta{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;color:var(--text-muted);text-align:right}
+#signalPathRows{margin-top:8px;padding-top:4px;border-top:1px solid var(--line)}
+@media(max-width:720px){#signalPath{grid-column:1/-1}}
