@@ -84,7 +84,16 @@ try{
  assert.equal(playback.wasapiUpmix,undefined);
  assert.equal(playback.recording.pcm,true);assert.equal(playback.recording.telemetrySnapshots,false);
  assert.equal(playback.outputProcessing.trim.length,12);
+ assert.deepEqual(playback.outputProcessing.limiter,{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:0});
  assert.equal(playback.routing.physicalChannels[0],0);
+ input('outputProcessing.limiter.enabled').checked=false;
+ input('outputProcessing.limiter.ceiling').value='0.85';
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:0});
+ input('master').value='0.8';input('master').listeners.input();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.8);
+ assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:0});
  input('channelOrder').value='dvs-speakers';input('channelOrder').listeners.change();
  assert.ok(preview().textContent.startsWith('声道排列：L → C → R → Rs → Ls → Rrs → Lrs → LFE → Ltr → Ltf → Rtf → Rtr'));
  assert.ok(preview().textContent.includes('C → 第 2 路'));
