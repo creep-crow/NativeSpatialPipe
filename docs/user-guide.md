@@ -34,16 +34,18 @@ subscriptions or select the LSAC filter for your playback device.
 ## Tray and browser
 
 Find FSA in the taskbar notification area; expand the hidden-icons arrow when
-needed. Right-click opens the menu. Three quick left clicks start the web host
-and open your browser, following the Windows double-click timing.
+needed. Left-click or right-click opens the tray menu immediately. Select
+**Open Web UI** or **Configuration** to start the local web host (if needed),
+wait until it is listening, and open the target page in your default browser.
+You can also launch them from a terminal or shortcut with `--web-ui` or
+`--config`.
 
 - Home: `http://127.0.0.1:8767/`.
 - Configuration: `http://127.0.0.1:8767/configuration.html`.
 - Live data: `http://127.0.0.1:8767/#live`.
 
-Start the host through the tray icon first, then use these addresses or
-bookmarks. FSA controls audio sessions; browser controls operate configuration
-and visualization.
+FSA controls audio sessions; browser controls operate configuration and
+visualization.
 
 ## Start and stop
 
@@ -96,7 +98,9 @@ the form before saving. Use FSA for start/stop, endpoint modes and emergency sto
 For silence, check the application output, capture endpoint, live meters,
 volume and physical routing. For AoIP, check clock synchronization and receiver
 subscriptions. For a browser connection failure, confirm FSA is running and
-triple-click its icon. For high upmix CPU load, switch upmix off, save and restart.
+select **Open Web UI** or **Configuration** from the tray menu (or run FSA with
+`--web-ui` / `--config`); check **Advanced > View log** if the web host reports
+a startup or readiness error. For high upmix CPU load, switch upmix off, save and restart.
 
 For an unfinished session or fault lock, select NSp / Stop NSp for stop and
 verification, wait for cleanup, then start again. Online status checks also

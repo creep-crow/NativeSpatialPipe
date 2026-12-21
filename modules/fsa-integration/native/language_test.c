@@ -18,6 +18,8 @@ int main(void) {
     assert(fsa_select_language(L"",0x0404)==FSA_ZH);
     assert(!wcscmp(fsa_text(FSA_EN,TXT_MANUAL),L"Manual lock"));
     assert(!wcscmp(fsa_text(FSA_ZH,TXT_ADVANCED),L"高级"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_WEB_UI),L"Open Web UI"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_WEB_CONFIG),L"Configuration"));
     for(int i=0;i<TXT_COUNT;i++) {
         assert(*fsa_text(FSA_ZH,(FSA_Text)i));
         const wchar_t *en=fsa_text(FSA_EN,(FSA_Text)i);
@@ -32,6 +34,12 @@ int main(void) {
         HGDIOBJ old=SelectObject(dc,font);
         for(int i=0;i<=TXT_STARTUP;i++) {
             const wchar_t *label=fsa_text(FSA_EN,(FSA_Text)i);SIZE size;
+            assert(GetTextExtentPoint32W(dc,label,(int)wcslen(label),&size));
+            assert(size.cx<=MulDiv(200-44-8,dpis[d],96));
+        }
+        const FSA_Text web_labels[]={TXT_WEB_UI,TXT_WEB_CONFIG};
+        for(unsigned i=0;i<sizeof(web_labels)/sizeof(*web_labels);i++) {
+            const wchar_t *label=fsa_text(FSA_EN,web_labels[i]);SIZE size;
             assert(GetTextExtentPoint32W(dc,label,(int)wcslen(label),&size));
             assert(size.cx<=MulDiv(200-44-8,dpis[d],96));
         }

@@ -18,6 +18,8 @@
 #define WM_MODE_COMMAND (WM_APP+5)
 #define WM_EXIT_READY (WM_APP+6)
 #define WM_MENU_COMMAND (WM_APP+7)
+#define WM_WEB_COMMAND (WM_APP+9)
+#define WM_WEB_READY (WM_APP+10)
 static LONG exit_requested,exit_verified;
 static const wchar_t *names[]={L"Stereo",L"5.1",L"7.1",L"Dolby Atmos",L"DTS:X",L"Windows Sonic",L"NSp",L"Dolby Atmos Headphones",L"Dolby Atmos Speakers",L"DTS Headphone:X",L"DTS:X Ultra"};
 static const GUID encoders[3]={{0xa289735d,0xfa3e,0x4e35,{0x9d,0x7d,0xb6,0xf8,0x96,0xac,0xb2,0xe7}},{0x10201b4a,0x3322,0x4967,{0xbf,0x40,0x2c,0xaa,0x9b,0xaf,0xca,0x44}},{0xb53d940c,0xb846,0x4831,{0x9f,0x76,0xd1,0x02,0xb9,0xb7,0x25,0xa0}}};
@@ -182,11 +184,9 @@ static int capture_profile_launch(const wchar_t *file) {
     log_line(file&&file[0]?L"Capture layout import started":L"Capture layout resolution started",S_OK);
     return 1;
 }
-static HANDLE web_process,web_mapping;
+static HANDLE web_process,web_mapping,web_open_thread;
 static FSA_WebSnapshot *web_snapshot;
-static LONG web_nsp_code=20;
-static FSA_TrayClicks tray_clicks;
-#define TIMER_TRAY_CLICKS 4
+static LONG web_nsp_code=20,web_opening,web_pending_route;
 static void web_publish(void) {
     if(!web_snapshot)return;
     InterlockedIncrement(&web_snapshot->sequence);
@@ -202,18 +202,82 @@ static void web_publish(void) {
     web_snapshot->observedMs=GetTickCount64();
     MemoryBarrier();InterlockedIncrement(&web_snapshot->sequence);
 }
-static void web_start(void) {
-    if(web_process){if(WaitForSingleObject(web_process,0)==WAIT_TIMEOUT)return;CloseHandle(web_process);web_process=NULL;}
+static int web_start(void) {
+    if(web_process){if(WaitForSingleObject(web_process,0)==WAIT_TIMEOUT)return 1;CloseHandle(web_process);web_process=NULL;}
     wchar_t exe[MAX_PATH],command[2048];
     if(!nsp_program(exe))swprintf(exe,MAX_PATH,L"%ls\\..\\zig-scheduler\\nsp-scheduler.exe",root);
     swprintf(command,2048,L"\"%ls\" web-host --fsa-config \"%ls\" --owner-pid %lu --ui-language %ls",exe,ini,GetCurrentProcessId(),language==FSA_ZH?L"zh":L"en");
     PROCESS_INFORMATION child={0};DWORD stage=0;
-    if(fsa_web_spawn(exe,command,&child,&stage)){CloseHandle(child.hThread);web_process=child.hProcess;}
-    else {DWORD error=GetLastError();wchar_t detail[160];swprintf(detail,160,L"Web API Host launch failed stage=%lu (audio management remains available)",stage);log_line(detail,HRESULT_FROM_WIN32(error));}
+    if(fsa_web_spawn(exe,command,&child,&stage)){CloseHandle(child.hThread);web_process=child.hProcess;return 1;}
+    DWORD error=GetLastError();wchar_t detail[160];swprintf(detail,160,L"Web API Host launch failed stage=%lu (audio management remains available)",stage);log_line(detail,HRESULT_FROM_WIN32(error));
+    return 0;
 }
-static void web_open(void) {
-    web_start();
-    ShellExecuteW(window,L"open",L"http://127.0.0.1:8767/",NULL,NULL,SW_SHOWNORMAL);
+static int web_ready_probe(void *context) {
+    (void)context;
+    return fsa_web_probe_port(FSA_WEB_HOST_PORT,FSA_WEB_READY_INTERVAL_MS);
+}
+static int web_ready_cancelled(void *context) {
+    (void)context;
+    return InterlockedCompareExchange(&exit_requested,0,0)!=0 || (stop && WaitForSingleObject(stop,0)==WAIT_OBJECT_0);
+}
+static int web_ready_exited(void *context) {
+    HANDLE child=(HANDLE)context;
+    return child && WaitForSingleObject(child,0)==WAIT_OBJECT_0;
+}
+static void web_ready_sleep(void *context,unsigned ms) {
+    HANDLE child=(HANDLE)context;
+    HANDLE waits[2];DWORD count=0;
+    if(stop)waits[count++]=stop;
+    if(child)waits[count++]=child;
+    if(count)WaitForMultipleObjects(count,waits,FALSE,ms);
+    else Sleep(ms);
+}
+static ULONGLONG web_ready_now(void *context) {
+    (void)context;
+    return GetTickCount64();
+}
+static unsigned __stdcall web_ready_worker(void *context) {
+    HANDLE child=(HANDLE)context;
+    FSA_WebWaitResult result=fsa_web_wait_ready(
+        web_ready_probe,NULL,
+        web_ready_cancelled,NULL,
+        web_ready_exited,child,
+        web_ready_sleep,child,
+        web_ready_now,NULL,
+        FSA_WEB_READY_TIMEOUT_MS,FSA_WEB_READY_INTERVAL_MS);
+    if(child)CloseHandle(child);
+    InterlockedExchange(&web_opening,0);
+    if(result==FSA_WEB_WAIT_CANCELLED || InterlockedCompareExchange(&exit_requested,0,0))return 0;
+    if(result==FSA_WEB_WAIT_READY) {
+        FSA_WebRoute target=(FSA_WebRoute)InterlockedCompareExchange(&web_pending_route,0,0);
+        PostMessageW(window,WM_WEB_READY,(WPARAM)target,0);
+    } else if(result==FSA_WEB_WAIT_EXITED) {
+        log_line(L"Web API Host exited before binding 127.0.0.1:8767 (audio management remains available)",E_FAIL);
+        PostMessageW(window,WM_NOTICE,8,0);
+    } else {
+        log_line(L"Web API Host readiness check timed out on 127.0.0.1:8767 (audio management remains available)",HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+        PostMessageW(window,WM_NOTICE,9,0);
+    }
+    return 0;
+}
+static void web_open(FSA_WebRoute route) {
+    if(InterlockedCompareExchange(&exit_requested,0,0))return;
+    if(!web_start()) {
+        PostMessageW(window,WM_NOTICE,8,0);
+        return;
+    }
+    InterlockedExchange(&web_pending_route,(LONG)route);
+    if(InterlockedCompareExchange(&web_opening,1,0)!=0)return;
+    if(web_open_thread){WaitForSingleObject(web_open_thread,INFINITE);CloseHandle(web_open_thread);web_open_thread=NULL;}
+    HANDLE child_copy=NULL;
+    if(web_process)DuplicateHandle(GetCurrentProcess(),web_process,GetCurrentProcess(),&child_copy,SYNCHRONIZE,FALSE,0);
+    web_open_thread=(HANDLE)_beginthreadex(NULL,0,web_ready_worker,child_copy,0,NULL);
+    if(!web_open_thread) {
+        if(child_copy)CloseHandle(child_copy);
+        InterlockedExchange(&web_opening,0);
+        log_line(L"Web API Host readiness thread creation failed (audio management remains available)",E_FAIL);
+        PostMessageW(window,WM_NOTICE,8,0);
+    }
 }
 
 static void log_line(const wchar_t *message,HRESULT hr) {
@@ -767,7 +831,7 @@ static void update_tray(void) {
     tray.hIcon=starting?(starting_icons[frame]?starting_icons[frame]:mode_icons[MODE_STEREO]):
         success_spinning?success_icons[(now-success_started)/FSA_SUCCESS_INTERVAL_MS]:mode_icons[current==MODE_NSP?source:current];
     const wchar_t *label=current==MODE_NSP?fsa_locked_nsp_label(frontend):known?names[current]:UI(TXT_UNKNOWN);
-    swprintf(tray.szTip,128,L"Final Spatial Audio: %ls\n%ls - %ls",label,automatic?UI(TXT_AUTO):UI(TXT_MANUAL),status);
+    swprintf(tray.szTip,128,L"Final Spatial Audio: %ls\n%ls - %ls\n%ls",label,automatic?UI(TXT_AUTO):UI(TXT_MANUAL),status,UI(TXT_TRAY_WEB_HINT));
     ReleaseSRWLockShared(&state_lock); Shell_NotifyIconW(NIM_MODIFY,&tray);
 }
 static int startup_enabled(void) {
@@ -866,8 +930,10 @@ static void menu(void) {
     FSA_MenuState state;read_menu_state(&state);
     showing=1;UINT command=fsa_popup(window,&state);showing=0;
     if(!IsWindow(window))return;
-    if(InterlockedCompareExchange(&edid_busy,0,0) && command!=204 && command!=205 && command!=209)return;
+    if(InterlockedCompareExchange(&edid_busy,0,0) && command!=204 && command!=205 && command!=209 && command!=FSA_CMD_WEB_UI && command!=FSA_CMD_WEB_CONFIG)return;
     if(InterlockedCompareExchange(&exit_requested,0,0) && command!=209 && command!=205 && command!=204)return;
+    if(command==FSA_CMD_WEB_UI){web_open(FSA_WEB_ROUTE_HOME);return;}
+    if(command==FSA_CMD_WEB_CONFIG){web_open(FSA_WEB_ROUTE_CONFIG);return;}
     if(command==311 || (command>=410 && command<=414)){
         pipeline_menu_action(command);return;
     }
@@ -912,14 +978,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     static UINT recreated;
     if(!recreated) recreated=RegisterWindowMessageW(L"TaskbarCreated");
     if(msg==recreated) { Shell_NotifyIconW(NIM_ADD,&tray); return 0; }
-    if(msg==WM_TRAY && l==WM_RBUTTONUP) {KillTimer(hwnd,TIMER_TRAY_CLICKS);tray_clicks.count=0;menu();return 0;}
-    if(msg==WM_TRAY && l==WM_LBUTTONUP) {
-        KillTimer(hwnd,TIMER_TRAY_CLICKS);
-        if(fsa_tray_click(&tray_clicks,GetTickCount64(),GetDoubleClickTime()))web_open();
-        else SetTimer(hwnd,TIMER_TRAY_CLICKS,GetDoubleClickTime(),NULL);
-        return 0;
-    }
+    if(msg==WM_TRAY && (l==WM_RBUTTONUP || l==WM_LBUTTONUP)) {menu();return 0;}
     if(msg==WM_NOTICE) {
+        if(w==8 || w==9){MessageBoxW(hwnd,w==8?UI(TXT_WEB_START_FAILED):UI(TXT_WEB_TIMEOUT),L"Final Spatial Audio",MB_OK|MB_ICONWARNING);return 0;}
         if(w==6 || w==7){MessageBoxW(hwnd,w==6?UI(TXT_CAPTURE_LAYOUT_UPDATED):UI(TXT_CAPTURE_LAYOUT_FAILED),L"Final Spatial Audio",MB_OK|(w==6?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
         if(w==4 || w==5){MessageBoxW(hwnd,w==4?(language==FSA_ZH?L"HT 能力回验通过，菜单已刷新。":L"HT capability verified. The menu has been refreshed."):(language==FSA_ZH?L"EDID 初始化未通过。请查看 FSA 日志指向的 result.json；若已写入，事务与恢复记录会保留。":L"EDID initialization did not verify. See result.json at the path in the FSA log; any applied transaction is retained."),L"Final Spatial Audio",MB_OK|(w==4?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
         const wchar_t *message=w==1?UI(TXT_NO_SPATIAL):
@@ -940,6 +1001,12 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     }
     if(msg==WM_MODE_COMMAND && w<MODE_COUNT && w!=MODE_NSP){request_manual_mode((int)w);return 0;}
     if(msg==WM_MENU_COMMAND){menu();return 0;}
+    if(msg==WM_WEB_COMMAND && (w==FSA_WEB_ROUTE_HOME || w==FSA_WEB_ROUTE_CONFIG)){web_open((FSA_WebRoute)w);return 0;}
+    if(msg==WM_WEB_READY){
+        if(!InterlockedCompareExchange(&exit_requested,0,0))
+            ShellExecuteW(hwnd,L"open",fsa_web_route_url((FSA_WebRoute)w),NULL,NULL,SW_SHOWNORMAL);
+        return 0;
+    }
     if(msg==WM_SETTINGCHANGE || msg==WM_DPICHANGED) {
         if(load_mode_icons((HINSTANCE)GetWindowLongPtrW(hwnd,GWLP_HINSTANCE))) update_tray();
         return 0;
@@ -947,7 +1014,6 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==WM_TIMER && w==TIMER_NSP_SPIN) {update_tray();return 0;}
     if(msg==WM_TIMER && w==1) {KillTimer(hwnd,1);request_exit();return 0;}
     if(msg==WM_TIMER && w==3) {KillTimer(hwnd,3);menu();return 0;}
-    if(msg==WM_TIMER && w==TIMER_TRAY_CLICKS) {KillTimer(hwnd,TIMER_TRAY_CLICKS);tray_clicks.count=0;menu();return 0;}
     if(msg==WM_CLOSE) {request_exit();return 0;}
     if(msg==WM_EXIT_READY) {if(InterlockedCompareExchange(&exit_verified,0,0))DestroyWindow(hwnd);return 0;}
     if(msg==WM_DESTROY) {KillTimer(hwnd,TIMER_NSP_SPIN);spin_timer=0;SetEvent(stop); Shell_NotifyIconW(NIM_DELETE,&tray); PostQuitMessage(0); return 0; }
@@ -967,6 +1033,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     if(!wcscmp(cmd,L"--menu")){
         HWND existing=FindWindowW(L"FinalSpatialAudioWindow",L"Final Spatial Audio");
         if(existing)return PostMessageW(existing,WM_MENU_COMMAND,0,0)?0:1;
+    }
+    int web_command=!wcscmp(cmd,L"--web-ui")?1:!wcscmp(cmd,L"--config")?2:0;
+    if(web_command){
+        HWND existing=FindWindowW(L"FinalSpatialAudioWindow",L"Final Spatial Audio");
+        if(existing)return PostMessageW(existing,WM_WEB_COMMAND,(WPARAM)(web_command==2?FSA_WEB_ROUTE_CONFIG:FSA_WEB_ROUTE_HOME),0)?0:1;
     }
     if(!wcscmp(cmd,L"--nsp-lock")){
         HWND existing=FindWindowW(L"FinalSpatialAudioWindow",L"Final Spatial Audio");
@@ -1028,6 +1099,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     if(web_mapping)web_snapshot=MapViewOfFile(web_mapping,FILE_MAP_WRITE,0,0,sizeof(FSA_WebSnapshot));
     if(web_snapshot){ZeroMemory(web_snapshot,sizeof(*web_snapshot));web_snapshot->magic=FSA_WEB_MAGIC;web_snapshot->version=1;web_snapshot->size=sizeof(*web_snapshot);web_snapshot->pid=GetCurrentProcessId();}
     web_start();
+    if(web_command) web_open(web_command==2?FSA_WEB_ROUTE_CONFIG:FSA_WEB_ROUTE_HOME);
     thread=(HANDLE)_beginthreadex(NULL,0,worker,NULL,0,NULL);
     nsp_standby_dispatch();
     if(!thread) { DestroyWindow(window); return 1; }
@@ -1036,6 +1108,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     HWINEVENTHOOK hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,NULL,foreground_event,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
     MSG msg; while(GetMessageW(&msg,NULL,0,0)>0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     if(hook) UnhookWinEvent(hook); SetEvent(stop); WaitForSingleObject(thread,INFINITE);
+    if(web_open_thread){WaitForSingleObject(web_open_thread,INFINITE);CloseHandle(web_open_thread);web_open_thread=NULL;}
     CloseHandle(thread); CloseHandle(wake); CloseHandle(stop);
     if(web_snapshot)UnmapViewOfFile(web_snapshot);
     if(web_mapping)CloseHandle(web_mapping);
