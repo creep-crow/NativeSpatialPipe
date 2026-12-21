@@ -4687,7 +4687,7 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579"
+      "sha256": "cd292b6fa45fb4e7f2be5d430d9518c6eccd34679ba24729cbf68d79e988dbf2"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4789,7 +4789,7 @@
       "path": "modules/visualization-frontend/package.json",
       "sourcePath": "modules/visualization-frontend/package.json",
       "sourceSha256": "f156f41f1df9106a914d683c70da4a68616cad5e308bf838083ccab49a2a8eab",
-      "sha256": "504ec0c64e64590dc4c1ac794600f1e57e542ec5b63d29a45ae07f96ab49cf9b",
+      "sha256": "aaa81bc0198c81454c9e482e8e41fb63baa86600b7391070e0cf046a609f9d98",
       "adaptations": [
         "Omit private-recording test commands"
       ]
@@ -4828,7 +4828,7 @@
       "path": "modules/visualization-frontend/style.css",
       "sourcePath": "modules/visualization-frontend/style.css",
       "sourceSha256": "62d40638b971f028e1c616ebcdc2083af8027e805454501809c745a1d5031614",
-      "sha256": "62d40638b971f028e1c616ebcdc2083af8027e805454501809c745a1d5031614"
+      "sha256": "7c5d12333c2216397bb3fd0afe615b5653bf61a8b75d8d383a29f1f15d3a2a69"
     },
     {
       "path": "modules/visualization-frontend/test-cloud-field.js",
@@ -4847,6 +4847,12 @@
       "sourcePath": "modules/visualization-frontend/test-configuration.js",
       "sourceSha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909",
       "sha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909"
+    },
+    {
+      "path": "modules/visualization-frontend/test-contrast.js",
+      "sha256": "97bdc63b3f3160b3126f13dfa1dbd23b771e9e5aba8e2b4136ec0a1ebd2ec2fc",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/visualization-frontend/test-data.js",
@@ -5498,7 +5504,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "4289b611d0014138c1bb0f5db3264a7e6a237e0730b06d8ae44e86cdfca11824",
+      "sha256": "e60f3479322851170e47c70bdc94c24d9c5b3045612cabfcc1eaaef140686a8b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

@@ -22,7 +22,7 @@ try {
  if($LASTEXITCODE){throw 'Synthetic capture-profile extraction failed'}
  Push-Location modules/visualization-frontend
  try {
-  foreach($script in @('test-data.js','test-configuration.js','test-configuration-page.js','test-i18n.js')){
+  foreach($script in @('test-data.js','test-contrast.js','test-configuration.js','test-configuration-page.js','test-i18n.js')){
    & node $script
    if($LASTEXITCODE){throw "Frontend contract failed: $script"}
   }
