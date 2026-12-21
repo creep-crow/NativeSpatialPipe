@@ -1,19 +1,54 @@
 # Cold bootstrap for a GitHub-hosted Windows runner. No machine audio changes.
-param([ValidateSet('All','LLVM','Zig','Rust','Sources')][string]$Stage='All')
+param(
+    [ValidateSet('All','LLVM','Zig','Rust','Sources')][string]$Stage='All',
+    [string]$Root=''
+)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
-$root=(Resolve-Path "$PSScriptRoot/../..").Path
+$root=if([string]::IsNullOrWhiteSpace($Root)){(Resolve-Path "$PSScriptRoot/../..").Path}else{(Resolve-Path -LiteralPath $Root).Path}
 Set-Location -LiteralPath $root
 $tools=Join-Path $root 'work/ci-toolchains'
 New-Item -ItemType Directory -Force $tools | Out-Null
-function Assert-WorkPath([string]$Path,[string]$Action) {
-    $allowed=[IO.Path]::GetFullPath((Join-Path $root 'work'))+[IO.Path]::DirectorySeparatorChar
-    if(-not [IO.Path]::GetFullPath($Path).StartsWith($allowed,[StringComparison]::OrdinalIgnoreCase)){throw "Toolchain $Action escapes workspace work directory"}
+function Get-NormalizedPath([string]$Path) {
+    if([string]::IsNullOrWhiteSpace($Path)){throw 'Toolchain path cannot be empty'}
+    $combined=if([IO.Path]::IsPathRooted($Path)){$Path}else{Join-Path $root $Path}
+    $full=[IO.Path]::GetFullPath($combined)
+    $pathRoot=[IO.Path]::GetPathRoot($full)
+    if($full.Length -gt $pathRoot.Length) {
+        $full=$full.TrimEnd([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar)
+    }
+    return $full
 }
-function Remove-WorkDirectory([string]$Path) {
-    Assert-WorkPath $Path 'cleanup'
-    if(Test-Path -LiteralPath $Path) {
-        Remove-Item -LiteralPath $Path -Recurse -Force
+$managedLlvmLayout=Get-NormalizedPath (Join-Path $root 'work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64')
+$managedLlvmStaging=Get-NormalizedPath (Join-Path $tools 'llvm-mingw-20261006-ucrt-x86_64')
+$managedZigLayout=Get-NormalizedPath (Join-Path $root 'work/zig-bootstrap/zig-windows-x86_64-0.13.0')
+$managedZigStaging=Get-NormalizedPath (Join-Path $tools 'zig-windows-x86_64-0.13.0')
+$managedCargoHome=Get-NormalizedPath (Join-Path $root 'work/rust/cargo')
+$managedCargoBin=Get-NormalizedPath (Join-Path $managedCargoHome 'bin')
+$managedRustupHome=Get-NormalizedPath (Join-Path $root 'work/rust/rustup')
+function Assert-WorkPath([string]$Path,[string]$Action) {
+    $allowed=(Get-NormalizedPath (Join-Path $root 'work'))+[IO.Path]::DirectorySeparatorChar
+    $normalized=Get-NormalizedPath $Path
+    if(-not $normalized.StartsWith($allowed,[StringComparison]::OrdinalIgnoreCase)){throw "Toolchain $Action escapes workspace work directory: $Path"}
+}
+function Assert-ManagedCleanupTargets([object[]]$TargetPairs) {
+    $validated=@()
+    foreach($pair in $TargetPairs) {
+        $actual=Get-NormalizedPath $pair.Actual
+        $expected=Get-NormalizedPath $pair.Expected
+        if(-not [string]::Equals($actual,$expected,[StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to clean unmanaged $($pair.Name) directory '$actual'. Automatic cleanup is restricted to exact managed cache directory '$expected'."
+        }
+        $validated+=$actual
+    }
+    return $validated
+}
+function Remove-ManagedDirectories([object[]]$TargetPairs) {
+    $validated=@(Assert-ManagedCleanupTargets $TargetPairs)
+    foreach($dir in $validated) {
+        if(Test-Path -LiteralPath $dir) {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+        }
     }
 }
 function Move-Toolchain([string]$Source,[string]$Destination) {
@@ -50,7 +85,7 @@ function Download-Verified([string]$Url,[string]$File,[string]$Sha256) {
     Write-Output "Verified SHA256: $File"
 }
 if($Stage -in @('All','LLVM')) {
-$layout=Join-Path $root 'work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64'
+$layout=$managedLlvmLayout
 $llvm=Join-Path $layout 'bin'
 $clang=Join-Path $llvm 'clang.exe'
 if(Test-ToolCommand $clang @('--version')) {
@@ -58,9 +93,11 @@ if(Test-ToolCommand $clang @('--version')) {
 } else {
     if(Test-Path -LiteralPath $layout) {
         Write-Output "Cached LLVM-MinGW failed verification; removing partial directory: $layout"
-        Remove-WorkDirectory $layout
     }
-    Remove-WorkDirectory (Join-Path $tools 'llvm-mingw-20261006-ucrt-x86_64')
+    Remove-ManagedDirectories @(
+        @{ Name='LLVM layout'; Actual=$layout; Expected=$managedLlvmLayout },
+        @{ Name='LLVM staging'; Actual=$managedLlvmStaging; Expected=$managedLlvmStaging }
+    )
     Download-Verified 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261006/llvm-mingw-20261006-ucrt-x86_64.zip' "$tools/llvm.zip" '317492c456aa27ee607a5919f1d2d38dcdc1112516a24d0bf4b00d078f52d17a'
     Write-Output 'Extracting LLVM-MinGW with Windows tar'
     & tar.exe -xf "$tools/llvm.zip" -C $tools
@@ -81,16 +118,18 @@ if($env:GITHUB_PATH) {
 }
 }
 if($Stage -in @('All','Zig')) {
-$layout=Join-Path $root 'work/zig-bootstrap/zig-windows-x86_64-0.13.0'
+$layout=$managedZigLayout
 $zig=Join-Path $layout 'zig.exe'
 if(Test-ToolCommand $zig @('version')) {
     Write-Output "Using cached Zig: $layout"
 } else {
     if(Test-Path -LiteralPath $layout) {
         Write-Output "Cached Zig failed verification; removing partial directory: $layout"
-        Remove-WorkDirectory $layout
     }
-    Remove-WorkDirectory (Join-Path $tools 'zig-windows-x86_64-0.13.0')
+    Remove-ManagedDirectories @(
+        @{ Name='Zig layout'; Actual=$layout; Expected=$managedZigLayout },
+        @{ Name='Zig staging'; Actual=$managedZigStaging; Expected=$managedZigStaging }
+    )
     Download-Verified 'https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip' "$tools/zig.zip" 'd859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158'
     Write-Output 'Extracting Zig with Windows tar'
     & tar.exe -xf "$tools/zig.zip" -C $tools
@@ -108,11 +147,11 @@ if($env:GITHUB_ENV) {
 }
 
 if($Stage -in @('All','Rust')) {
-$cargoHome=if($env:CARGO_HOME){$env:CARGO_HOME}else{Join-Path $root 'work/rust/cargo'}
-$rustupHome=if($env:RUSTUP_HOME){$env:RUSTUP_HOME}else{Join-Path $root 'work/rust/rustup'}
+$cargoHome=Get-NormalizedPath $(if(-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)){$env:CARGO_HOME}else{$managedCargoHome})
+$rustupHome=Get-NormalizedPath $(if(-not [string]::IsNullOrWhiteSpace($env:RUSTUP_HOME)){$env:RUSTUP_HOME}else{$managedRustupHome})
 $env:CARGO_HOME=$cargoHome
 $env:RUSTUP_HOME=$rustupHome
-$cargoBin=Join-Path $cargoHome 'bin'
+$cargoBin=Get-NormalizedPath (Join-Path $cargoHome 'bin')
 $rustup=Join-Path $cargoBin 'rustup.exe'
 $cargo=Join-Path $cargoBin 'cargo.exe'
 $rustToolchain='1.97.1-x86_64-pc-windows-gnullvm'
@@ -120,10 +159,14 @@ $rustCached=(Test-ToolCommand $cargo @('--version')) -and (Test-ToolCommand $car
 if($rustCached) {
     Write-Output "Using cached Rust toolchain: $rustupHome"
 } else {
+    $rustCleanupTargets=@(
+        @{ Name='RUSTUP_HOME'; Actual=$rustupHome; Expected=$managedRustupHome },
+        @{ Name='CARGO_HOME/bin'; Actual=$cargoBin; Expected=$managedCargoBin }
+    )
+    $null=Assert-ManagedCleanupTargets $rustCleanupTargets
     if((Test-Path -LiteralPath $rustupHome) -or (Test-Path -LiteralPath $cargoBin)) {
         Write-Output "Cached Rust toolchain failed verification; removing partial directories: $rustupHome, $cargoBin"
-        Remove-WorkDirectory $rustupHome
-        Remove-WorkDirectory $cargoBin
+        Remove-ManagedDirectories $rustCleanupTargets
     }
     Download-Verified 'https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-pc-windows-gnu/rustup-init.exe' "$tools/rustup-init.exe" 'ccbfd951d8024856043b3a0c3903a59f39937bce8d3074768b0d3da55f21e817'
     $env:RUSTUP_INIT_SKIP_PATH_CHECK='yes'

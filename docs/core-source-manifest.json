@@ -5666,13 +5666,19 @@
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
-      "sha256": "4e94ba702eaef801267b1f38a31720d87106c00d3c7defd43c8e16d80f6ff516",
+      "sha256": "8123603bb43dc0a855fb4b15893984ea5801181531fdd598de64d334ee4553b2",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "81765f1cc8fd516a7699284a1b96b337425f2d2702152d95dc5a371752e5e240",
+      "sha256": "ef1fc8f668cc806ca48ca2ccf40bdf3b5c6bcdf5c51fb20fc5402156d8cd4162",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "tools/ci/Test-PrepareWindows.ps1",
+      "sha256": "4d357902246bcf6028ce006dc418ca97f40c776995bb83537c299dad013c602d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
