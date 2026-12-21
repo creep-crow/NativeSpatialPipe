@@ -5061,7 +5061,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a"
+      "sha256": "14fcd68db69a210a86875ed34269323ae2586a305e2700a3bfe34078da9580f1"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -5091,7 +5091,7 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "777477085d5e42354accc00e8386b0149fdc19861f3e28be9be2014fa48c7251"
+      "sha256": "8fd65c7f960826ff9eccffec029fd33271720f154275730c1dc2fe7a512f03d0"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
@@ -5569,6 +5569,12 @@
       "sha256": "bf1fb55063a9c6d36c614ef794751ab5af3e4566de2009cdd2c5123bf32a65da"
     },
     {
+      "path": "tools/ci/Invoke-InstallLayoutStage.ps1",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "56b362e33c4d7e4ba35e4fb79484b983b992c2b0b1dc2af1ac5796917ecad7c4"
+    },
+    {
       "path": "tools/ci/Lint-Windows.ps1",
       "sourcePath": "tools/ci/Lint-Windows.ps1",
       "origin": "public-maintained",
@@ -5589,9 +5595,15 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "a7d45befc83ba707c68a4dc005a5b02fc8d3fd7336815585de601116a4094ed7",
+      "sha256": "fa1c6f9571dc4b8d89bc2f0f717c46955097dc80e0d6ba1f0159f5e8b5320dbe",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "tools/ci/Test-InstallLayoutStage.ps1",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "7a19f4793d07d040c3fac86def8de3b9262de846e3d01f108008f0fad29394a9"
     },
     {
       "path": "tools/ci/Test-WebHostUser.ps1",

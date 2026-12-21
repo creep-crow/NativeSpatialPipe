@@ -17,6 +17,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
+INSTALL_ROOT = Path(os.environ.get("NSP_SCHEDULER_TEST_ROOT", ROOT))
 EXE = Path(
     os.environ.get(
         "NSP_SCHEDULER_TEST_EXE", ROOT / "build/zig-scheduler/nsp-scheduler.exe"
@@ -1171,7 +1172,7 @@ if(Test-Path -LiteralPath $fault){exit 2}
         # Native fixture target only. Occupy telemetry so a compatible default
         # must pass bridge creation but cannot activate Hook/capture.
         with tempfile.TemporaryDirectory(
-            dir=ROOT / "build", prefix="zig-default-bridge-"
+            dir=INSTALL_ROOT / "build", prefix="zig-default-bridge-"
         ) as temp:
             base = Path(temp)
             sample = base / "sample.bin"
@@ -1242,7 +1243,7 @@ if(Test-Path -LiteralPath $fault){exit 2}
                             str(EXE),
                             "host",
                             "--root",
-                            str(ROOT),
+                            str(INSTALL_ROOT),
                             "--out",
                             str(output),
                             "--pid",
@@ -1593,26 +1594,35 @@ if(Test-Path -LiteralPath $fault){exit 2}
                 json.dumps(dict(outputBackend="asio", driver="asio:test", master=0.5)),
                 encoding="utf-8",
             )
-            expected_bridge = ROOT / "build/nsp-product/runtime/release/nsp_croksor.dll"
-            expected_asio = (
-                ROOT / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
-            )
-            for cmd in (
-                [
-                    str(EXE),
-                    "validate-playback",
-                    "--root",
-                    str(ROOT),
-                    "--playback-config",
-                    str(minimal),
-                ],
-                [
-                    str(EXE),
-                    "validate-playback",
-                    "--playback-config",
-                    str(minimal),
-                ],
+            for expected_root, cmd in (
+                (
+                    ROOT,
+                    [
+                        str(EXE),
+                        "validate-playback",
+                        "--root",
+                        str(ROOT),
+                        "--playback-config",
+                        str(minimal),
+                    ],
+                ),
+                (
+                    INSTALL_ROOT,
+                    [
+                        str(EXE),
+                        "validate-playback",
+                        "--playback-config",
+                        str(minimal),
+                    ],
+                ),
             ):
+                expected_bridge = (
+                    expected_root / "build/nsp-product/runtime/release/nsp_croksor.dll"
+                )
+                expected_asio = (
+                    expected_root
+                    / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
+                )
                 result = subprocess.run(
                     cmd, capture_output=True, text=True, timeout=15, **FLAGS
                 )
