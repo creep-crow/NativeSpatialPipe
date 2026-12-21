@@ -5,8 +5,17 @@ const routing = @import("routing.zig");
 const primary_election = @import("primary_election.zig");
 const playback = @import("output_playback.zig");
 const asio = @import("asio_control.zig");
+const teardown = @import("host_teardown.zig");
 const a = u.a;
 const c = u.c;
+
+fn tickMs() u64 {
+    return c.GetTickCount64();
+}
+
+fn sleepMs(ms: u64) void {
+    c.Sleep(@intCast(ms));
+}
 const Telemetry = struct {
     process: u.Process,
     control: std.net.Stream,
@@ -349,6 +358,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const pipelines = pipeline_storage[0..if (unified) @as(usize, 1) else 4];
     var initialized_pipelines: usize = 0;
     var capture_may_have_started = false;
+    var producer_stopped = false;
     errdefer if (!capture_may_have_started) {
         for (pipelines[0..initialized_pipelines]) |*pipeline| pipeline.close();
     };
@@ -433,15 +443,25 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         };
     }
     defer if (wasapi) |*session| {
-        if (!wasapi_pipeline.finished and !capture_may_have_started) {
-            var unused = wasapi_pipeline.finish() catch null;
-            if (unused) |*value| value.deinit();
+        const pcm_routed = pcm_settings != null and pcm_settings.?.enabled and pcm_settings.?.routeToOutput;
+        const can_retry = if (pcm_routed)
+            (!capture_may_have_started or (pcm != null and pcm.?.stopped))
+        else
+            (!capture_may_have_started or producer_stopped);
+        if (teardown.ensurePipelineFinished(
+            wasapi_pipeline,
+            can_retry,
+            teardown.default_finish_timeout_ms,
+            teardown.default_finish_poll_ms,
+            tickMs,
+            sleepMs,
+        )) {
+            session.drain() catch {};
+            session.report(wasapi_report, wasapi_profile.?.endpointId, @intCast(wasapi_source)) catch {};
+            session.deinit();
+        } else {
+            std.debug.print("host teardown fault: wasapi pipeline did not finish within {d}ms; retaining session context\n", .{teardown.default_finish_timeout_ms});
         }
-        // Keep native callbacks and their DLL alive until the Rust writer joins.
-        while (!wasapi_pipeline.finished) c.Sleep(1000);
-        session.drain() catch {};
-        session.report(wasapi_report, wasapi_profile.?.endpointId, @intCast(wasapi_source)) catch {};
-        session.deinit();
     };
     defer if (pcm) |*session| session.stopAndFinish();
     var aoip_source: ?usize = null;
@@ -498,21 +518,26 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         };
     }
     defer if (audio) |session| {
-        if (!pipelines[audio_source].finished and !capture_may_have_started) {
-            var unused = pipelines[audio_source].finish() catch null;
-            if (unused) |*value| value.deinit();
+        const can_retry = !capture_may_have_started or producer_stopped;
+        if (teardown.ensurePipelineFinished(
+            &pipelines[audio_source],
+            can_retry,
+            teardown.default_finish_timeout_ms,
+            teardown.default_finish_poll_ms,
+            tickMs,
+            sleepMs,
+        )) {
+            session.finish();
+            const status = session.stream.snapshot();
+            const path = u.join(&.{ out, "asio-output.json" }) catch null;
+            if (path) |p| {
+                defer a.free(p);
+                u.writeJson(p, .{ .outputLayout = output_layout, .outputChannels = output_channels, .renderer = renderer, .rendererMode = selection.mode, .rendererDelayFrames = @as(u32, if (lira_dll != null) 512 else 0), .state = @tagName(status.state), .receivedFrames = status.received_frames, .outputOrder = audio_order, .outputChannelLabels = audio_labels[0..output_channels], .sourceChannelIndices = audio_sources[0..output_channels], .physicalChannelIndices = audio_physical[0..output_channels], .outputHandoff = .{ .mode = "rust-pool-lease", .pcmCopiesBeforeAsioSubmit = @as(u32, 0), .poolBlocksReceived = status.pool_blocks_received, .poolBlocksReleased = status.pool_blocks_released, .dspTailFrames = status.dsp_tail_frames }, .outputProcessing = .{ .bypass = audio_config.?.processing.bypass, .effectiveBypass = status.dsp_bypassed, .placement = "rust-output-pool", .master = audio_config.?.processing.master, .trim = audio_config.?.processing.trim[0..output_channels], .delayFrames = audio_config.?.processing.delay_frames[0..output_channels], .limiter = .{ .enabled = audio_config.?.processing.limiter, .ceiling = audio_config.?.processing.ceiling, .releaseMs = audio_config.?.processing.release_ms, .lookaheadFrames = audio_config.?.processing.lookahead_frames } }, .playbackPolicy = .{ .lifetime = "session", .noInput = "silence", .clockSync = audio_config.?.clock_sync, .prebufferFrames = audio_config.?.prebuffer_frames, .startupTimeoutMs = @as(u32, 0), .rebufferTimeoutMs = @as(u32, 0), .maxRebuffers = @as(u32, 0), .drainTimeoutMs = audio_config.?.drain_timeout_ms }, .submittedFrames = status.submitted_frames, .callbacks = status.callbacks, .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers, .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames, .bufferedSourceFrames = status.buffered_source_frames, .sourceFrame = status.source_frame, .calibrationMaxFrames = status.calibration_max_frames, .lookaheadFrames = status.lookahead_frames, .prebufferFrames = status.prebuffer_frames, .rebufferWaitNs = status.rebuffer_wait_ns, .errorDetail = std.mem.sliceTo(&session.detail, 0), .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null) }) catch {};
+            }
+            session.destroy();
+        } else {
+            std.debug.print("host teardown fault: asio pipeline did not finish within {d}ms; retaining session context\n", .{teardown.default_finish_timeout_ms});
         }
-        // A failed upstream teardown cannot free a context still borrowed by
-        // its writer. Retain the host/resources until that proof is available.
-        while (!pipelines[audio_source].finished) c.Sleep(1000);
-        session.finish();
-        const status = session.stream.snapshot();
-        const path = u.join(&.{ out, "asio-output.json" }) catch null;
-        if (path) |p| {
-            defer a.free(p);
-            u.writeJson(p, .{ .outputLayout = output_layout, .outputChannels = output_channels, .renderer = renderer, .rendererMode = selection.mode, .rendererDelayFrames = @as(u32, if (lira_dll != null) 512 else 0), .state = @tagName(status.state), .receivedFrames = status.received_frames, .outputOrder = audio_order, .outputChannelLabels = audio_labels[0..output_channels], .sourceChannelIndices = audio_sources[0..output_channels], .physicalChannelIndices = audio_physical[0..output_channels], .outputHandoff = .{ .mode = "rust-pool-lease", .pcmCopiesBeforeAsioSubmit = @as(u32, 0), .poolBlocksReceived = status.pool_blocks_received, .poolBlocksReleased = status.pool_blocks_released, .dspTailFrames = status.dsp_tail_frames }, .outputProcessing = .{ .bypass = audio_config.?.processing.bypass, .effectiveBypass = status.dsp_bypassed, .placement = "rust-output-pool", .master = audio_config.?.processing.master, .trim = audio_config.?.processing.trim[0..output_channels], .delayFrames = audio_config.?.processing.delay_frames[0..output_channels], .limiter = .{ .enabled = audio_config.?.processing.limiter, .ceiling = audio_config.?.processing.ceiling, .releaseMs = audio_config.?.processing.release_ms, .lookaheadFrames = audio_config.?.processing.lookahead_frames } }, .playbackPolicy = .{ .lifetime = "session", .noInput = "silence", .clockSync = audio_config.?.clock_sync, .prebufferFrames = audio_config.?.prebuffer_frames, .startupTimeoutMs = @as(u32, 0), .rebufferTimeoutMs = @as(u32, 0), .maxRebuffers = @as(u32, 0), .drainTimeoutMs = audio_config.?.drain_timeout_ms }, .submittedFrames = status.submitted_frames, .callbacks = status.callbacks, .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers, .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames, .bufferedSourceFrames = status.buffered_source_frames, .sourceFrame = status.source_frame, .calibrationMaxFrames = status.calibration_max_frames, .lookaheadFrames = status.lookahead_frames, .prebufferFrames = status.prebuffer_frames, .rebufferWaitNs = status.rebuffer_wait_ns, .errorDetail = std.mem.sliceTo(&session.detail, 0), .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null) }) catch {};
-        }
-        session.destroy();
     };
     const auto_primary = unified and (desktop.?.value.unifiedPrimaryPolicy == .objectCount or
         u.flag(args, "--experimental-auto-primary"));
@@ -589,6 +614,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     };
     var recorder = Recorder{ .telemetry = &telemetry, .out = out };
     var recordThread: ?std.Thread = if (recording.telemetrySnapshots) try std.Thread.spawn(.{}, Recorder.run, .{&recorder}) else null;
+    defer teardown.joinRecordThread(&recorder, &recordThread);
     // Establish cleanup before the first Hook activation attempt, including timeouts.
     capture_may_have_started = true;
     var activation = hook.call("start") catch |err| {
@@ -598,13 +624,13 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             u.writeJson(path, .{ .errorName = @errorName(err) }) catch {};
         }
         if (pcm) |*session| session.stopAndFinish();
-        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
+        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out, &producer_stopped);
         return err;
     };
     activation.deinit();
     publishReady(out, ready_event) catch |err| {
         if (pcm) |*session| session.stopAndFinish();
-        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
+        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out, &producer_stopped);
         return err;
     };
     const deadline = if (u.option(args, "--duration-ms")) |v| c.GetTickCount64() + try std.fmt.parseInt(u64, v, 10) else std.math.maxInt(u64);
@@ -660,7 +686,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         c.Sleep(100);
     }
     if (pcm) |*session| session.stopAndFinish();
-    try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
+    try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out, &producer_stopped);
     if (wasapi) |*session| {
         try session.drain();
         if (session.failed()) return error.WasapiOutputFailed;
@@ -670,11 +696,16 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         if (session.stream.snapshot().failure != null) return error.AsioOutputFailed;
     }
 }
-fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *std.Thread, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8) !void {
+fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *std.Thread, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8, producer_stopped: *bool) !void {
     // Never free a mapping/renderer until Hook stop and receiver join are proven.
+    var first_err: ?anyerror = null;
     var stats: ?std.json.Parsed(u.Value) = null;
     while (stats == null) {
-        if ((try u.processIdentity(hook.pid)) != hook.config.target_created) break;
+        const identity = u.processIdentity(hook.pid) catch |err| {
+            teardown.recordError(&first_err, err);
+            break;
+        };
+        if (identity != hook.config.target_created) break;
         var result = hook.call("stop") catch {
             var inventory = u.modules(hook.pid) catch {
                 c.Sleep(1000);
@@ -717,47 +748,76 @@ fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridg
         break r;
     };
     defer report.deinit();
-    try receiver.close();
-    recorder.stop.store(true, .release);
-    if (recordThread.*) |worker| worker.join();
+    producer_stopped.* = true;
+    receiver.close() catch |err| {
+        teardown.recordError(&first_err, err);
+    };
+    teardown.joinRecordThread(recorder, recordThread);
     // Renderer finish joins its producer; drain EOS from still-live tap handles
     // only after the bridge thread has joined, before destroying each pipeline.
     bridge.socket = c.socket(c.AF_INET, c.SOCK_DGRAM, c.IPPROTO_UDP);
     defer {
         if (bridge.socket != c.INVALID_SOCKET) _ = c.closesocket(bridge.socket);
     }
-    var nonblock: c_ulong = 1;
-    _ = c.ioctlsocket(bridge.socket, @as(c_long, @bitCast(@as(u32, 0x8004667e))), &nonblock);
+    if (bridge.socket != c.INVALID_SOCKET) {
+        var nonblock: c_ulong = 1;
+        _ = c.ioctlsocket(bridge.socket, @as(c_long, @bitCast(@as(u32, 0x8004667e))), &nonblock);
+    }
     var passed = u.yes(u.field(report.value, "passed")) and (u.number(u.field(report.value, "received")) catch 0) == expected;
     if (stats) |v| {
         passed = passed and u.yes(u.field(v.value, "captureLibraryReleased")) and u.yes(u.field(v.value, "transportLibraryReleased"));
         for ([_][]const u8{ "queueDropped", "budgetRejected", "queueRemaining", "concurrentRejected", "faults", "sendErrors" }) |key| passed = passed and (u.number(u.field(v.value, key)) catch 1) == 0;
     }
-    for (pipelines, 0..) |*pipeline, i| {
-        var summary = try pipeline.finish();
-        defer summary.deinit();
-        if (bridge.selected == i and bridge.socket != c.INVALID_SOCKET) {
-            for (0..16) |_| try bridge.pump(pipeline);
+    const SummaryCtx = struct {
+        bridge: *Bridge,
+        out: []const u8,
+    };
+    var summary_ctx = SummaryCtx{ .bridge = bridge, .out = out };
+    const handleSummary = struct {
+        fn run(ctx: *SummaryCtx, pipeline: *n.Pipeline, i: usize, summary_value: u.Value, err_slot: *?anyerror, ok: *bool) void {
+            if (ctx.bridge.selected == i and ctx.bridge.socket != c.INVALID_SOCKET) {
+                for (0..16) |_| {
+                    ctx.bridge.pump(pipeline) catch |err| {
+                        teardown.recordError(err_slot, err);
+                        break;
+                    };
+                }
+            }
+            const enqueued = u.number(u.field(summary_value, "enqueued")) catch 0;
+            ok.* = ok.* and (u.yes(u.field(summary_value, "passed")) or (enqueued == 0 and u.field(summary_value, "error") == .null and u.yes(u.field(summary_value, "threadStopped")) and (u.number(u.field(summary_value, "queueDropped")) catch 1) == 0));
+            if (u.fmt("{s}/stream-{d}/native-summary.json", .{ ctx.out, i })) |path| {
+                defer a.free(path);
+                u.writeJson(path, summary_value) catch |err| {
+                    teardown.recordError(err_slot, err);
+                };
+            } else |err| {
+                teardown.recordError(err_slot, err);
+            }
         }
-        const enqueued = u.number(u.field(summary.value, "enqueued")) catch 0;
-        passed = passed and (u.yes(u.field(summary.value, "passed")) or (enqueued == 0 and u.field(summary.value, "error") == .null and u.yes(u.field(summary.value, "threadStopped")) and (u.number(u.field(summary.value, "queueDropped")) catch 1) == 0));
-        const path = try u.fmt("{s}/stream-{d}/native-summary.json", .{ out, i });
-        defer a.free(path);
-        try u.writeJson(path, summary.value);
-        pipeline.close();
+    }.run;
+    teardown.runPipelineShutdown(pipelines, &first_err, &passed, &summary_ctx, handleSummary);
+    if (u.join(&.{ out, "observer.json" })) |reportPath| {
+        defer a.free(reportPath);
+        u.writeJson(reportPath, .{ .scheduler = "zig", .finalStats = if (stats) |v| v.value else @as(u.Value, .null), .nativeTransport = report.value, .streamSummary = .{ .passed = passed }, .telemetryBridgeError = bridge.failure, .telemetryRecordError = recorder.failure, .bridgeForwardedOutputBlocks = bridge.forwarded, .bridgeSendErrors = bridge.dropped }) catch |err| {
+            teardown.recordError(&first_err, err);
+        };
+    } else |err| {
+        teardown.recordError(&first_err, err);
     }
-    const reportPath = try u.join(&.{ out, "observer.json" });
-    defer a.free(reportPath);
-    try u.writeJson(reportPath, .{ .scheduler = "zig", .finalStats = if (stats) |v| v.value else @as(u.Value, .null), .nativeTransport = report.value, .streamSummary = .{ .passed = passed }, .telemetryBridgeError = bridge.failure, .telemetryRecordError = recorder.failure, .bridgeForwardedOutputBlocks = bridge.forwarded, .bridgeSendErrors = bridge.dropped });
     c.Sleep(200);
     const final = finalTelemetry(bridge) catch null;
     if (final) |bytes| {
         defer a.free(bytes);
-        const path = try u.join(&.{ out, "telemetry-summary.json" });
-        defer a.free(path);
-        try u.write(path, bytes);
+        if (u.join(&.{ out, "telemetry-summary.json" })) |path| {
+            defer a.free(path);
+            u.write(path, bytes) catch |err| {
+                teardown.recordError(&first_err, err);
+            };
+        } else |err| {
+            teardown.recordError(&first_err, err);
+        }
     }
-    if (!passed) return error.SessionValidationFailed;
+    try teardown.finalizeShutdown(first_err, passed);
 }
 fn finalTelemetry(bridge: *Bridge) ![]u8 {
     const status = try bridge.telemetry.query("status");

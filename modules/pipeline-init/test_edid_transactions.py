@@ -5,12 +5,16 @@ No device registry writes, display reloads, endpoint changes or Frida attach.
 
 import copy
 import json
+import os
 from pathlib import Path
+import re
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 import edid
+import windows
 
 
 def checksum(b):
@@ -395,6 +399,247 @@ class Transactions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "type"):
             edid.mutate(self.path)
         self.assertEqual(self.state(), "planned")
+
+    def test_atomic_fsyncs_before_replace_and_uses_nonce_temp_names(self):
+        target = self.folder / "durability" / "journal.json"
+        events = []
+        temp_names = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def spy_fsync(fd):
+            events.append("fsync")
+            return real_fsync(fd)
+
+        def spy_replace(src, dst):
+            events.append("replace")
+            temp_names.append(Path(src).name)
+            return real_replace(src, dst)
+
+        if os.name == "nt" and windows.k is not None:
+            real_move = windows.k.MoveFileExW
+
+            def spy_move(src, dst, flags):
+                events.append(("move", flags))
+                temp_names.append(Path(src).name)
+                return real_move(src, dst, flags)
+
+            with (
+                patch.object(os, "fsync", side_effect=spy_fsync),
+                patch.object(windows.k, "MoveFileExW", side_effect=spy_move),
+            ):
+                windows.atomic(target, {"step": 1})
+                windows.atomic(target, {"step": 2})
+            self.assertEqual(
+                events,
+                [
+                    "fsync",
+                    (
+                        "move",
+                        windows.MOVEFILE_REPLACE_EXISTING
+                        | windows.MOVEFILE_WRITE_THROUGH,
+                    ),
+                    "fsync",
+                    (
+                        "move",
+                        windows.MOVEFILE_REPLACE_EXISTING
+                        | windows.MOVEFILE_WRITE_THROUGH,
+                    ),
+                ],
+            )
+        else:
+            with (
+                patch.object(os, "fsync", side_effect=spy_fsync),
+                patch.object(os, "replace", side_effect=spy_replace),
+            ):
+                windows.atomic(target, {"step": 1})
+                windows.atomic(target, {"step": 2})
+            self.assertEqual(events, ["fsync", "replace", "fsync", "replace"])
+
+        pattern = re.compile(rf"^journal\.json\.{os.getpid()}\.[0-9a-f]{{16}}\.tmp$")
+        self.assertEqual(len(temp_names), 2)
+        for name in temp_names:
+            self.assertRegex(name, pattern)
+        self.assertNotEqual(temp_names[0], temp_names[1])
+        self.assertEqual(json.loads(target.read_text("utf-8")), {"step": 2})
+
+        with patch.object(os, "fsync", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                windows.atomic_bytes(target, b"broken")
+        self.assertEqual(list(target.parent.glob("*.tmp")), [])
+        self.assertEqual(json.loads(target.read_text("utf-8")), {"step": 2})
+
+    def test_concurrent_mutate_calls_do_not_collide_on_temp_files(self):
+        self.plan()
+        barrier = threading.Barrier(2)
+        errors = []
+        results = []
+
+        def worker():
+            try:
+                barrier.wait()
+                results.append(edid.mutate(self.path))
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(self.state(), "applied")
+        self.assertTrue((self.path.parent / "edid-plan.lock").exists())
+        self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
+        self.assertEqual(len([e for e in self.reg.events if e[0] == "set"]), 1)
+
+    def test_save_restart_and_readback_recovers_from_truncated_journal_via_backup(self):
+        r = self.plan()
+        backup = self.path.with_name(self.path.name + ".bak")
+        self.assertTrue(backup.exists())
+        self.assertEqual((self.path.parent / "before.bin").read_bytes(), self.original)
+        edid.mutate(self.path)
+        self.assertEqual(self.values["1"], (bytes.fromhex(r["newBlock"]), 3))
+        self.assertEqual(json.loads(backup.read_text("utf-8"))["state"], "applied")
+
+        # Simulate crash truncation and leftover stale lock/temp files before restart.
+        self.path.write_bytes(b"")
+        (self.path.parent / "edid-plan.lock").write_bytes(b"stale")
+        (self.path.parent / "edid-plan.json.99999.0123456789abcdef.tmp").write_bytes(
+            b"partial"
+        )
+
+        restored = edid.mutate(self.path, restore=True)
+        self.assertEqual(restored["state"], "restored")
+        self.assertNotIn("1", self.values)
+        self.assertEqual(self.state(), "restored")
+        self.assertEqual(json.loads(backup.read_text("utf-8"))["state"], "restored")
+        self.assert_unrelated()
+
+    def test_corrupt_primary_and_backup_fails_without_modifying_registry(self):
+        self.plan()
+        edid.mutate(self.path)
+        before = copy.deepcopy(self.reg.values)
+        events_before = list(self.reg.events)
+        backup = self.path.with_name(self.path.name + ".bak")
+        self.path.write_bytes(b"")
+        backup.write_text("{corrupt", encoding="utf-8")
+
+        with self.assertRaisesRegex(ValueError, "Unable to load EDID journal"):
+            edid.mutate(self.path, restore=True)
+        self.assertEqual(self.reg.values, before)
+        self.assertEqual(self.reg.events, events_before)
+
+    def test_stale_restoring_backup_does_not_delete_external_matching_override(self):
+        r = self.plan()
+        backup = self.path.with_name(self.path.name + ".bak")
+        edid.mutate(self.path)
+
+        real_atomic = edid.atomic
+
+        def fail_restored_backup(target, value):
+            if Path(target) == backup and value["state"] == "restored":
+                raise OSError("backup write failed")
+            real_atomic(target, value)
+
+        with patch.object(edid, "atomic", side_effect=fail_restored_backup):
+            with self.assertRaises(OSError):
+                edid.mutate(self.path, True)
+
+        self.assertNotIn("1", self.values)
+        self.assertEqual(self.state(), "restored")
+        self.assertEqual(json.loads(backup.read_text("utf-8"))["state"], "restoring")
+
+        # External program writes a new matching override and primary journal is lost.
+        self.values["1"] = (bytes.fromhex(r["newBlock"]), 3)
+        self.path.write_bytes(b"")
+        before = copy.deepcopy(self.reg.values)
+        deletes_before = len([e for e in self.reg.events if e[0] == "delete"])
+
+        with self.assertRaisesRegex(ValueError, "Uncertain transaction state"):
+            edid.mutate(self.path, True)
+        self.assertEqual(self.reg.values, before)
+        self.assertEqual(
+            len([e for e in self.reg.events if e[0] == "delete"]), deletes_before
+        )
+
+    def test_stale_applying_backup_does_not_reapply_after_external_removal(self):
+        self.plan()
+        backup = self.path.with_name(self.path.name + ".bak")
+        real_atomic = edid.atomic
+
+        def fail_applied_backup(target, value):
+            if Path(target) == backup and value["state"] == "applied":
+                raise OSError("backup write failed")
+            real_atomic(target, value)
+
+        with patch.object(edid, "atomic", side_effect=fail_applied_backup):
+            with self.assertRaises(OSError):
+                edid.mutate(self.path)
+
+        self.assertIn("1", self.values)
+        self.assertEqual(self.state(), "applied")
+        self.assertEqual(json.loads(backup.read_text("utf-8"))["state"], "applying")
+
+        # External program removes the override and primary journal is lost.
+        del self.values["1"]
+        self.path.write_bytes(b"")
+        before = copy.deepcopy(self.reg.values)
+        sets_before = len([e for e in self.reg.events if e[0] == "set"])
+
+        with self.assertRaisesRegex(ValueError, "Uncertain transaction state"):
+            edid.mutate(self.path)
+        self.assertEqual(self.reg.values, before)
+        self.assertEqual(
+            len([e for e in self.reg.events if e[0] == "set"]), sets_before
+        )
+
+    def test_transitional_backup_still_finalizes_idempotently_when_at_target_state(
+        self,
+    ):
+        self.plan()
+        backup = self.path.with_name(self.path.name + ".bak")
+        real_atomic = edid.atomic
+
+        def fail_applied_backup(target, value):
+            if Path(target) == backup and value["state"] == "applied":
+                raise OSError("backup write failed")
+            real_atomic(target, value)
+
+        with patch.object(edid, "atomic", side_effect=fail_applied_backup):
+            with self.assertRaises(OSError):
+                edid.mutate(self.path)
+
+        self.path.write_bytes(b"")
+        sets_before = len([e for e in self.reg.events if e[0] == "set"])
+        applied = edid.mutate(self.path)
+        self.assertEqual(applied["state"], "applied")
+        self.assertEqual(self.state(), "applied")
+        self.assertEqual(json.loads(backup.read_text("utf-8"))["state"], "applied")
+        self.assertEqual(
+            len([e for e in self.reg.events if e[0] == "set"]), sets_before
+        )
+
+        def fail_restored_backup(target, value):
+            if Path(target) == backup and value["state"] == "restored":
+                raise OSError("backup write failed")
+            real_atomic(target, value)
+
+        with patch.object(edid, "atomic", side_effect=fail_restored_backup):
+            with self.assertRaises(OSError):
+                edid.mutate(self.path, True)
+
+        self.path.write_bytes(b"")
+        deletes_before = len([e for e in self.reg.events if e[0] == "delete"])
+        restored = edid.mutate(self.path, True)
+        self.assertEqual(restored["state"], "restored")
+        self.assertEqual(self.state(), "restored")
+        self.assertEqual(json.loads(backup.read_text("utf-8"))["state"], "restored")
+        self.assertEqual(
+            len([e for e in self.reg.events if e[0] == "delete"]), deletes_before
+        )
 
 
 if __name__ == "__main__":
