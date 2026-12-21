@@ -217,6 +217,7 @@ function updateLiveBar(){
     $('liveSwitchDemo').hidden=false;
     $('liveConnectLive').hidden=false;
   }
+  syncConnectButton();
 }
 function updateUI(){
   updateLiveBar();
@@ -702,7 +703,7 @@ document.addEventListener('keydown',e=>{
   if(isInteractiveTarget(e.target))return;
   if(e.key==='Escape')$('clearSelection').click();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);$('signalPath').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;$('connect').textContent='连接';}
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);$('signalPath').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function syncHistoryWindow(seconds){syncToggleGroup(document.querySelectorAll('[data-window]'),b=>Number(b.dataset.window)===seconds,'active');}
 function resetSource(source){lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.error='';selectorSignature='reset';syncHistoryWindow(0);updateLiveBar();}
 for(const [value,label]of Object.entries(scenarios)){const option=document.createElement('option');option.value=value;option.textContent=label;$('scenario').append(option);}
@@ -712,8 +713,8 @@ $('demo').onclick=enterDemoMode;
 $('liveSwitchDemo').onclick=()=>{$('demo').click();};
 $('liveReconnect').onclick=()=>{connectLive();};
 $('liveConnectLive').onclick=()=>{connectLive();};
-$('liveDisconnect').onclick=()=>{$('connect').click();};
-$('liveEditEndpoint').onclick=()=>{$('connection').hidden=false;$('settings').setAttribute('aria-expanded','true');$('endpoint').focus();$('endpoint').select();};
+$('liveDisconnect').onclick=()=>{stopLiveConnection();};
+$('liveEditEndpoint').onclick=()=>{$('connection').hidden=false;$('settings').setAttribute('aria-expanded','true');syncConnectButton();$('endpoint').focus();$('endpoint').select();};
 async function fetchJSON(path){const r=await fetch(fixtureRoot+path);assert(r.ok,`读取失败 ${r.status}`);return r.json();}
 async function getHistory(seconds){const request=++historyGeneration;
   if(!seconds){state.window=0;state.history=null;syncHistoryWindow(0);updateUI();return;}
@@ -738,7 +739,7 @@ function replayStatus(status,position,error){
 async function probeReplayAvailability(query){
   if(query.get('dev')==='1'){$('loadReplay').hidden=false;return;}
   try{
-    const response=await fetch('/replay/manifest.json',{method:'HEAD',signal:AbortSignal.timeout(2000),cache:'no-store'});
+    const response=await fetch('/replay/manifest.json',{method:'GET',signal:AbortSignal.timeout(2000),cache:'no-store'});
     $('loadReplay').hidden=!response.ok;
   }catch{$('loadReplay').hidden=true;}
 }
@@ -775,7 +776,10 @@ $('replayRestart').onclick=()=>replay?.seek(0,true).catch(e=>notice(e.message));
 $('replaySeek').oninput=()=>{if(!replayScrubbing){replayResumeAfterScrub=replay?.playing||false;replayScrubbing=true;replay?.pause();}};
 $('replaySeek').onchange=e=>{const resume=replayScrubbing?replayResumeAfterScrub:replay?.playing;replayScrubbing=false;replay?.seek(Number(e.target.value),resume).catch(e=>notice(e.message));};
 document.addEventListener('visibilitychange',()=>{if(!replay)return;if(document.hidden){hiddenReplayPlaying=replay.playing;replay.pause();}else if(hiddenReplayPlaying){hiddenReplayPlaying=false;replay.play();}});
-let reconnectTimer=null,liveWanted=false;
+let reconnectTimer=null,liveWanted=false,activeEndpoint='';
+function canDisconnectCurrentEndpoint(){return Boolean(socket&&state.source==='socket'&&$('endpoint').value.trim()===activeEndpoint);}
+function syncConnectButton(){if($('connect'))$('connect').textContent=canDisconnectCurrentEndpoint()?'断开':'连接';}
+function stopLiveConnection(){liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);disconnect();state.connectionState='disconnected';state.error='连接已断开';notice(state.error);updateUI();}
 let signalPathTimer;
 function watchSignalPath(http, generation) {
   upmixAvailable=false;upmixActivity='';updateUpmixPanel();
@@ -885,27 +889,51 @@ function watchSignalPath(http, generation) {
   signalPathTimer = setInterval(update, 1000);
 }
 function rememberConnection(){try{localStorage.setItem('nsp.liveConnection',JSON.stringify({enabled:liveWanted,endpoint:$('endpoint').value}));}catch{}}
-$('demo').addEventListener('click',()=>{liveWanted=false;rememberConnection();clearTimeout(reconnectTimer);});
-$('loadReplay').addEventListener('click',()=>{liveWanted=false;rememberConnection();clearTimeout(reconnectTimer);});
-$('file').addEventListener('change',()=>{liveWanted=false;rememberConnection();clearTimeout(reconnectTimer);});
+$('demo').addEventListener('click',()=>{liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);});
+$('loadReplay').addEventListener('click',()=>{liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);});
+$('file').addEventListener('change',()=>{liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);});
 function scheduleReconnect(){clearTimeout(reconnectTimer);if(liveWanted&&state.source==='socket')reconnectTimer=setTimeout(()=>{if(!socket&&liveWanted)connectLive();},2000);}
 async function connectLive(){
   liveWanted=true;rememberConnection();clearTimeout(reconnectTimer);
-  try{const url=new URL($('endpoint').value);assert(['ws:','wss:'].includes(url.protocol),'请输入 ws:// 或 wss:// 地址');resetSource('socket');state.connectionState='connecting';updateUI();const generation=socketGeneration;
+  let generation=null;
+  try{
+    const endpoint=$('endpoint').value.trim();
+    const url=new URL(endpoint);assert(['ws:','wss:'].includes(url.protocol),'请输入 ws:// 或 wss:// 地址');
+    activeEndpoint=endpoint;
+    resetSource('socket');state.connectionState='connecting';updateUI();generation=socketGeneration;
     const http=new URL(url);http.protocol=url.protocol==='wss:'?'https:':'http:';http.pathname='/v1/capabilities';http.search='';
-    notice('正在读取服务能力…');const response=await fetch(http,{signal:AbortSignal.timeout(5000)});assert(response.ok,'无法读取 capabilities；请检查服务和跨域配置');const caps=validate(await response.json());assert(caps.messageType==='capabilities'&&caps.routes.length,'服务未提供路由');if(generation!==socketGeneration)return;
-    const route=caps.routes[0];http.pathname=`/v1/routes/${encodeURIComponent(route.routeId)}/layout`;const lr=await fetch(http,{signal:AbortSignal.timeout(5000)});assert(lr.ok,'布局读取失败');state.layout=validate(await lr.json());if(generation!==socketGeneration)return;
-    socket=new WebSocket(url);$('connect').textContent='断开';
+    notice('正在读取服务能力…');
+    const response=await fetch(http,{signal:AbortSignal.timeout(5000)});
+    if(generation!==socketGeneration)return;
+    assert(response.ok,'无法读取 capabilities；请检查服务和跨域配置');
+    const caps=validate(await response.json());
+    if(generation!==socketGeneration)return;
+    assert(caps.messageType==='capabilities'&&caps.routes.length,'服务未提供路由');
+    const route=caps.routes[0];http.pathname=`/v1/routes/${encodeURIComponent(route.routeId)}/layout`;
+    const lr=await fetch(http,{signal:AbortSignal.timeout(5000)});
+    if(generation!==socketGeneration)return;
+    assert(lr.ok,'布局读取失败');
+    const loadedLayout=validate(await lr.json());
+    if(generation!==socketGeneration)return;
+    state.layout=loadedLayout;
+    socket=new WebSocket(url);syncConnectButton();
     watchSignalPath(http, generation);
     socket.onopen=()=>{if(generation!==socketGeneration)return;state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice('已连接 · 等待协商与快照');updateUI();};
     socket.onmessage=e=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,'消息格式错误或超过 2 MiB');accept(JSON.parse(e.data));}catch(err){state.error=`数据被拒绝：${err.message}`;notice(state.error);}};
-    socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.connectionState='disconnected';state.error='服务已断开 · 正在等待重连';notice(state.error);updateUI();scheduleReconnect();};socket.onerror=()=>notice('连接失败，请检查地址与服务状态');
-  }catch(e){state.connectionState='disconnected';state.error=e.message;notice(e.message);updateUI();scheduleReconnect();}
+    socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.connectionState='disconnected';state.error='服务已断开 · 正在等待重连';notice(state.error);updateUI();scheduleReconnect();};
+    socket.onerror=()=>{if(generation!==socketGeneration)return;notice('连接失败，请检查地址与服务状态');};
+  }catch(e){
+    if(generation!==null&&generation!==socketGeneration)return;
+    state.connectionState='disconnected';state.error=e.message;notice(e.message);updateUI();
+    if(generation!==null)scheduleReconnect();
+  }
 }
 $('connect').onclick=()=>{
-  if(socket||liveWanted){liveWanted=false;rememberConnection();clearTimeout(reconnectTimer);disconnect();state.connectionState='disconnected';state.error='连接已断开';notice(state.error);updateUI();return;}
+  if(canDisconnectCurrentEndpoint()){stopLiveConnection();return;}
   connectLive();
 };
+$('endpoint').addEventListener('input',syncConnectButton);
+$('endpoint').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();connectLive();}});
 $('file').onchange=async e=>{try{
   const messages=[];for(const file of e.target.files){assert(file.size<=2*1024*1024,'文件超过 2 MiB');messages.push(validate(JSON.parse(await file.text())));}
   assert(messages.every(m=>['layout','snapshot','history'].includes(m.messageType)),'仅支持 layout、snapshot 或 history 文件');

@@ -697,6 +697,12 @@ pub fn sendResponse(stream: std.net.Stream, code: u16, mime: []const u8, body: [
     try io.writer().writeAll(headers);
     try io.writer().writeAll(body);
 }
+pub fn sendHead(stream: std.net.Stream, code: u16, mime: []const u8, length: usize) !void {
+    var io = try SocketIO.init(stream, 2000);
+    const headers = try u.fmt("HTTP/1.1 {d} Result\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", .{ code, mime, length });
+    defer a.free(headers);
+    try io.writer().writeAll(headers);
+}
 pub fn staticFile(root: []const u8, path: []const u8) !struct { body: []u8, mime: []const u8 } {
     if (std.mem.indexOfAny(u8, path, "\\%?#") != null or std.mem.indexOf(u8, path, "..") != null) return error.InvalidPath;
     const base = if (std.mem.startsWith(u8, path, "/contracts/")) "contracts" else if (std.mem.startsWith(u8, path, "/replay/")) "build/wwise-visualization-replay" else "build/nsp-product/web";
