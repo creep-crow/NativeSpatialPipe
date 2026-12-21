@@ -4660,8 +4660,8 @@
     {
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
-      "sourceSha256": "e8177b3a709ab3ac660674dc9b793ee6b66356f0ad5891c2fe18180e0d1f56a6",
-      "sha256": "e8177b3a709ab3ac660674dc9b793ee6b66356f0ad5891c2fe18180e0d1f56a6"
+      "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
+      "sha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4799,7 +4799,7 @@
       "path": "modules/visualization-frontend/package.json",
       "sourcePath": "modules/visualization-frontend/package.json",
       "sourceSha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
-      "sha256": "5ef8f2aab7922097ae800fb65ba637642521ffb5c630d0c9297d5dc4e1f1e9ab",
+      "sha256": "7d44b259bd44f9848608b6e7fb4f20effb82784bb7f32bde1c30bd18f4c8afb4",
       "adaptations": [
         "Omit private-recording test commands"
       ]
@@ -4833,6 +4833,12 @@
       "sourcePath": "modules/visualization-frontend/spatial-pattern.js",
       "sourceSha256": "f9ea8d25e51d4d181bc83226e13847e09263db02fc192658808501d026fa3f9f",
       "sha256": "f9ea8d25e51d4d181bc83226e13847e09263db02fc192658808501d026fa3f9f"
+    },
+    {
+      "path": "modules/visualization-frontend/spectrum-field.js",
+      "sha256": "b12eefc57cf9496d20745038f9c5b9c29c9777f88db5a743f050fcad03ea98ce",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/visualization-frontend/style.css",
@@ -4921,6 +4927,12 @@
       "sourcePath": "modules/visualization-frontend/test-spatial-pattern.js",
       "sourceSha256": "befc63417e7cb72f3c66ff12209df8b773fa09adef64c3865f704f805c7f03f7",
       "sha256": "befc63417e7cb72f3c66ff12209df8b773fa09adef64c3865f704f805c7f03f7"
+    },
+    {
+      "path": "modules/visualization-frontend/test-spectrum-field.js",
+      "sha256": "d9a7755ae9f3ae65e66ec021644c3e0dd91e56341c8068dc871c857de1390f70",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/visualization-frontend/test-toilet-follow.js",
