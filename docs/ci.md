@@ -2,9 +2,8 @@
 
 The Windows workflow validates the cleaned public checkout using the current
 `modules/` ownership and `tools/Build-Product.ps1` entry point. It is independent
-of downstream development builds. Push validation runs on public `alpha-dev`.
-Promoting that validated commit to `main` does not repeat the workflow. Pull
-requests to either branch and manual dispatch remain available, with read-only
+of downstream development builds. Push and pull request validation runs on
+public `main` and `alphadev`. Manual dispatch remains available, with read-only
 repository permissions.
 
 ## Jobs and inputs
@@ -34,12 +33,15 @@ splits work into two least-privilege jobs with all actions pinned to full
   build, isolated contracts, and post-build manifest verification, then runs
   `tools/ci/Package-Release.py` to produce deterministic binary and
   corresponding-source ZIP archives plus `SHA256SUMS`, attests them with
-  `actions/attest-build-provenance`, and uploads them under a run-scoped
-  artifact name (`release-bundle-<run_id>-<run_attempt>`).
+  `actions/attest-build-provenance`, uploads them under a run-scoped artifact
+  name (`release-bundle-<run_id>-<run_attempt>`), and exports the uploaded
+  artifact name and ID as job outputs.
 - `publish-release` (`ubuntu-latest`, `contents: write`): downloads the staged
-  artifact, verifies `SHA256SUMS` via `sha256sum -c SHA256SUMS`, and on `v*`
-  tag pushes (when not a dry run) creates a draft GitHub Release attaching both
-  ZIP archives and `SHA256SUMS`.
+  artifact using the name exported by `build-and-package` (so re-running only a
+  failed `publish-release` job still fetches the original bundle), verifies
+  `SHA256SUMS` via `sha256sum -c SHA256SUMS`, and on `v*` tag pushes (when not
+  a dry run) creates a draft GitHub Release attaching both ZIP archives and
+  `SHA256SUMS`.
 
 Installer creation and audio hardware playback verification remain manual steps
 outside hosted CI; see [release preparation](release.md).

@@ -23,6 +23,9 @@ jobs:
   build-and-package:
     runs-on: windows-2022
     timeout-minutes: 60
+    outputs:
+      release_bundle_name: ${{ steps.package-release.outputs.bundle_name }}
+      release_bundle_id: ${{ steps.upload-release-bundle.outputs.artifact-id }}
     permissions:
       contents: read
       id-token: write
@@ -72,12 +75,14 @@ jobs:
           python tools/ci/Verify-Candidate.py
           if ($LASTEXITCODE) { throw 'Build changed shipped source unexpectedly' }
       - name: Package deterministic release archives and SHA256SUMS
+        id: package-release
         env:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_TYPE: ${{ github.ref_type }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -like 'v*') {
             $releaseVersion = $env:GITHUB_REF_NAME
@@ -87,6 +92,8 @@ jobs:
           $env:RELEASE_VERSION = $releaseVersion
           python tools/ci/Package-Release.py --version $releaseVersion --output-dir build/release
           if ($LASTEXITCODE) { throw 'Release packaging failed' }
+          $bundleName = "release-bundle-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "bundle_name=$bundleName" -Encoding Ascii
       - name: Attest release archives and checksums
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
@@ -94,9 +101,10 @@ jobs:
             build/release/*.zip
             build/release/SHA256SUMS
       - name: Upload staged release bundle
+        id: upload-release-bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.package-release.outputs.bundle_name }}
           path: build/release/
           if-no-files-found: error
           retention-days: 14
@@ -119,7 +127,7 @@ jobs:
       - name: Download staged release bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: release-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.build-and-package.outputs.release_bundle_name }}
           path: release-bundle
       - name: Verify SHA256SUMS
         working-directory: release-bundle
