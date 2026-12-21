@@ -192,6 +192,10 @@ def main():
                 saved = json.loads(body)
                 saved_path = Path(saved["path"])
                 assert saved_path == home / "playback.json" and saved_path.is_file()
+                backup_path = home / "playback.json.bak"
+                assert not backup_path.exists(), (
+                    "First-time save must not create a backup file"
+                )
                 assert "PlaybackConfig=" not in ini.read_text(encoding="utf-8")
                 assert (
                     saved["revision"]
@@ -251,7 +255,198 @@ def main():
                 )
                 assert code == 200, body
                 assert json.loads(body)["config"]["outputProcessing"]["bypass"] is True
+                assert backup_path.is_file() and backup_path.read_bytes() == before
                 checks.append("existing-dsp-routing-contract-roundtrip")
+                current = get("/api/web/config/playback")
+                asio_trims = [round(0.75 + i * 0.02, 2) for i in range(12)]
+                asio_delays = [i * 3 + 1 for i in range(12)]
+                reversed_channels = list(reversed(range(12)))
+                asio_calibrated = {
+                    **config,
+                    "outputBackend": "asio",
+                    "outputLayout": "7.1.4",
+                    "channelOrder": "dvs-speakers",
+                    "outputProcessing": {
+                        "bypass": False,
+                        "trim": asio_trims,
+                        "delayFrames": asio_delays,
+                    },
+                    "routing": {"physicalChannels": reversed_channels},
+                }
+                code, body, _ = request(
+                    "PUT",
+                    "/api/web/config/playback",
+                    json.dumps(
+                        {"revision": current["revision"], "config": asio_calibrated}
+                    ),
+                    headers,
+                )
+                assert code == 200, body
+                pre_wasapi_bytes = saved_path.read_bytes()
+                current = get("/api/web/config/playback")
+                wasapi_switched = {
+                    **asio_calibrated,
+                    "outputBackend": "wasapi",
+                    "sampleRate": 48000,
+                    "wasapi": {
+                        "dllPath": "C:/fixture/NSP.WasapiOutput.dll",
+                        "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}",
+                        "mode": "shared",
+                        "periodFrames": 480,
+                    },
+                    "lsac": {
+                        "enabled": True,
+                        "filterFile": "C:/fixture/filters.nbf",
+                        "trim": [0.85, 0.9],
+                        "delayFrames": [2, 5],
+                    },
+                }
+                code, body, _ = request(
+                    "PUT",
+                    "/api/web/config/playback",
+                    json.dumps(
+                        {"revision": current["revision"], "config": wasapi_switched}
+                    ),
+                    headers,
+                )
+                assert code == 200, body
+                assert backup_path.read_bytes() == pre_wasapi_bytes
+                current = get("/api/web/config/playback")
+                asio_restored = {
+                    **current["config"],
+                    "outputBackend": "asio",
+                    "lsac": {**current["config"]["lsac"], "enabled": False},
+                }
+                code, body, _ = request(
+                    "PUT",
+                    "/api/web/config/playback",
+                    json.dumps(
+                        {"revision": current["revision"], "config": asio_restored}
+                    ),
+                    headers,
+                )
+                assert code == 200, body
+                readback = get("/api/web/config/playback")["config"]
+                assert readback["outputProcessing"]["trim"] == asio_trims
+                assert readback["outputProcessing"]["delayFrames"] == asio_delays
+                assert readback["routing"]["physicalChannels"] == reversed_channels
+                checks.append("pre-save-backup-and-wasapi-asio-calibration-roundtrip")
+
+                def run_validate_playback(config_path):
+                    proc = subprocess.run(
+                        [
+                            str(Path(args.host).resolve()),
+                            "validate-playback",
+                            "--playback-config",
+                            str(config_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    assert proc.returncode == 0, (proc.returncode, proc.stderr)
+                    validated = json.loads(proc.stdout)
+                    assert validated["valid"] is True, validated
+                    return validated
+
+                for layout_id, count, edited_index in (
+                    ("5.1.2", 8, 7),
+                    ("9.1.6", 16, 14),
+                ):
+                    layout_trims = [round(0.72 + i * 0.015, 3) for i in range(count)]
+                    layout_trims[edited_index] = 0.68
+                    layout_delays = [i * 2 + 3 for i in range(count)]
+                    layout_routing = list(reversed(range(count)))
+                    current = get("/api/web/config/playback")
+                    asio_layout = {
+                        **config,
+                        "outputBackend": "asio",
+                        "outputLayout": layout_id,
+                        "channelOrder": "olr",
+                        "outputProcessing": {
+                            "bypass": False,
+                            "trim": layout_trims,
+                            "delayFrames": layout_delays,
+                        },
+                        "routing": {"physicalChannels": layout_routing},
+                    }
+                    code, body, _ = request(
+                        "PUT",
+                        "/api/web/config/playback",
+                        json.dumps(
+                            {"revision": current["revision"], "config": asio_layout}
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (layout_id, body)
+                    pre_switch_bytes = saved_path.read_bytes()
+                    current = get("/api/web/config/playback")
+                    wasapi_layout = {
+                        **asio_layout,
+                        "outputBackend": "wasapi",
+                        "outputLayout": "7.1.4",
+                        "preservedOutputLayout": layout_id,
+                        "sampleRate": 48000,
+                        "wasapi": {
+                            "dllPath": "C:/fixture/NSP.WasapiOutput.dll",
+                            "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}",
+                            "mode": "shared",
+                            "periodFrames": 480,
+                        },
+                        "lsac": {
+                            "enabled": True,
+                            "filterFile": "C:/fixture/filters.nbf",
+                            "trim": [0.77, 1.0],
+                            "delayFrames": [0, 6],
+                        },
+                    }
+                    code, body, _ = request(
+                        "PUT",
+                        "/api/web/config/playback",
+                        json.dumps(
+                            {"revision": current["revision"], "config": wasapi_layout}
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (layout_id, body)
+                    assert backup_path.read_bytes() == pre_switch_bytes
+                    wasapi_valid = run_validate_playback(saved_path)
+                    assert wasapi_valid["outputLayout"] == "7.1.4"
+                    assert wasapi_valid["deviceOutputLayout"] == "2.0"
+                    assert wasapi_valid["sourceChannels"] == 2
+                    reloaded = get("/api/web/config/playback")
+                    assert reloaded["config"]["preservedOutputLayout"] == layout_id
+                    restored_cfg = {
+                        **reloaded["config"],
+                        "outputBackend": "asio",
+                        "outputLayout": reloaded["config"]["preservedOutputLayout"],
+                        "lsac": {**reloaded["config"]["lsac"], "enabled": False},
+                    }
+                    restored_cfg.pop("preservedOutputLayout", None)
+                    code, body, _ = request(
+                        "PUT",
+                        "/api/web/config/playback",
+                        json.dumps(
+                            {"revision": reloaded["revision"], "config": restored_cfg}
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (layout_id, body)
+                    asio_valid = run_validate_playback(saved_path)
+                    assert asio_valid["outputLayout"] == layout_id
+                    assert asio_valid["deviceOutputLayout"] == layout_id
+                    assert asio_valid["sourceChannels"] == count
+                    assert (
+                        asio_valid["effectiveOutputProcessing"]["trim"] == layout_trims
+                    )
+                    assert (
+                        asio_valid["effectiveOutputProcessing"]["delayFrames"]
+                        == layout_delays
+                    )
+                    assert asio_valid["physicalChannelIndices"] == layout_routing
+                checks.append(
+                    "non-714-layout-wasapi-asio-roundtrip-and-validate-playback"
+                )
                 for pcm, archive in (
                     (False, False),
                     (True, False),

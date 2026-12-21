@@ -188,6 +188,11 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     };
     defer if (prior) |value| a.free(value);
     if (!std.mem.eql(u8, parsed.value.revision, &revision(prior))) return send(stream, 409, .{ .@"error" = "RevisionConflict" });
+    if (prior) |value| {
+        const backup = try u.fmt("{s}.bak", .{path});
+        defer a.free(backup);
+        try u.write(backup, value);
+    }
     try u.write(path, encoded);
     // FSA resolves the same user default; default saves do not require write
     // access to the installation INI. Explicit custom paths are already set.

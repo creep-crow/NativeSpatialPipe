@@ -45,8 +45,13 @@ pub fn status() -> String {
     let meter = LIVE.get().and_then(|m| m.lock().ok()?.upgrade());
     if let Some(m) = meter {
         let db = |x: f64| 20. * x.max(1e-6).log10();
+        let detector = if m.ahead >= crate::output_processing::TRUE_PEAK_GROUP_DELAY {
+            "linked-true-peak-4x"
+        } else {
+            "linked-sample-peak"
+        };
         format!(
-            "{{\"gainDb\":{},\"appliedGainDb\":{},\"masterDb\":{},\"ceilingDbfs\":{},\"lookaheadMs\":{},\"prePeakDbfs\":{},\"postPeakDbfs\":{},\"peakHoldDbfs\":{},\"reductionDb\":{},\"maxReductionDb\":{},\"limitedPercent\":{},\"frames\":{},\"loudnessGainDb\":[{},{}],\"detector\":\"linked-sample-peak\"}}",
+            "{{\"gainDb\":{},\"appliedGainDb\":{},\"masterDb\":{},\"ceilingDbfs\":{},\"lookaheadMs\":{},\"prePeakDbfs\":{},\"postPeakDbfs\":{},\"peakHoldDbfs\":{},\"reductionDb\":{},\"maxReductionDb\":{},\"limitedPercent\":{},\"frames\":{},\"loudnessGainDb\":[{},{}],\"detector\":\"{}\"}}",
             gain(),
             value(&m.gain),
             db(m.master),
@@ -60,7 +65,8 @@ pub fn status() -> String {
             value(&m.percent),
             m.frames.load(Relaxed),
             value(&m.loudness_gain[0]),
-            value(&m.loudness_gain[1])
+            value(&m.loudness_gain[1]),
+            detector
         )
     } else {
         "null".into()
