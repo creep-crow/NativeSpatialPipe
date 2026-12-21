@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node test-data.js",
+    "test": "node test-data.js && node test-contrast.js",
+    "test:contrast": "node test-contrast.js",
     "test:configuration": "node test-configuration.js",
     "test:configuration-page": "node test-configuration-page.js",
     "test:a11y": "node test-a11y.js",

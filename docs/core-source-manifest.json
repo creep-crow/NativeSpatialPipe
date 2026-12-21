@@ -4703,7 +4703,7 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579"
+      "sha256": "cd292b6fa45fb4e7f2be5d430d9518c6eccd34679ba24729cbf68d79e988dbf2"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4799,7 +4799,7 @@
       "path": "modules/visualization-frontend/package.json",
       "sourcePath": "modules/visualization-frontend/package.json",
       "sourceSha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
-      "sha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
+      "sha256": "5ef8f2aab7922097ae800fb65ba637642521ffb5c630d0c9297d5dc4e1f1e9ab",
       "adaptations": [
         "Omit private-recording test commands"
       ]
@@ -4838,7 +4838,7 @@
       "path": "modules/visualization-frontend/style.css",
       "sourcePath": "modules/visualization-frontend/style.css",
       "sourceSha256": "29eb4335387761544da190e0ee1c3fbfb199e28634f12302420713137ad55cd8",
-      "sha256": "29eb4335387761544da190e0ee1c3fbfb199e28634f12302420713137ad55cd8"
+      "sha256": "33c3f00b670f5909cbbc3d23ba2ca2ee4e466b5fde676f04324cb96271efe270"
     },
     {
       "path": "modules/visualization-frontend/test-a11y.js",
@@ -4863,6 +4863,10 @@
       "sourcePath": "modules/visualization-frontend/test-configuration.js",
       "sourceSha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909",
       "sha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909"
+    },
+    {
+      "path": "modules/visualization-frontend/test-contrast.js",
+      "sha256": "97bdc63b3f3160b3126f13dfa1dbd23b771e9e5aba8e2b4136ec0a1ebd2ec2fc"
     },
     {
       "path": "modules/visualization-frontend/test-data.js",
@@ -5520,7 +5524,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "93338882c4a383a3388b6fb8f0d84d85e670cadc2957349a034e4edf29d87963",
+      "sha256": "14a59e7a07430615cf69d711e2bf5c48dcd086a5dcc47e0fff67170a6d81c9d4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
