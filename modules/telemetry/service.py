@@ -256,11 +256,15 @@ def run(
             except (ValueError, OverflowError):
                 self.reply({"error": "unsupported-query"}, 400)
 
-        def read_frame(self):
+        def read_frame(self, buffer):
             def exact(n):
-                data = self.rfile.read(n)
-                if len(data) != n:
-                    raise ValueError("closed")
+                while len(buffer) < n:
+                    chunk = self.connection.recv(max(4096, n - len(buffer)))
+                    if not chunk:
+                        raise ValueError("closed")
+                    buffer.extend(chunk)
+                data = bytes(buffer[:n])
+                del buffer[:n]
                 return data
 
             a, b = exact(2)
@@ -312,8 +316,19 @@ def run(
             )
             self.end_headers()
             self.close_connection = True
+            ws_buffer = bytearray()
+            prev_timeout = self.connection.gettimeout()
+            self.connection.settimeout(0.0)
             try:
-                opcode, body = self.read_frame()
+                chunk = self.rfile.read1(65536)
+                if chunk:
+                    ws_buffer.extend(chunk)
+            except BlockingIOError:
+                pass
+            finally:
+                self.connection.settimeout(prev_timeout)
+            try:
+                opcode, body = self.read_frame(ws_buffer)
                 if opcode != 1:
                     raise ValueError("subscribe required")
                 request = contract.loads(body.decode())
@@ -350,15 +365,26 @@ def run(
                             self.send_frame(1, body)
                             last = ident
                         deadline = time.monotonic() + 1 / request["publishRateHz"]
-                    if select.select([self.connection], [], [], 0.02)[0]:
-                        opcode, body = self.read_frame()
+                    if not ws_buffer:
+                        if not select.select([self.connection], [], [], 0.02)[0]:
+                            continue
+                        chunk = self.connection.recv(4096)
+                        if not chunk:
+                            break
+                        ws_buffer.extend(chunk)
+                    closed = False
+                    while ws_buffer:
+                        opcode, body = self.read_frame(ws_buffer)
                         if opcode == 8:
                             self.send_frame(8, body)
+                            closed = True
                             break
                         if opcode == 9:
                             self.send_frame(10, body)
                         elif opcode != 10:
                             raise ValueError("unexpected message")
+                    if closed:
+                        break
             except (ValueError, UnicodeError, KeyError, TypeError):
                 try:
                     self.send_frame(8, struct.pack("!H", 1008) + b"unsupported message")

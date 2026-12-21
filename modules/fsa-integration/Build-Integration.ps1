@@ -81,6 +81,26 @@ if($LASTEXITCODE){throw 'Tray animation test build failed'}
 if($LASTEXITCODE){throw 'Tray animation tests failed'}
 & $clang @flags "$src/popup_test.c" "$src/fluent_menu.c" -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -o "$bin/popup-test.exe"
 if($LASTEXITCODE){throw 'Popup test build failed'}
+$popupTimeoutSeconds=60
+$popupOut=Join-Path $bin ('popup-test-stdout-'+[Guid]::NewGuid().ToString('N')+'.log')
+$popupErr=Join-Path $bin ('popup-test-stderr-'+[Guid]::NewGuid().ToString('N')+'.log')
+try {
+ $popupProc=Start-Process -FilePath "$bin/popup-test.exe" -NoNewWindow -PassThru -RedirectStandardOutput $popupOut -RedirectStandardError $popupErr
+ $null=$popupProc.Handle
+ if(-not $popupProc.WaitForExit($popupTimeoutSeconds*1000)){
+  Stop-Process -Id $popupProc.Id -Force -ErrorAction SilentlyContinue
+  $popupProc.WaitForExit(5000) | Out-Null
+  if(Test-Path -LiteralPath $popupOut){Get-Content -LiteralPath $popupOut | ForEach-Object {Write-Output $_}}
+  if(Test-Path -LiteralPath $popupErr){Get-Content -LiteralPath $popupErr | ForEach-Object {Write-Output $_}}
+  throw "Popup tests timed out after ${popupTimeoutSeconds}s"
+ }
+ $popupProc.WaitForExit()
+ if(Test-Path -LiteralPath $popupOut){Get-Content -LiteralPath $popupOut | ForEach-Object {Write-Output $_}}
+ if(Test-Path -LiteralPath $popupErr){Get-Content -LiteralPath $popupErr | ForEach-Object {Write-Output $_}}
+ if($null -eq $popupProc.ExitCode -or $popupProc.ExitCode -ne 0){throw "Popup tests failed with exit code $($popupProc.ExitCode)"}
+} finally {
+ Remove-Item -LiteralPath $popupOut,$popupErr -Force -ErrorAction SilentlyContinue
+}
 & $clang @flags "$src/profile_test.c" "$src/fluent_menu.c" -lole32 -luuid -lksuser -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode -o "$bin/profile-test.exe"
 if($LASTEXITCODE){throw 'Profile test build failed'}
 & $clang @flags "$src/pcm_format_test.c" "$src/fluent_menu.c" -lole32 -luuid -lksuser -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode -o "$bin/pcm-format-test.exe"
