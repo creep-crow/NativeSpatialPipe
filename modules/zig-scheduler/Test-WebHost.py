@@ -287,7 +287,11 @@ def main():
                 assert code == 200, body
                 pre_wasapi_bytes = saved_path.read_bytes()
                 current = get("/api/web/config/playback")
-                wasapi_switched = {
+                wasapi_dll = (
+                    root
+                    / "build/audio-backends/wasapi-exclusive-v1/NSP.WasapiOutput.dll"
+                )
+                untrusted_wasapi = {
                     **asio_calibrated,
                     "outputBackend": "wasapi",
                     "sampleRate": 48000,
@@ -302,6 +306,25 @@ def main():
                         "filterFile": "C:/fixture/filters.nbf",
                         "trim": [0.85, 0.9],
                         "delayFrames": [2, 5],
+                    },
+                }
+                code, body, _ = request(
+                    "PUT",
+                    "/api/web/config/playback",
+                    json.dumps(
+                        {"revision": current["revision"], "config": untrusted_wasapi}
+                    ),
+                    headers,
+                )
+                assert code == 400, body
+                assert json.loads(body)["error"] == "UntrustedModulePath", body
+                assert saved_path.read_bytes() == pre_wasapi_bytes
+                checks.append("wasapi-external-dll-path-rejected")
+                wasapi_switched = {
+                    **untrusted_wasapi,
+                    "wasapi": {
+                        **untrusted_wasapi["wasapi"],
+                        "dllPath": str(wasapi_dll),
                     },
                 }
                 code, body, _ = request(
@@ -444,7 +467,6 @@ def main():
                         "preservedOutputLayout": layout_id,
                         "sampleRate": 48000,
                         "wasapi": {
-                            "dllPath": "C:/fixture/NSP.WasapiOutput.dll",
                             "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}",
                             "mode": "shared",
                             "periodFrames": 480,
@@ -467,10 +489,21 @@ def main():
                     assert code == 200, (layout_id, body)
                     assert backup_path.read_bytes() == pre_switch_bytes
                     wasapi_valid = run_validate_playback(saved_path)
+                    assert (
+                        Path(wasapi_valid["playback"]["wasapi"]["dllPath"]).resolve()
+                        == (
+                            Path(args.host).resolve().parents[2]
+                            / "build/audio-backends/wasapi-exclusive-v1/NSP.WasapiOutput.dll"
+                        ).resolve()
+                    ), wasapi_valid["playback"]["wasapi"]
                     assert wasapi_valid["outputLayout"] == "7.1.4"
                     assert wasapi_valid["deviceOutputLayout"] == "2.0"
                     assert wasapi_valid["sourceChannels"] == 2
                     reloaded = get("/api/web/config/playback")
+                    assert reloaded["validationError"] is None, reloaded
+                    assert "dllPath" not in reloaded["config"]["wasapi"], reloaded[
+                        "config"
+                    ]["wasapi"]
                     assert reloaded["config"]["preservedOutputLayout"] == layout_id
                     restored_cfg = {
                         **reloaded["config"],
