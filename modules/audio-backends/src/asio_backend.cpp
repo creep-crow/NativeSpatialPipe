@@ -351,6 +351,12 @@ struct AsioRenderer::Impl {
         SetEvent(wake.Get());
     }
     unsigned SoftwarePeriods() const {return clockSync?3U:2U;}
+    bool UsesSinc() const {
+        return clockSync || std::abs(rate - 48000.0) > 0.1 || std::floor(source) != source;
+    }
+    double MaximumResampleStep() const {
+        return 48000.0 / rate * (clockSync ? 1.002 : 1.0);
+    }
     void Fill(const InterleavedPcmQueue& queue) {
         if (queue.Channels() != config.sourceChannels)
             throw std::invalid_argument("ASIO PCM queue channel count mismatch");
@@ -378,17 +384,15 @@ struct AsioRenderer::Impl {
         auto frames = available < target ? target - available : 0;
         while (frames--) {
             if (source >= static_cast<double>(queue.EndFrame())) break;
-            if(clockSync&&!inputComplete&&source+HighQualitySinc::Radius(step)>=double(queue.EndFrame()))break;
+            const bool useSinc = UsesSinc();
+            if (useSinc && !inputComplete && source + HighQualitySinc::Radius(step) >= double(queue.EndFrame())) break;
             gain += std::clamp(targetGain-gain,-1.0/(rate*.01),1.0/(rate*.01));
-            if(clockSync)HighQualitySinc::Sample(source,step,queue.Channels(),[&](std::int64_t f){return queue.Frame(f);},{sincFrame.data(),queue.Channels()});
+            if (useSinc) HighQualitySinc::Sample(source,step,queue.Channels(),[&](std::int64_t f){return queue.Frame(f);},{sincFrame.data(),queue.Channels()});
             for (std::size_t c = 0; c < route.sourceChannelIndices.size(); ++c) {
                 double sample = 0;
-                if(clockSync)sample=sincFrame[route.sourceChannelIndices[c]];
+                if (useSinc) sample = sincFrame[route.sourceChannelIndices[c]];
                 else if (source >= 0) {
-                    const auto a = static_cast<std::uint64_t>(source);
-                    const auto b = std::min(a + 1, queue.EndFrame() - 1);
-                    const double fraction = source - std::floor(source);
-                    sample = queue.Sample(a, route.sourceChannelIndices[c]) * (1 - fraction) + queue.Sample(b, route.sourceChannelIndices[c]) * fraction;
+                    sample = queue.Sample(static_cast<std::uint64_t>(source), route.sourceChannelIndices[c]);
                 }
                 const auto value=sample*gains[c]*gain;
                 if(config.legacyOutputClamp&&std::abs(value)>1)++clippedOutputSamples;
@@ -472,10 +476,17 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
     if (std::chrono::steady_clock::now() - p.lastCallback > std::chrono::seconds(3))
         throw std::runtime_error("ASIO：驱动停止提供回调。请检查设备连接并重新启动音频桥。");
 }
-void AsioRenderer::DiscardConsumed(InterleavedPcmQueue& queue) const { queue.DiscardBefore(std::max(0.,impl_->consumed.load()-(impl_->clockSync?HighQualitySinc::Radius(48000./impl_->rate*1.002)+2:0))); }
+void AsioRenderer::DiscardConsumed(InterleavedPcmQueue& queue) const {
+    const double lookahead = impl_->UsesSinc() ? HighQualitySinc::Radius(impl_->MaximumResampleStep()) + 2 : 0;
+    queue.DiscardBefore(std::max(0., impl_->consumed.load() - lookahead));
+}
 std::uint64_t AsioRenderer::BufferedFrames(const InterleavedPcmQueue& queue) const {return queue.FramesAvailable(impl_->consumed.load());}
 std::uint64_t AsioRenderer::MinimumFramesAvailable(const InterleavedPcmQueue& queue) const { return queue.FramesAvailable(impl_->source); }
-std::uint32_t AsioRenderer::MaximumBufferFrames() const { return static_cast<std::uint32_t>(std::ceil(impl_->bufferFrames * impl_->SoftwarePeriods() * 48000.0 / impl_->rate*(impl_->clockSync?1.002:1.)))+(impl_->clockSync?HighQualitySinc::Radius(48000./impl_->rate*1.002)+2:0); }
+std::uint32_t AsioRenderer::MaximumBufferFrames() const {
+    const double maxStep = impl_->MaximumResampleStep();
+    const std::uint32_t lookahead = impl_->UsesSinc() ? HighQualitySinc::Radius(maxStep) + 2 : 0;
+    return static_cast<std::uint32_t>(std::ceil(impl_->bufferFrames * impl_->SoftwarePeriods() * maxStep)) + lookahead;
+}
 double AsioRenderer::PeriodMilliseconds() const {return impl_->bufferFrames*1000.0/impl_->rate;}
 std::uint64_t AsioRenderer::RequiredWriteFrame() const {
     if(!impl_->started||!impl_->feeding)return 0;
@@ -521,7 +532,14 @@ std::vector<EndpointRenderStats> AsioRenderer::Stats() const {
     stats.callbacks=p.callbackCount.load();stats.callbackMaxGapNs=p.maxGapNs.load();stats.callbackMaxWorkNs=p.maxWorkNs.load();
     stats.resets=p.resets.load();stats.resyncs=p.resyncs.load();stats.rateChanges=p.rateChanges.load();stats.latencyChanges=p.latencyChanges.load();stats.clippedOutputSamples=p.clippedOutputSamples;
     stats.asioRingFrames=static_cast<std::uint32_t>(p.ring->Available());stats.sourceFrame=p.source;stats.sampleRate=p.rate;
-    if(p.clockSync){stats.resampleAdjustmentPpm=p.clockServo.Ppm();stats.phaseErrorMilliseconds=p.clockServo.PhaseMs();stats.clockDiscontinuities=p.clockServo.Resets();stats.resamplerLookaheadMilliseconds=HighQualitySinc::Radius(48000./p.rate*1.002)/48.;}
+    if (p.UsesSinc()) {
+        stats.resamplerLookaheadMilliseconds = HighQualitySinc::Radius(p.MaximumResampleStep()) / 48.;
+    }
+    if (p.clockSync) {
+        stats.resampleAdjustmentPpm = p.clockServo.Ppm();
+        stats.phaseErrorMilliseconds = p.clockServo.PhaseMs();
+        stats.clockDiscontinuities = p.clockServo.Resets();
+    }
     return {stats};
 }
 }
