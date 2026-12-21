@@ -136,49 +136,61 @@ class SoundscapeEngine(Engine):
             self.object_frames.popitem(last=False)
         return True
 
-    def flush(self, force=False):
+    def claim_flush(self, force=False):
         if self.batch is None or self.in_ingest:
-            return
+            return None
         # Give independently transported input a short bounded chance to catch up.
         if not force:
             if self.clock() < self.batch["deadline"]:
-                return
+                return None
             caught_up = (
                 self.object_epoch == self.epoch
                 and self.batch["end"] - 1 in self.object_frames
             )
             if not caught_up and self.clock() < self.batch["deadline"] + 0.02:
-                return
-        old = self.latest
-        super().flush(force=True)
-        if self.latest is old:
-            return
-        message = self.latest
-        start = message["sourceSequenceRange"]["start"]
-        end = message["sourceSequenceRange"]["endExclusive"]
-        frames = (
+                return None
+        pending = super().claim_flush(force=True)
+        if pending is None:
+            return None
+        start = pending["batch"]["start"]
+        end = pending["batch"]["end"]
+        pending["frames"] = (
             [
                 (seq, frame)
                 for seq, frame in self.object_frames.items()
                 if start <= seq < end
             ]
-            if self.object_epoch == self.epoch
+            if self.object_epoch == pending["epoch"]
             else []
         )
+        pending["object_track"] = dict(self.object_track)
+        pending["last_input"] = self.last_input
+        return pending
+
+    def build_snapshot(self, pending):
+        message = super().build_snapshot(pending)
+        start = message["sourceSequenceRange"]["start"]
+        end = message["sourceSequenceRange"]["endExclusive"]
+        frames = pending["frames"]
+        object_track = pending["object_track"]
+        last_input = pending["last_input"]
+        epoch = pending["epoch"]
+        base = pending["base"]
+        origin = pending["origin"]
         totals = {}
         events = []
         overflow = 0
         mode = "ignored"
         last_rows = []
         for seq, frame in frames:
-            continuous = self.last_input is None or seq == self.last_input + 1
+            continuous = last_input is None or seq == last_input + 1
             if not continuous:
-                self.object_track.clear()
+                object_track.clear()
             current = {}
             mode = "applied" if frame["mode"] else "ignored"
             for row in frame["rows"]:
                 key = (row["slot"], row["gen"])
-                previous = self.object_track.get(row["slot"])
+                previous = object_track.get(row["slot"])
                 created = (
                     previous["created"] if previous and previous["key"] == key else seq
                 )
@@ -197,7 +209,7 @@ class SoundscapeEngine(Engine):
                 if onset or ended:
                     identity = dict(
                         sessionId=self.session,
-                        streamEpoch=self.epoch,
+                        streamEpoch=epoch,
                         slot=row["slot"],
                         generation=row["gen"],
                     )
@@ -205,7 +217,7 @@ class SoundscapeEngine(Engine):
                     for kind in (["onset"] if onset else []) + (
                         ["ended"] if ended else []
                     ):
-                        source = self.base + (seq + 1 - self.origin) * 10000
+                        source = base + (seq + 1 - origin) * 10000
                         event = dict(
                             eventId=f"{seq}:{row['slot']}:{row['gen']}:{kind}",
                             objectKey=identity,
@@ -224,9 +236,11 @@ class SoundscapeEngine(Engine):
                             overflow += 1
                 if not ended:
                     current[row["slot"]] = dict(key=key, created=created, row=row)
-            self.object_track = current
-            self.last_input = seq
+            object_track = current
+            last_input = seq
             last_rows = [(v["row"], v["created"]) for v in current.values()]
+        pending["next_object_track"] = object_track
+        pending["next_last_input"] = last_input
         n = len(frames) * 480
         expected = (end - start) * 480
         complete = n == expected
@@ -235,7 +249,7 @@ class SoundscapeEngine(Engine):
             t = totals[(row["slot"], row["gen"])]
             identity = dict(
                 sessionId=self.session,
-                streamEpoch=self.epoch,
+                streamEpoch=epoch,
                 slot=row["slot"],
                 generation=row["gen"],
             )
@@ -267,10 +281,18 @@ class SoundscapeEngine(Engine):
         message["events"] = events
         message["eventOverflow"] = overflow
         message["meterRevision"] = "linear-v2-object-and-output"
-        contract.validate(message)
+        return message
+
+    def publish_snapshot(self, pending, message):
+        if not super().publish_snapshot(pending, message):
+            return False
+        self.object_track = pending["next_object_track"]
+        self.last_input = pending["next_last_input"]
+        end = pending["batch"]["end"]
         for seq in list(self.object_frames):
             if seq < end:
                 del self.object_frames[seq]
+        return True
 
     def history(self, *args, **kwargs):
         history = super().history(*args, **kwargs)

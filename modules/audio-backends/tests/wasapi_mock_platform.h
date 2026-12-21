@@ -193,9 +193,12 @@ struct MockConfig {
   UINT32 sampleRate = 48000;
   UINT32 periodFrames = 480;
   UINT32 bufferFrames = 960;
+  UINT32 exclusiveBits = 32;
+  bool exclusiveFloat = true;
   double skewPpm = 0.0;
   bool fastSimMode = false;
   bool capturePcm = false;
+  bool captureInt16 = false;
   std::atomic<HRESULT> injectPaddingError{S_OK};
   std::atomic<HRESULT> injectGetBufferError{S_OK};
   std::atomic<HRESULT> injectReleaseBufferError{S_OK};
@@ -223,14 +226,20 @@ struct MockConfig {
   std::mutex captureMu;
   std::vector<float> capturedPcm;
   std::vector<size_t> captureSegmentStarts;
+  std::vector<int16_t> capturedInt16;
+  std::vector<size_t> captureInt16SegmentStarts;
+  std::vector<std::pair<size_t, size_t>> captureInt16Blocks;
 
   void reset() {
     sampleRate = 48000;
     periodFrames = 480;
     bufferFrames = 960;
+    exclusiveBits = 32;
+    exclusiveFloat = true;
     skewPpm = 0.0;
     fastSimMode = false;
     capturePcm = false;
+    captureInt16 = false;
     injectPaddingError.store(S_OK);
     injectGetBufferError.store(S_OK);
     injectReleaseBufferError.store(S_OK);
@@ -253,6 +262,9 @@ struct MockConfig {
     std::lock_guard<std::mutex> lock(captureMu);
     capturedPcm.clear();
     captureSegmentStarts.clear();
+    capturedInt16.clear();
+    captureInt16SegmentStarts.clear();
+    captureInt16Blocks.clear();
   }
 
   void grantSimPeriods(uint64_t count) {
@@ -332,6 +344,13 @@ struct MockAudioRenderClient : IAudioRenderClient {
       std::lock_guard<std::mutex> lock(cfg.captureMu);
       cfg.capturedPcm.insert(cfg.capturedPcm.end(), scratch.data(), scratch.data() + static_cast<size_t>(numFramesWritten) * 2);
     }
+    if (cfg.captureInt16 && numFramesWritten > 0) {
+      std::lock_guard<std::mutex> lock(cfg.captureMu);
+      const size_t startFrame = cfg.capturedInt16.size() / 2;
+      const auto* pcm16 = reinterpret_cast<const int16_t*>(scratch.data());
+      cfg.capturedInt16.insert(cfg.capturedInt16.end(), pcm16, pcm16 + static_cast<size_t>(numFramesWritten) * 2);
+      cfg.captureInt16Blocks.emplace_back(startFrame, static_cast<size_t>(numFramesWritten));
+    }
     return S_OK;
   }
 };
@@ -353,7 +372,14 @@ struct MockAudioClient : IAudioClient {
 
   HRESULT IsFormatSupported(DWORD, const WAVEFORMATEX* fmt, WAVEFORMATEX**) override {
     if (!fmt || fmt->nChannels != 2) return AUDCLNT_E_UNSUPPORTED_FORMAT;
-    return fmt->wBitsPerSample == 32 ? S_OK : AUDCLNT_E_UNSUPPORTED_FORMAT;
+    const auto& cfg = config();
+    if (fmt->wBitsPerSample != cfg.exclusiveBits) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+      const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+      const DWORD wantSub = cfg.exclusiveFloat ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+      if (ext->SubFormat.Data1 != wantSub) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    }
+    return S_OK;
   }
 
   HRESULT GetMixFormat(WAVEFORMATEX** ppFormat) override {
@@ -376,9 +402,14 @@ struct MockAudioClient : IAudioClient {
     rate = fmt->nSamplesPerSec;
     periodFrames = config().periodFrames;
     capacity = exclusiveMode ? periodFrames : config().bufferFrames;
-    if (config().capturePcm) {
+    if (config().capturePcm || config().captureInt16) {
       std::lock_guard<std::mutex> lock(config().captureMu);
-      config().captureSegmentStarts.push_back(config().capturedPcm.size() / 2);
+      if (config().capturePcm) {
+        config().captureSegmentStarts.push_back(config().capturedPcm.size() / 2);
+      }
+      if (config().captureInt16) {
+        config().captureInt16SegmentStarts.push_back(config().capturedInt16.size() / 2);
+      }
     }
     return S_OK;
   }

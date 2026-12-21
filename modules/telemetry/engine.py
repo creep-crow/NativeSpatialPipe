@@ -252,10 +252,21 @@ class Engine:
         self.flush()
         return True
 
-    def flush(self, force=False):
+    def claim_flush(self, force=False):
         b = self.batch
         if b is None or not force and self.clock() < b["deadline"]:
-            return
+            return None
+        self.batch = None
+        return dict(
+            batch=b,
+            epoch=self.epoch,
+            origin=self.origin,
+            base=self.base,
+            telemetry_seq=self.telemetry_seq,
+        )
+
+    def build_snapshot(self, pending):
+        b = pending["batch"]
         expected = (b["end"] - b["start"]) * 480
         output = dict(
             quality="live" if b["n"] == expected else "gap",
@@ -283,15 +294,15 @@ class Engine:
             objects=[],
             channels=[],
         )
-        source = self.base + (b["end"] - self.origin) * 10000
+        source = pending["base"] + (b["end"] - pending["origin"]) * 10000
         message = dict(
             schemaVersion=VERSION,
             messageType="snapshot",
             dataOrigin="measured",
             routeId=self.route,
             sessionId=self.session,
-            streamEpoch=self.epoch,
-            telemetrySeq=self.telemetry_seq,
+            streamEpoch=pending["epoch"],
+            telemetrySeq=pending["telemetry_seq"],
             sourceSequenceRange=dict(start=b["start"], endExclusive=b["end"]),
             audioSampleRange=dict(start=b["start"] * 480, endExclusive=b["end"] * 480),
             sampleIndexProvenance="derived",
@@ -324,10 +335,22 @@ class Engine:
                 )
                 for c, name in enumerate(UPMIX_CHANNELS)
             ]
-        contract.validate(message)
+        return message
+
+    def publish_snapshot(self, pending, message):
+        if self.epoch != pending["epoch"]:
+            return False
         self.latest = message
-        self.telemetry_seq += 1
-        self.batch = None
+        self.telemetry_seq = pending["telemetry_seq"] + 1
+        return True
+
+    def flush(self, force=False):
+        pending = self.claim_flush(force=force)
+        if pending is None:
+            return
+        message = self.build_snapshot(pending)
+        contract.validate(message)
+        self.publish_snapshot(pending, message)
 
     def history(self, window=600, band="all"):
         if type(window) is not int or window not in (600, 3600) or band != "all":

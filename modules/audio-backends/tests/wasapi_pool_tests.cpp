@@ -511,6 +511,313 @@ void testPeriodBoundsAndUnsupportedFormat() {
   std::cout << "[Bounds & Formats] PASS\n";
 }
 
+double measureDftBinDbfs(const std::vector<double>& signal, double freqHz, double sampleRate) {
+  double re = 0.0;
+  double im = 0.0;
+  const double w = 2.0 * kPi * freqHz / sampleRate;
+  for (size_t n = 0; n < signal.size(); ++n) {
+    re += signal[n] * std::cos(w * static_cast<double>(n));
+    im += signal[n] * std::sin(w * static_cast<double>(n));
+  }
+  const double mag = 2.0 * std::hypot(re, im) / static_cast<double>(signal.size());
+  return 20.0 * std::log10((std::max)(mag, 1e-15));
+}
+
+// Exclusive 16-bit PCM: verify per-channel TPDF quantization on valid samples and exact-zero silence frames.
+void testInt16TpdfAndSilence() {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 480;
+  cfg.exclusiveBits = 16;
+  cfg.exclusiveFloat = false;
+  cfg.fastSimMode = true;
+  cfg.captureInt16 = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 1, 480);
+  expect(ctx != nullptr, "open_v2 failed for 16-bit exclusive TPDF test");
+
+  const std::string openStats = getStatsJson(ctx);
+  expect(parseJsonUint64(openStats, "deviceBits") == 16, "Expected deviceBits == 16");
+  expect(openStats.find("\"deviceFloat\":false") != std::string::npos, "Expected deviceFloat == false");
+
+  TokenCounter tokens;
+  const double amp80 = std::pow(10.0, -80.0 / 20.0);
+  const double toneHz = 997.0;
+  auto fillQuietTone = [&](std::vector<float>& buf, uint64_t startFrame, uint32_t frames) {
+    buf.resize(static_cast<size_t>(frames) * 2);
+    for (uint32_t i = 0; i < frames; ++i) {
+      const double t = static_cast<double>(startFrame + i) / kSourceRate;
+      const float s = static_cast<float>(amp80 * std::sin(2.0 * kPi * toneHz * t));
+      buf[static_cast<size_t>(i) * 2] = s;
+      buf[static_cast<size_t>(i) * 2 + 1] = s;
+    }
+  };
+
+  std::vector<float> block;
+  uint64_t srcFrame = 0;
+  for (int i = 0; i < 8; ++i) {
+    fillQuietTone(block, srcFrame, 480);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "16-bit preroll publish failed");
+    srcFrame += 480;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire), "16-bit exclusive device did not start");
+
+  // Render 100 periods (48000 frames = 1.0 s) of continuous -80 dBFS 997 Hz stereo tone.
+  for (uint64_t p = 0; p < 100; ++p) {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    cfg.grantSimPeriods(1);
+    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1) {
+      std::this_thread::yield();
+    }
+    fillQuietTone(block, srcFrame, 480);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "16-bit tone publish failed");
+    srcFrame += 480;
+    const uint64_t idleAfterPub = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    const uint64_t waitTarget = (std::max)(prevIdle + 1, idleAfterPub + 1);
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < waitTarget) {
+      std::this_thread::yield();
+    }
+  }
+
+  const uint64_t silenceBeforeUnderrun = parseJsonUint64(getStatsJson(ctx), "silenceFrames");
+
+  // Stop publishing and advance 12 periods (waiting for resampler idle each period) so
+  // renderRing empties, AudioGapRamp fades out, and subsequent periods render pure silence frames (at == 0).
+  for (uint64_t p = 0; p < 12; ++p) {
+    const uint64_t target = 100 + p + 1;
+    const uint64_t idleBefore = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    cfg.grantSimPeriods(1);
+    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < target) {
+      std::this_thread::yield();
+    }
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) == idleBefore) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  // Ensure the final ReleaseBuffer has completed before reading capture state.
+  while (cfg.releaseBufferCalls.load(std::memory_order_acquire) < 113) {
+    std::this_thread::yield();
+  }
+
+  const uint64_t silenceAfterUnderrun = parseJsonUint64(getStatsJson(ctx), "silenceFrames");
+  std::vector<int16_t> captured16;
+  std::vector<std::pair<size_t, size_t>> blocks16;
+  {
+    std::lock_guard<std::mutex> lock(cfg.captureMu);
+    captured16 = cfg.capturedInt16;
+    blocks16 = cfg.captureInt16Blocks;
+  }
+  nsp_wasapi_close(ctx);
+
+  expect(silenceBeforeUnderrun == 0, "Expected 0 silence frames during steady 16-bit playback");
+  expect(silenceAfterUnderrun > 480, "Expected silence frames after stopping 16-bit publisher");
+  expect(captured16.size() / 2 >= 48000 + 480, "Insufficient captured 16-bit frames");
+
+  // Skip the first 480 frames (preroll startup) and analyze 48000 steady-state frames.
+  const size_t analysisStart = 480;
+  const size_t analysisFrames = 48000;
+  std::vector<double> chL(analysisFrames), chR(analysisFrames);
+  size_t diffLR = 0;
+  for (size_t i = 0; i < analysisFrames; ++i) {
+    const int16_t l = captured16[(analysisStart + i) * 2];
+    const int16_t r = captured16[(analysisStart + i) * 2 + 1];
+    if (l != r) ++diffLR;
+    chL[i] = static_cast<double>(l) / 32768.0;
+    chR[i] = static_cast<double>(r) / 32768.0;
+  }
+
+  const double f1L = measureDftBinDbfs(chL, toneHz, kSourceRate);
+  const double h3L = measureDftBinDbfs(chL, toneHz * 3.0, kSourceRate) - f1L;
+  const double h5L = measureDftBinDbfs(chL, toneHz * 5.0, kSourceRate) - f1L;
+  const double f1R = measureDftBinDbfs(chR, toneHz, kSourceRate);
+  const double h3R = measureDftBinDbfs(chR, toneHz * 3.0, kSourceRate) - f1R;
+  const double h5R = measureDftBinDbfs(chR, toneHz * 5.0, kSourceRate) - f1R;
+
+  // Verify the final pure-silence block is strictly exact zero on every sample.
+  expect(!blocks16.empty(), "Expected captured 16-bit blocks");
+  const auto [lastStart, lastLen] = blocks16.back();
+  expect(lastLen == 480, "Expected 480-frame silence block");
+  size_t nonZeroInSilenceBlock = 0;
+  for (size_t i = 0; i < lastLen * 2; ++i) {
+    if (captured16[lastStart * 2 + i] != 0) ++nonZeroInSilenceBlock;
+  }
+
+  std::cout << "[Int16 TPDF & Silence] diffLR=" << diffLR << "/" << analysisFrames
+            << " F1=(" << f1L << "," << f1R << ") H3=(" << h3L << "," << h3R
+            << ") H5=(" << h5L << "," << h5R << ") nonZeroInSilence=" << nonZeroInSilenceBlock << "\n";
+
+  expect(diffLR > analysisFrames / 10, "Expected decorrelated per-channel L/R TPDF dither");
+  expect(std::fabs(f1L - (-80.0)) < 1.0 && std::fabs(f1R - (-80.0)) < 1.0,
+         "16-bit TPDF -80 dBFS fundamental level mismatch");
+  expect(h3L < -45.0 && h3R < -45.0, "16-bit TPDF H3 harmonic spur not suppressed");
+  expect(h5L < -45.0 && h5R < -45.0, "16-bit TPDF H5 harmonic spur not suppressed");
+  expect(nonZeroInSilenceBlock == 0, "Expected pure silence block to be strictly exact zero");
+}
+
+// Exclusive 16-bit PCM: verify quantization and silence boundary on the first partially-valid block after recovery.
+void testInt16PostRecoveryPartialBlockBoundary(bool validZeroSignal) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 480;
+  cfg.exclusiveBits = 16;
+  cfg.exclusiveFloat = false;
+  cfg.fastSimMode = false;
+  cfg.captureInt16 = true;
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 1, 480);
+  expect(ctx != nullptr, "open_v2 failed for 16-bit post-recovery boundary test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t frame = 0;
+  for (int i = 0; i < 4; ++i) {
+    fillSineBlock(block, frame, 480);
+    expect(nsp_wasapi_publish(ctx, frame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "pre-recovery publish failed");
+    frame += 480;
+  }
+
+  // Wait for initial segment to start rendering.
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire), "16-bit device did not start before recovery");
+
+  const uint64_t opensBefore = cfg.openCount.load(std::memory_order_acquire);
+  cfg.injectGetBufferError.store(AUDCLNT_E_DEVICE_INVALIDATED, std::memory_order_release);
+
+  // Wait for recovery to complete (reopened, state == running, waiting in preroll before Start()).
+  const auto recDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  bool recovered = false;
+  while (std::chrono::steady_clock::now() < recDeadline) {
+    if (cfg.openCount.load(std::memory_order_acquire) > opensBefore &&
+        nsp_wasapi_state(ctx) == 1 &&
+        !cfg.deviceStarted.load(std::memory_order_acquire)) {
+      recovered = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(recovered, "16-bit exclusive endpoint did not recover into preroll wait");
+
+  // Publish a single partially-valid block (128 frames < 480-frame device period) and drain immediately.
+  const uint32_t partialFrames = 128;
+  if (validZeroSignal) {
+    block.assign(static_cast<size_t>(partialFrames) * 2, 0.0f);
+  } else {
+    fillSineBlock(block, frame, partialFrames);
+  }
+  expect(nsp_wasapi_publish(ctx, frame, block.data(), partialFrames, 2, 0, &tokens, releaseCallback) == 0,
+         "post-recovery partial publish failed");
+
+  const int drainRc = nsp_wasapi_drain(ctx, 1000);
+  const std::string stats = getStatsJson(ctx);
+  const uint64_t recoveries = parseJsonUint64(stats, "recoveries");
+  const HRESULT finalErr = nsp_wasapi_error(ctx);
+  const UINT32 finalState = nsp_wasapi_state(ctx);
+
+  std::vector<int16_t> captured16;
+  std::vector<size_t> segStarts;
+  std::vector<std::pair<size_t, size_t>> blocks16;
+  {
+    std::lock_guard<std::mutex> lock(cfg.captureMu);
+    captured16 = cfg.capturedInt16;
+    segStarts = cfg.captureInt16SegmentStarts;
+    blocks16 = cfg.captureInt16Blocks;
+  }
+  nsp_wasapi_close(ctx);
+
+  expect(drainRc == 0, "post-recovery partial-block drain failed");
+  expect(recoveries >= 1, "expected recoveries >= 1");
+  expect(finalErr == S_OK && finalState == 1, "expected healthy running state after partial-block drain");
+  expect(segStarts.size() >= 2, "expected at least 2 int16 segments across recovery");
+
+  const size_t seg1Start = segStarts[1];
+  // Find the first rendered 480-frame block of the recovered segment.
+  size_t firstBlockStart = 0;
+  size_t firstBlockLen = 0;
+  for (const auto& [bStart, bLen] : blocks16) {
+    if (bStart >= seg1Start) {
+      firstBlockStart = bStart;
+      firstBlockLen = bLen;
+      break;
+    }
+  }
+  expect(firstBlockLen == 480, "Expected 480-frame first block after recovery");
+
+  if (validZeroSignal) {
+    // Valid 0.0f frames [0, partialFrames) receive per-channel TPDF dither in {-1, 0, +1};
+    // missing-frame zero-padding [partialFrames, 480) must be strictly exact zero.
+    size_t nonZeroL = 0, nonZeroR = 0, diffLR = 0;
+    for (size_t i = 0; i < partialFrames; ++i) {
+      const int16_t l = captured16[(firstBlockStart + i) * 2];
+      const int16_t r = captured16[(firstBlockStart + i) * 2 + 1];
+      expect(l >= -1 && l <= 1 && r >= -1 && r <= 1, "Valid-zero TPDF sample exceeded +/-1 LSB");
+      if (l != 0) ++nonZeroL;
+      if (r != 0) ++nonZeroR;
+      if (l != r) ++diffLR;
+    }
+    size_t nonZeroPadding = 0;
+    for (size_t i = partialFrames; i < firstBlockLen; ++i) {
+      const int16_t l = captured16[(firstBlockStart + i) * 2];
+      const int16_t r = captured16[(firstBlockStart + i) * 2 + 1];
+      if (l != 0 || r != 0) ++nonZeroPadding;
+    }
+    std::cout << "[Int16 Post-Recovery Partial Zero] nonZeroL=" << nonZeroL << " nonZeroR=" << nonZeroR
+              << " diffLR=" << diffLR << " nonZeroPadding=" << nonZeroPadding << "\n";
+    expect(nonZeroL > 0 && nonZeroR > 0, "Expected TPDF dither on valid post-recovery samples");
+    expect(diffLR > 0, "Expected decorrelated per-channel L/R TPDF on valid post-recovery samples");
+    expect(nonZeroPadding == 0, "Expected missing-frame padding after valid samples to be strictly exact zero");
+  } else {
+    // Valid tone frames [0, partialFrames) fade in smoothly from 0 via primed AudioGapRamp with per-channel TPDF;
+    // missing frames [partialFrames, partialFrames + 96) fade out smoothly over 2 ms;
+    // trailing silence [partialFrames + 96, 480) must be strictly exact zero.
+    const double idealMaxDelta = kSineAmp * 2.0 * kPi * kSineFreqHz / kSourceRate;
+    const double initialMag = std::fabs(static_cast<double>(captured16[firstBlockStart * 2])) / 32768.0;
+    double maxExcessStep = 0.0;
+    size_t diffLR = 0;
+    for (size_t i = 0; i < partialFrames; ++i) {
+      const int16_t l = captured16[(firstBlockStart + i) * 2];
+      const int16_t r = captured16[(firstBlockStart + i) * 2 + 1];
+      if (l != r) ++diffLR;
+    }
+    for (size_t i = 1; i < firstBlockLen; ++i) {
+      const double curL = static_cast<double>(captured16[(firstBlockStart + i) * 2]) / 32768.0;
+      const double prevL = static_cast<double>(captured16[(firstBlockStart + i - 1) * 2]) / 32768.0;
+      const double step = std::fabs(curL - prevL);
+      maxExcessStep = (std::max)(maxExcessStep, step - idealMaxDelta);
+    }
+    const size_t silenceStart = partialFrames + 96;  // 2 ms AudioGapRamp fade-out at 48 kHz = 96 frames.
+    size_t nonZeroTrailingSilence = 0;
+    for (size_t i = silenceStart; i < firstBlockLen; ++i) {
+      const int16_t l = captured16[(firstBlockStart + i) * 2];
+      const int16_t r = captured16[(firstBlockStart + i) * 2 + 1];
+      if (l != 0 || r != 0) ++nonZeroTrailingSilence;
+    }
+    std::cout << "[Int16 Post-Recovery Partial Tone] initialMag=" << initialMag
+              << " diffLR=" << diffLR << " maxExcessStep=" << maxExcessStep
+              << " nonZeroTrailingSilence=" << nonZeroTrailingSilence << "\n";
+    expect(initialMag <= 0.05, "Recovered 16-bit partial block did not fade in smoothly from zero");
+    expect(diffLR > 0, "Expected per-channel TPDF quantization on recovered 16-bit tone block");
+    expect(maxExcessStep <= 0.05, "Unsmoothed step > 0.05 detected in recovered 16-bit partial block");
+    expect(nonZeroTrailingSilence == 0,
+           "Expected trailing silence after fade-out in recovered 16-bit partial block to be strictly exact zero");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -523,6 +830,9 @@ int main() {
   testDeviceInvalidationRecovery(FaultPoint::Padding, "GetCurrentPadding");
   testDeviceInvalidationRecovery(FaultPoint::GetBuffer, "GetBuffer");
   testDeviceInvalidationRecovery(FaultPoint::ReleaseBuffer, "ReleaseBuffer");
+  testInt16TpdfAndSilence();
+  testInt16PostRecoveryPartialBlockBoundary(true);
+  testInt16PostRecoveryPartialBlockBoundary(false);
 
   // 60 simulated seconds across 44.1/48 kHz, 128/480 periods, +100/-100 ppm skew.
   for (uint32_t rate : {44100u, 48000u}) {

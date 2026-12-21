@@ -26,6 +26,7 @@
 #include "audio_gap_ramp.h"
 #include "clock_sync.h"
 #include "sinc_resampler.h"
+#include "tpdf_dither.h"
 #ifdef NSP_WASAPI_TRACE
 #include "wasapi_trace.h"
 #endif
@@ -259,8 +260,8 @@ struct WasapiPool {
   std::atomic<REFERENCE_TIME> devicePeriod{0};
   std::atomic<REFERENCE_TIME> streamLatency{0};
 
-  // Pre-allocated render-thread staging buffer (zero RT allocations).
-  std::array<float, kMaxBlockFrames * 2> staging{};
+  // Per-channel TPDF dither state owned exclusively by the RT render thread (zero RT allocations).
+  std::array<std::uint64_t, 2> ditherState{spatial::TpdfChannelSeed(0), spatial::TpdfChannelSeed(1)};
   spatial::AudioGapRamp gapRamp{};
 
   // Lock-free SPSC rings (zero mutexes).
@@ -506,7 +507,8 @@ struct WasapiPool {
         seenClockSeq = clockSeq.load(std::memory_order_acquire);
         reportedClockPpm.store(0.0, std::memory_order_relaxed);
         reportedClockPhaseMs.store(0.0, std::memory_order_relaxed);
-        srcCursor = static_cast<double>(srcHistory.end);
+        srcHistory.reset();
+        srcCursor = 0.0;
         resetAck.store(req, std::memory_order_release);
       }
 
@@ -582,9 +584,10 @@ struct WasapiPool {
 
       const UINT32 curState = state.load(std::memory_order_acquire);
       if (curState == static_cast<UINT32>(PoolState::recovering)) {
-        // While recovering, advance cursor to live tail so publisher stays unblocked
-        // and no stale pre-recovery audio bursts upon reopen.
-        srcCursor = static_cast<double>(srcHistory.end);
+        // While recovering, discard stale pre-recovery history so publisher stays unblocked
+        // and no stale pre-recovery audio bleeds into the first post-recovery block.
+        srcHistory.reset();
+        srcCursor = 0.0;
         if (inputRing.available() == 0) {
           resampledUpToInputFrames.store(resampledInputFramesCount, std::memory_order_release);
         }
@@ -636,8 +639,11 @@ struct WasapiPool {
 
       if (inputRing.available() == 0 && srcCursor >= static_cast<double>(srcHistory.end)) {
         resampledUpToInputFrames.store(resampledInputFramesCount, std::memory_order_release);
-        if (isDraining && renderRing.available() == 0) {
-          SetEvent(drainEvent);
+        if (isDraining) {
+          SetEvent(renderReadyEvent);
+          if (renderRing.available() == 0) {
+            SetEvent(drainEvent);
+          }
         }
       }
 
@@ -717,7 +723,10 @@ struct WasapiPool {
         phase.store(1, std::memory_order_relaxed);
         if (!started) {
           const uint64_t avail = renderRing.available();
-          const bool drainNow = draining.load(std::memory_order_acquire) && avail > 0;
+          const bool resamplerDone =
+              inputRing.available() == 0 &&
+              resampledUpToInputFrames.load(std::memory_order_acquire) >= received.load(std::memory_order_acquire);
+          const bool drainNow = draining.load(std::memory_order_acquire) && resamplerDone && avail > 0;
           if (avail < prerollFrames && !drainNow) {
             HANDLE waits[]{stop, renderReadyEvent};
             WaitForMultipleObjects(2, waits, FALSE, 20);
@@ -756,7 +765,7 @@ struct WasapiPool {
         hr = ep.render->GetBuffer(frames, &bytes);
         if (FAILED(hr)) break;
 
-        auto* output = ep.isFloat ? reinterpret_cast<float*>(bytes) : staging.data();
+        auto* floatOutput = ep.isFloat ? reinterpret_cast<float*>(bytes) : nullptr;
         UINT32 at = 0;
         phase.store(5, std::memory_order_relaxed);
         const bool isDrainingNow = draining.load(std::memory_order_acquire);
@@ -770,36 +779,38 @@ struct WasapiPool {
             lastConsumedSrc = poppedSrc;
           }
           gapRamp.Process(std::span<float>(frame, 2), have);
-          output[i * 2] = frame[0];
-          output[i * 2 + 1] = frame[1];
+          if (ep.isFloat) {
+            floatOutput[i * 2] = frame[0];
+            floatOutput[i * 2 + 1] = frame[1];
+          } else {
+            for (UINT32 c = 0; c < 2; ++c) {
+              const UINT32 idx = i * 2 + c;
+              const float sample = std::isfinite(frame[c]) ? std::clamp(frame[c], -1.f, 1.f) : 0.f;
+              if (ep.bits == 16) {
+                const bool activeSample = have || (sample != 0.f);
+                const int16_t value = activeSample ? spatial::QuantizeInt16Tpdf(sample, ditherState[c]) : 0;
+                std::memcpy(bytes + idx * 2, &value, 2);
+              } else if (ep.validBits == 24) {
+                int32_t value = (int32_t)llround((double)sample * 8388607.);
+                if (ep.bits == 32) {
+                  value = (int32_t)((int64_t)value * 256);
+                  std::memcpy(bytes + idx * 4, &value, 4);
+                } else {
+                  uint32_t bits = (uint32_t)value;
+                  bytes[idx * 3] = (BYTE)bits;
+                  bytes[idx * 3 + 1] = (BYTE)(bits >> 8);
+                  bytes[idx * 3 + 2] = (BYTE)(bits >> 16);
+                }
+              } else {
+                int32_t value = (int32_t)llround((double)sample * 2147483647.);
+                std::memcpy(bytes + idx * 4, &value, 4);
+              }
+            }
+          }
         }
 
         if (at < frames && !isDrainingNow) {
           silence.fetch_add(frames - at, std::memory_order_relaxed);
-        }
-
-        if (!ep.isFloat) {
-          for (UINT32 i = 0; i < frames * 2; i++) {
-            const float sample = std::clamp(output[i], -1.f, 1.f);
-            if (ep.bits == 16) {
-              int16_t value = (int16_t)lrintf(sample * 32767.f);
-              std::memcpy(bytes + i * 2, &value, 2);
-            } else if (ep.validBits == 24) {
-              int32_t value = (int32_t)llround((double)sample * 8388607.);
-              if (ep.bits == 32) {
-                value = (int32_t)((int64_t)value * 256);
-                std::memcpy(bytes + i * 4, &value, 4);
-              } else {
-                uint32_t bits = (uint32_t)value;
-                bytes[i * 3] = (BYTE)bits;
-                bytes[i * 3 + 1] = (BYTE)(bits >> 8);
-                bytes[i * 3 + 2] = (BYTE)(bits >> 16);
-              }
-            } else {
-              int32_t value = (int32_t)llround((double)sample * 2147483647.);
-              std::memcpy(bytes + i * 4, &value, 4);
-            }
-          }
         }
 
         phase.store(6, std::memory_order_relaxed);

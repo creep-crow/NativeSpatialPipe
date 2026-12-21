@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "asio_format.h"
+#include "tpdf_dither.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -17,11 +18,12 @@ int AsioSampleBytes(long type) {
     default: throw std::runtime_error("ASIO：不支持此采样格式（DSD 不是 PCM）。");
     }
 }
-void WriteAsioSample(void* destination, long type, double value, bool preserveFloat) noexcept {
+void WriteAsioSample(void* destination, long type, double value, bool preserveFloat,
+                     std::uint64_t* ditherState) noexcept {
     if (!std::isfinite(value)) value = 0;
     const bool little = type >= 16;
     const long base = little ? type - 16 : type;
-    if(!preserveFloat||(base!=3&&base!=4))value=std::clamp(value,-1.0,1.0);
+    if (!preserveFloat && (base == 3 || base == 4)) value = std::clamp(value, -1.0, 1.0);
     int bytes = 4;
     std::uint64_t bits = 0;
     if (base == 3) bits = std::bit_cast<std::uint32_t>(static_cast<float>(value));
@@ -38,9 +40,14 @@ void WriteAsioSample(void* destination, long type, double value, bool preserveFl
         case 11: valid = 24; break;
         default: return;
         }
+        value = std::clamp(value, -2.0, 2.0);
         const double scale = std::ldexp(1.0, valid - 1);
+        double scaled = value * scale;
+        if (valid == 16 && ditherState != nullptr) {
+            scaled += NextTpdfLsb(*ditherState);
+        }
         bits = static_cast<std::uint64_t>(static_cast<std::int64_t>(
-            std::clamp(std::round(value * scale), -scale, scale - 1)));
+            std::clamp(std::round(scaled), -scale, scale - 1)));
     }
     auto* target = static_cast<unsigned char*>(destination);
     for (int i = 0; i < bytes; ++i) {

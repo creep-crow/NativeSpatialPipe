@@ -21,6 +21,10 @@ def encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
 
 
+def _new_lock():
+    return threading.Lock()
+
+
 def signal_path(directory):
     def read(path, max_age=3):
         try:
@@ -102,16 +106,23 @@ def run(
 ):
     engine = SoundscapeEngine(output_layout=output_layout)
     reassembler = Reassembler()
-    lock = threading.Lock()
+    lock = _new_lock()
     slots = threading.BoundedSemaphore(8)
     origins = set(allowed_origins)
     encoded_key = encoded_body = None
 
+    def snapshot_key(snapshot):
+        return (
+            snapshot["sessionId"],
+            snapshot["streamEpoch"],
+            snapshot["telemetrySeq"],
+        )
+
     def snapshot_bytes(snapshot):
-        # Called under lock. Published snapshots are immutable: flush builds a
-        # new tree before releasing the lock. Cache one encoding for all viewers.
+        # Called under lock. Published snapshots are immutable: flush pre-encodes
+        # and publishes cached bytes atomically with engine.latest.
         nonlocal encoded_key, encoded_body
-        key = (snapshot["sessionId"], snapshot["streamEpoch"], snapshot["telemetrySeq"])
+        key = snapshot_key(snapshot)
         if key != encoded_key:
             encoded_body = encode(snapshot)
             encoded_key = key
@@ -412,7 +423,18 @@ def run(
                                     engine.ingest(payload)
             reassembler.expire()
             with lock:
-                engine.flush()
+                pending = engine.claim_flush()
+            if pending is not None:
+                message = engine.build_snapshot(pending)
+                contract.validate(message)
+                body = encode(message)
+                key = snapshot_key(message)
+                with lock:
+                    previous_latest = engine.latest
+                    if engine.publish_snapshot(pending, message):
+                        encoded_key = key
+                        encoded_body = body
+                del previous_latest, pending, message
     except (EOFError, BrokenPipeError):
         pass
     finally:

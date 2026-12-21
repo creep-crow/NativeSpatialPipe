@@ -54,6 +54,8 @@ pub const Lsac = struct {
     loudness: ?Loudness = null,
     gain: ?f64 = null,
     limiter: ?Limiter = null,
+    trim: ?[]const f64 = null,
+    delayFrames: ?[]const u32 = null,
 };
 pub const NotebookBass = struct { enabled: bool = false, amount: f64 = 0.18, highpassHz: f64 = 130 };
 // Backend identity and backend-specific mode are separate. Legacy `olr` is
@@ -87,6 +89,7 @@ pub const Config = struct {
     browserIdentity: ?BrowserIdentity = null,
     recording: Recording = .{},
     outputLayout: []const u8 = "7.1.4",
+    preservedOutputLayout: ?[]const u8 = null,
     roarCustomLayout: ?RoarCustomLayout = null,
     renderer: []const u8 = "roar",
     mode: ?[]const u8 = null,
@@ -140,12 +143,29 @@ pub const Config = struct {
     }
     pub fn processingConfig(self: Config) processing.Config {
         const supplied = self.outputProcessing orelse OutputProcessing{};
-        const adapter = if (self.lsacEnabled()) self.lsac else null;
+        const lsac_enabled = self.lsacEnabled();
+        const adapter = if (lsac_enabled) self.lsac else null;
         const gain = if (adapter) |profile| profile.gain orelse self.master else self.master;
         const limiter = if (adapter) |profile| profile.limiter orelse supplied.limiter else supplied.limiter;
-        var result = processing.Config{ .channels = @intCast(self.channelCount()), .bypass = supplied.bypass, .master = gain, .limiter = limiter.enabled, .ceiling = limiter.ceiling, .release_ms = limiter.releaseMs, .lookahead_frames = limiter.lookaheadFrames };
-        if (supplied.trim) |values| @memcpy(result.trim[0..self.channelCount()], values);
-        if (supplied.delayFrames) |values| @memcpy(result.delay_frames[0..self.channelCount()], values);
+        const count = self.channelCount();
+        var result = processing.Config{ .channels = @intCast(count), .bypass = supplied.bypass, .master = gain, .limiter = limiter.enabled, .ceiling = limiter.ceiling, .release_ms = limiter.releaseMs, .lookahead_frames = limiter.lookaheadFrames };
+        if (lsac_enabled) {
+            const trim = if (adapter) |profile| profile.trim else null;
+            const delay_frames = if (adapter) |profile| profile.delayFrames else null;
+            if (trim) |values| {
+                @memcpy(result.trim[0..count], values);
+            } else if (supplied.trim) |values| {
+                if (values.len == count) @memcpy(result.trim[0..count], values);
+            }
+            if (delay_frames) |values| {
+                @memcpy(result.delay_frames[0..count], values);
+            } else if (supplied.delayFrames) |values| {
+                if (values.len == count) @memcpy(result.delay_frames[0..count], values);
+            }
+        } else {
+            if (supplied.trim) |values| @memcpy(result.trim[0..count], values);
+            if (supplied.delayFrames) |values| @memcpy(result.delay_frames[0..count], values);
+        }
         return result;
     }
     pub fn loudness(self: Config) ?Loudness {
@@ -154,7 +174,7 @@ pub const Config = struct {
     }
     pub fn sources(self: Config) ![]const u32 {
         const count = self.channelCount();
-        if (std.mem.eql(u8, self.outputBackend, "aoip")) return layout.identity[0..count];
+        if (std.mem.eql(u8, self.outputBackend, "aoip") or std.mem.eql(u8, self.outputBackend, "wasapi")) return layout.identity[0..count];
         if (std.mem.eql(u8, self.channelOrder, "custom")) {
             const route = self.routing orelse return error.CustomRoutingRequired;
             const indices = route.sourceChannelIndices orelse return error.CustomRoutingRequired;
@@ -172,7 +192,7 @@ pub const Config = struct {
     }
     pub fn physical(self: Config) ![]const u32 {
         const count = self.channelCount();
-        if (std.mem.eql(u8, self.outputBackend, "aoip")) return layout.identity[0..count];
+        if (std.mem.eql(u8, self.outputBackend, "aoip") or std.mem.eql(u8, self.outputBackend, "wasapi")) return layout.identity[0..count];
         const indices = if (self.routing) |route| route.physicalChannels orelse layout.identity[0..count] else layout.identity[0..count];
         if (indices.len != count) return error.InvalidPhysicalChannelCount;
         for (indices, 0..) |index, i| {
@@ -249,6 +269,9 @@ pub const Config = struct {
         if (!unified and (self.unifiedSlotProfile != .standard or self.unifiedPrimaryPolicy != .legacy))
             return error.UnifiedInputRequired;
         const core = try self.preset();
+        if (self.preservedOutputLayout) |saved_layout| {
+            if (layout.presets.get(saved_layout) == null) return error.UnsupportedOutputLayout;
+        }
         const renderer = try select(self.renderer, self.mode);
         if (self.lsac != null and (self.notebookFilterFile != null or self.notebookVirtualBass != null or
             (self.outputProcessing != null and self.outputProcessing.?.loudness != null))) return error.ConflictingLsacConfig;
@@ -291,15 +314,9 @@ pub const Config = struct {
             if (!validRenderEndpoint(settings.endpointId)) return error.InvalidWasapiEndpoint;
             if (self.sampleRate != 48000 or !self.lsacEnabled()) return error.WasapiRequiresLsac48000;
             if (!unified and !std.mem.eql(u8, self.sourcePolicy, "fixed")) return error.WasapiRequiresFixedSource;
-            if (!std.mem.eql(u8, self.channelOrder, "olr")) return error.WasapiRequiresStandardOrder;
-            if (self.routing) |route| {
-                if (route.sourceChannelIndices) |v| {
-                    if (v.len != 2 or v[0] != 0 or v[1] != 1) return error.WasapiRequiresStandardOrder;
-                }
-                if (route.physicalChannels) |v| {
-                    if (v.len != 2 or v[0] != 0 or v[1] != 1) return error.WasapiRequiresStandardOrder;
-                }
-            }
+            // Keep inactive ASIO channelOrder, routing, and multi-channel
+            // outputProcessing settings for switching back; WASAPI always
+            // outputs stereo L/R through LSAC.
         } else {
             if (!std.mem.startsWith(u8, self.driver, "asio:") or self.driver.len > 4095 or std.mem.indexOfScalar(u8, self.driver, 0) != null) return error.InvalidDesktopPlayback;
             try absolute(self.asioDll);
@@ -342,9 +359,15 @@ pub const Config = struct {
             if (custom.version != 1) return error.InvalidCustomLayoutSlot;
             if (custom.measurementFile) |path| try absolute(path);
         }
-        if (self.outputProcessing) |dsp| {
-            if (dsp.trim) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
-            if (dsp.delayFrames) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
+        if (self.lsac) |adapter| {
+            if (adapter.trim) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
+            if (adapter.delayFrames) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
+        }
+        if (!wasapi) {
+            if (self.outputProcessing) |dsp| {
+                if (dsp.trim) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
+                if (dsp.delayFrames) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
+            }
         }
         if (self.sourceStream > 3 or self.bufferFrames > 65536 or !std.math.isFinite(self.sampleRate) or self.sampleRate < 8000 or self.sampleRate > 384000 or
             !std.math.isFinite(self.master) or self.master < 0 or self.master > 16 or
