@@ -27,7 +27,10 @@ pub fn update(args: []const []const u8, home: []const u8) !void {
         try u.writeJson(status, .{ .enabled = enabled, .state = "unavailable", .errorName = @errorName(err) });
         return err;
     };
-    const exit_code: ?u32 = switch (result) { .Exited => |code| code, else => null };
+    const exit_code: ?u32 = switch (result) {
+        .Exited => |code| code,
+        else => null,
+    };
     const ok = exit_code != null and exit_code.? == 0;
     try u.writeJson(status, .{ .enabled = enabled, .state = if (!ok) "error" else if (enabled) "watch-ready" else "disabled", .exitCode = exit_code });
     if (!ok) return error.MftControllerFailed;

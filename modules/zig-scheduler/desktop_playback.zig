@@ -35,11 +35,11 @@ pub const OutputProcessing = struct {
 };
 pub const PositionMapping = struct { mode: []const u8 = "scaled", reference: f64 = 1 };
 pub const Routing = struct { sourceChannelIndices: ?[]const u32 = null, physicalChannels: ?[]const u32 = null };
-pub const RoarCustomLayout=struct{version:u32=1,measurementFile:?[]const u8=null};
-pub const Recording=struct{pcm:bool=false,telemetrySnapshots:bool=false,rawStreamStats:bool=false};
-pub const Wasapi=struct{dllPath:[]const u8="",endpointId:[]const u8,mode:[]const u8="shared",periodFrames:u32=480};
-pub const BrowserIdentity=struct{enabled:bool=false,nodeExe:[]const u8="",agentScript:[]const u8="",backendExe:[]const u8="",identityFile:[]const u8="",devtoolsUrl:[]const u8="http://127.0.0.1:9229",devtoolsActivePortFile:?[]const u8=null,metadataPort:u16=8784,extensionId:[]const u8="",leaseMs:u32=500,sourceTabId:u32=0};
-pub const PcmCapture=struct{enabled:bool=false,captureDll:[]const u8="",ingressDll:[]const u8="",inputEndpointId:[]const u8="",sourcePid:u32=0,routeToOutput:bool=false,browserIdentity:?BrowserIdentity=null};
+pub const RoarCustomLayout = struct { version: u32 = 1, measurementFile: ?[]const u8 = null };
+pub const Recording = struct { pcm: bool = false, telemetrySnapshots: bool = false, rawStreamStats: bool = false };
+pub const Wasapi = struct { dllPath: []const u8 = "", endpointId: []const u8, mode: []const u8 = "shared", periodFrames: u32 = 480 };
+pub const BrowserIdentity = struct { enabled: bool = false, nodeExe: []const u8 = "", agentScript: []const u8 = "", backendExe: []const u8 = "", identityFile: []const u8 = "", devtoolsUrl: []const u8 = "http://127.0.0.1:9229", devtoolsActivePortFile: ?[]const u8 = null, metadataPort: u16 = 8784, extensionId: []const u8 = "", leaseMs: u32 = 500, sourceTabId: u32 = 0 };
+pub const PcmCapture = struct { enabled: bool = false, captureDll: []const u8 = "", ingressDll: []const u8 = "", inputEndpointId: []const u8 = "", sourcePid: u32 = 0, routeToOutput: bool = false, browserIdentity: ?BrowserIdentity = null };
 pub const MediaFoundation = struct { enabled: bool = false };
 pub const Upmix = struct {
     enabled: bool = false,
@@ -56,18 +56,18 @@ pub const Lsac = struct {
     gain: ?f64 = null,
     limiter: ?Limiter = null,
 };
-pub const NotebookBass=struct{enabled:bool=false,amount:f64=0.18,highpassHz:f64=130};
+pub const NotebookBass = struct { enabled: bool = false, amount: f64 = 0.18, highpassHz: f64 = 130 };
 // Backend identity and backend-specific mode are separate. Legacy `olr` is
 // accepted only as shorthand for ROAR's OLR mode, never as another backend.
 pub const Selection = struct { backend: []const u8, mode: ?[]const u8 };
 pub fn select(renderer: []const u8, mode: ?[]const u8) !Selection {
-    if (std.mem.eql(u8,renderer,"roar") or std.mem.eql(u8,renderer,"olr")) {
-        if (mode) |value| if (!std.mem.eql(u8,value,"olr")) return error.InvalidRendererMode;
-        return .{.backend="roar",.mode="olr"};
+    if (std.mem.eql(u8, renderer, "roar") or std.mem.eql(u8, renderer, "olr")) {
+        if (mode) |value| if (!std.mem.eql(u8, value, "olr")) return error.InvalidRendererMode;
+        return .{ .backend = "roar", .mode = "olr" };
     }
-    if (std.mem.eql(u8,renderer,"lira")) {
+    if (std.mem.eql(u8, renderer, "lira")) {
         if (mode != null) return error.InvalidRendererMode;
-        return .{.backend="lira",.mode=null};
+        return .{ .backend = "lira", .mode = null };
     }
     return error.InvalidDesktopPlayback;
 }
@@ -75,18 +75,18 @@ pub const UnifiedSlotProfile = enum(u32) { standard = 0, dtsxHtCompact = 1 };
 pub const UnifiedPrimaryPolicy = enum { legacy, objectCount };
 
 pub const Config = struct {
-    outputBackend:[]const u8="asio",
-    sourcePolicy:[]const u8="fixed",
+    outputBackend: []const u8 = "asio",
+    sourcePolicy: []const u8 = "fixed",
     unifiedSlotProfile: UnifiedSlotProfile = .standard,
     unifiedPrimaryPolicy: UnifiedPrimaryPolicy = .legacy,
-    aoip:?@import("aoip_config.zig").File=null,
-    wasapi:?Wasapi=null,
-    pcmCapture:?PcmCapture=null,
-    mediaFoundation:?MediaFoundation=null,
-    wasapiUpmix:?Upmix=null,
-    lsac:?Lsac=null,
-    browserIdentity:?BrowserIdentity=null,
-    recording:Recording=.{},
+    aoip: ?@import("aoip_config.zig").File = null,
+    wasapi: ?Wasapi = null,
+    pcmCapture: ?PcmCapture = null,
+    mediaFoundation: ?MediaFoundation = null,
+    wasapiUpmix: ?Upmix = null,
+    lsac: ?Lsac = null,
+    browserIdentity: ?BrowserIdentity = null,
+    recording: Recording = .{},
     outputLayout: []const u8 = "7.1.4",
     roarCustomLayout: ?RoarCustomLayout = null,
     renderer: []const u8 = "roar",
@@ -95,8 +95,8 @@ pub const Config = struct {
     notebookFilterFile: ?[]const u8 = null,
     notebookVirtualBass: ?NotebookBass = null,
     rendererDll: []const u8 = "",
-    asioDll: []const u8="",
-    driver: []const u8="",
+    asioDll: []const u8 = "",
+    driver: []const u8 = "",
     sourceStream: u32 = 0,
     channelOrder: []const u8 = "olr",
     sampleRate: f64 = 48000,
@@ -127,9 +127,9 @@ pub const Config = struct {
         return if (self.lsac) |adapter| adapter.virtualBass else self.notebookVirtualBass;
     }
     pub fn preset(self: Config) !layout.presets.Preset {
-        if(std.mem.eql(u8,self.outputLayout,"roar-custom-6dof"))return error.ReservedCustomLayoutNotReady;
+        if (std.mem.eql(u8, self.outputLayout, "roar-custom-6dof")) return error.ReservedCustomLayoutNotReady;
         // Legacy stereo profiles described the device output, not the renderer.
-        if (self.lsac == null and self.notebookFilterFile != null and std.mem.eql(u8,self.outputLayout,"2.0"))
+        if (self.lsac == null and self.notebookFilterFile != null and std.mem.eql(u8, self.outputLayout, "2.0"))
             return layout.presets.get("7.1.4").?;
         return layout.presets.get(self.outputLayout) orelse error.UnsupportedOutputLayout;
     }
@@ -140,67 +140,75 @@ pub const Config = struct {
         return if (self.lsacEnabled()) 2 else (self.preset() catch unreachable).labels.len;
     }
     pub fn processingConfig(self: Config) processing.Config {
-        const supplied=self.outputProcessing orelse OutputProcessing{};
+        const supplied = self.outputProcessing orelse OutputProcessing{};
         const adapter = if (self.lsacEnabled()) self.lsac else null;
         const gain = if (adapter) |profile| profile.gain orelse self.master else self.master;
         const limiter = if (adapter) |profile| profile.limiter orelse supplied.limiter else supplied.limiter;
-        var result=processing.Config{.channels=@intCast(self.channelCount()),.bypass=supplied.bypass,.master=gain,.limiter=limiter.enabled,.ceiling=limiter.ceiling,
-            .release_ms=limiter.releaseMs,.lookahead_frames=limiter.lookaheadFrames};
-        if(supplied.trim) |values| @memcpy(result.trim[0..self.channelCount()],values);
-        if(supplied.delayFrames) |values| @memcpy(result.delay_frames[0..self.channelCount()],values);
+        var result = processing.Config{ .channels = @intCast(self.channelCount()), .bypass = supplied.bypass, .master = gain, .limiter = limiter.enabled, .ceiling = limiter.ceiling, .release_ms = limiter.releaseMs, .lookahead_frames = limiter.lookaheadFrames };
+        if (supplied.trim) |values| @memcpy(result.trim[0..self.channelCount()], values);
+        if (supplied.delayFrames) |values| @memcpy(result.delay_frames[0..self.channelCount()], values);
         return result;
     }
     pub fn loudness(self: Config) ?Loudness {
         if (!self.lsacEnabled()) return null;
-        return if (self.lsac) |adapter| adapter.loudness
-            else if (self.outputProcessing) |output| output.loudness else null;
+        return if (self.lsac) |adapter| adapter.loudness else if (self.outputProcessing) |output| output.loudness else null;
     }
     pub fn sources(self: Config) ![]const u32 {
-        const count=self.channelCount();
-        if(std.mem.eql(u8,self.outputBackend,"aoip"))return layout.identity[0..count];
-        if(std.mem.eql(u8,self.channelOrder,"custom")) {
-            const route=self.routing orelse return error.CustomRoutingRequired;
-            const indices=route.sourceChannelIndices orelse return error.CustomRoutingRequired;
-            if(indices.len!=count)return error.InvalidSourceChannelCount;
-            for(indices) |index| if(index>=count) return error.InvalidSourceChannel;
+        const count = self.channelCount();
+        if (std.mem.eql(u8, self.outputBackend, "aoip")) return layout.identity[0..count];
+        if (std.mem.eql(u8, self.channelOrder, "custom")) {
+            const route = self.routing orelse return error.CustomRoutingRequired;
+            const indices = route.sourceChannelIndices orelse return error.CustomRoutingRequired;
+            if (indices.len != count) return error.InvalidSourceChannelCount;
+            for (indices) |index| if (index >= count) return error.InvalidSourceChannel;
             return indices;
         }
-        if(self.routing) |route| if(route.sourceChannelIndices!=null) return error.CustomRoutingNeedsCustomOrder;
-        if(std.mem.eql(u8,self.channelOrder,"olr"))return layout.identity[0..count];
-        if(std.mem.eql(u8,self.channelOrder,"dvs-speakers")){
-            if(!std.mem.eql(u8,self.outputLayout,"7.1.4"))return error.DvsOrderRequires714;
+        if (self.routing) |route| if (route.sourceChannelIndices != null) return error.CustomRoutingNeedsCustomOrder;
+        if (std.mem.eql(u8, self.channelOrder, "olr")) return layout.identity[0..count];
+        if (std.mem.eql(u8, self.channelOrder, "dvs-speakers")) {
+            if (!std.mem.eql(u8, self.outputLayout, "7.1.4")) return error.DvsOrderRequires714;
             return &layout.dvs_sources;
         }
         return error.UnknownOutputOrder;
     }
     pub fn physical(self: Config) ![]const u32 {
-        const count=self.channelCount();
-        if(std.mem.eql(u8,self.outputBackend,"aoip"))return layout.identity[0..count];
-        const indices=if(self.routing) |route| route.physicalChannels orelse layout.identity[0..count] else layout.identity[0..count];
-        if(indices.len!=count)return error.InvalidPhysicalChannelCount;
-        for(indices,0..) |index,i| {
-            if(index>255) return error.InvalidPhysicalChannel;
-            for(indices[0..i]) |previous| if(previous==index)return error.DuplicatePhysicalChannel;
+        const count = self.channelCount();
+        if (std.mem.eql(u8, self.outputBackend, "aoip")) return layout.identity[0..count];
+        const indices = if (self.routing) |route| route.physicalChannels orelse layout.identity[0..count] else layout.identity[0..count];
+        if (indices.len != count) return error.InvalidPhysicalChannelCount;
+        for (indices, 0..) |index, i| {
+            if (index > 255) return error.InvalidPhysicalChannel;
+            for (indices[0..i]) |previous| if (previous == index) return error.DuplicatePhysicalChannel;
         }
         return indices;
     }
     pub fn labels(self: Config) ![16][]const u8 {
-        var result:[16][]const u8=[_] []const u8{""} ** 16;
-        const definition=try self.preset();
-        const stereo = [_][]const u8{"L","R"};
+        var result: [16][]const u8 = [_][]const u8{""} ** 16;
+        const definition = try self.preset();
+        const stereo = [_][]const u8{ "L", "R" };
         const labels_for_device = if (self.lsacEnabled()) &stereo else definition.labels;
-        for(try self.sources(),0..) |source,i| result[i]=labels_for_device[source];
+        for (try self.sources(), 0..) |source, i| result[i] = labels_for_device[source];
         return result;
     }
     /// Apply existing controls only; no driver operation or scheduling here.
     pub fn applyOutput(self: Config, target: anytype) !void {
-        const source=try self.sources();const physical_channels=try self.physical();
-        target.source_channels=@intCast(self.channelCount());target.output_channels=@intCast(self.channelCount());
-        for(0..self.channelCount()) |i| {target.sources[i]=source[i];target.physical[i]=@intCast(physical_channels[i]);}
-        target.sample_rate=self.sampleRate;target.buffer_frames=@intCast(self.bufferFrames);
-        target.processing=self.processingConfig();target.clock_sync=self.clockSync;
-        target.prebuffer_frames=self.prebufferFrames;target.startup_timeout_ms=0;
-        target.rebuffer_timeout_ms=0;target.max_rebuffers=0;target.drain_timeout_ms=self.drainTimeoutMs;
+        const source = try self.sources();
+        const physical_channels = try self.physical();
+        target.source_channels = @intCast(self.channelCount());
+        target.output_channels = @intCast(self.channelCount());
+        for (0..self.channelCount()) |i| {
+            target.sources[i] = source[i];
+            target.physical[i] = @intCast(physical_channels[i]);
+        }
+        target.sample_rate = self.sampleRate;
+        target.buffer_frames = @intCast(self.bufferFrames);
+        target.processing = self.processingConfig();
+        target.clock_sync = self.clockSync;
+        target.prebuffer_frames = self.prebufferFrames;
+        target.startup_timeout_ms = 0;
+        target.rebuffer_timeout_ms = 0;
+        target.max_rebuffers = 0;
+        target.drain_timeout_ms = self.drainTimeoutMs;
     }
     pub fn validateSpatialFormat(self: Config, active_format: ?[]const u8) !void {
         if (self.unifiedSlotProfile == .dtsxHtCompact and
@@ -236,20 +244,20 @@ pub const Config = struct {
     }
 
     pub fn validate(self: Config) !void {
-        const network=std.mem.eql(u8,self.outputBackend,"aoip");
-        const wasapi=std.mem.eql(u8,self.outputBackend,"wasapi");
+        const network = std.mem.eql(u8, self.outputBackend, "aoip");
+        const wasapi = std.mem.eql(u8, self.outputBackend, "wasapi");
         const unified = std.mem.eql(u8, self.sourcePolicy, "unified");
         if (!unified and (self.unifiedSlotProfile != .standard or self.unifiedPrimaryPolicy != .legacy))
             return error.UnifiedInputRequired;
         const core = try self.preset();
-        const renderer = try select(self.renderer,self.mode);
+        const renderer = try select(self.renderer, self.mode);
         if (self.lsac != null and (self.notebookFilterFile != null or self.notebookVirtualBass != null or
             (self.outputProcessing != null and self.outputProcessing.?.loudness != null))) return error.ConflictingLsacConfig;
         if (self.lsacEnabled()) {
             if (!wasapi or core.code != 714) return error.LsacRequires714Wasapi;
             try absolute(self.filterFile() orelse return error.LsacFilterRequired);
             if (self.virtualBass()) |bass| {
-                if(!std.math.isFinite(bass.amount) or bass.amount<0 or bass.amount>0.5 or !std.math.isFinite(bass.highpassHz) or (bass.highpassHz!=0 and (bass.highpassHz<80 or bass.highpassHz>180)))return error.InvalidVirtualBass;
+                if (!std.math.isFinite(bass.amount) or bass.amount < 0 or bass.amount > 0.5 or !std.math.isFinite(bass.highpassHz) or (bass.highpassHz != 0 and (bass.highpassHz < 80 or bass.highpassHz > 180))) return error.InvalidVirtualBass;
             }
             if (self.loudness()) |profile| try profile.validate();
         } else if (self.notebookVirtualBass != null or (self.outputProcessing != null and self.outputProcessing.?.loudness != null)) {
@@ -269,44 +277,56 @@ pub const Config = struct {
         if (unified and self.pcmCapture != null and self.pcmCapture.?.routeToOutput)
             return error.UnifiedInputConflictsWithDedicatedPcm;
 
-        if(!network and !wasapi and !std.mem.eql(u8,self.outputBackend,"asio"))return error.InvalidOutputBackend;
-        if(self.aoip) |settings| _=try @import("aoip_config.zig").native(settings);
-        if(network) {
-            if(self.aoip==null)return error.AoipConfigRequired;
+        if (!network and !wasapi and !std.mem.eql(u8, self.outputBackend, "asio")) return error.InvalidOutputBackend;
+        if (self.aoip) |settings| _ = try @import("aoip_config.zig").native(settings);
+        if (network) {
+            if (self.aoip == null) return error.AoipConfigRequired;
             // Keep inactive ASIO settings for switching back; native AoIP uses
             // standard renderer channels and its own buffering configuration.
-            if(self.sampleRate!=48000)return error.AoipRequires48000;
-        } else if(wasapi) {
-            const settings=self.wasapi orelse return error.WasapiConfigRequired;
-            if(!std.mem.eql(u8,settings.mode,"shared") and !std.mem.eql(u8,settings.mode,"exclusive"))return error.InvalidWasapiMode;
-            if(settings.periodFrames<144 or settings.periodFrames>1920)return error.InvalidWasapiPeriod;
+            if (self.sampleRate != 48000) return error.AoipRequires48000;
+        } else if (wasapi) {
+            const settings = self.wasapi orelse return error.WasapiConfigRequired;
+            if (!std.mem.eql(u8, settings.mode, "shared") and !std.mem.eql(u8, settings.mode, "exclusive")) return error.InvalidWasapiMode;
+            if (settings.periodFrames < 144 or settings.periodFrames > 1920) return error.InvalidWasapiPeriod;
             try absolute(settings.dllPath);
-            if(!validRenderEndpoint(settings.endpointId))return error.InvalidWasapiEndpoint;
-            if(self.sampleRate!=48000 or !self.lsacEnabled())return error.WasapiRequiresLsac48000;
-            if(!unified and !std.mem.eql(u8,self.sourcePolicy,"fixed"))return error.WasapiRequiresFixedSource;
-            if(!std.mem.eql(u8,self.channelOrder,"olr"))return error.WasapiRequiresStandardOrder;
-            if(self.routing) |route| {
-                if(route.sourceChannelIndices) |v| {if(v.len!=2 or v[0]!=0 or v[1]!=1)return error.WasapiRequiresStandardOrder;}
-                if(route.physicalChannels) |v| {if(v.len!=2 or v[0]!=0 or v[1]!=1)return error.WasapiRequiresStandardOrder;}
+            if (!validRenderEndpoint(settings.endpointId)) return error.InvalidWasapiEndpoint;
+            if (self.sampleRate != 48000 or !self.lsacEnabled()) return error.WasapiRequiresLsac48000;
+            if (!unified and !std.mem.eql(u8, self.sourcePolicy, "fixed")) return error.WasapiRequiresFixedSource;
+            if (!std.mem.eql(u8, self.channelOrder, "olr")) return error.WasapiRequiresStandardOrder;
+            if (self.routing) |route| {
+                if (route.sourceChannelIndices) |v| {
+                    if (v.len != 2 or v[0] != 0 or v[1] != 1) return error.WasapiRequiresStandardOrder;
+                }
+                if (route.physicalChannels) |v| {
+                    if (v.len != 2 or v[0] != 0 or v[1] != 1) return error.WasapiRequiresStandardOrder;
+                }
             }
         } else {
-            if(!std.mem.startsWith(u8,self.driver,"asio:") or self.driver.len>4095 or std.mem.indexOfScalar(u8,self.driver,0)!=null)return error.InvalidDesktopPlayback;
+            if (!std.mem.startsWith(u8, self.driver, "asio:") or self.driver.len > 4095 or std.mem.indexOfScalar(u8, self.driver, 0) != null) return error.InvalidDesktopPlayback;
             try absolute(self.asioDll);
         }
         if (self.browserIdentity != null and self.pcmCapture != null and self.pcmCapture.?.browserIdentity != null)
             return error.ConflictingBrowserIdentityConfig;
-        if(self.browserBinding()) |identity| {if(identity.enabled) {
-                if(self.pcmCapture==null or !self.pcmCapture.?.enabled)return error.BrowserIdentityRequiresPcm;
-                try absolute(identity.nodeExe);try absolute(identity.agentScript);try absolute(identity.backendExe);try absolute(identity.identityFile);
-                if(identity.devtoolsActivePortFile) |file| try absolute(file);
-                if(identity.leaseMs<100 or identity.leaseMs>5000 or identity.metadataPort==0 or identity.extensionId.len!=32)return error.InvalidBrowserIdentity;
-                for(identity.extensionId) |ch| {if(ch<'a' or ch>'p')return error.InvalidBrowserIdentity;}
-                if(!std.mem.startsWith(u8,identity.devtoolsUrl,"http://127.0.0.1:") and !std.mem.startsWith(u8,identity.devtoolsUrl,"http://localhost:"))return error.InvalidBrowserIdentity;
-        }}
-        if(self.pcmCapture) |capture| {
-            if(capture.routeToOutput and !capture.enabled)return error.PcmCaptureDisabled;
-            if(capture.enabled) {
-                try absolute(capture.captureDll);try absolute(capture.ingressDll);
+        if (self.browserBinding()) |identity| {
+            if (identity.enabled) {
+                if (self.pcmCapture == null or !self.pcmCapture.?.enabled) return error.BrowserIdentityRequiresPcm;
+                try absolute(identity.nodeExe);
+                try absolute(identity.agentScript);
+                try absolute(identity.backendExe);
+                try absolute(identity.identityFile);
+                if (identity.devtoolsActivePortFile) |file| try absolute(file);
+                if (identity.leaseMs < 100 or identity.leaseMs > 5000 or identity.metadataPort == 0 or identity.extensionId.len != 32) return error.InvalidBrowserIdentity;
+                for (identity.extensionId) |ch| {
+                    if (ch < 'a' or ch > 'p') return error.InvalidBrowserIdentity;
+                }
+                if (!std.mem.startsWith(u8, identity.devtoolsUrl, "http://127.0.0.1:") and !std.mem.startsWith(u8, identity.devtoolsUrl, "http://localhost:")) return error.InvalidBrowserIdentity;
+            }
+        }
+        if (self.pcmCapture) |capture| {
+            if (capture.routeToOutput and !capture.enabled) return error.PcmCaptureDisabled;
+            if (capture.enabled) {
+                try absolute(capture.captureDll);
+                try absolute(capture.ingressDll);
                 if (!unified) {
                     if (!validRenderEndpoint(capture.inputEndpointId)) return error.InvalidPcmInputEndpoint;
                     if (self.wasapi) |sink| {
@@ -314,32 +334,33 @@ pub const Config = struct {
                             return error.PcmInputEqualsOutput;
                     }
                 }
-                if(capture.routeToOutput and !wasapi)return error.PcmOutputRequiresWasapi;
+                if (capture.routeToOutput and !wasapi) return error.PcmOutputRequiresWasapi;
             }
         }
-        const count=self.channelCount();
-        if(self.roarCustomLayout) |custom| {
-            if(std.mem.eql(u8,self.renderer,"lira"))return error.RoarOptionsWithLiraBackend;
-            if(custom.version!=1)return error.InvalidCustomLayoutSlot;
-            if(custom.measurementFile) |path| try absolute(path);
+        const count = self.channelCount();
+        if (self.roarCustomLayout) |custom| {
+            if (std.mem.eql(u8, self.renderer, "lira")) return error.RoarOptionsWithLiraBackend;
+            if (custom.version != 1) return error.InvalidCustomLayoutSlot;
+            if (custom.measurementFile) |path| try absolute(path);
         }
-        if(self.outputProcessing) |dsp| {
-            if(dsp.trim) |v| if(v.len!=count)return error.InvalidCalibrationChannelCount;
-            if(dsp.delayFrames) |v| if(v.len!=count)return error.InvalidCalibrationChannelCount;
+        if (self.outputProcessing) |dsp| {
+            if (dsp.trim) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
+            if (dsp.delayFrames) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
         }
         if (self.sourceStream > 3 or self.bufferFrames > 65536 or !std.math.isFinite(self.sampleRate) or self.sampleRate < 8000 or self.sampleRate > 384000 or
             !std.math.isFinite(self.master) or self.master < 0 or self.master > 16 or
-            self.prebufferFrames > 48000 or self.drainTimeoutMs==0 or
-            (!std.mem.eql(u8,self.channelOrder,"olr") and !std.mem.eql(u8,self.channelOrder,"dvs-speakers") and !std.mem.eql(u8,self.channelOrder,"custom"))) return error.InvalidDesktopPlayback;
+            self.prebufferFrames > 48000 or self.drainTimeoutMs == 0 or
+            (!std.mem.eql(u8, self.channelOrder, "olr") and !std.mem.eql(u8, self.channelOrder, "dvs-speakers") and !std.mem.eql(u8, self.channelOrder, "custom"))) return error.InvalidDesktopPlayback;
         try absolute(self.bridgeDll);
-        if (std.mem.eql(u8,self.renderer,"lira")) try absolute(self.rendererDll);
-        _=try self.sources();_=try self.physical();
+        if (std.mem.eql(u8, self.renderer, "lira")) try absolute(self.rendererDll);
+        _ = try self.sources();
+        _ = try self.physical();
         try self.processingConfig().validate();
-        if(self.positionMapping) |mapping| {
-            if(std.mem.eql(u8,self.renderer,"lira")) return error.OlrOptionsWithLiraBackend;
-            if((!std.mem.eql(u8,mapping.mode,"scaled") and !std.mem.eql(u8,mapping.mode,"direction")) or
-                !std.math.isFinite(mapping.reference) or mapping.reference<=0 or
-                (std.mem.eql(u8,mapping.mode,"direction") and mapping.reference!=1)) return error.InvalidPositionMapping;
+        if (self.positionMapping) |mapping| {
+            if (std.mem.eql(u8, self.renderer, "lira")) return error.OlrOptionsWithLiraBackend;
+            if ((!std.mem.eql(u8, mapping.mode, "scaled") and !std.mem.eql(u8, mapping.mode, "direction")) or
+                !std.math.isFinite(mapping.reference) or mapping.reference <= 0 or
+                (std.mem.eql(u8, mapping.mode, "direction") and mapping.reference != 1)) return error.InvalidPositionMapping;
         }
     }
     /// Resolves omitted executable/DLL paths to allowlisted install-root defaults
@@ -385,10 +406,18 @@ pub const Config = struct {
                     if (fallback.len != 0) upmix.cpuFallbackDll = try module_guard.validateAllowlistedPath(allocator, root, .upmix_cpu_fallback_dll, fallback);
                 }
             } else {
-                if (upmix.dllPath) |p| if (p.len != 0) { upmix.dllPath = try module_guard.validateAllowlistedPath(allocator, root, .upmix_dll, p); };
-                if (upmix.modelPath) |p| if (p.len != 0) { upmix.modelPath = try module_guard.validateAllowlistedPath(allocator, root, .upmix_model, p); };
-                if (upmix.freeSurroundDll) |p| if (p.len != 0) { upmix.freeSurroundDll = try module_guard.validateAllowlistedPath(allocator, root, .upmix_free_surround_dll, p); };
-                if (upmix.cpuFallbackDll) |p| if (p.len != 0) { upmix.cpuFallbackDll = try module_guard.validateAllowlistedPath(allocator, root, .upmix_cpu_fallback_dll, p); };
+                if (upmix.dllPath) |p| if (p.len != 0) {
+                    upmix.dllPath = try module_guard.validateAllowlistedPath(allocator, root, .upmix_dll, p);
+                };
+                if (upmix.modelPath) |p| if (p.len != 0) {
+                    upmix.modelPath = try module_guard.validateAllowlistedPath(allocator, root, .upmix_model, p);
+                };
+                if (upmix.freeSurroundDll) |p| if (p.len != 0) {
+                    upmix.freeSurroundDll = try module_guard.validateAllowlistedPath(allocator, root, .upmix_free_surround_dll, p);
+                };
+                if (upmix.cpuFallbackDll) |p| if (p.len != 0) {
+                    upmix.cpuFallbackDll = try module_guard.validateAllowlistedPath(allocator, root, .upmix_cpu_fallback_dll, p);
+                };
             }
         }
     }
@@ -421,14 +450,15 @@ pub const Config = struct {
         try module_guard.validateSafeDrivePath(path);
     }
 };
-pub fn validRenderEndpoint(id:[]const u8) bool {
-    const prefix="{0.0.0.00000000}.";
-    if(!std.mem.startsWith(u8,id,prefix) or id.len!=prefix.len+38)return false;
-    const guid=id[prefix.len..];
-    if(guid[0]!='{' or guid[37]!='}')return false;
-    for(guid[1..37],1..) |ch,i| {
-        if(i==9 or i==14 or i==19 or i==24){if(ch!='-')return false;}
-        else if(!std.ascii.isHex(ch))return false;
+pub fn validRenderEndpoint(id: []const u8) bool {
+    const prefix = "{0.0.0.00000000}.";
+    if (!std.mem.startsWith(u8, id, prefix) or id.len != prefix.len + 38) return false;
+    const guid = id[prefix.len..];
+    if (guid[0] != '{' or guid[37] != '}') return false;
+    for (guid[1..37], 1..) |ch, i| {
+        if (i == 9 or i == 14 or i == 19 or i == 24) {
+            if (ch != '-') return false;
+        } else if (!std.ascii.isHex(ch)) return false;
     }
     return true;
 }
@@ -436,8 +466,8 @@ pub fn validRenderEndpoint(id:[]const u8) bool {
 /// Windows editors may write a UTF-8 BOM; it is not part of the JSON document.
 /// The same typed validation is used before endpoint/session side effects.
 pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Config) {
-    const json=if(std.mem.startsWith(u8,bytes,"\xef\xbb\xbf")) bytes[3..] else bytes;
-    var result=try std.json.parseFromSlice(Config,allocator,json,.{.allocate=.alloc_always});
+    const json = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    var result = try std.json.parseFromSlice(Config, allocator, json, .{ .allocate = .alloc_always });
     errdefer result.deinit();
     try result.value.validate();
     return result;

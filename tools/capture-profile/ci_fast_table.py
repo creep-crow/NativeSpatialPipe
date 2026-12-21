@@ -12,6 +12,7 @@ release matrix.
 `--offline` forbids the PDB fallback: only images that already have a member can
 be refreshed.
 """
+
 import argparse
 import json
 import os
@@ -72,14 +73,23 @@ def validate(table):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", action="append", default=[], help="audiodg.exe (repeatable)")
+    parser.add_argument(
+        "--exe", action="append", default=[], help="audiodg.exe (repeatable)"
+    )
     parser.add_argument("--images", help="extract_images.py output directory")
-    parser.add_argument("--table", default="modules/native-capture/profiles/capture-profiles.json")
-    parser.add_argument("--pdb-cache", default=os.path.join(os.environ.get("TEMP", "."), "nsp-pdb-cache"))
+    parser.add_argument(
+        "--table", default="modules/native-capture/profiles/capture-profiles.json"
+    )
+    parser.add_argument(
+        "--pdb-cache",
+        default=os.path.join(os.environ.get("TEMP", "."), "nsp-pdb-cache"),
+    )
     parser.add_argument("--report", help="write the run report to this path")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--force", action="store_true", help="allow a member to move to another layout")
+    parser.add_argument(
+        "--force", action="store_true", help="allow a member to move to another layout"
+    )
     args = parser.parse_args(argv)
     images = collect_images(args)
     if not images:
@@ -101,10 +111,15 @@ def main(argv=None):
             if lid is None:
                 candidates = resolve.fingerprint_candidates(table, pe)
                 if candidates:
-                    entry["fingerprintCandidates"] = resolve.rank_fingerprint_candidates(
-                        table, candidates, resolve.file_version(exe))
+                    entry["fingerprintCandidates"] = (
+                        resolve.rank_fingerprint_candidates(
+                            table, candidates, resolve.file_version(exe)
+                        )
+                    )
                 # Only publish an exact RSDS mapping once its addresses are verified.
-                sections, publics = pdb_sections(guid, age, name, args.pdb_cache, args.offline)
+                sections, publics = pdb_sections(
+                    guid, age, name, args.pdb_cache, args.offline
+                )
                 addr = resolve.resolve_addresses(guid, age, name, args.pdb_cache)
                 lid = resolve.layout_id(addr["entryRva"], [addr["primary"]])
                 prologue = resolve.prologue_of(pe, addr["entryRva"])
@@ -112,20 +127,31 @@ def main(argv=None):
                     table["members"][key] = lid
                     actions.append("joined-layout")
                 else:
-                    resolve.add_build(table, key, addr["entryRva"], addr["primary"],
-                                      addr["contained"], prologue)
+                    resolve.add_build(
+                        table,
+                        key,
+                        addr["entryRva"],
+                        addr["primary"],
+                        addr["contained"],
+                        prologue,
+                    )
                     capture = table["layouts"][lid]["capture"]
                     table["layouts"][lid]["pcm"] = resolve_pcm.pcm_section(
-                        publics, sections, pe, capture["entryRva"])
+                        publics, sections, pe, capture["entryRva"]
+                    )
                     actions.append("added-layout")
             else:
                 actions.append("member")
             capture = table["layouts"][lid]["capture"]
             stored = (capture.get("prologue") or "").lower()
-            actual = resolve.prologue_of(pe, capture["entryRva"], len(stored) // 2 or 16)
+            actual = resolve.prologue_of(
+                pe, capture["entryRva"], len(stored) // 2 or 16
+            )
             if stored and actual.lower() != stored:
                 raise RuntimeError(
-                    "image prologue at 0x%X differs from layout %s" % (capture["entryRva"], lid))
+                    "image prologue at 0x%X differs from layout %s"
+                    % (capture["entryRva"], lid)
+                )
             if not stored:
                 capture["prologue"] = actual
                 actions.append("prologue")
@@ -134,13 +160,17 @@ def main(argv=None):
                 pcm_stored = (pcm.get("prologue") or "").lower()
                 pcm_actual = resolve.prologue_of(pe, pcm["getInputRva"], 32)
                 if pcm_stored and pcm_actual.lower() != pcm_stored:
-                    raise RuntimeError("image PCM prologue at 0x%X differs from layout %s"
-                                       % (pcm["getInputRva"], lid))
+                    raise RuntimeError(
+                        "image PCM prologue at 0x%X differs from layout %s"
+                        % (pcm["getInputRva"], lid)
+                    )
                 if not pcm_stored:
                     pcm["prologue"] = pcm_actual
                     actions.append("pcm-prologue")
                 entry["pcm"] = pcm.get("level")
-            resolve.record_file_version(table["layouts"][lid], resolve.file_version(exe))
+            resolve.record_file_version(
+                table["layouts"][lid], resolve.file_version(exe)
+            )
             entry.update(status="ok", layout=lid, actions=actions)
         except Exception as exc:  # noqa: BLE001 - reported, not swallowed
             entry.update(status="failed", error=str(exc))
@@ -149,15 +179,24 @@ def main(argv=None):
 
     for key, lid in before_members.items():
         if table["members"].get(key) != lid and not args.force:
-            failures.append({"symbolKey": key,
-                             "error": "member would move from %s to %s"
-                                      % (lid, table["members"].get(key))})
+            failures.append(
+                {
+                    "symbolKey": key,
+                    "error": "member would move from %s to %s"
+                    % (lid, table["members"].get(key)),
+                }
+            )
     for lid in sorted(before_layouts):
         if lid not in table["layouts"]:
             failures.append({"layout": lid, "error": "layout would be dropped"})
     failures.extend({"error": problem} for problem in validate(table))
 
-    payload = {"ok": not failures, "table": args.table, "images": report, "failures": failures}
+    payload = {
+        "ok": not failures,
+        "table": args.table,
+        "images": report,
+        "failures": failures,
+    }
     if args.report:
         with open(args.report, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, indent=2)
@@ -167,8 +206,10 @@ def main(argv=None):
         return 1
     if not args.dry_run:
         resolve.save_table(args.table, table)
-        print("wrote %s (%d layouts, %d members)" % (
-            args.table, len(table["layouts"]), len(table["members"])))
+        print(
+            "wrote %s (%d layouts, %d members)"
+            % (args.table, len(table["layouts"]), len(table["members"]))
+        )
     return 0
 
 

@@ -15,7 +15,7 @@ const Telemetry = struct {
     udp: std.net.Address,
     healthy: bool = true,
     info: []u8,
-    pub fn start(root: []const u8, python: []const u8, port: []const u8, origin: []const u8, output_layout:[]const u8, observed: []const u8) !Telemetry {
+    pub fn start(root: []const u8, python: []const u8, port: []const u8, origin: []const u8, output_layout: []const u8, observed: []const u8) !Telemetry {
         var listener = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
         defer listener.deinit();
         var secret: [32]u8 = undefined;
@@ -26,7 +26,7 @@ const Telemetry = struct {
         defer a.free(controlPort);
         const script = try u.join(&.{ root, "modules/telemetry/standalone.py" });
         defer a.free(script);
-        var process = try u.spawn(&.{ python, script, "--control-port", controlPort, "--secret", secretHex, "--http-port", port, "--origin", origin, "--output-layout",output_layout, "--observed-dir", observed });
+        var process = try u.spawn(&.{ python, script, "--control-port", controlPort, "--secret", secretHex, "--http-port", port, "--origin", origin, "--output-layout", output_layout, "--observed-dir", observed });
         errdefer process.close();
         const deadline = c.GetTickCount64() + 10000;
         var stream: ?std.net.Stream = null;
@@ -127,17 +127,17 @@ const Bridge = struct {
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     routes: routing.Routes = .{},
     selected: ?usize = null,
-    audioRoute:?*@import("output_route.zig").Route=null,
-    audioAutomatic:bool=false,
+    audioRoute: ?*@import("output_route.zig").Route = null,
+    audioAutomatic: bool = false,
     unified: bool = false,
     unified_slot_profile: ?[]const u8 = null,
     unified_primary_policy: ?[]const u8 = null,
     renderer_layout: []const u8,
     device_layout: []const u8,
     lsac_enabled: bool,
-    audioSelected:?usize=null,
-    routeRevision:u64=0,
-    routeError:?[]const u8=null,
+    audioSelected: ?usize = null,
+    routeRevision: u64 = 0,
+    routeError: ?[]const u8 = null,
     epoch: u64 = 0,
     attached: bool = false,
     forwarded: u64 = 0,
@@ -170,26 +170,38 @@ const Bridge = struct {
             if (now >= nextPoll) {
                 nextPoll = now + 100;
                 var sizes: [4]?u64 = .{ null, null, null, null };
-                for(self.pipelines,0..) |*pipeline,i| sizes[i]=pipeline.progress();
+                for (self.pipelines, 0..) |*pipeline, i| sizes[i] = pipeline.progress();
                 const next = self.routes.update(now, sizes);
-                if(if(self.unified) null else self.audioRoute) |route| {
-                    const path=try u.join(&.{self.out,"output-route-request.json"});defer a.free(path);
-                    if(u.exists(path)){
-                        var request=try u.load(path);defer request.deinit();
-                        const revision=try u.number(u.field(request.value,"revision"));
-                        if(revision>self.routeRevision){
-                            const policy=try u.string(u.field(request.value,"sourcePolicy"));
-                            self.audioAutomatic=std.mem.eql(u8,policy,"active");
-                            const source=u.field(request.value,"sourceStream");
-                            const target=if(self.audioAutomatic) next else if(source==.null) null else @as(?usize,@intCast(try u.number(source)));
-                            if(route.select(target)) |_| {self.audioSelected=target;self.routeRevision=revision;self.routeError=null;}
-                            else |err| {self.routeError=@errorName(err);}
-                            nextReport=0;
+                if (if (self.unified) null else self.audioRoute) |route| {
+                    const path = try u.join(&.{ self.out, "output-route-request.json" });
+                    defer a.free(path);
+                    if (u.exists(path)) {
+                        var request = try u.load(path);
+                        defer request.deinit();
+                        const revision = try u.number(u.field(request.value, "revision"));
+                        if (revision > self.routeRevision) {
+                            const policy = try u.string(u.field(request.value, "sourcePolicy"));
+                            self.audioAutomatic = std.mem.eql(u8, policy, "active");
+                            const source = u.field(request.value, "sourceStream");
+                            const target = if (self.audioAutomatic) next else if (source == .null) null else @as(?usize, @intCast(try u.number(source)));
+                            if (route.select(target)) |_| {
+                                self.audioSelected = target;
+                                self.routeRevision = revision;
+                                self.routeError = null;
+                            } else |err| {
+                                self.routeError = @errorName(err);
+                            }
+                            nextReport = 0;
                         }
                     }
-                    if(self.audioAutomatic and self.audioSelected!=next){
-                        if(route.select(next)) |_| {self.audioSelected=next;self.routeError=null;nextReport=0;}
-                        else |err| {self.routeError=@errorName(err);}
+                    if (self.audioAutomatic and self.audioSelected != next) {
+                        if (route.select(next)) |_| {
+                            self.audioSelected = next;
+                            self.routeError = null;
+                            nextReport = 0;
+                        } else |err| {
+                            self.routeError = @errorName(err);
+                        }
                     }
                 }
                 if (next != self.selected) {
@@ -224,11 +236,7 @@ const Bridge = struct {
         var receiver_buffer: [2048]u8 = undefined;
         var receiver_status = self.receiver.routeStatus(&receiver_buffer) catch null;
         defer if (receiver_status) |*parsed| parsed.deinit();
-        try u.writeJson(path, .{ .policy = "latest-active-render-output", .progressSource="renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len],
-            .audioSourcePolicy=if(self.unified) "unified" else if(self.audioRoute==null) "external" else if(self.audioAutomatic) "active" else "fixed",.audioSourcePipeline=if(self.unified) @as(?usize,0) else self.audioSelected,.rendererInstances=self.pipelines.len,.unifiedInput=if(ingress) |parsed| parsed.value else @as(u.Value,.null),.routeRevision=self.routeRevision,.routeError=self.routeError,
-            .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy,
-            .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null),
-            .rendererLayout=self.renderer_layout,.deviceLayout=self.device_layout,.adapter=if(self.lsac_enabled) "LSAC" else @as(?[]const u8,null) });
+        try u.writeJson(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .adapter = if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
     }
     fn send(self: *Bridge, bytes: []const u8) void {
         const result = c.sendto(self.socket, @ptrCast(bytes.ptr), @intCast(bytes.len), 0, @ptrCast(&self.telemetry.udp.any), @intCast(self.telemetry.udp.getOsSockLen()));
@@ -239,17 +247,17 @@ const Bridge = struct {
         const packet = &self.packet;
         @memcpy(packet[0..32], &self.telemetry.secret);
         const upmix_meter_bytes = 8 * 16;
-        var raw: [32+16*480*4+upmix_meter_bytes]u8 = undefined;
+        var raw: [32 + 16 * 480 * 4 + upmix_meter_bytes]u8 = undefined;
         for (0..16) |_| {
             const size = pipeline.tap(pipeline.handle, &raw, raw.len);
             if (size == 0) break;
-            if (size < 32 or size > raw.len or !std.mem.eql(u8,raw[0..4],"NSPT")) return error.RawTapFormat;
-            const trailer: usize = switch (std.mem.readInt(u16,raw[4..6],.little)) {
+            if (size < 32 or size > raw.len or !std.mem.eql(u8, raw[0..4], "NSPT")) return error.RawTapFormat;
+            const trailer: usize = switch (std.mem.readInt(u16, raw[4..6], .little)) {
                 1 => 0,
                 2 => upmix_meter_bytes,
                 else => return error.RawTapFormat,
             };
-            if (size != 32+@as(usize,std.mem.readInt(u16,raw[6..8],.little))*480*4+trailer) return error.RawTapFormat;
+            if (size != 32 + @as(usize, std.mem.readInt(u16, raw[6..8], .little)) * 480 * 4 + trailer) return error.RawTapFormat;
             self.epoch = @max(self.epoch, std.mem.readInt(u64, raw[16..24], .little));
             std.mem.writeInt(u64, raw[16..24], self.epoch, .little);
             @memcpy(packet[32 .. 32 + size], raw[0..size]);
@@ -307,27 +315,30 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         defer a.free(wide);
         break :blk c.OpenEventW(c.EVENT_MODIFY_STATE, c.FALSE, wide.ptr) orelse return error.ReadyEventOpen;
     } else null;
-    defer if (ready_event) |event| { _ = c.CloseHandle(event); };
+    defer if (ready_event) |event| {
+        _ = c.CloseHandle(event);
+    };
     if (u.exists(out)) return error.OutputExists;
     try std.fs.cwd().makePath(out);
     // The scheduler owns setup only; all audio submission stays inside native DLLs.
     if (c.SetEnvironmentVariableW((try u.wide("NSP_RENDER_MMCSS")).ptr, (try u.wide("1")).ptr) == 0) return error.RendererMmcssEnvironment;
     const Playback = @import("desktop_playback.zig").Config;
     var desktop: ?std.json.Parsed(Playback) = null;
-    defer if(desktop) |*parsed| parsed.deinit();
-    if(u.option(args,"--playback-config")) |path| {
-        const bytes=try u.read(path);defer a.free(bytes);
-        desktop=try @import("desktop_playback.zig").parseConfined(a,bytes,root);
-        if(u.flag(args,"--record-pcm") or u.flag(args,"--archive-telemetry"))return error.DuplicatePlaybackConfiguration;
-        for([_][]const u8{"--output-layout","--renderer","--renderer-mode","--render-bridge-dll","--lira-renderer-dll","--spatial-renderer-dll","--asio-driver","--asio-dll","--asio-stream","--asio-channel-order"}) |key| {
-            if(u.option(args,key)!=null) return error.DuplicatePlaybackConfiguration;
+    defer if (desktop) |*parsed| parsed.deinit();
+    if (u.option(args, "--playback-config")) |path| {
+        const bytes = try u.read(path);
+        defer a.free(bytes);
+        desktop = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
+        if (u.flag(args, "--record-pcm") or u.flag(args, "--archive-telemetry")) return error.DuplicatePlaybackConfiguration;
+        for ([_][]const u8{ "--output-layout", "--renderer", "--renderer-mode", "--render-bridge-dll", "--lira-renderer-dll", "--spatial-renderer-dll", "--asio-driver", "--asio-dll", "--asio-stream", "--asio-channel-order" }) |key| {
+            if (u.option(args, key) != null) return error.DuplicatePlaybackConfiguration;
         }
     }
-    const output_layout=if(desktop) |settings| (try settings.value.preset()).id else u.option(args,"--output-layout") orelse "7.1.4";
-    const preset=@import("layout_presets.zig").get(output_layout) orelse return error.UnsupportedOutputLayout;
-    const output_channels=preset.labels.len;
-    const recording=if(desktop) |settings| settings.value.recording else @import("desktop_playback.zig").Recording{.pcm=u.flag(args,"--record-pcm"),.telemetrySnapshots=u.flag(args,"--archive-telemetry")};
-    const dll = if(desktop) |settings| try a.dupe(u8,settings.value.bridgeDll) else if (u.option(args,"--render-bridge-dll")) |path| try a.dupe(u8,path) else try u.join(&.{ root, n.default_render_bridge });
+    const output_layout = if (desktop) |settings| (try settings.value.preset()).id else u.option(args, "--output-layout") orelse "7.1.4";
+    const preset = @import("layout_presets.zig").get(output_layout) orelse return error.UnsupportedOutputLayout;
+    const output_channels = preset.labels.len;
+    const recording = if (desktop) |settings| settings.value.recording else @import("desktop_playback.zig").Recording{ .pcm = u.flag(args, "--record-pcm"), .telemetrySnapshots = u.flag(args, "--archive-telemetry") };
+    const dll = if (desktop) |settings| try a.dupe(u8, settings.value.bridgeDll) else if (u.option(args, "--render-bridge-dll")) |path| try a.dupe(u8, path) else try u.join(&.{ root, n.default_render_bridge });
     defer a.free(dll);
     if (desktop) |settings| {
         try settings.value.validateSpatialFormat(u.option(args, "--active-spatial-format"));
@@ -341,19 +352,17 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     errdefer if (!capture_may_have_started) {
         for (pipelines[0..initialized_pipelines]) |*pipeline| pipeline.close();
     };
-    const requested_renderer = if(desktop) |settings| settings.value.renderer else u.option(args,"--renderer") orelse "roar";
-    const selection = try @import("desktop_playback.zig").select(
-        if (std.mem.eql(u8,requested_renderer,"spatial")) "lira" else requested_renderer,
-        if(desktop) |settings| settings.value.mode else u.option(args,"--renderer-mode"));
+    const requested_renderer = if (desktop) |settings| settings.value.renderer else u.option(args, "--renderer") orelse "roar";
+    const selection = try @import("desktop_playback.zig").select(if (std.mem.eql(u8, requested_renderer, "spatial")) "lira" else requested_renderer, if (desktop) |settings| settings.value.mode else u.option(args, "--renderer-mode"));
     const renderer = selection.backend;
-    const lira_dll = if(desktop != null and std.mem.eql(u8,renderer,"lira")) desktop.?.value.rendererDll else if (std.mem.eql(u8,renderer,"lira")) u.option(args,"--lira-renderer-dll") orelse u.option(args,"--spatial-renderer-dll") orelse return error.LiraRendererDllRequired else null;
-    if (lira_dll != null and (u.option(args,"--position-mode") != null or u.option(args,"--position-reference") != null)) return error.OlrOptionsWithLiraBackend;
-    const mapping = if(desktop) |settings| settings.value.positionMapping else null;
-    if(mapping!=null and (u.option(args,"--position-mode")!=null or u.option(args,"--position-reference")!=null)) return error.DuplicatePositionConfiguration;
-    const position_mode = if(mapping) |value| value.mode else u.option(args, "--position-mode") orelse "scaled";
+    const lira_dll = if (desktop != null and std.mem.eql(u8, renderer, "lira")) desktop.?.value.rendererDll else if (std.mem.eql(u8, renderer, "lira")) u.option(args, "--lira-renderer-dll") orelse u.option(args, "--spatial-renderer-dll") orelse return error.LiraRendererDllRequired else null;
+    if (lira_dll != null and (u.option(args, "--position-mode") != null or u.option(args, "--position-reference") != null)) return error.OlrOptionsWithLiraBackend;
+    const mapping = if (desktop) |settings| settings.value.positionMapping else null;
+    if (mapping != null and (u.option(args, "--position-mode") != null or u.option(args, "--position-reference") != null)) return error.DuplicatePositionConfiguration;
+    const position_mode = if (mapping) |value| value.mode else u.option(args, "--position-mode") orelse "scaled";
     if (!std.mem.eql(u8, position_mode, "direction") and !std.mem.eql(u8, position_mode, "scaled")) return error.InvalidPositionMode;
     const radius_scaled = std.mem.eql(u8, position_mode, "scaled");
-    const radius_reference = if(mapping) |value| value.reference else if (u.option(args, "--position-reference")) |v| try std.fmt.parseFloat(f64, v) else 1.0;
+    const radius_reference = if (mapping) |value| value.reference else if (u.option(args, "--position-reference")) |v| try std.fmt.parseFloat(f64, v) else 1.0;
     if (!std.math.isFinite(radius_reference) or radius_reference <= 0) return error.InvalidPositionReference;
     if (!radius_scaled and radius_reference != 1.0) return error.ReferenceRequiresScaledMode;
     const first = try u.fmt("{s}/stream-0", .{out});
@@ -361,11 +370,11 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     try std.fs.cwd().makePath(first);
     const firstPath = try u.join(&.{ first, "roar-714.f32" });
     defer a.free(firstPath);
-    const notebook_file=if(desktop) |settings| settings.value.filterFile() else null;
-    const notebook_bass=if(desktop) |settings| settings.value.virtualBass() else null;
-    pipelines[0] = if (unified) try n.Pipeline.initUnified(dll, firstPath, radius_scaled, radius_reference, desktop.?.value) else if(notebook_file) |file| try n.Pipeline.initNotebookLive(dll,firstPath,128,radius_scaled,radius_reference,file,recording.pcm,notebook_bass,lira_dll) else try n.Pipeline.initLive(dll, firstPath, 64, radius_scaled, radius_reference, lira_dll,preset.code,recording.pcm);
+    const notebook_file = if (desktop) |settings| settings.value.filterFile() else null;
+    const notebook_bass = if (desktop) |settings| settings.value.virtualBass() else null;
+    pipelines[0] = if (unified) try n.Pipeline.initUnified(dll, firstPath, radius_scaled, radius_reference, desktop.?.value) else if (notebook_file) |file| try n.Pipeline.initNotebookLive(dll, firstPath, 128, radius_scaled, radius_reference, file, recording.pcm, notebook_bass, lira_dll) else try n.Pipeline.initLive(dll, firstPath, 64, radius_scaled, radius_reference, lira_dll, preset.code, recording.pcm);
     initialized_pipelines = 1;
-    var telemetry = try Telemetry.start(root, u.option(args, "--python") orelse "python.exe", u.option(args, "--telemetry-port") orelse "8766", u.option(args, "--origin") orelse "http://127.0.0.1:8765",if (desktop) |settings| settings.value.deviceLayout() else output_layout,out);
+    var telemetry = try Telemetry.start(root, u.option(args, "--python") orelse "python.exe", u.option(args, "--telemetry-port") orelse "8766", u.option(args, "--origin") orelse "http://127.0.0.1:8765", if (desktop) |settings| settings.value.deviceLayout() else output_layout, out);
     defer telemetry.close();
     const infoPath = try u.join(&.{ out, "telemetry-service.json" });
     defer a.free(infoPath);
@@ -376,103 +385,116 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         try std.fs.cwd().makePath(directory);
         const path = try u.join(&.{ directory, "roar-714.f32" });
         defer a.free(path);
-        pipelines[i] = if(notebook_file) |file| try n.Pipeline.initNotebookLive(dll,path,32,radius_scaled,radius_reference,file,recording.pcm,notebook_bass,lira_dll) else try n.Pipeline.initLive(dll, path, 8, radius_scaled, radius_reference, lira_dll,preset.code,recording.pcm);
+        pipelines[i] = if (notebook_file) |file| try n.Pipeline.initNotebookLive(dll, path, 32, radius_scaled, radius_reference, file, recording.pcm, notebook_bass, lira_dll) else try n.Pipeline.initLive(dll, path, 8, radius_scaled, radius_reference, lira_dll, preset.code, recording.pcm);
         initialized_pipelines += 1;
     }
-    const pcm_settings=if(desktop) |settings| settings.value.pcmCapture else null;
-    var pcm:?@import("pcm_capture.zig").Session=null;
-    if(pcm_settings) |settings| {if(settings.enabled) {
-        if(@import("pcm_capture.zig").Session.init(settings,desktop.?.value,pid,out,radius_scaled,radius_reference,lira_dll,preset.code,if (unified) &pipelines[0] else null)) |session| {pcm=session;} else |err| {
-            reportPcmUnavailable(out, err) catch {};
-            if(settings.routeToOutput)return err;
+    const pcm_settings = if (desktop) |settings| settings.value.pcmCapture else null;
+    var pcm: ?@import("pcm_capture.zig").Session = null;
+    if (pcm_settings) |settings| {
+        if (settings.enabled) {
+            if (@import("pcm_capture.zig").Session.init(settings, desktop.?.value, pid, out, radius_scaled, radius_reference, lira_dll, preset.code, if (unified) &pipelines[0] else null)) |session| {
+                pcm = session;
+            } else |err| {
+                reportPcmUnavailable(out, err) catch {};
+                if (settings.routeToOutput) return err;
+            }
         }
-    }}
-    defer if(pcm) |*session| session.deinit();
+    }
+    defer if (pcm) |*session| session.deinit();
     // Explicit opt-in, fixed selected source; no automatic switching/merging.
     var audio: ?*playback.Session = null;
     var audio_source: usize = 0;
     var audio_order: []const u8 = "olr";
-    var audio_sources=@import("output_layout.zig").identity;
-    var audio_physical=audio_sources;
-    var audio_labels:[16][]const u8=[_] []const u8{""} ** 16;
-    @memcpy(audio_labels[0..output_channels],preset.labels);
+    var audio_sources = @import("output_layout.zig").identity;
+    var audio_physical = audio_sources;
+    var audio_labels: [16][]const u8 = [_][]const u8{""} ** 16;
+    @memcpy(audio_labels[0..output_channels], preset.labels);
     var audio_config: ?asio.Backend.Config = null;
-    const aoip_path=u.option(args,"--aoip-config");
-    const aoip_profile=if(desktop) |settings| (if(std.mem.eql(u8,settings.value.outputBackend,"aoip")) settings.value.aoip else null) else null;
-    const aoip_enabled=aoip_path!=null or aoip_profile!=null;
-    const wasapi_profile=if(desktop) |settings| (if(std.mem.eql(u8,settings.value.outputBackend,"wasapi")) settings.value.wasapi else null) else null;
-    var wasapi:?@import("wasapi_control.zig").Session=null;
-    const wasapi_source:usize=if(desktop) |settings| @intCast(settings.value.sourceStream) else 0;
-    const wasapi_pipeline=if(pcm_settings!=null and pcm_settings.?.enabled and pcm_settings.?.routeToOutput) &pcm.?.pipeline.? else &pipelines[wasapi_source];
-    const wasapi_report=try u.join(&.{out,"wasapi-output.json"});
+    const aoip_path = u.option(args, "--aoip-config");
+    const aoip_profile = if (desktop) |settings| (if (std.mem.eql(u8, settings.value.outputBackend, "aoip")) settings.value.aoip else null) else null;
+    const aoip_enabled = aoip_path != null or aoip_profile != null;
+    const wasapi_profile = if (desktop) |settings| (if (std.mem.eql(u8, settings.value.outputBackend, "wasapi")) settings.value.wasapi else null) else null;
+    var wasapi: ?@import("wasapi_control.zig").Session = null;
+    const wasapi_source: usize = if (desktop) |settings| @intCast(settings.value.sourceStream) else 0;
+    const wasapi_pipeline = if (pcm_settings != null and pcm_settings.?.enabled and pcm_settings.?.routeToOutput) &pcm.?.pipeline.? else &pipelines[wasapi_source];
+    const wasapi_report = try u.join(&.{ out, "wasapi-output.json" });
     defer a.free(wasapi_report);
-    if(wasapi_profile) |settings| {
-        if(aoip_enabled)return error.DuplicateOutputBackend;
-        for([_][]const u8{"--asio-driver","--asio-dll","--asio-stream","--asio-channel-order"}) |key| {
-            if(u.option(args,key)!=null)return error.DuplicateOutputBackend;
+    if (wasapi_profile) |settings| {
+        if (aoip_enabled) return error.DuplicateOutputBackend;
+        for ([_][]const u8{ "--asio-driver", "--asio-dll", "--asio-stream", "--asio-channel-order" }) |key| {
+            if (u.option(args, key) != null) return error.DuplicateOutputBackend;
         }
-        if(wasapi_source>=pipelines.len)return error.InvalidWasapiStream;
-        wasapi=try @import("wasapi_control.zig").Session.init(settings.dllPath,settings.endpointId,desktop.?.value.drainTimeoutMs,settings.mode,settings.periodFrames);
-        wasapi.?.bind(&wasapi_pipeline.lib,wasapi_pipeline.handle,desktop.?.value.processingConfig(),desktop.?.value.loudness()) catch |err| {
-            wasapi.?.deinit();wasapi=null;return err;
+        if (wasapi_source >= pipelines.len) return error.InvalidWasapiStream;
+        wasapi = try @import("wasapi_control.zig").Session.init(settings.dllPath, settings.endpointId, desktop.?.value.drainTimeoutMs, settings.mode, settings.periodFrames);
+        wasapi.?.bind(&wasapi_pipeline.lib, wasapi_pipeline.handle, desktop.?.value.processingConfig(), desktop.?.value.loudness()) catch |err| {
+            wasapi.?.deinit();
+            wasapi = null;
+            return err;
         };
     }
-    defer if(wasapi) |*session| {
-        if(!wasapi_pipeline.finished and !capture_may_have_started){
-            var unused=wasapi_pipeline.finish() catch null;
-            if(unused) |*value| value.deinit();
+    defer if (wasapi) |*session| {
+        if (!wasapi_pipeline.finished and !capture_may_have_started) {
+            var unused = wasapi_pipeline.finish() catch null;
+            if (unused) |*value| value.deinit();
         }
         // Keep native callbacks and their DLL alive until the Rust writer joins.
-        while(!wasapi_pipeline.finished)c.Sleep(1000);
+        while (!wasapi_pipeline.finished) c.Sleep(1000);
         session.drain() catch {};
-        session.report(wasapi_report,wasapi_profile.?.endpointId,@intCast(wasapi_source)) catch {};
+        session.report(wasapi_report, wasapi_profile.?.endpointId, @intCast(wasapi_source)) catch {};
         session.deinit();
     };
-    defer if(pcm) |*session| session.stopAndFinish();
-    var aoip_source:?usize=null;
-    var aoip_selected:?usize=null;
-    const aoip_automatic = if(desktop) |settings| std.mem.eql(u8,settings.value.sourcePolicy,"active") else false;
-    var outputRoute:?@import("output_route.zig").Route=null;
-    defer if(outputRoute) |*route| route.deinit();
-    if(aoip_enabled) {
-        if(aoip_path!=null and aoip_profile!=null)return error.DuplicateOutputBackend;
-        for([_][]const u8{"--asio-driver","--asio-dll","--asio-stream","--asio-channel-order"}) |key| {
-            if(u.option(args,key)!=null)return error.DuplicateOutputBackend;
+    defer if (pcm) |*session| session.stopAndFinish();
+    var aoip_source: ?usize = null;
+    var aoip_selected: ?usize = null;
+    const aoip_automatic = if (desktop) |settings| std.mem.eql(u8, settings.value.sourcePolicy, "active") else false;
+    var outputRoute: ?@import("output_route.zig").Route = null;
+    defer if (outputRoute) |*route| route.deinit();
+    if (aoip_enabled) {
+        if (aoip_path != null and aoip_profile != null) return error.DuplicateOutputBackend;
+        for ([_][]const u8{ "--asio-driver", "--asio-dll", "--asio-stream", "--asio-channel-order" }) |key| {
+            if (u.option(args, key) != null) return error.DuplicateOutputBackend;
         }
-        const source=if(u.option(args,"--aoip-stream")) |v| try std.fmt.parseInt(usize,v,10) else if(desktop) |settings| @as(usize,settings.value.sourceStream) else 0;
-        if(source>=pipelines.len)return error.InvalidAoipStream;
-        const json=if(aoip_path) |path| try u.read(path) else try u.json(aoip_profile.?);defer a.free(json);
-        const processing=if(desktop) |settings| settings.value.processingConfig() else @import("output_processing.zig").Config{.channels=@intCast(output_channels)};
-        const network=try @import("aoip_config.zig").parse(a,json);
-        outputRoute=try @import("output_route.zig").Route.init(dll,network,@intCast(output_channels));
-        for(pipelines,0..) |*pipeline,i| try pipeline.bindAoipRoute(processing,outputRoute.?.handle,@intCast(i));
-        if(!aoip_automatic) {
+        const source = if (u.option(args, "--aoip-stream")) |v| try std.fmt.parseInt(usize, v, 10) else if (desktop) |settings| @as(usize, settings.value.sourceStream) else 0;
+        if (source >= pipelines.len) return error.InvalidAoipStream;
+        const json = if (aoip_path) |path| try u.read(path) else try u.json(aoip_profile.?);
+        defer a.free(json);
+        const processing = if (desktop) |settings| settings.value.processingConfig() else @import("output_processing.zig").Config{ .channels = @intCast(output_channels) };
+        const network = try @import("aoip_config.zig").parse(a, json);
+        outputRoute = try @import("output_route.zig").Route.init(dll, network, @intCast(output_channels));
+        for (pipelines, 0..) |*pipeline, i| try pipeline.bindAoipRoute(processing, outputRoute.?.handle, @intCast(i));
+        if (!aoip_automatic) {
             try outputRoute.?.select(source);
-            aoip_selected=source;
+            aoip_selected = source;
         }
-        aoip_source=0; // all source slots share the same network fault status.
+        aoip_source = 0; // all source slots share the same network fault status.
     }
-    if (if(aoip_enabled or wasapi_profile!=null) @as(?[]const u8,null) else if(desktop) |settings| @as(?[]const u8,settings.value.driver) else u.option(args, "--asio-driver")) |driver| {
-        const device_dll = if(desktop) |settings| settings.value.asioDll else u.option(args, "--asio-dll") orelse return error.AsioDllRequired;
+    if (if (aoip_enabled or wasapi_profile != null) @as(?[]const u8, null) else if (desktop) |settings| @as(?[]const u8, settings.value.driver) else u.option(args, "--asio-driver")) |driver| {
+        const device_dll = if (desktop) |settings| settings.value.asioDll else u.option(args, "--asio-dll") orelse return error.AsioDllRequired;
         var config = try asio.Backend.Config.init(device_dll, driver);
-        audio_order = if(desktop) |settings| settings.value.channelOrder else u.option(args, "--asio-channel-order") orelse "olr";
-        if(desktop) |settings| {
+        audio_order = if (desktop) |settings| settings.value.channelOrder else u.option(args, "--asio-channel-order") orelse "olr";
+        if (desktop) |settings| {
             try settings.value.applyOutput(&config);
-            @memcpy(audio_sources[0..output_channels],try settings.value.sources());@memcpy(audio_physical[0..output_channels],try settings.value.physical());audio_labels=try settings.value.labels();
+            @memcpy(audio_sources[0..output_channels], try settings.value.sources());
+            @memcpy(audio_physical[0..output_channels], try settings.value.physical());
+            audio_labels = try settings.value.labels();
         } else {
-            const options=@import("desktop_playback.zig").Config{.bridgeDll=dll,.asioDll=device_dll,.driver=driver,.outputLayout=output_layout,.channelOrder=audio_order};
+            const options = @import("desktop_playback.zig").Config{ .bridgeDll = dll, .asioDll = device_dll, .driver = driver, .outputLayout = output_layout, .channelOrder = audio_order };
             try options.applyOutput(&config);
-            @memcpy(audio_sources[0..output_channels],try options.sources());audio_labels=try options.labels();
+            @memcpy(audio_sources[0..output_channels], try options.sources());
+            audio_labels = try options.labels();
         }
-        if(u.flag(args, "--asio-fixed-clock")) config.clock_sync=false;
+        if (u.flag(args, "--asio-fixed-clock")) config.clock_sync = false;
         if (u.option(args, "--asio-startup-timeout-ms")) |v| config.startup_timeout_ms = try std.fmt.parseInt(u32, v, 10);
-        const source = if(desktop) |settings| @as(usize,settings.value.sourceStream) else if (u.option(args, "--asio-stream")) |v| try std.fmt.parseInt(usize, v, 10) else 0;
+        const source = if (desktop) |settings| @as(usize, settings.value.sourceStream) else if (u.option(args, "--asio-stream")) |v| try std.fmt.parseInt(usize, v, 10) else 0;
         if (source >= pipelines.len) return error.InvalidAsioStream;
         audio_source = source;
-        audio_config=config;
+        audio_config = config;
         audio = try playback.Session.create(a, config);
         pipelines[source].bindOutput(audio.?.stream) catch |err| {
-            audio.?.finish(); audio.?.destroy(); audio = null; return err;
+            audio.?.finish();
+            audio.?.destroy();
+            audio = null;
+            return err;
         };
     }
     defer if (audio) |session| {
@@ -488,25 +510,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         const path = u.join(&.{ out, "asio-output.json" }) catch null;
         if (path) |p| {
             defer a.free(p);
-            u.writeJson(p, .{ .outputLayout=output_layout,.outputChannels=output_channels,.renderer = renderer, .rendererMode = selection.mode, .rendererDelayFrames = @as(u32, if (lira_dll != null) 512 else 0), .state = @tagName(status.state), .receivedFrames = status.received_frames,
-                .outputOrder = audio_order,
-                .outputChannelLabels = audio_labels[0..output_channels],
-                .sourceChannelIndices = audio_sources[0..output_channels],
-                .physicalChannelIndices = audio_physical[0..output_channels],
-                .outputHandoff = .{.mode="rust-pool-lease",.pcmCopiesBeforeAsioSubmit=@as(u32,0),.poolBlocksReceived=status.pool_blocks_received,.poolBlocksReleased=status.pool_blocks_released,.dspTailFrames=status.dsp_tail_frames},
-                .outputProcessing = .{.bypass=audio_config.?.processing.bypass,.effectiveBypass=status.dsp_bypassed,.placement="rust-output-pool",.master=audio_config.?.processing.master,.trim=audio_config.?.processing.trim[0..output_channels],.delayFrames=audio_config.?.processing.delay_frames[0..output_channels],
-                    .limiter=.{.enabled=audio_config.?.processing.limiter,.ceiling=audio_config.?.processing.ceiling,.releaseMs=audio_config.?.processing.release_ms,.lookaheadFrames=audio_config.?.processing.lookahead_frames}},
-                .playbackPolicy = .{.lifetime="session",.noInput="silence",.clockSync=audio_config.?.clock_sync,.prebufferFrames=audio_config.?.prebuffer_frames,.startupTimeoutMs=@as(u32,0),
-                    .rebufferTimeoutMs=@as(u32,0),.maxRebuffers=@as(u32,0),.drainTimeoutMs=audio_config.?.drain_timeout_ms},
-                .submittedFrames = status.submitted_frames, .callbacks = status.callbacks,
-                .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers,
-                .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames,
-                .bufferedSourceFrames = status.buffered_source_frames, .sourceFrame = status.source_frame,
-                .calibrationMaxFrames = status.calibration_max_frames, .lookaheadFrames = status.lookahead_frames,
-                .prebufferFrames = status.prebuffer_frames,
-                .rebufferWaitNs = status.rebuffer_wait_ns,
-                .errorDetail = std.mem.sliceTo(&session.detail, 0),
-                .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null) }) catch {};
+            u.writeJson(p, .{ .outputLayout = output_layout, .outputChannels = output_channels, .renderer = renderer, .rendererMode = selection.mode, .rendererDelayFrames = @as(u32, if (lira_dll != null) 512 else 0), .state = @tagName(status.state), .receivedFrames = status.received_frames, .outputOrder = audio_order, .outputChannelLabels = audio_labels[0..output_channels], .sourceChannelIndices = audio_sources[0..output_channels], .physicalChannelIndices = audio_physical[0..output_channels], .outputHandoff = .{ .mode = "rust-pool-lease", .pcmCopiesBeforeAsioSubmit = @as(u32, 0), .poolBlocksReceived = status.pool_blocks_received, .poolBlocksReleased = status.pool_blocks_released, .dspTailFrames = status.dsp_tail_frames }, .outputProcessing = .{ .bypass = audio_config.?.processing.bypass, .effectiveBypass = status.dsp_bypassed, .placement = "rust-output-pool", .master = audio_config.?.processing.master, .trim = audio_config.?.processing.trim[0..output_channels], .delayFrames = audio_config.?.processing.delay_frames[0..output_channels], .limiter = .{ .enabled = audio_config.?.processing.limiter, .ceiling = audio_config.?.processing.ceiling, .releaseMs = audio_config.?.processing.release_ms, .lookaheadFrames = audio_config.?.processing.lookahead_frames } }, .playbackPolicy = .{ .lifetime = "session", .noInput = "silence", .clockSync = audio_config.?.clock_sync, .prebufferFrames = audio_config.?.prebuffer_frames, .startupTimeoutMs = @as(u32, 0), .rebufferTimeoutMs = @as(u32, 0), .maxRebuffers = @as(u32, 0), .drainTimeoutMs = audio_config.?.drain_timeout_ms }, .submittedFrames = status.submitted_frames, .callbacks = status.callbacks, .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers, .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames, .bufferedSourceFrames = status.buffered_source_frames, .sourceFrame = status.source_frame, .calibrationMaxFrames = status.calibration_max_frames, .lookaheadFrames = status.lookahead_frames, .prebufferFrames = status.prebuffer_frames, .rebufferWaitNs = status.rebuffer_wait_ns, .errorDetail = std.mem.sliceTo(&session.detail, 0), .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null) }) catch {};
         }
         session.destroy();
     };
@@ -527,17 +531,22 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     };
     const snapshot = if (auto_primary) try u.symbol(
         *const fn (?*const anyopaque, u32, *u32, *u64) callconv(.C) c_int,
-        &receiver.lib, "nsp_receiver_route_snapshot",
+        &receiver.lib,
+        "nsp_receiver_route_snapshot",
     ) else null;
     const set_primary = if (auto_primary) try u.symbol(
         *const fn (?*anyopaque, i32) callconv(.C) c_int,
-        &pipelines[0].lib, "nsp_pipeline_request_primary_lane",
+        &pipelines[0].lib,
+        "nsp_pipeline_request_primary_lane",
     ) else null;
     var election = primary_election.Election.init(.{});
     var candidates: [8]primary_election.Candidate = undefined;
     var last_capture = [_]u64{0} ** candidates.len;
     for (&candidates, 0..) |*candidate, slot| candidate.* = .{
-        .pipeline = slot, .dynamic_objects = 0, .last_progress_ms = 0, .eligible = false,
+        .pipeline = slot,
+        .dynamic_objects = 0,
+        .last_progress_ms = 0,
+        .eligible = false,
     };
     // PCM ingress begins only after every output callback has been configured.
     if (pcm) |*session| {
@@ -572,20 +581,14 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const marker = try u.join(&.{ out, "hook-session.json" });
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
-    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified,
-        .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null,
-        .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null,
-        .renderer_layout=output_layout,.device_layout=if(desktop) |settings| settings.value.deviceLayout() else output_layout,.lsac_enabled=notebook_file!=null,
-        .audioRoute=if(outputRoute) |*route| route else null,
-        .audioAutomatic=aoip_automatic,
-        .audioSelected=aoip_selected };
+    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected };
     var thread = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
     errdefer if (!capture_may_have_started) {
         bridge.stop.store(true, .release);
         thread.join();
     };
     var recorder = Recorder{ .telemetry = &telemetry, .out = out };
-    var recordThread:?std.Thread = if(recording.telemetrySnapshots) try std.Thread.spawn(.{}, Recorder.run, .{&recorder}) else null;
+    var recordThread: ?std.Thread = if (recording.telemetrySnapshots) try std.Thread.spawn(.{}, Recorder.run, .{&recorder}) else null;
     // Establish cleanup before the first Hook activation attempt, including timeouts.
     capture_may_have_started = true;
     var activation = hook.call("start") catch |err| {
@@ -606,22 +609,26 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     };
     const deadline = if (u.option(args, "--duration-ms")) |v| c.GetTickCount64() + try std.fmt.parseInt(u64, v, 10) else std.math.maxInt(u64);
     var nextCheck: u64 = 0;
-    var reportedAoipFault:u32=0;
+    var reportedAoipFault: u32 = 0;
     while (c.GetTickCount64() < deadline and !u.exists(stopFile)) {
-        if(aoip_source) |source| {
-            const fault=try pipelines[source].aoipFault();
-            if(fault!=reportedAoipFault){
-                const path=try u.join(&.{out,"aoip-output-fault.json"});defer a.free(path);
-                try u.writeJson(path,.{.fault=fault,.captureAction="unchanged"});reportedAoipFault=fault;
+        if (aoip_source) |source| {
+            const fault = try pipelines[source].aoipFault();
+            if (fault != reportedAoipFault) {
+                const path = try u.join(&.{ out, "aoip-output-fault.json" });
+                defer a.free(path);
+                try u.writeJson(path, .{ .fault = fault, .captureAction = "unchanged" });
+                reportedAoipFault = fault;
             }
         }
-        if (audio) |session| { if (session.stream.snapshot().failure != null) break; }
-        if(wasapi) |*session| {
-            session.pollVolume();
-            session.report(wasapi_report,wasapi_profile.?.endpointId,@intCast(wasapi_source)) catch {};
-            if(session.failed())break;
+        if (audio) |session| {
+            if (session.stream.snapshot().failure != null) break;
         }
-        if(pcm) |*session| session.report(out,pcm_settings.?) catch {};
+        if (wasapi) |*session| {
+            session.pollVolume();
+            session.report(wasapi_report, wasapi_profile.?.endpointId, @intCast(wasapi_source)) catch {};
+            if (session.failed()) break;
+        }
+        if (pcm) |*session| session.report(out, pcm_settings.?) catch {};
         if (receiver.failed(receiver.handle) != 0) break;
         if (snapshot) |read| {
             const now = c.GetTickCount64();
@@ -654,9 +661,9 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     }
     if (pcm) |*session| session.stopAndFinish();
     try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out);
-    if(wasapi) |*session| {
+    if (wasapi) |*session| {
         try session.drain();
-        if(session.failed())return error.WasapiOutputFailed;
+        if (session.failed()) return error.WasapiOutputFailed;
     }
     if (audio) |session| {
         session.finish();
@@ -667,7 +674,6 @@ fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridg
     // Never free a mapping/renderer until Hook stop and receiver join are proven.
     var stats: ?std.json.Parsed(u.Value) = null;
     while (stats == null) {
-
         if ((try u.processIdentity(hook.pid)) != hook.config.target_created) break;
         var result = hook.call("stop") catch {
             var inventory = u.modules(hook.pid) catch {
@@ -713,7 +719,7 @@ fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridg
     defer report.deinit();
     try receiver.close();
     recorder.stop.store(true, .release);
-    if(recordThread.*) |worker| worker.join();
+    if (recordThread.*) |worker| worker.join();
     // Renderer finish joins its producer; drain EOS from still-live tap handles
     // only after the bridge thread has joined, before destroying each pipeline.
     bridge.socket = c.socket(c.AF_INET, c.SOCK_DGRAM, c.IPPROTO_UDP);

@@ -12,8 +12,8 @@ the C side may use the path. `address` means only the addresses are known (no
 image): the path stays disabled because the prologue cannot be verified.
 `unavailable` means the symbols or the displacement instruction were missing.
 """
+
 import argparse
-import json
 import os
 import struct
 import sys
@@ -23,11 +23,15 @@ import layout
 import pdb_symbols
 import resolve
 
-ENTRY = ("?GetInputDataPointer@?$CCrossProcessServerInputEndpoint@UStaticControlData_V1@@"
-         "UVolatileControlData_V0@@UControlData_V1@@@@UEAAXPEAUAPO_CONNECTION_PROPERTY@@PEAUAE_CURRENT_POSITION@@@Z")
-VTABLE = ("??_7?$CComObject@V?$CCrossProcessServerInputEndpoint@UStaticControlData_V1@@"
-          "UVolatileControlData_V0@@UControlData_V1@@@@@ATL@@6B?$CCrossProcessInputEndpoint@"
-          "UStaticControlData_V1@@UVolatileControlData_V0@@UControlData_V1@@@@@")
+ENTRY = (
+    "?GetInputDataPointer@?$CCrossProcessServerInputEndpoint@UStaticControlData_V1@@"
+    "UVolatileControlData_V0@@UControlData_V1@@@@UEAAXPEAUAPO_CONNECTION_PROPERTY@@PEAUAE_CURRENT_POSITION@@@Z"
+)
+VTABLE = (
+    "??_7?$CComObject@V?$CCrossProcessServerInputEndpoint@UStaticControlData_V1@@"
+    "UVolatileControlData_V0@@UControlData_V1@@@@@ATL@@6B?$CCrossProcessInputEndpoint@"
+    "UStaticControlData_V1@@UVolatileControlData_V0@@UControlData_V1@@@@@"
+)
 CONTRACT = "rcx-0x1E0"
 BASE_DISP = 0xFFFFFE20  # -0x1E0 as a little-endian disp32
 PROLOGUE_BYTES = 32
@@ -45,7 +49,7 @@ def base_disp(pe, entry_rva):
         vsize, vaddr, rawsize, rawptr = struct.unpack_from("<IIII", pe, o + 8)
         if vaddr <= entry_rva < vaddr + max(vsize, rawsize):
             start = rawptr + (entry_rva - vaddr)
-            body = pe[start:start + 0x200]
+            body = pe[start : start + 0x200]
             for j in range(2, len(body) - 6):
                 if body[j - 2] == 0x8D and (body[j - 1] & 0xC7) == 0x81:
                     disp = struct.unpack_from("<i", body, j)[0]
@@ -60,8 +64,14 @@ ENTRY_PREFIXES = (
     "?GetInputDataPointer@CCrossProcessServerInputEndpoint@@",
 )
 VTABLE_PREFIXES = (
-    ("??_7?$CComObject@V?$CCrossProcessServerInputEndpoint@", "6B?$CCrossProcessInputEndpoint@"),
-    ("??_7?$CComObject@VCCrossProcessServerInputEndpoint@@", "6BCCrossProcessInputEndpoint@"),
+    (
+        "??_7?$CComObject@V?$CCrossProcessServerInputEndpoint@",
+        "6B?$CCrossProcessInputEndpoint@",
+    ),
+    (
+        "??_7?$CComObject@VCCrossProcessServerInputEndpoint@@",
+        "6BCCrossProcessInputEndpoint@",
+    ),
 )
 VTABLE_PREFIX = "??_7?$CComObject@V?$CCrossProcessServerInputEndpoint@"
 VTABLE_MARK = "6B?$CCrossProcessInputEndpoint@"
@@ -79,13 +89,24 @@ def pcm_section(publics, sections, pe, entry_rva):
     found = layout.address_level(publics, sections, spec)
     if found["missing"]:
         # Template instantiations differ between builds; fall back to the prefix.
-        entry_hit = next((h for h in (by_prefix(publics, p) for p in ENTRY_PREFIXES) if h), None)
-        vtable_hit = next((h for h in (by_prefix(publics, p, m) for p, m in VTABLE_PREFIXES) if h), None)
+        entry_hit = next(
+            (h for h in (by_prefix(publics, p) for p in ENTRY_PREFIXES) if h), None
+        )
+        vtable_hit = next(
+            (h for h in (by_prefix(publics, p, m) for p, m in VTABLE_PREFIXES) if h),
+            None,
+        )
         if entry_hit and vtable_hit:
-            found = {"entryRva": layout.rva_of(sections, *entry_hit),
-                     "vtableRva": [layout.rva_of(sections, *vtable_hit)], "missing": []}
+            found = {
+                "entryRva": layout.rva_of(sections, *entry_hit),
+                "vtableRva": [layout.rva_of(sections, *vtable_hit)],
+                "missing": [],
+            }
         else:
-            return {"level": "unavailable", "reason": "symbols missing: %s" % found["missing"]}
+            return {
+                "level": "unavailable",
+                "reason": "symbols missing: %s" % found["missing"],
+            }
     section = {
         "getInputRva": found["entryRva"],
         "inputVtableRva": found["vtableRva"][0],
@@ -114,7 +135,13 @@ def merge_pcm(existing, computed):
     values are refreshed.
     """
     merged = dict(existing)
-    for field in ("getInputRva", "inputVtableRva", "contract", "baseOffset", "prologue"):
+    for field in (
+        "getInputRva",
+        "inputVtableRva",
+        "contract",
+        "baseOffset",
+        "prologue",
+    ):
         if field in computed:
             merged[field] = computed[field]
     if existing.get("closed"):
@@ -131,8 +158,12 @@ def merge_pcm(existing, computed):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", action="append", default=[], help="audiodg.exe (repeatable)")
-    parser.add_argument("--table", default="modules/native-capture/profiles/capture-profiles.json")
+    parser.add_argument(
+        "--exe", action="append", default=[], help="audiodg.exe (repeatable)"
+    )
+    parser.add_argument(
+        "--table", default="modules/native-capture/profiles/capture-profiles.json"
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     table = resolve.load_table(args.table)
@@ -141,7 +172,12 @@ def main(argv=None):
         try:
             guid, age, name, pe = pdb_symbols.read_rsds(exe)
             key = guid + format(age, "X")
-            pdb = resolve.fetch_pdb(guid, age, name, os.path.join(os.environ.get("TEMP", "."), "nsp-pdb-cache"))
+            pdb = resolve.fetch_pdb(
+                guid,
+                age,
+                name,
+                os.path.join(os.environ.get("TEMP", "."), "nsp-pdb-cache"),
+            )
             stream = pdb_symbols._msf_streams(pdb)
             sections = layout.sections_from_pdb(stream)
             publics = pdb_symbols.public_symbols(pdb)
@@ -150,10 +186,14 @@ def main(argv=None):
                 print("SKIP %s: not in members" % key)
                 continue
             existing = table["layouts"][lid].get("pcm", {})
-            computed = pcm_section(publics, sections, pe,
-                                   table["layouts"][lid]["capture"]["entryRva"])
+            computed = pcm_section(
+                publics, sections, pe, table["layouts"][lid]["capture"]["entryRva"]
+            )
             table["layouts"][lid]["pcm"] = merge_pcm(existing, computed)
-            print("OK   %s -> %s pcm=%s" % (key, lid, table["layouts"][lid]["pcm"]["level"]))
+            print(
+                "OK   %s -> %s pcm=%s"
+                % (key, lid, table["layouts"][lid]["pcm"]["level"])
+            )
         except Exception as exc:  # noqa: BLE001
             print("FAIL %s: %s" % (exe, exc))
             failures += 1

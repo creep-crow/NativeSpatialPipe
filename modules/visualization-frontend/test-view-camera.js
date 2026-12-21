@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {projectViewPoint,namedView,dragView} from './view-camera.js';
+import {projectViewPoint,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 
 const start={yaw:.72,tilt:.38,zoom:1.1,toiletHeight:.27};
 assert(dragView(start,50,0).yaw<start.yaw,'right drag reverses yaw');
@@ -60,4 +60,29 @@ for(const radius of [.01,.2,1,2]){
   assert(projectViewPoint([0,radius,0],diagonal,1.5)[1]>0,'default diagonal: up axis points up');
   assert(projectViewPoint([0,0,-radius],diagonal,1.5)[1]>0,'default diagonal: forward projects toward screen-top');
 }
+// Keyboard orbit and zoom helpers.
+const orbitLeft=keyboardOrbitView(start,'ArrowLeft',false);
+const orbitRight=keyboardOrbitView(start,'ArrowRight',false);
+const orbitUp=keyboardOrbitView(start,'ArrowUp',false);
+const orbitDown=keyboardOrbitView(start,'ArrowDown',false);
+assert(orbitLeft.yaw>start.yaw&&orbitLeft.tilt===start.tilt,'ArrowLeft orbits left');
+assert(orbitRight.yaw<start.yaw&&orbitRight.tilt===start.tilt,'ArrowRight orbits right');
+assert(orbitUp.tilt>start.tilt&&orbitUp.yaw===start.yaw,'ArrowUp tilts up');
+assert(orbitDown.tilt<start.tilt&&orbitDown.yaw===start.yaw,'ArrowDown tilts down');
+const orbitLeftFast=keyboardOrbitView(start,'ArrowLeft',true);
+assert(Math.abs(orbitLeftFast.yaw-start.yaw)>Math.abs(orbitLeft.yaw-start.yaw),'Shift+ArrowLeft uses a larger rotation step');
+const orbitUpFast=keyboardOrbitView(start,'ArrowUp',true);
+assert(Math.abs(orbitUpFast.tilt-start.tilt)>Math.abs(orbitUp.tilt-start.tilt),'Shift+ArrowUp uses a larger tilt step');
+assert.equal(keyboardOrbitView({yaw:0,tilt:Math.PI/2},'ArrowUp',true).tilt,Math.PI/2,'ArrowUp clamps tilt at +PI/2');
+assert.equal(keyboardOrbitView({yaw:0,tilt:-Math.PI/2},'ArrowDown',true).tilt,-Math.PI/2,'ArrowDown clamps tilt at -PI/2');
+assert.equal(keyboardOrbitView(start,'r',false),null,'non-arrow key returns null from keyboardOrbitView');
+const zoomInPlus=keyboardZoomView(start,'+');
+const zoomInEquals=keyboardZoomView(start,'=');
+const zoomOutMinus=keyboardZoomView(start,'-');
+const zoomOutUnderscore=keyboardZoomView(start,'_');
+assert(zoomInPlus.zoom>start.zoom&&zoomInPlus.zoom===zoomInEquals.zoom,'+ and = zoom in equally');
+assert(zoomOutMinus.zoom<start.zoom&&zoomOutMinus.zoom===zoomOutUnderscore.zoom,'- and _ zoom out equally');
+assert.equal(keyboardZoomView({zoom:1.8},'+').zoom,1.8,'zoom in clamps at 1.8');
+assert.equal(keyboardZoomView({zoom:.05},'-').zoom,.05,'zoom out clamps at 0.05');
+assert.equal(keyboardZoomView(start,'0'),null,'non-zoom key returns null from keyboardZoomView');
 console.log('view camera tests passed');

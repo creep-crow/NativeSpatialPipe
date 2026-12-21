@@ -8,10 +8,21 @@ repository permissions.
 
 ## Jobs and inputs
 
-The workflow pins its actions by commit and prepares the recorded LLVM-MinGW,
-Zig and Rust toolchains, MinHook and patched ROAR 1.1 sources. Cargo fetch and
-build use lockfiles and the same registry configuration. Builds then use their
-prepared offline cache.
+A fast Linux workflow (`.github/workflows/lint.yml`) runs on `ubuntu-latest`
+with commit-pinned actions and read-only permissions to enforce `ruff check`,
+`ruff format --check`, `node --check` on `modules/visualization-frontend/*.js`,
+`tools/Check-MarkdownEncoding.py`, `pre-commit run --all-files`, and
+`tools/ci/Verify-Candidate.py` without waiting for the Windows build.
+
+The Windows workflow pins its actions by commit and prepares the recorded
+LLVM-MinGW, Zig and Rust toolchains (including `rustfmt` and `clippy`), MinHook
+and patched ROAR 1.1 sources. Cargo fetch and build use lockfiles and the same
+registry configuration. Before building, `tools/ci/Lint-Windows.ps1` enforces
+`cargo fmt --check`, `cargo clippy --no-deps --locked --offline -- -D warnings`
+on the first-party Cargo manifests, `zig fmt --check` on
+`modules/zig-scheduler`, and PowerShell syntax checks on first-party `.ps1`
+scripts. Builds then use their prepared offline cache. Local equivalents for
+every CI check are documented in [AGENTS.md](../AGENTS.md).
 
 The job builds the core product, MFT, PCM, browser backend and WASAPI, then
 FreeSurround 480/240. It runs the source/boundary and Markdown checks, FSA

@@ -44,11 +44,7 @@ pub(crate) struct ReleasedLane {
 }
 
 impl PreparedLane {
-    pub(crate) fn new(
-        kind: LaneKind,
-        lane: usize,
-        frames: usize,
-    ) -> Result<Self, StorageError> {
+    pub(crate) fn new(kind: LaneKind, lane: usize, frames: usize) -> Result<Self, StorageError> {
         if lane >= LANES {
             return Err(StorageError::InvalidLane);
         }
@@ -60,11 +56,7 @@ impl PreparedLane {
     }
 
     /// Clear and retarget returned storage on the control thread.
-    pub(crate) fn recycle_as(
-        &mut self,
-        kind: LaneKind,
-        lane: usize,
-    ) -> Result<(), StorageError> {
+    pub(crate) fn recycle_as(&mut self, kind: LaneKind, lane: usize) -> Result<(), StorageError> {
         if lane >= LANES {
             return Err(StorageError::InvalidLane);
         }
@@ -138,14 +130,19 @@ impl CompactStorage {
             LaneKind::Pcm => self.pcm[lane].is_some(),
         };
         let lease = &mut self.leases(kind)[lane];
-        if lease.generation > generation || (lease.generation != 0 && !lease.active && lease.generation == generation) {
+        if lease.generation > generation
+            || (lease.generation != 0 && !lease.active && lease.generation == generation)
+        {
             return Admission::Stale;
         }
         let changed = lease.generation != generation;
         if changed && lease.active {
             return Admission::Stale;
         }
-        *lease = LaneLease { generation, active: true };
+        *lease = LaneLease {
+            generation,
+            active: true,
+        };
         if ready {
             Admission::Ready
         } else if changed {
@@ -208,7 +205,9 @@ impl CompactStorage {
         let mut retired_objects = 0;
         if kind == LaneKind::Bed {
             for (slot, entry) in self.objects.iter_mut().enumerate() {
-                if let Some(key) = *entry && key.lane == lane {
+                if let Some(key) = *entry
+                    && key.lane == lane
+                {
                     *entry = None;
                     self.lookup[key.lane][key.source_slot] = 0;
                     retired_objects |= 1 << slot;
@@ -216,7 +215,11 @@ impl CompactStorage {
             }
         }
         Some(ReleasedLane {
-            prepared: PreparedLane { kind, lane, samples },
+            prepared: PreparedLane {
+                kind,
+                lane,
+                samples,
+            },
             retired_objects,
         })
     }
@@ -301,7 +304,9 @@ impl CompactStorage {
         }
         let mut free = !surviving;
         for (slot, entry) in self.objects.iter_mut().enumerate() {
-            if free & (1 << slot) != 0 && let Some(old) = entry.take() {
+            if free & (1 << slot) != 0
+                && let Some(old) = entry.take()
+            {
                 self.lookup[old.lane][old.source_slot] = 0;
             }
         }
@@ -330,10 +335,18 @@ mod tests {
             for lane in 0..LANES {
                 assert_eq!(storage.lane_mut(kind, lane).is_some(), lane < INITIAL_LANES);
             }
-            assert!(storage.install_lane(PreparedLane::new(kind, 4, 480).unwrap()).is_ok());
+            assert!(
+                storage
+                    .install_lane(PreparedLane::new(kind, 4, 480).unwrap())
+                    .is_ok()
+            );
             assert_eq!(storage.lane_mut(kind, 4).unwrap().len(), 12 * 480);
             assert!(storage.lane_mut(kind, 5).is_none());
-            assert!(storage.install_lane(PreparedLane::new(kind, 5, 64).unwrap()).is_err());
+            assert!(
+                storage
+                    .install_lane(PreparedLane::new(kind, 5, 64).unwrap())
+                    .is_err()
+            );
             assert!(PreparedLane::new(kind, 8, 480).is_err());
         }
         let (pcm, mix) = storage.lane_and_mix_mut(LaneKind::Pcm, 4).unwrap();
@@ -368,9 +381,19 @@ mod tests {
     fn releasing_a_bed_retires_only_its_objects_and_frees_their_slots() {
         let mut storage = CompactStorage::new(480);
         let mut assignments = [0; OBJECTS];
-        let leaving = ObjectKey { lane: 0, source_slot: 159, generation: 1 };
-        let staying = ObjectKey { lane: 1, source_slot: 159, generation: 1 };
-        storage.reconcile_objects(&[leaving, staying], &mut assignments).unwrap();
+        let leaving = ObjectKey {
+            lane: 0,
+            source_slot: 159,
+            generation: 1,
+        };
+        let staying = ObjectKey {
+            lane: 1,
+            source_slot: 159,
+            generation: 1,
+        };
+        storage
+            .reconcile_objects(&[leaving, staying], &mut assignments)
+            .unwrap();
         let free = assignments[0];
         let stable = assignments[1];
         let pcm = storage.release_lane(LaneKind::Pcm, 0).unwrap();
@@ -387,8 +410,14 @@ mod tests {
         assert_eq!(storage.object(stable), Some(staying));
         bed.prepared.recycle_as(LaneKind::Bed, 7).unwrap();
         assert!(storage.install_lane(bed.prepared).is_ok());
-        let entering = ObjectKey { lane: 7, generation: 2, ..leaving };
-        storage.reconcile_objects(&[staying, entering], &mut assignments).unwrap();
+        let entering = ObjectKey {
+            lane: 7,
+            generation: 2,
+            ..leaving
+        };
+        storage
+            .reconcile_objects(&[staying, entering], &mut assignments)
+            .unwrap();
         assert_eq!(assignments[..2], [stable, free]);
         assert_eq!(storage.object(free), Some(entering));
     }
@@ -397,7 +426,11 @@ mod tests {
     fn shared_budget_preserves_surviving_ids_through_full_pool_turnover() {
         let mut storage = CompactStorage::new(480);
         for lane in INITIAL_LANES..LANES {
-            assert!(storage.install_lane(PreparedLane::new(LaneKind::Bed, lane, 480).unwrap()).is_ok());
+            assert!(
+                storage
+                    .install_lane(PreparedLane::new(LaneKind::Bed, lane, 480).unwrap())
+                    .is_ok()
+            );
         }
         let mut assignments = [0; OBJECTS];
         let mut keys: [ObjectKey; OBJECTS] = std::array::from_fn(|i| ObjectKey {
@@ -429,7 +462,10 @@ mod tests {
             storage.reconcile_objects(&keys, &mut assignments),
             Err(StorageError::DuplicateObject)
         );
-        assert_ne!(storage.object(assignments[0]), storage.object(assignments[31]));
+        assert_ne!(
+            storage.object(assignments[0]),
+            storage.object(assignments[31])
+        );
     }
 }
 

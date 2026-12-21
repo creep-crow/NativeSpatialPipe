@@ -2,3 +2,6 @@
 licenses/* -whitespace
 PATENTS -whitespace
 *.patch -whitespace
+
+# Zig's formatter enforces LF line endings on all platforms.
+*.zig text eol=lf

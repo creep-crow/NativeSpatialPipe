@@ -13,26 +13,31 @@ pub fn validFormat(format: []const u8) bool {
 }
 
 test "hot output control writes only route intent and preserves capture session" {
-    var temp=std.testing.tmpDir(.{});defer temp.cleanup();
-    const home=try temp.dir.realpathAlloc(a,".");defer a.free(home);
-    const output=try u.join(&.{home,"sessions","route-test"});defer a.free(output);
-    var controller=Controller{.root=home,.home=home,.python="unused",.port=0,.telemetryPort=0,.state="running",
-        .session=.{.id="route-test",.outputDirectory=output,.config=.{},.ownerPid=123,.endpoint="fixture",.orchestratorPid=456,
-            .playback=.{.bridgeDll="C:\\fixture\\bridge.dll",.outputBackend="aoip",.aoip=.{.interfaceIp="192.168.50.1",.masterIp="192.168.50.2",.mac="f0d7afd04b1d"}}}};
-    var testRequest=try u.parse("{\"ownerPid\":123,\"sessionId\":\"route-test\",\"sourcePolicy\":\"fixed\",\"sourceStream\":1}");defer testRequest.deinit();
-    const response=try controller.command("select-output",testRequest.value);defer a.free(response);
-    const path=try u.join(&.{output,"observed","output-route-request.json"});defer a.free(path);
-    var route=try u.load(path);defer route.deinit();
-    try std.testing.expectEqual(@as(u64,1),try u.number(u.field(route.value,"sourceStream")));
-    try std.testing.expectEqualStrings("running",controller.state);
-    try std.testing.expectEqual(@as(u32,456),controller.session.?.orchestratorPid);
-    try std.testing.expectEqual(@as(u32,0),controller.session.?.playback.?.sourceStream);
-    try std.testing.expect(controller.process==null);
-    try testRequest.value.object.put("ownerPid",.{.integer=124});
-    try std.testing.expectError(error.OwnerConflict,controller.command("select-output",testRequest.value));
-    try testRequest.value.object.put("ownerPid",.{.integer=123});
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "route-test" });
+    defer a.free(output);
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0, .state = "running", .session = .{ .id = "route-test", .outputDirectory = output, .config = .{}, .ownerPid = 123, .endpoint = "fixture", .orchestratorPid = 456, .playback = .{ .bridgeDll = "C:\\fixture\\bridge.dll", .outputBackend = "aoip", .aoip = .{ .interfaceIp = "192.168.50.1", .masterIp = "192.168.50.2", .mac = "f0d7afd04b1d" } } } };
+    var testRequest = try u.parse("{\"ownerPid\":123,\"sessionId\":\"route-test\",\"sourcePolicy\":\"fixed\",\"sourceStream\":1}");
+    defer testRequest.deinit();
+    const response = try controller.command("select-output", testRequest.value);
+    defer a.free(response);
+    const path = try u.join(&.{ output, "observed", "output-route-request.json" });
+    defer a.free(path);
+    var route = try u.load(path);
+    defer route.deinit();
+    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(route.value, "sourceStream")));
+    try std.testing.expectEqualStrings("running", controller.state);
+    try std.testing.expectEqual(@as(u32, 456), controller.session.?.orchestratorPid);
+    try std.testing.expectEqual(@as(u32, 0), controller.session.?.playback.?.sourceStream);
+    try std.testing.expect(controller.process == null);
+    try testRequest.value.object.put("ownerPid", .{ .integer = 124 });
+    try std.testing.expectError(error.OwnerConflict, controller.command("select-output", testRequest.value));
+    try testRequest.value.object.put("ownerPid", .{ .integer = 123 });
     controller.session.?.playback.?.sourcePolicy = "unified";
-    try std.testing.expectError(error.OutputRouteUnavailable,controller.command("select-output",testRequest.value));
+    try std.testing.expectError(error.OutputRouteUnavailable, controller.command("select-output", testRequest.value));
 }
 const Playback = @import("desktop_playback.zig").Config;
 const Session = struct { playback: ?Playback = null, id: []const u8, outputDirectory: []const u8, config: Config, ownerPid: u32, endpoint: []const u8, orchestratorPid: u32 = 0, state: []const u8 = "starting", @"error": ?[]const u8 = null };
@@ -190,28 +195,30 @@ pub const Controller = struct {
             if (owner == 0) return error.OwnerRequired;
             var fields = value.object.iterator();
             while (fields.next()) |entry| {
-                if (!std.mem.eql(u8, entry.key_ptr.*, "ownerPid") and !std.mem.eql(u8, entry.key_ptr.*, "endpoint") and !std.mem.eql(u8, entry.key_ptr.*, "spatialFormat") and !std.mem.eql(u8,entry.key_ptr.*,"playback")) return error.UnsupportedSessionField;
+                if (!std.mem.eql(u8, entry.key_ptr.*, "ownerPid") and !std.mem.eql(u8, entry.key_ptr.*, "endpoint") and !std.mem.eql(u8, entry.key_ptr.*, "spatialFormat") and !std.mem.eql(u8, entry.key_ptr.*, "playback")) return error.UnsupportedSessionField;
             }
             var playback: ?Playback = null;
             var playback_owner: ?std.json.Parsed(Playback) = null;
-            defer if(playback_owner) |*parsed| parsed.deinit();
-            if (u.field(value,"playback") != .null) {
-                playback_owner = try std.json.parseFromValue(Playback,a,u.field(value,"playback"),.{.allocate=.alloc_always});
-                playback=playback_owner.?.value;
+            defer if (playback_owner) |*parsed| parsed.deinit();
+            if (u.field(value, "playback") != .null) {
+                playback_owner = try std.json.parseFromValue(Playback, a, u.field(value, "playback"), .{ .allocate = .alloc_always });
+                playback = playback_owner.?.value;
             }
             const endpoint = try u.string(u.field(value, "endpoint"));
             if (endpoint.len == 0) return error.EndpointRequired;
             if (playback) |*profile| {
                 try profile.resolvePcmInput(playback_owner.?.arena.allocator(), endpoint);
             }
-            const frontend = if (u.field(value,"spatialFormat") == .null) "WindowsSonic" else try u.string(u.field(value,"spatialFormat"));
+            const frontend = if (u.field(value, "spatialFormat") == .null) "WindowsSonic" else try u.string(u.field(value, "spatialFormat"));
             if (!validFormat(frontend)) return error.InvalidConfig;
             if (playback) |profile| try profile.validateSpatialFormat(frontend);
             if (std.mem.eql(u8, self.state, "running") or std.mem.eql(u8, self.state, "starting")) {
-                if (self.session.?.ownerPid != owner or !std.mem.eql(u8, self.session.?.endpoint, endpoint) or !std.mem.eql(u8,self.session.?.config.spatialFormat,frontend)) return error.OwnerConflict;
-                const prior=try u.json(self.session.?.playback);defer a.free(prior);
-                const requested=try u.json(playback);defer a.free(requested);
-                if(!std.mem.eql(u8,prior,requested)) return error.ActivePlaybackConfiguration;
+                if (self.session.?.ownerPid != owner or !std.mem.eql(u8, self.session.?.endpoint, endpoint) or !std.mem.eql(u8, self.session.?.config.spatialFormat, frontend)) return error.OwnerConflict;
+                const prior = try u.json(self.session.?.playback);
+                defer a.free(prior);
+                const requested = try u.json(playback);
+                defer a.free(requested);
+                if (!std.mem.eql(u8, prior, requested)) return error.ActivePlaybackConfiguration;
                 return self.status();
             }
             if (self.process != null or (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped"))) return error.RecoveryRequired;
@@ -222,10 +229,10 @@ pub const Controller = struct {
             self.state = "starting";
             self.err = null;
             self.session = .{ .playback = playback, .id = ident, .outputDirectory = output, .config = self.config, .ownerPid = owner, .endpoint = try a.dupe(u8, endpoint) };
-            if(self.playback_owner) |*prior| prior.deinit();
-            self.playback_owner=playback_owner;
-            playback_owner=null;
-            self.session.?.config.spatialFormat = try a.dupe(u8,frontend);
+            if (self.playback_owner) |*prior| prior.deinit();
+            self.playback_owner = playback_owner;
+            playback_owner = null;
+            self.session.?.config.spatialFormat = try a.dupe(u8, frontend);
             try self.save(); // Durable intent precedes endpoint and Hook effects.
             errdefer {
                 self.state = "faulted";
@@ -238,7 +245,9 @@ pub const Controller = struct {
             defer a.free(ready_wide);
             c.SetLastError(0);
             var ready_event: c.HANDLE = c.CreateEventW(null, c.TRUE, c.FALSE, ready_wide.ptr) orelse return error.ReadyEventCreate;
-            defer if (ready_event) |event| { _ = c.CloseHandle(event); };
+            defer if (ready_event) |event| {
+                _ = c.CloseHandle(event);
+            };
             if (c.GetLastError() == c.ERROR_ALREADY_EXISTS) return error.ReadyEventAlreadyExists;
             const script = try u.join(&.{ self.root, "modules/zig-scheduler/Run-GameTelemetry.ps1" });
             defer a.free(script);
@@ -258,9 +267,9 @@ pub const Controller = struct {
             if (playback) |settings| {
                 // The existing orchestrator requires a new output directory.
                 // Keep launch settings beside it until the orchestrator creates it.
-                const path=try u.fmt("{s}.playback.json",.{output});
-                try u.writeJson(path,settings);
-                try launchArgs.appendSlice(&.{"-PlaybackConfig",path});
+                const path = try u.fmt("{s}.playback.json", .{output});
+                try u.writeJson(path, settings);
+                try launchArgs.appendSlice(&.{ "-PlaybackConfig", path });
             }
             if (self.config.fullTiming) try launchArgs.append("-FullTiming");
             self.process = try u.spawnLog(launchArgs.items, log);
@@ -268,32 +277,36 @@ pub const Controller = struct {
             ready_event = null;
             self.session.?.orchestratorPid = self.process.?.pid;
             try self.save();
-        } else if(std.mem.eql(u8,action,"select-output")) {
-            const session=self.session orelse return error.NoOwnedSession;
-            if(!std.mem.eql(u8,self.state,"running"))return error.SessionNotRunning;
-            if(try u.number(u.field(value,"ownerPid"))!=session.ownerPid or
-                !std.mem.eql(u8,try u.string(u.field(value,"sessionId")),session.id))return error.OwnerConflict;
-            const profile=session.playback orelse return error.OutputRouteUnavailable;
-            if(!std.mem.eql(u8,profile.outputBackend,"aoip") or std.mem.eql(u8,profile.sourcePolicy,"unified"))return error.OutputRouteUnavailable;
-            const policy=try u.string(u.field(value,"sourcePolicy"));
-            if(!std.mem.eql(u8,policy,"active") and !std.mem.eql(u8,policy,"fixed"))return error.InvalidSourcePolicy;
-            const v=u.field(value,"sourceStream");
-            const source:?u64=if(v==.null) null else try u.number(v);
-            if(source) |i| {if(i>3)return error.InvalidOutputSource;}
-            const path=try u.join(&.{session.outputDirectory,"observed","output-route-request.json"});defer a.free(path);
-            var revision=c.GetTickCount64();
-            if(u.exists(path)){
-                var previous=try u.load(path);defer previous.deinit();
-                revision=@max(revision,(try u.number(u.field(previous.value,"revision")))+1);
+        } else if (std.mem.eql(u8, action, "select-output")) {
+            const session = self.session orelse return error.NoOwnedSession;
+            if (!std.mem.eql(u8, self.state, "running")) return error.SessionNotRunning;
+            if (try u.number(u.field(value, "ownerPid")) != session.ownerPid or
+                !std.mem.eql(u8, try u.string(u.field(value, "sessionId")), session.id)) return error.OwnerConflict;
+            const profile = session.playback orelse return error.OutputRouteUnavailable;
+            if (!std.mem.eql(u8, profile.outputBackend, "aoip") or std.mem.eql(u8, profile.sourcePolicy, "unified")) return error.OutputRouteUnavailable;
+            const policy = try u.string(u.field(value, "sourcePolicy"));
+            if (!std.mem.eql(u8, policy, "active") and !std.mem.eql(u8, policy, "fixed")) return error.InvalidSourcePolicy;
+            const v = u.field(value, "sourceStream");
+            const source: ?u64 = if (v == .null) null else try u.number(v);
+            if (source) |i| {
+                if (i > 3) return error.InvalidOutputSource;
             }
-            try u.writeJson(path,.{.revision=revision,.sourcePolicy=policy,.sourceStream=source});
+            const path = try u.join(&.{ session.outputDirectory, "observed", "output-route-request.json" });
+            defer a.free(path);
+            var revision = c.GetTickCount64();
+            if (u.exists(path)) {
+                var previous = try u.load(path);
+                defer previous.deinit();
+                revision = @max(revision, (try u.number(u.field(previous.value, "revision"))) + 1);
+            }
+            try u.writeJson(path, .{ .revision = revision, .sourcePolicy = policy, .sourceStream = source });
         } else if (std.mem.eql(u8, action, "stop-session")) {
             // Additive guarded stop for clients. Existing FSA requests retain
             // their original contract; clients must provide both owner and id.
-            if (u.field(value,"ownerPid") != .null or u.field(value,"sessionId") != .null) {
-                const session=self.session orelse return error.NoOwnedSession;
-                if ((try u.number(u.field(value,"ownerPid"))) != session.ownerPid or
-                    !std.mem.eql(u8,try u.string(u.field(value,"sessionId")),session.id)) return error.OwnerConflict;
+            if (u.field(value, "ownerPid") != .null or u.field(value, "sessionId") != .null) {
+                const session = self.session orelse return error.NoOwnedSession;
+                if ((try u.number(u.field(value, "ownerPid"))) != session.ownerPid or
+                    !std.mem.eql(u8, try u.string(u.field(value, "sessionId")), session.id)) return error.OwnerConflict;
             }
             if (self.process != null) {
                 const stop = try u.fmt("{s}.stop", .{self.session.?.outputDirectory});
@@ -308,10 +321,10 @@ pub const Controller = struct {
         } else if (std.mem.eql(u8, action, "recover")) {
             // Desktop recovery must not race into a different owner's session.
             // Existing FSA/CLI recovery without identity fields stays compatible.
-            if (u.field(value,"ownerPid") != .null or u.field(value,"sessionId") != .null) {
-                const session=self.session orelse return error.NoOwnedSession;
-                if ((try u.number(u.field(value,"ownerPid"))) != session.ownerPid or
-                    !std.mem.eql(u8,try u.string(u.field(value,"sessionId")),session.id)) return error.OwnerConflict;
+            if (u.field(value, "ownerPid") != .null or u.field(value, "sessionId") != .null) {
+                const session = self.session orelse return error.NoOwnedSession;
+                if ((try u.number(u.field(value, "ownerPid"))) != session.ownerPid or
+                    !std.mem.eql(u8, try u.string(u.field(value, "sessionId")), session.id)) return error.OwnerConflict;
             }
             if (self.process != null or !self.reportClean(true)) return error.StopEvidenceRequired;
             const prior_state = self.state;
@@ -464,7 +477,9 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     var server = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{ .force_nonblocking = true });
     defer server.deinit();
     var controller = try Controller.init(root, home, u.option(args, "--python") orelse "python.exe", server.listen_address.getPort(), try std.fmt.parseInt(u16, u.option(args, "--telemetry-port") orelse "8766", 10));
-    defer if (controller.ready_event) |event| { _ = c.CloseHandle(event); };
+    defer if (controller.ready_event) |event| {
+        _ = c.CloseHandle(event);
+    };
     var nonce: [32]u8 = undefined;
     std.crypto.random.bytes(&nonce);
     const token = try u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&nonce)});
@@ -604,7 +619,6 @@ pub fn request(home: []const u8, action: []const u8, value: anytype) ![]u8 {
     }
 }
 
-
 test "replacement backend retires an orphan and repeated recovery has consistent status" {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
@@ -612,13 +626,13 @@ test "replacement backend retires an orphan and repeated recovery has consistent
     defer a.free(home);
     try temp.dir.makePath("observed");
     const dead: u32 = 0xfffffffc;
-    const session_path = try u.join(&.{home, "session.json"});
+    const session_path = try u.join(&.{ home, "session.json" });
     defer a.free(session_path);
-    try u.writeJson(session_path, .{.id="reboot", .outputDirectory=home, .ownerPid=dead, .orchestratorPid=dead, .endpoint="fixture", .state="running"});
-    const marker = try u.join(&.{home, "observed/hook-session.json"});
+    try u.writeJson(session_path, .{ .id = "reboot", .outputDirectory = home, .ownerPid = dead, .orchestratorPid = dead, .endpoint = "fixture", .state = "running" });
+    const marker = try u.join(&.{ home, "observed/hook-session.json" });
     defer a.free(marker);
-    try u.writeJson(marker, .{.hookGeneration=2, .pid=dead, .created=@as(u64,1)});
-    const config_path = try u.join(&.{home, "observed/hook-config-test.bin"});
+    try u.writeJson(marker, .{ .hookGeneration = 2, .pid = dead, .created = @as(u64, 1) });
+    const config_path = try u.join(&.{ home, "observed/hook-config-test.bin" });
     defer a.free(config_path);
     var config = std.mem.zeroes(c.HookConfig);
     config.magic = c.NSP_HOOK_MAGIC;
@@ -626,102 +640,110 @@ test "replacement backend retires an orphan and repeated recovery has consistent
     config.host_pid = dead;
     config.target_created = 1;
     try u.write(config_path, std.mem.asBytes(&config));
-    const runtime = try u.join(&.{home, "runtime.json"});
+    const runtime = try u.join(&.{ home, "runtime.json" });
     defer a.free(runtime);
-    try u.writeJson(runtime, .{.pid=c.GetCurrentProcessId(), .scheduler="zig"});
-    var controller = try Controller.init(home,home,"unused",0,0);
+    try u.writeJson(runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig" });
+    var controller = try Controller.init(home, home, "unused", 0, 0);
     const Audio = struct {
-        fn absent() anyerror!u32 { return error.NoAudioHost; }
+        fn absent() anyerror!u32 {
+            return error.NoAudioHost;
+        }
     };
     controller.audioPid = Audio.absent;
     try std.testing.expectEqualStrings("recovery-required", controller.state);
     var empty = try u.parse("{}");
     defer empty.deinit();
     // Stop has no owned child after a restart. Recovery must still work.
-    try std.testing.expectError(error.OwnershipUnknown, controller.command("stop-session",empty.value));
+    try std.testing.expectError(error.OwnershipUnknown, controller.command("stop-session", empty.value));
     config.host_pid = c.GetCurrentProcessId();
     try u.write(config_path, std.mem.asBytes(&config));
-    try std.testing.expectError(error.StopEvidenceRequired, controller.command("recover",empty.value));
+    try std.testing.expectError(error.StopEvidenceRequired, controller.command("recover", empty.value));
     config.host_pid = dead;
     try u.write(config_path, std.mem.asBytes(&config));
     var wrong = try u.parse("{\"ownerPid\":1,\"sessionId\":\"other\"}");
     defer wrong.deinit();
-    try std.testing.expectError(error.OwnerConflict,controller.command("recover",wrong.value));
+    try std.testing.expectError(error.OwnerConflict, controller.command("recover", wrong.value));
     const started = c.GetTickCount64();
-    const recovered = try controller.command("recover",empty.value);
+    const recovered = try controller.command("recover", empty.value);
     defer a.free(recovered);
     var readback = try u.parse(recovered);
     defer readback.deinit();
-    try std.testing.expectEqualStrings("stopped",try u.string(u.field(readback.value,"sessionState")));
-    try std.testing.expect(u.field(readback.value,"error") == .null);
-    const repeated = try controller.command("recover",empty.value);
+    try std.testing.expectEqualStrings("stopped", try u.string(u.field(readback.value, "sessionState")));
+    try std.testing.expect(u.field(readback.value, "error") == .null);
+    const repeated = try controller.command("recover", empty.value);
     defer a.free(repeated);
-    const status = try controller.command("status",empty.value);
+    const status = try controller.command("status", empty.value);
     defer a.free(status);
     var observed = try u.parse(status);
     defer observed.deinit();
-    try std.testing.expectEqualStrings("stopped",try u.string(u.field(observed.value,"sessionState")));
+    try std.testing.expectEqualStrings("stopped", try u.string(u.field(observed.value, "sessionState")));
     var saved = try u.load(session_path);
     defer saved.deinit();
-    try std.testing.expectEqualStrings("stopped",try u.string(u.field(saved.value,"state")));
-    const report = try u.join(&.{home,"endpoint.json"});
+    try std.testing.expectEqualStrings("stopped", try u.string(u.field(saved.value, "state")));
+    const report = try u.join(&.{ home, "endpoint.json" });
     defer a.free(report);
     try std.testing.expect(!u.exists(report));
-    const restarted = try Controller.init(home,home,"unused",0,0);
-    try std.testing.expectEqualStrings("idle",restarted.state);
-    std.debug.print("orphan recovery and repeated state readback: {d} ms\n", .{c.GetTickCount64()-started});
+    const restarted = try Controller.init(home, home, "unused", 0, 0);
+    try std.testing.expectEqualStrings("idle", restarted.state);
+    std.debug.print("orphan recovery and repeated state readback: {d} ms\n", .{c.GetTickCount64() - started});
 
     // Exercise the actual control adapter against a replacement HTTP backend.
     // The owned fixture supplies audio-host absence without touching real audio.
-    const lock_path = try u.join(&.{home,"owner.lock"});
+    const lock_path = try u.join(&.{ home, "owner.lock" });
     defer a.free(lock_path);
     const wide = try u.wide(lock_path);
     defer a.free(wide);
-    const lock = c.CreateFileW(wide.ptr,c.GENERIC_READ | c.GENERIC_WRITE,0,null,c.OPEN_ALWAYS,c.FILE_ATTRIBUTE_NORMAL,null);
+    const lock = c.CreateFileW(wide.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
     try std.testing.expect(lock != c.INVALID_HANDLE_VALUE);
     defer _ = c.CloseHandle(lock);
-    var server = try (try std.net.Address.parseIp4("127.0.0.1",0)).listen(.{.force_nonblocking=true});
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
     defer server.deinit();
-    try u.writeJson(runtime,.{.pid=c.GetCurrentProcessId(),.scheduler="zig",.port=server.listen_address.getPort(),.token="owned-test"});
+    try u.writeJson(runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .port = server.listen_address.getPort(), .token = "owned-test" });
     const Server = struct {
         fn run(listener: *std.net.Server, manager: *Controller, stop: *std.atomic.Value(bool)) void {
-            while(!stop.load(.acquire)) {
-                const connection = listener.accept() catch { c.Sleep(1); continue; };
+            while (!stop.load(.acquire)) {
+                const connection = listener.accept() catch {
+                    c.Sleep(1);
+                    continue;
+                };
                 defer connection.stream.close();
-                _ = handle(manager,connection.stream,"owned-test") catch {};
+                _ = handle(manager, connection.stream, "owned-test") catch {};
             }
         }
     };
-    for ([_][]const u8{"status","stop","emergency-stop","start"}) |mode| {
-        controller.state="recovery-required";
-        controller.err="Previous session requires confirmed stop and endpoint restore";
+    for ([_][]const u8{ "status", "stop", "emergency-stop", "start" }) |mode| {
+        controller.state = "recovery-required";
+        controller.err = "Previous session requires confirmed stop and endpoint restore";
         try controller.save();
         var stop = std.atomic.Value(bool).init(false);
-        const thread = try std.Thread.spawn(.{},Server.run,.{&server,&controller,&stop});
-        defer { stop.store(true,.release); thread.join(); }
+        const thread = try std.Thread.spawn(.{}, Server.run, .{ &server, &controller, &stop });
+        defer {
+            stop.store(true, .release);
+            thread.join();
+        }
         const before = std.time.nanoTimestamp();
-        if (std.mem.eql(u8,mode,"start")) {
+        if (std.mem.eql(u8, mode, "start")) {
             // An invalid new format stops before audio effects, after recovery.
-            try std.testing.expectEqual(@as(u8,20),try @import("control.zig").run(&.{"scheduler",mode,"--owner-pid","1","--endpoint","fixture","--spatial-format","InvalidFormat"},home,home));
-            const failure_path = try u.join(&.{home,"last-error.json"});
+            try std.testing.expectEqual(@as(u8, 20), try @import("control.zig").run(&.{ "scheduler", mode, "--owner-pid", "1", "--endpoint", "fixture", "--spatial-format", "InvalidFormat" }, home, home));
+            const failure_path = try u.join(&.{ home, "last-error.json" });
             defer a.free(failure_path);
             var failure = try u.load(failure_path);
             defer failure.deinit();
-            try std.testing.expectEqualStrings("InvalidConfig",try u.string(u.field(failure.value,"error")));
+            try std.testing.expectEqualStrings("InvalidConfig", try u.string(u.field(failure.value, "error")));
         } else {
-            try std.testing.expectEqual(@as(u8,10),try @import("control.zig").run(&.{"scheduler",mode,"--request-id","owned-recovery"},home,home));
+            try std.testing.expectEqual(@as(u8, 10), try @import("control.zig").run(&.{ "scheduler", mode, "--request-id", "owned-recovery" }, home, home));
         }
-        for (0..3) |_| try std.testing.expectEqual(@as(u8,10),try @import("control.zig").run(&.{"scheduler","status"},home,home));
-        const latest = try request(home,"status",struct{}{});
+        for (0..3) |_| try std.testing.expectEqual(@as(u8, 10), try @import("control.zig").run(&.{ "scheduler", "status" }, home, home));
+        const latest = try request(home, "status", struct {}{});
         defer a.free(latest);
         var checked = try u.parse(latest);
         defer checked.deinit();
-        try std.testing.expectEqualStrings("stopped",try u.string(u.field(checked.value,"sessionState")));
-        try std.testing.expect(u.field(checked.value,"error") == .null);
+        try std.testing.expectEqualStrings("stopped", try u.string(u.field(checked.value, "sessionState")));
+        try std.testing.expect(u.field(checked.value, "error") == .null);
         var disk = try u.load(session_path);
         defer disk.deinit();
-        try std.testing.expectEqualStrings("stopped",try u.string(u.field(disk.value,"state")));
-        std.debug.print("{s} recovery + 3 adapter reads + backend read: {d} us\n", .{mode,@divTrunc(std.time.nanoTimestamp()-before,1000)});
+        try std.testing.expectEqualStrings("stopped", try u.string(u.field(disk.value, "state")));
+        std.debug.print("{s} recovery + 3 adapter reads + backend read: {d} us\n", .{ mode, @divTrunc(std.time.nanoTimestamp() - before, 1000) });
     }
 }
 

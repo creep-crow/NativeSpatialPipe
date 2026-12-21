@@ -32,7 +32,7 @@ pub fn main() !void {
     config.rebuffer_timeout_ms = 30;
     config.startup_timeout_ms = 30;
     config.max_rebuffers = 1;
-    if (drain_stall) config.drain_timeout_ms=30;
+    if (drain_stall) config.drain_timeout_ms = 30;
     if (std.mem.eql(u8, scenario, "tail")) {
         config.processing.delay_frames[0] = 7;
         config.processing.limiter = true;
@@ -52,14 +52,17 @@ pub fn main() !void {
     if (idle_start) {
         var waiting = try std.time.Timer.start();
         while (waiting.read() < 80 * std.time.ns_per_ms) {
-            tick(1);std.time.sleep(std.time.ns_per_ms);
+            tick(1);
+            std.time.sleep(std.time.ns_per_ms);
             try failUnless(session.stream.snapshot().failure == null);
         }
-        const idle=session.stream.snapshot();
-        try failUnless(idle.state==.waiting and idle.received_frames==0 and idle.source_frame==0 and idle.callbacks>0);
-        const count=copy(null,0);const samples=try a.alloc(f32,@intCast(count));defer a.free(samples);
-        try failUnless(copy(samples.ptr,count)==count);
-        for(samples) |sample| try failUnless(sample==0);
+        const idle = session.stream.snapshot();
+        try failUnless(idle.state == .waiting and idle.received_frames == 0 and idle.source_frame == 0 and idle.callbacks > 0);
+        const count = copy(null, 0);
+        const samples = try a.alloc(f32, @intCast(count));
+        defer a.free(samples);
+        try failUnless(copy(samples.ptr, count) == count);
+        for (samples) |sample| try failUnless(sample == 0);
     }
     for (0..@intCast(blocks)) |block| {
         for (types, 0..) |typ, ch| {
@@ -93,19 +96,21 @@ pub fn main() !void {
                 if (timer.read() > 3 * std.time.ns_per_s) return error.RebufferNotObserved;
             }
             if (idle_gap or repeat) {
-                const begin=copy(null,0);
-                const prior=session.stream.snapshot();
-                timer=try std.time.Timer.start();
+                const begin = copy(null, 0);
+                const prior = session.stream.snapshot();
+                timer = try std.time.Timer.start();
                 while (timer.read() < 80 * std.time.ns_per_ms) {
                     tick(1);
                     std.time.sleep(std.time.ns_per_ms);
-                    try failUnless(session.stream.snapshot().failure==null);
+                    try failUnless(session.stream.snapshot().failure == null);
                 }
-                const idle=session.stream.snapshot();
-                try failUnless(idle.state==.rebuffering and idle.callbacks>prior.callbacks and idle.submitted_frames==prior.submitted_frames);
-                const count=copy(null,0);const samples=try a.alloc(f32,@intCast(count));defer a.free(samples);
-                try failUnless(copy(samples.ptr,count)==count);
-                for(samples[@intCast(begin)..]) |sample| try failUnless(sample==0);
+                const idle = session.stream.snapshot();
+                try failUnless(idle.state == .rebuffering and idle.callbacks > prior.callbacks and idle.submitted_frames == prior.submitted_frames);
+                const count = copy(null, 0);
+                const samples = try a.alloc(f32, @intCast(count));
+                defer a.free(samples);
+                try failUnless(copy(samples.ptr, count) == count);
+                for (samples[@intCast(begin)..]) |sample| try failUnless(sample == 0);
             }
             if (session.stream.snapshot().failure != null) break;
         }
@@ -148,7 +153,7 @@ pub fn main() !void {
     if (!want_fault) try failUnless(status.state == .done and status.received_frames == blocks * 480 + @as(u64, if (args.len == 6) 512 else 0));
     if (std.mem.eql(u8, scenario, "rebuffer") or std.mem.eql(u8, scenario, "rebuffer-sync")) try failUnless(status.rebuffers == 1 and status.rebuffer_wait_ns > 0);
     if (repeat) try failUnless(status.rebuffers >= 3 and status.rebuffers > config.max_rebuffers);
-    if (drain_stall) try failUnless(status.failure.?==error.OutputTimeout);
+    if (drain_stall) try failUnless(status.failure.? == error.OutputTimeout);
     const size = copy(null, 0);
     const recorded = try a.alloc(f32, @intCast(size));
     defer a.free(recorded);
@@ -156,7 +161,7 @@ pub fn main() !void {
     const captured_path = try std.fs.path.join(a, &.{ out, "callback.f32" });
     defer a.free(captured_path);
     try std.fs.cwd().writeFile(.{ .sub_path = captured_path, .data = std.mem.sliceAsBytes(recorded) });
-    if (!want_fault and !config.clock_sync and blocks>0) {
+    if (!want_fault and !config.clock_sync and blocks > 0) {
         const raw = try std.fs.cwd().readFileAlloc(a, pcm_path, (16 * 480 + 512) * 12 * 4);
         defer a.free(raw);
         const expected = try a.alloc(f32, raw.len / 4);
@@ -203,5 +208,5 @@ pub fn main() !void {
     defer a.free(report);
     const file = try std.fs.cwd().createFile(report, .{});
     defer file.close();
-    try std.json.stringify(.{ .scenario = scenario, .passed = true, .state = @tagName(status.state), .receivedFrames = status.received_frames, .submittedFrames = status.submitted_frames, .callbacks = status.callbacks, .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers, .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null), .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames, .calibrationMaxFrames = status.calibration_max_frames, .lookaheadFrames = status.lookahead_frames, .poolBlocksReceived=status.pool_blocks_received,.poolBlocksReleased=status.pool_blocks_released,.dspTailFrames=status.dsp_tail_frames, .prebufferFrames = status.prebuffer_frames, .rebufferWaitNs = status.rebuffer_wait_ns, .exactPcmCompared = !want_fault and !config.clock_sync and blocks>0, .scope = "Owned renderer pipeline and fake ASIO callback only" }, .{ .whitespace = .indent_2 }, file.writer());
+    try std.json.stringify(.{ .scenario = scenario, .passed = true, .state = @tagName(status.state), .receivedFrames = status.received_frames, .submittedFrames = status.submitted_frames, .callbacks = status.callbacks, .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers, .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null), .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames, .calibrationMaxFrames = status.calibration_max_frames, .lookaheadFrames = status.lookahead_frames, .poolBlocksReceived = status.pool_blocks_received, .poolBlocksReleased = status.pool_blocks_released, .dspTailFrames = status.dsp_tail_frames, .prebufferFrames = status.prebuffer_frames, .rebufferWaitNs = status.rebuffer_wait_ns, .exactPcmCompared = !want_fault and !config.clock_sync and blocks > 0, .scope = "Owned renderer pipeline and fake ASIO callback only" }, .{ .whitespace = .indent_2 }, file.writer());
 }

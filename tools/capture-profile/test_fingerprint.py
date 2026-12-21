@@ -6,6 +6,7 @@ It uses the local System32 audiodg.exe and a copy of the shipped table with the
 image's member removed, so the fingerprint tier is exercised without a network.
 Fixtures live under build/verify so the check also works with a read-only TEMP.
 """
+
 import json
 import os
 import shutil
@@ -18,9 +19,15 @@ import pdb_symbols
 import resolve
 
 IMAGE = r"C:\Windows\System32\audiodg.exe"
-TABLE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                     "..", "..", "modules", "native-capture", "profiles",
-                     "capture-profiles.json")
+TABLE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "..",
+    "..",
+    "modules",
+    "native-capture",
+    "profiles",
+    "capture-profiles.json",
+)
 
 
 def write_table(path, table):
@@ -59,11 +66,16 @@ def main():
             print("FAIL unique prologue match was not used offline: %s" % exc)
             failures += 1
         else:
-            if profile["layout"] == expected and profile.get("identitySource") == "fingerprint":
+            if (
+                profile["layout"] == expected
+                and profile.get("identitySource") == "fingerprint"
+            ):
                 print("OK   unique prologue match resolves offline without a PDB")
             else:
-                print("FAIL fingerprint profile layout=%s source=%s" % (
-                    profile.get("layout"), profile.get("identitySource")))
+                print(
+                    "FAIL fingerprint profile layout=%s source=%s"
+                    % (profile.get("layout"), profile.get("identitySource"))
+                )
                 failures += 1
 
         ambiguous = without_member(table, key)
@@ -89,25 +101,45 @@ def main():
         assert version
         same_branch = ".".join(map(str, version[:3]))
         ambiguous["layouts"][alt]["fileVersions"] = [f"{same_branch}.{version[3] + 1}"]
-        ambiguous["layouts"][expected]["fileVersions"] = [f"{same_branch}.{version[3] + 4}"]
+        ambiguous["layouts"][expected]["fileVersions"] = [
+            f"{same_branch}.{version[3] + 4}"
+        ]
         write_table(ambiguous_path, ambiguous)
         original = ambiguous["layouts"][expected]["capture"]
-        addresses = {"entryRva": original["entryRva"], "primary": original["vtableRva"][0],
-                     "contained": original["vtableCandidates"][1]}
+        addresses = {
+            "entryRva": original["entryRva"],
+            "primary": original["vtableRva"][0],
+            "contained": original["vtableCandidates"][1],
+        }
         holdout = without_member(ambiguous, key)
         del holdout["layouts"][expected]
-        holdout["members"] = {member: lid for member, lid in holdout["members"].items()
-                              if lid != expected}
+        holdout["members"] = {
+            member: lid for member, lid in holdout["members"].items() if lid != expected
+        }
         holdout_path = os.path.join(work, "holdout.json")
         write_table(holdout_path, holdout)
         output = os.path.join(work, "capture-profile.json")
-        args = ["--select", IMAGE, "--table", holdout_path, "--pdb-cache", cache,
-                "--out", output]
+        args = [
+            "--select",
+            IMAGE,
+            "--table",
+            holdout_path,
+            "--pdb-cache",
+            cache,
+            "--out",
+            output,
+        ]
         resolve.main(args + ["--offline", "--reuse-pdb-profile"])
         with open(output, encoding="utf-8") as fh:
             wrong = json.load(fh)
-        assert wrong["layout"] == alt and wrong["identitySource"] == "fingerprint", wrong
-        with patch.object(resolve, "resolve_addresses", side_effect=layout.LayoutError("PDB unavailable")):
+        assert wrong["layout"] == alt and wrong["identitySource"] == "fingerprint", (
+            wrong
+        )
+        with patch.object(
+            resolve,
+            "resolve_addresses",
+            side_effect=layout.LayoutError("PDB unavailable"),
+        ):
             try:
                 resolve.main(args + ["--verify-pdb"])
             except layout.LayoutError:
@@ -123,7 +155,11 @@ def main():
             verified = json.load(fh)
         assert verified["identitySource"] == "pdb", verified
         assert verified["capture"]["vtableRva"] == [addresses["primary"]], verified
-        with patch.object(resolve, "resolve_addresses", side_effect=AssertionError("startup looked up PDB")):
+        with patch.object(
+            resolve,
+            "resolve_addresses",
+            side_effect=AssertionError("startup looked up PDB"),
+        ):
             resolve.main(args + ["--offline", "--reuse-pdb-profile"])
         with open(output, encoding="utf-8") as fh:
             assert json.load(fh) == verified
@@ -137,30 +173,43 @@ def main():
             resolve.main(args + ["--offline", "--reuse-pdb-profile"])
             with open(output, encoding="utf-8") as fh:
                 assert json.load(fh) == wrong
-        print("OK   unique false match: intent verifies by PDB, startup reuses only a matching cache")
+        print(
+            "OK   unique false match: intent verifies by PDB, startup reuses only a matching cache"
+        )
 
         with patch.object(resolve, "resolve_addresses", return_value=addresses) as pdb:
             selected = resolve.select_for_image(ambiguous_path, IMAGE, cache)
-        if (pdb.call_count == 1 and selected["layout"] == expected and
-                selected["identitySource"] == "pdb" and selected["fingerprintCandidates"] == [alt, expected]):
+        if (
+            pdb.call_count == 1
+            and selected["layout"] == expected
+            and selected["identitySource"] == "pdb"
+            and selected["fingerprintCandidates"] == [alt, expected]
+        ):
             print("OK   closer candidate sorts first; matching PDB overrides it")
         else:
             print("FAIL ranking or automatic PDB disambiguation: %r" % selected)
             failures += 1
 
-        ambiguous["layouts"][expected]["fileVersions"] = [f"{same_branch}.{version[3] - 1}"]
+        ambiguous["layouts"][expected]["fileVersions"] = [
+            f"{same_branch}.{version[3] - 1}"
+        ]
         write_table(ambiguous_path, ambiguous)
         with patch.object(resolve, "resolve_addresses", return_value=addresses) as pdb:
             selected = resolve.select_for_image(ambiguous_path, IMAGE, cache)
-        if pdb.call_count == 1 and selected["layout"] == expected and selected["identitySource"] == "pdb":
+        if (
+            pdb.call_count == 1
+            and selected["layout"] == expected
+            and selected["identitySource"] == "pdb"
+        ):
             print("OK   equal version distance still uses the PDB")
         else:
             print("FAIL equal version distance bypassed PDB disambiguation")
             failures += 1
 
         try:
-            picked = resolve.select_for_image(ambiguous_path, IMAGE, cache,
-                                              offline=True, pick=alt)
+            picked = resolve.select_for_image(
+                ambiguous_path, IMAGE, cache, offline=True, pick=alt
+            )
         except layout.LayoutError as exc:
             print("FAIL explicit pick was rejected: %s" % exc)
             failures += 1
@@ -168,13 +217,16 @@ def main():
             if picked["layout"] == alt and picked.get("identitySource") == "pick":
                 print("OK   --pick selects the requested candidate")
             else:
-                print("FAIL pick produced layout=%s source=%s" % (
-                    picked.get("layout"), picked.get("identitySource")))
+                print(
+                    "FAIL pick produced layout=%s source=%s"
+                    % (picked.get("layout"), picked.get("identitySource"))
+                )
                 failures += 1
 
         try:
-            resolve.select_for_image(ambiguous_path, IMAGE, cache, offline=True,
-                                     pick="L6D650_76870")
+            resolve.select_for_image(
+                ambiguous_path, IMAGE, cache, offline=True, pick="L6D650_76870"
+            )
         except layout.LayoutError as exc:
             if "does not match" in str(exc):
                 print("OK   --pick rejects a layout whose prologue does not match")

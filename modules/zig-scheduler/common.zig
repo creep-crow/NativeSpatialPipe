@@ -142,14 +142,14 @@ pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
     // redirected pipe keeps a short-lived desktop control request open for
     // the entire detached backend lifetime.
     var attribute_bytes: usize = 0;
-    _ = c.InitializeProcThreadAttributeList(null,1,0,&attribute_bytes);
-    const attribute_storage = try a.alignedAlloc(u8,@alignOf(usize),attribute_bytes);
+    _ = c.InitializeProcThreadAttributeList(null, 1, 0, &attribute_bytes);
+    const attribute_storage = try a.alignedAlloc(u8, @alignOf(usize), attribute_bytes);
     defer a.free(attribute_storage);
     extended.lpAttributeList = @ptrCast(attribute_storage.ptr);
-    if(c.InitializeProcThreadAttributeList(extended.lpAttributeList,1,0,&attribute_bytes)==0) return error.ChildAttributes;
+    if (c.InitializeProcThreadAttributeList(extended.lpAttributeList, 1, 0, &attribute_bytes) == 0) return error.ChildAttributes;
     defer c.DeleteProcThreadAttributeList(extended.lpAttributeList);
-    var handles = [_]c.HANDLE{input,file};
-    if(c.UpdateProcThreadAttribute(extended.lpAttributeList,0,c.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,@ptrCast(&handles),@sizeOf(@TypeOf(handles)),null,null)==0) return error.ChildAttributes;
+    var handles = [_]c.HANDLE{ input, file };
+    if (c.UpdateProcThreadAttribute(extended.lpAttributeList, 0, c.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, @ptrCast(&handles), @sizeOf(@TypeOf(handles)), null, null) == 0) return error.ChildAttributes;
     startup.dwFlags = c.STARTF_USESTDHANDLES;
     startup.hStdInput = input;
     startup.hStdOutput = file;

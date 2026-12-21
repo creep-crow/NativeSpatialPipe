@@ -18,6 +18,8 @@ jobs:
   source-and-contracts:
     runs-on: windows-2022
     timeout-minutes: 60
+    permissions:
+      contents: read
     defaults:
       run:
         shell: powershell
@@ -46,6 +48,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Markdown encoding check failed' }
       - name: Prepare pinned build tools and public dependencies
         run: ./tools/ci/Prepare-Windows.ps1 -Stage All
+      - name: Lint native Rust, Zig, and PowerShell
+        run: ./tools/ci/Lint-Windows.ps1
       - name: Build current product
         run: |
           New-Item -ItemType Directory -Force build/ci-logs | Out-Null

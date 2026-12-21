@@ -14,7 +14,7 @@ import {createVoiceOverlay} from './voice-labels.js';
 import {toiletLines,toiletFaces} from './assets/toilet-wire.js';
 import {ToiletFollow,toiletBoundsCenter,toiletTransform} from './toilet-follow.js';
 import {prepareToiletOccluders,coveredToiletLine} from './toilet-occlusion.js';
-import {projectViewPoint,namedView,dragView} from './view-camera.js';
+import {projectViewPoint,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
 import {FrontendDiagnostics} from './diagnostics.js';
 import {uiReady} from './i18n.js';
@@ -45,8 +45,9 @@ const readDefaultView=()=>{try{const value=JSON.parse(localStorage.getItem('nsp.
   if(value&&Number.isFinite(value.yaw)&&Number.isFinite(value.tilt)&&Number.isFinite(value.zoom)&&Number.isFinite(value.toiletHeight))
     return {yaw:value.yaw,tilt:clamp(value.tilt,-Math.PI/2,Math.PI/2),zoom:clamp(value.zoom,.05,1.8),toiletHeight:clamp(value.toiletHeight,-.2,.55)};
 }catch{}return {yaw:-.28,tilt:.36,zoom:1,toiletHeight:savedToiletHeight()};};
+const readCanvasShortcuts=()=>{try{return localStorage.getItem('nsp.canvasShortcuts')!=='false';}catch{return true;}};
 let defaultView=namedView('oblique',readDefaultView(),[],1);
-const state = {mode:'navigation', source:'demo', paused:false, reduced:matchMedia('(prefers-reduced-motion: reduce)').matches,
+const state = {mode:'navigation', source:'demo', paused:false, reduced:matchMedia('(prefers-reduced-motion: reduce)').matches, canvasShortcuts:readCanvasShortcuts(),
   snapshot:null, layout:null, selected:null, window:0, history:null, received:0, events:new Map(), objects:new Map(), weakEchoes:new Map(), transientUntil:new Map(), onsetHistory:new Map(), scope:'', ...defaultView, error:''};
 let schema, validate, seed, demoStart=performance.now(), lastDemo=0, lastDraw=0, lastStatus=0, socket=null, socketGeneration=0, historyGeneration=0, negotiated=false, selectorSignature='';
 let replay=null,replayGeneration=0,replayManifest=null,hiddenReplayPlaying=false;
@@ -583,6 +584,33 @@ canvas.onpointerup=e=>{manualUntil=performance.now()+2500;if(drag&&Math.hypot(e.
 canvas.onpointercancel=()=>drag=null;
 canvas.ondblclick=()=>{$('reset').click();};
 canvas.addEventListener('wheel',e=>{e.preventDefault();manualUntil=performance.now()+2500;state.zoom=clamp(state.zoom*Math.exp(-e.deltaY*.001),.05,1.8);markView(null);},{passive:false});
+function isInteractiveTarget(target){
+  if(!(target instanceof Element))return false;
+  if(['INPUT','TEXTAREA','SELECT','BUTTON','A','SUMMARY'].includes(target.tagName))return true;
+  return Boolean(target.isContentEditable||target.closest('[contenteditable]'));
+}
+canvas.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.metaKey||e.altKey)return;
+  const orbit=keyboardOrbitView(state,e.key,e.shiftKey);
+  if(orbit){
+    e.preventDefault();
+    Object.assign(state,orbit);
+    markView(null);manualUntil=performance.now()+2500;lastToiletOcclusion=-Infinity;
+    if(state.paused)draw(performance.now());
+    return;
+  }
+  if(!state.canvasShortcuts)return;
+  const zoomed=keyboardZoomView(state,e.key);
+  if(zoomed){
+    e.preventDefault();
+    Object.assign(state,zoomed);
+    markView(null);manualUntil=performance.now()+2500;
+    if(state.paused)draw(performance.now());
+    return;
+  }
+  if(e.code==='Space'||e.key===' '){e.preventDefault();$('pause').click();return;}
+  if(e.key==='0'||e.key.toLowerCase()==='r'){e.preventDefault();$('reset').click();}
+});
 function setMode(mode){state.mode=mode;$('viewSwitch').hidden=mode!=='navigation';syncToggleGroup(document.querySelectorAll('[data-mode]'),b=>b.dataset.mode===mode,'active');
   $('title').replaceChildren(document.createTextNode(mode==='navigation'?'感受声场的流动':'观察声道的分布'));const tag=document.createElement('span');tag.textContent=mode==='navigation'?'声航':'声谱';$('title').append(tag);
   $('subtitle').textContent=mode==='navigation'?'开放空间中的声音向量、能量云雾与局部瞬态。':'理想扬声器布局上的声道能量示意，固定色标，支持时间窗口。';
@@ -594,10 +622,15 @@ $('saveView').onclick=()=>{defaultView={yaw:state.yaw,tilt:state.tilt,zoom:state
   markView('oblique');$('saveView').textContent='已保存斜侧';setTimeout(()=>$('saveView').textContent='保存斜侧视角',1800);};
 $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'▶ 继续画面':'Ⅱ 暂停画面';syncToggleButton($('pause'),state.paused);announceStatus($('pausedBadge'),state.paused?'画面已暂停 · 数据继续接收':'');if(!state.paused)updateUI();};
 $('motion').checked=state.reduced;$('motion').onchange=e=>state.reduced=e.target.checked;
+$('canvasShortcuts').checked=state.canvasShortcuts;$('canvasShortcuts').onchange=e=>{state.canvasShortcuts=e.target.checked;try{localStorage.setItem('nsp.canvasShortcuts',String(state.canvasShortcuts));}catch{}};
 $('clearSelection').onclick=()=>{state.selected=null;$('selectionTitle').textContent='选中对象';updateUI();};
 $('objectSelect').onchange=e=>{state.selected=e.target.value||null;updateUI();};
 $('settings').onclick=()=>{$('connection').hidden=!$('connection').hidden;$('settings').setAttribute('aria-expanded',!$('connection').hidden);};
-document.addEventListener('keydown',e=>{if(['INPUT','TEXTAREA','BUTTON'].includes(e.target.tagName))return;if(e.code==='Space'){e.preventDefault();$('pause').click();}if(e.key.toLowerCase()==='r')$('reset').click();if(e.key==='Escape')$('clearSelection').click();});
+document.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.metaKey||e.altKey)return;
+  if(isInteractiveTarget(e.target))return;
+  if(e.key==='Escape')$('clearSelection').click();
+});
 function disconnect(){socketGeneration++;clearInterval(signalPathTimer);$('signalPath').hidden=true;if(socket){socket.close();socket=null;}negotiated=false;$('connect').textContent='连接';}
 function syncHistoryWindow(seconds){syncToggleGroup(document.querySelectorAll('[data-window]'),b=>Number(b.dataset.window)===seconds,'active');}
 function resetSource(source){lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;navigation.reset();heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.error='';selectorSignature='reset';syncHistoryWindow(0);}

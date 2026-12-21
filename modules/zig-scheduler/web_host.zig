@@ -36,21 +36,30 @@ fn iniPlayback(ctx: Context) ![]u8 {
         const text = try std.unicode.utf16LeToUtf8Alloc(a, result[0..count]);
         errdefer a.free(text);
         if (!std.fs.path.isAbsolute(text)) return error.InvalidConfigPath;
-        const legacy=try u.join(&.{std.fs.path.dirname(ctx.ini) orelse return error.InvalidConfigPath,"playback.json"});
+        const legacy = try u.join(&.{ std.fs.path.dirname(ctx.ini) orelse return error.InvalidConfigPath, "playback.json" });
         defer a.free(legacy);
-        const normalized=try std.fs.path.resolve(a,&.{text});defer a.free(normalized);
-        const old=try std.fs.path.resolve(a,&.{legacy});defer a.free(old);
-        if(!std.ascii.eqlIgnoreCase(normalized,old))return text;
+        const normalized = try std.fs.path.resolve(a, &.{text});
+        defer a.free(normalized);
+        const old = try std.fs.path.resolve(a, &.{legacy});
+        defer a.free(old);
+        if (!std.ascii.eqlIgnoreCase(normalized, old)) return text;
         a.free(text);
     }
-    return u.join(&.{ctx.home,"playback.json"});
+    return u.join(&.{ ctx.home, "playback.json" });
 }
-fn migratePlayback(ctx:Context) !void {
-    const target=try iniPlayback(ctx);defer a.free(target);
-    const default=try u.join(&.{ctx.home,"playback.json"});defer a.free(default);
-    if(!std.mem.eql(u8,target,default) or u.exists(target))return;
-    const legacy=try u.join(&.{std.fs.path.dirname(ctx.ini) orelse return error.InvalidConfigPath,"playback.json"});defer a.free(legacy);
-    const bytes=u.read(legacy) catch |err| switch(err){error.FileNotFound=>return,else=>return err};defer a.free(bytes);
+fn migratePlayback(ctx: Context) !void {
+    const target = try iniPlayback(ctx);
+    defer a.free(target);
+    const default = try u.join(&.{ ctx.home, "playback.json" });
+    defer a.free(default);
+    if (!std.mem.eql(u8, target, default) or u.exists(target)) return;
+    const legacy = try u.join(&.{ std.fs.path.dirname(ctx.ini) orelse return error.InvalidConfigPath, "playback.json" });
+    defer a.free(legacy);
+    const bytes = u.read(legacy) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer a.free(bytes);
     if (playback.parseConfined(a, bytes, ctx.root)) |parsed| {
         parsed.deinit();
     } else |err| if (err == error.UntrustedModulePath) {
@@ -59,15 +68,19 @@ fn migratePlayback(ctx:Context) !void {
     // Preserve even malformed JSON for repair through the existing API. Never
     // delete the source or replace an existing user configuration.
     try std.fs.cwd().makePath(ctx.home);
-    var nonce:[8]u8=undefined;std.crypto.random.bytes(&nonce);
-    const temp=try u.fmt("{s}.migrate-{s}",.{target,std.fmt.fmtSliceHexLower(&nonce)});defer a.free(temp);
+    var nonce: [8]u8 = undefined;
+    std.crypto.random.bytes(&nonce);
+    const temp = try u.fmt("{s}.migrate-{s}", .{ target, std.fmt.fmtSliceHexLower(&nonce) });
+    defer a.free(temp);
     defer u.remove(temp);
-    try u.write(temp,bytes);
-    const from=try u.wide(temp);defer a.free(from);
-    const to=try u.wide(target);defer a.free(to);
-    if(c.MoveFileExW(from.ptr,to.ptr,c.MOVEFILE_WRITE_THROUGH)==0){
-        const code=c.GetLastError();
-        if(code!=c.ERROR_FILE_EXISTS and code!=c.ERROR_ALREADY_EXISTS)return error.PlaybackMigrationFailed;
+    try u.write(temp, bytes);
+    const from = try u.wide(temp);
+    defer a.free(from);
+    const to = try u.wide(target);
+    defer a.free(to);
+    if (c.MoveFileExW(from.ptr, to.ptr, c.MOVEFILE_WRITE_THROUGH) == 0) {
+        const code = c.GetLastError();
+        if (code != c.ERROR_FILE_EXISTS and code != c.ERROR_ALREADY_EXISTS) return error.PlaybackMigrationFailed;
     }
 }
 fn configPath(ctx: Context, id: []const u8) ![]u8 {
@@ -95,7 +108,7 @@ fn defaultPlayback(ctx: Context) ![]u8 {
     return u.json(playback.Config{ .bridgeDll = bridge, .asioDll = asio, .rendererDll = lira, .driver = "" });
 }
 fn installedFile(allocator: std.mem.Allocator, root: []const u8, relative: []const u8) !?[]const u8 {
-    const path = try std.fs.path.join(allocator, &.{root, relative});
+    const path = try std.fs.path.join(allocator, &.{ root, relative });
     const file = std.fs.cwd().openFile(path, .{}) catch return null;
     defer file.close();
     return if ((try file.stat()).kind == .file) path else null;
@@ -129,7 +142,10 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
 fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     const path = try configPath(ctx, id);
     defer a.free(path);
-    const saved = u.read(path) catch |err| switch (err) { error.FileNotFound => null, else => return err };
+    const saved = u.read(path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
     defer if (saved) |bytes| a.free(bytes);
     const defaults = if (saved == null) (if (std.mem.eql(u8, id, "playback")) try defaultPlayback(ctx) else try u.json(backend.Config{})) else null;
     defer if (defaults) |bytes| a.free(bytes);
@@ -143,9 +159,10 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     };
     defer parsed.deinit();
     var validation_error: ?[]const u8 = null;
-    validate(id, bytes) catch |err| { validation_error = @errorName(err); };
-    try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value, .validationError = validation_error, .formDefaults = suggestions,
-        .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
+    validate(id, bytes) catch |err| {
+        validation_error = @errorName(err);
+    };
+    try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value, .validationError = validation_error, .formDefaults = suggestions, .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
 }
 fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
     const Request = struct { revision: []const u8, config: u.Value };
@@ -165,7 +182,10 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
     if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
     defer _ = c.CloseHandle(lock);
-    const prior = u.read(path) catch |err| switch (err) { error.FileNotFound => null, else => return err };
+    const prior = u.read(path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
     defer if (prior) |value| a.free(value);
     if (!std.mem.eql(u8, parsed.value.revision, &revision(prior))) return send(stream, 409, .{ .@"error" = "RevisionConflict" });
     try u.write(path, encoded);
@@ -206,13 +226,17 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
     defer if (reply) |bytes| a.free(bytes);
     var observed: ?std.json.Parsed(u.Value) = if (reply) |bytes| u.parse(bytes) catch null else null;
     defer if (observed) |*value| value.deinit();
-    try send(stream, 200, .{ .control = false, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000,
-        .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0,
-        .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = @as(?[]const u8, null) });
+    try send(stream, 200, .{ .control = false, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = @as(?[]const u8, null) });
 }
 fn drivers(stream: std.net.Stream) !void {
     var result = std.ArrayList(struct { name: []const u8, driver: []const u8 }).init(a);
-    defer { for (result.items) |item| { a.free(item.name); a.free(item.driver); } result.deinit(); }
+    defer {
+        for (result.items) |item| {
+            a.free(item.name);
+            a.free(item.driver);
+        }
+        result.deinit();
+    }
     var key: c.HKEY = null;
     if (RegOpenKeyExW(@ptrFromInt(@as(usize, 0xffffffff80000002)), std.unicode.utf8ToUtf16LeStringLiteral("SOFTWARE\\ASIO"), 0, c.KEY_READ, &key) == 0) {
         defer _ = c.RegCloseKey(key);
@@ -252,7 +276,10 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         const count = try io.read(buffer[used..8192]);
         if (count == 0) return error.TruncatedRequest;
         used += count;
-        if (std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n")) |i| { end = i + 4; break; }
+        if (std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n")) |i| {
+            end = i + 4;
+            break;
+        }
     }
     if (end == 0) return error.RequestTooLarge;
     var lines = std.mem.splitSequence(u8, buffer[0..end], "\r\n");
@@ -275,17 +302,25 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = line[0..colon];
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "Host")) { if (host_seen) return error.BadRequest; host_seen = true; host_ok = std.mem.eql(u8, value, authority); }
+        if (std.ascii.eqlIgnoreCase(name, "Host")) {
+            if (host_seen) return error.BadRequest;
+            host_seen = true;
+            host_ok = std.mem.eql(u8, value, authority);
+        }
         if (std.ascii.eqlIgnoreCase(name, "Origin")) origin_ok = origin_ok and std.mem.eql(u8, value, origin_expected);
         if (std.ascii.eqlIgnoreCase(name, "X-NSP-Token")) authorized = std.mem.eql(u8, value, ctx.token);
         if (std.ascii.eqlIgnoreCase(name, "Sec-Fetch-Site") and std.mem.eql(u8, value, "cross-site")) origin_ok = false;
         if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) return error.BadRequest;
         if (std.ascii.eqlIgnoreCase(name, "Content-Type")) json_type = std.mem.eql(u8, value, "application/json");
-        if (std.ascii.eqlIgnoreCase(name, "Content-Length")) { if (length_seen) return error.BadRequest; length_seen = true; size = try std.fmt.parseInt(usize, value, 10); }
+        if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+            if (length_seen) return error.BadRequest;
+            length_seen = true;
+            size = try std.fmt.parseInt(usize, value, 10);
+        }
     }
     if (!host_ok or !origin_ok) return send(stream, 403, .{ .@"error" = "OriginRejected" });
     if (std.mem.eql(u8, method, "GET")) {
-        if (std.mem.eql(u8,path,"/ui-language.js")) return backend.sendResponse(stream,200,"text/javascript; charset=utf-8",if(std.mem.eql(u8,ctx.language,"zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";");
+        if (std.mem.eql(u8, path, "/ui-language.js")) return backend.sendResponse(stream, 200, "text/javascript; charset=utf-8", if (std.mem.eql(u8, ctx.language, "zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";");
         if (std.mem.eql(u8, path, "/api/web/bootstrap")) return send(stream, 200, .{ .token = ctx.token, .language = ctx.language, .control = false, .pid = c.GetCurrentProcessId(), .ownerPid = ctx.owner, .elevated = false, .configs = .{ "playback", "backend" } });
         if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
         if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
@@ -299,11 +334,11 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
     if (size == 0 or size > 65536) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
     while (used < end + size) {
-        const count = try io.read(buffer[used..end + size]);
+        const count = try io.read(buffer[used .. end + size]);
         if (count == 0) return error.TruncatedRequest;
         used += count;
     }
-    try putConfig(ctx, path[16..], buffer[end..end + size], stream);
+    try putConfig(ctx, path[16..], buffer[end .. end + size], stream);
 }
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
     var process_token: c.HANDLE = null;
@@ -321,11 +356,13 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     const token = std.fmt.bytesToHex(nonce, .lower);
     const requested_language = u.option(args, "--ui-language") orelse "en";
     const language: []const u8 = if (std.mem.eql(u8, requested_language, "zh")) "zh" else "en";
-    const ctx = Context{ .root = root, .home = home, .ini = ini, .port = port, .token = &token, .owner = owner, .language = language, .isolated_preview = u.flag(args,"--isolated-preview") };
+    const ctx = Context{ .root = root, .home = home, .ini = ini, .port = port, .token = &token, .owner = owner, .language = language, .isolated_preview = u.flag(args, "--isolated-preview") };
     try migratePlayback(ctx);
     const process = if (owner != 0) c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, owner) else null;
     if (owner != 0 and process == null) return error.OwnerUnavailable;
-    defer if (process != null) { _ = c.CloseHandle(process); };
+    defer if (process != null) {
+        _ = c.CloseHandle(process);
+    };
     const address = try std.net.Address.parseIp4("127.0.0.1", port);
     const bind_deadline = c.GetTickCount64() + 3000;
     var server = while (true) {
@@ -348,7 +385,9 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
             continue;
         };
         defer connection.stream.close();
-        handle(ctx, connection.stream) catch |err| { send(connection.stream, 400, .{ .@"error" = @errorName(err) }) catch {}; };
+        handle(ctx, connection.stream) catch |err| {
+            send(connection.stream, 400, .{ .@"error" = @errorName(err) }) catch {};
+        };
         // An unread rejected body followed by closesocket can turn the reply
         // into a TCP reset on Windows. Half-close and drain within fixed bounds.
         _ = u.c.shutdown(@intFromPtr(connection.stream.handle), u.c.SD_SEND);

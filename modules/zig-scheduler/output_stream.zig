@@ -34,7 +34,7 @@ pub const Stream = struct {
         token: ?*anyopaque,
         release_fn: Release,
     };
-    channel_count:u32=12,
+    channel_count: u32 = 12,
     allocator: std.mem.Allocator,
     mutex: std.Thread.Mutex = .{},
     leases: [slots]Lease = undefined,
@@ -54,12 +54,12 @@ pub const Stream = struct {
     pub fn configure(self: *Stream, config: @import("output_processing.zig").Config) !void {
         if (self.processing_config != null) return error.OutputAlreadyConfigured;
         try config.validate();
-        self.channel_count=config.channels;
+        self.channel_count = config.channels;
         self.processing_config = config;
         self.status.dsp_bypassed = config.bypass or config.neutral();
     }
     pub fn timing(self: *const Stream) @import("output_processing.zig").Timing {
-        return (self.processing_config orelse return .{.calibration_max_frames=0,.lookahead_frames=0,.tail_frames=0}).timing();
+        return (self.processing_config orelse return .{ .calibration_max_frames = 0, .lookahead_frames = 0, .tail_frames = 0 }).timing();
     }
     /// Pin release callback code until the last outstanding pool lease is returned.
     /// Pipeline teardown may precede device drain; leases never retain Pipeline.
@@ -79,7 +79,7 @@ pub const Stream = struct {
         defer self.mutex.unlock();
         if (self.eof or self.status.state == .faulted or self.status.state == .done) return error.OutputClosed;
         if (lease.frames == 0 or lease.frames > frames or first != self.status.received_frames + self.status.dsp_tail_frames or
-            (!tail and self.status.dsp_tail_frames != 0) or first > std.math.maxInt(u64) - @as(u64,lease.frames)) return error.OutputDiscontinuity;
+            (!tail and self.status.dsp_tail_frames != 0) or first > std.math.maxInt(u64) - @as(u64, lease.frames)) return error.OutputDiscontinuity;
         if (self.count == slots) return error.OutputQueueFull;
         self.leases[(self.head + self.count) % slots] = lease;
         self.count += 1;
@@ -106,10 +106,10 @@ pub const Stream = struct {
     }
     /// Diagnostic consumer only. Live ASIO uses popLease, without copying PCM.
     pub fn pop(self: *Stream, dest: []f32) bool {
-        if(dest.len<frames*self.channel_count)return false;
+        if (dest.len < frames * self.channel_count) return false;
         const lease = self.popLease() orelse return false;
         defer self.releaseLease(lease);
-        @memcpy(dest[0..lease.frames * self.channel_count], lease.pcm[0..lease.frames * self.channel_count]);
+        @memcpy(dest[0 .. lease.frames * self.channel_count], lease.pcm[0 .. lease.frames * self.channel_count]);
         return true;
     }
     pub fn finish(self: *Stream) void {
@@ -146,8 +146,10 @@ pub const Stream = struct {
         // any block currently in submit separately, exactly once.
         while (self.count > 0) {
             const lease = self.leases[self.head];
-            self.head = (self.head + 1) % slots;self.count -= 1;
-            lease.release_fn(lease.token);self.status.pool_blocks_released += 1;
+            self.head = (self.head + 1) % slots;
+            self.count -= 1;
+            lease.release_fn(lease.token);
+            self.status.pool_blocks_released += 1;
         }
     }
     pub fn metrics(self: *Stream, rate: f64, buffer: u32, available: u64, source: f64, calibration: u32, lookahead: u32, prebuffer: u32, rebuffer_wait_ns: u64) void {
@@ -164,24 +166,35 @@ pub const Stream = struct {
     }
 };
 /// On success ownership transfers to Stream. On failure Rust retains the token.
-pub fn publishPool(context: ?*anyopaque, first: u64, pcm: [*]const f32, frames: u32, channels: u32, tail: u32,
-    token: ?*anyopaque, release_fn: Stream.Release) callconv(.C) c_int {
+pub fn publishPool(context: ?*anyopaque, first: u64, pcm: [*]const f32, frames: u32, channels: u32, tail: u32, token: ?*anyopaque, release_fn: Stream.Release) callconv(.C) c_int {
     const stream: *Stream = @ptrCast(@alignCast(context orelse return -22));
-    if (channels != stream.channel_count or tail > 1 or token == null) {stream.fail(error.OutputFormat);return -22;}
-    if(tail==1 and stream.tail_started==null) stream.tail_started=std.time.Instant.now() catch {stream.fail(error.OutputTailClock);return -1;};
+    if (channels != stream.channel_count or tail > 1 or token == null) {
+        stream.fail(error.OutputFormat);
+        return -22;
+    }
+    if (tail == 1 and stream.tail_started == null) stream.tail_started = std.time.Instant.now() catch {
+        stream.fail(error.OutputTailClock);
+        return -1;
+    };
     while (true) {
-        stream.pushLease(first, .{.pcm=pcm,.frames=frames,.token=token,.release_fn=release_fn}, tail == 1) catch |err| {
+        stream.pushLease(first, .{ .pcm = pcm, .frames = frames, .token = token, .release_fn = release_fn }, tail == 1) catch |err| {
             // Only EOF drain may wait: a long calibration/lookahead tail can
             // exceed the descriptor ring. Live queue overflow remains fatal.
             if (err == error.OutputQueueFull and tail == 1) {
-                const now=std.time.Instant.now() catch {stream.fail(error.OutputTailClock);return -1;};
-                const start=stream.tail_started orelse now;
-                if(now.since(start) >= @as(u64,stream.tail_timeout_ms)*std.time.ns_per_ms) {
-                    stream.fail(error.OutputTailTimeout);return -1;
+                const now = std.time.Instant.now() catch {
+                    stream.fail(error.OutputTailClock);
+                    return -1;
+                };
+                const start = stream.tail_started orelse now;
+                if (now.since(start) >= @as(u64, stream.tail_timeout_ms) * std.time.ns_per_ms) {
+                    stream.fail(error.OutputTailTimeout);
+                    return -1;
                 }
-                std.time.sleep(std.time.ns_per_ms);continue;
+                std.time.sleep(std.time.ns_per_ms);
+                continue;
             }
-            stream.fail(err);return -22;
+            stream.fail(err);
+            return -22;
         };
         return 0;
     }

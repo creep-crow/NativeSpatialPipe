@@ -6,6 +6,7 @@ It builds synthetic cabinets with makecab (a full PE image, a nested MSU and a
 delta-only package) and exercises the extractor without any real Windows media.
 The ISO reader needs real media; only its WIM selection helper is covered here.
 """
+
 import json
 import os
 import shutil
@@ -25,19 +26,21 @@ def synthetic_image(guid, age):
     image[0:2] = b"MZ"
     e_lfanew = 0x80
     struct.pack_into("<I", image, 0x3C, e_lfanew)
-    image[e_lfanew:e_lfanew + 4] = b"PE\0\0"
+    image[e_lfanew : e_lfanew + 4] = b"PE\0\0"
     opt = e_lfanew + 24
     section_table = opt + 0xE0
     struct.pack_into("<HHIIIHH", image, e_lfanew + 4, 0x8664, 1, 0, 0, 0, 0xE0, 0x22)
     struct.pack_into("<H", image, opt, 0x20B)
     struct.pack_into("<I", image, opt + 108, 16)
     struct.pack_into("<II", image, opt + 112 + 6 * 8, 0x10000, 28)
-    image[section_table:section_table + 8] = b".text\0\0\0"
+    image[section_table : section_table + 8] = b".text\0\0\0"
     struct.pack_into("<IIII", image, section_table + 8, 0x1000, 0x1000, 0x10000, 0x400)
     debug_raw = 0xF400
-    struct.pack_into("<IIHHIIII", image, debug_raw, 0, 0, 0, 0, 2, 0x24, 0x10040, 0xF440)
+    struct.pack_into(
+        "<IIHHIIII", image, debug_raw, 0, 0, 0, 0, 2, 0x24, 0x10040, 0xF440
+    )
     rsds = b"RSDS" + guid + struct.pack("<I", age) + b"fixture.pdb\0"
-    image[0xF440:0xF440 + len(rsds)] = rsds
+    image[0xF440 : 0xF440 + len(rsds)] = rsds
     return bytes(image)
 
 
@@ -48,14 +51,23 @@ def key_of(guid, age):
 
 def make_cab(directory, name, entries):
     ddf = os.path.join(directory, name + ".ddf")
-    lines = [".Set CabinetNameTemplate=" + name, ".Set DiskDirectoryTemplate=" + directory,
-             ".Set Cabinet=on", ".Set Compress=on"]
+    lines = [
+        ".Set CabinetNameTemplate=" + name,
+        ".Set DiskDirectoryTemplate=" + directory,
+        ".Set Cabinet=on",
+        ".Set Compress=on",
+    ]
     for source, destination in entries:
         lines.append('"%s" "%s"' % (source, destination))
     with open(ddf, "w", encoding="ascii", newline="\n") as fh:
         fh.write("\n".join(lines) + "\n")
-    result = subprocess.run(["makecab", "/F", ddf], cwd=directory,
-                            capture_output=True, text=True, timeout=300)
+    result = subprocess.run(
+        ["makecab", "/F", ddf],
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
     if result.returncode:
         raise RuntimeError("makecab failed: %s" % (result.stderr or result.stdout))
     return os.path.join(directory, name)

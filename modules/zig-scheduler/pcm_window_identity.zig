@@ -82,8 +82,7 @@ fn enumerate(window: c.HWND, parameter: c.LPARAM) callconv(std.os.windows.WINAPI
     // EnumWindows enumerates top-level windows. Check GA_ROOT as well so the
     // final revalidation uses exactly the same predicate. Owned dialogs also
     // count; a title, owner-chain or foreground preference must not break a tie.
-    candidates.observe(@intFromPtr(window), pid, c.IsWindowVisible(window) != 0,
-        c.GetAncestor(window, c.GA_ROOT) == window);
+    candidates.observe(@intFromPtr(window), pid, c.IsWindowVisible(window) != 0, c.GetAncestor(window, c.GA_ROOT) == window);
     return 1;
 }
 
@@ -134,8 +133,7 @@ fn sameWindow(window: c.HWND, pid: u32) bool {
 /// The caller owns Result.title and releases it with Result.deinit(allocator).
 /// OS uncertainty is returned explicitly; allocation failure is an error.
 pub fn resolve(allocator: std.mem.Allocator, key: ProcessKey) !Result {
-    var result = Result{ .pid = key.pid, .created_filetime = key.created_filetime,
-        .observed_monotonic_ms = c.GetTickCount64() };
+    var result = Result{ .pid = key.pid, .created_filetime = key.created_filetime, .observed_monotonic_ms = c.GetTickCount64() };
     if (key.pid == 0 or key.created_filetime == 0) return result;
     const process = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, key.pid);
     if (process == null) {
@@ -253,8 +251,7 @@ test "native enumeration labels one owned window and rejects two identical title
     const title = std.unicode.utf8ToUtf16LeStringLiteral("PCM identity fixture 音频");
     const style = c.WS_POPUP | c.WS_VISIBLE;
     const extended = c.WS_EX_TOOLWINDOW | c.WS_EX_NOACTIVATE;
-    const first = c.CreateWindowExW(extended, class, title, style, -32000, -32000, 1, 1,
-        null, null, c.GetModuleHandleW(null), null);
+    const first = c.CreateWindowExW(extended, class, title, style, -32000, -32000, 1, 1, null, null, c.GetModuleHandleW(null), null);
     try std.testing.expect(first != null);
     defer _ = c.DestroyWindow(first);
     var created: c.FILETIME = undefined;
@@ -262,15 +259,13 @@ test "native enumeration labels one owned window and rejects two identical title
     var kernel: c.FILETIME = undefined;
     var user: c.FILETIME = undefined;
     try std.testing.expect(c.GetProcessTimes(c.GetCurrentProcess(), &created, &exited, &kernel, &user) != 0);
-    const key = ProcessKey{ .pid = c.GetCurrentProcessId(),
-        .created_filetime = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime };
+    const key = ProcessKey{ .pid = c.GetCurrentProcessId(), .created_filetime = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime };
     var single = try resolve(std.testing.allocator, key);
     defer single.deinit(std.testing.allocator);
     try std.testing.expectEqual(State.matched, single.state);
     try std.testing.expectEqual(@as(?usize, @intFromPtr(first)), single.hwnd);
     try std.testing.expectEqualStrings("PCM identity fixture 音频", single.title.?);
-    const second = c.CreateWindowExW(extended, class, title, style, -32000, -32000, 1, 1,
-        null, null, c.GetModuleHandleW(null), null);
+    const second = c.CreateWindowExW(extended, class, title, style, -32000, -32000, 1, 1, null, null, c.GetModuleHandleW(null), null);
     try std.testing.expect(second != null);
     defer _ = c.DestroyWindow(second);
     var multiple = try resolve(std.testing.allocator, key);

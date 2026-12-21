@@ -27,23 +27,32 @@ pub const Config = struct {
                 config.delay_frames[ch] > 48000) return error.InvalidOutputConfig;
         }
     }
-    pub fn timing(config:Config) Timing {
-        var delay:u32=0;
-        if(!config.bypass) for(config.delay_frames[0..config.channels]) |value| {delay=@max(delay,value);};
-        const ahead=if(config.limiter and !config.bypass) config.lookahead_frames else 0;
-        return .{.calibration_max_frames=delay,.lookahead_frames=ahead,.tail_frames=delay+ahead};
+    pub fn timing(config: Config) Timing {
+        var delay: u32 = 0;
+        if (!config.bypass) for (config.delay_frames[0..config.channels]) |value| {
+            delay = @max(delay, value);
+        };
+        const ahead = if (config.limiter and !config.bypass) config.lookahead_frames else 0;
+        return .{ .calibration_max_frames = delay, .lookahead_frames = ahead, .tail_frames = delay + ahead };
     }
 };
 pub const Timing = struct { calibration_max_frames: u32, lookahead_frames: u32, tail_frames: u32 };
 
 pub const NativeConfig = extern struct {
-    size:u32=@sizeOf(NativeConfig), version:u32=1, channels:u32, sample_rate:u32,
-    bypass:u32, limiter:u32, lookahead_frames:u32, reserved:u32=0,
-    master:f64, ceiling:f64, release_ms:f64, trim:[32]f64, delay_frames:[32]u32,
-    pub fn from(config:Config) NativeConfig {
-        return .{.channels=config.channels,.sample_rate=config.sample_rate,
-            .bypass=@intFromBool(config.bypass),.limiter=@intFromBool(config.limiter),
-            .lookahead_frames=config.lookahead_frames,.master=config.master,
-            .ceiling=config.ceiling,.release_ms=config.release_ms,.trim=config.trim,.delay_frames=config.delay_frames};
+    size: u32 = @sizeOf(NativeConfig),
+    version: u32 = 1,
+    channels: u32,
+    sample_rate: u32,
+    bypass: u32,
+    limiter: u32,
+    lookahead_frames: u32,
+    reserved: u32 = 0,
+    master: f64,
+    ceiling: f64,
+    release_ms: f64,
+    trim: [32]f64,
+    delay_frames: [32]u32,
+    pub fn from(config: Config) NativeConfig {
+        return .{ .channels = config.channels, .sample_rate = config.sample_rate, .bypass = @intFromBool(config.bypass), .limiter = @intFromBool(config.limiter), .lookahead_frames = config.lookahead_frames, .master = config.master, .ceiling = config.ceiling, .release_ms = config.release_ms, .trim = config.trim, .delay_frames = config.delay_frames };
     }
 };
