@@ -74,15 +74,34 @@ The isolated Rust test
 `cargo test --release --locked --offline --manifest-path modules/croksor/Cargo.toml runtime_selection_tests -- --ignored`.
 
 Build native fixtures and required DLLs before running scheduler checks.
-`Build-Product.ps1` explicitly uses `-SkipTests` for its Zig compilation;
-invoke the module builder without that switch for its unit tests.
+`Build-Product.ps1` runs the offline Rust unit tests for `modules/native-receiver`
+and `modules/croksor` (`-Test`), executes the headless FSA `popup-test.exe` cases,
+and when `-MediaFoundation` is enabled runs the synthetic `NspMixerTest.exe` and
+`NspQueueTest.exe` binaries (leaving hardware-dependent `profile-test.exe`,
+`NspMftTest.exe`, `NspSpatialTest.exe`, and the `#[ignore]` external-model Rust
+test out of the default offline run). `Build-Product.ps1` explicitly uses
+`-SkipTests` for its Zig compilation; invoke the module builder without that
+switch or run `tools/ci/Test-Candidate.ps1` for the full isolated contract suite.
+
+```powershell
+./tools/Build-Product.ps1 -Python (Get-Command python.exe).Source -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi
+./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source
+```
+
+Individual offline suites can also be invoked directly:
 
 ```powershell
 ./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product
 $env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/nsp-scheduler.exe"
 $env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"
 python modules/zig-scheduler/Test-Scheduler.py
-python -m unittest discover -s modules/pipeline-init -p 'test_*.py'
+python -m unittest discover -s modules/pipeline-init -p 'test_*.py' -v
+python -m unittest discover -s modules/telemetry -p 'test_*.py' -v
+python -m unittest discover -s tools/edid-probe -p 'test_*.py' -v
+python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
+npm --prefix modules/visualization-frontend run test:offline
+node --test modules/browser-identity/atomic-file.test.mjs
+python tools/ci/Verify-Candidate.py
 python tools/Check-MarkdownEncoding.py .
 ```
 
