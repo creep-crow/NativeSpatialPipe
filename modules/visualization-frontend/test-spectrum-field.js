@@ -175,6 +175,9 @@ const baseFrame = {
   history: null,
   layoutOk: true,
   layoutSignature: spectrumLayoutSignature(layout714),
+  routeId: layout714.routeId,
+  sessionId: 'session-a',
+  streamEpoch: 0,
   telemetrySeq: 42,
 };
 const baseSig = spectrumFrameSignature(baseFrame);
@@ -193,6 +196,9 @@ const transitions = [
   ['history', {history: historyA}],
   ['layoutOk', {layoutOk: false}],
   ['layoutSignature', {layoutSignature: spectrumLayoutSignature(layout916)}],
+  ['routeId', {routeId: 'route-other'}],
+  ['sessionId', {sessionId: 'session-b'}],
+  ['streamEpoch', {streamEpoch: 1}],
   ['telemetrySeq', {telemetrySeq: 43}],
 ];
 for (const [label, patch] of transitions) {
@@ -203,11 +209,50 @@ for (const [label, patch] of transitions) {
   );
 }
 
-// Distinct history objects must invalidate signature, while background telemetrySeq ticks stay static in history view
-const historySigA = spectrumFrameSignature({...baseFrame, window: 600, history: historyA, telemetrySeq: 42});
-const historySigATick = spectrumFrameSignature({...baseFrame, window: 600, history: historyA, telemetrySeq: 43});
-const historySigB = spectrumFrameSignature({...baseFrame, window: 600, history: historyB, telemetrySeq: 43});
-assert.equal(historySigA, historySigATick, 'history view signature stays static across live telemetrySeq updates');
+// Cross-session and cross-epoch first frame with the same telemetrySeq, same layout, no selection, and different levels
+const sessionALastChannels = makeChannels(layout714, id => (id === 'FL' ? 0.5 : 0.001));
+const sessionBFirstChannels = makeChannels(layout714, id => (id === 'FR' ? 0.5 : 0.001));
+const sessionADb = evaluateSpectrumField(field714Again, sessionALastChannels, new Float64Array(SPECTRUM_POINT_COUNT));
+const sessionBDb = evaluateSpectrumField(field714Again, sessionBFirstChannels, new Float64Array(SPECTRUM_POINT_COUNT));
+assert(maxAbsDelta(sessionADb, sessionBDb) > 1, 'cross-session frames should represent distinct channel levels');
+
+const sessionALastSig = spectrumFrameSignature({
+  ...baseFrame,
+  selected: null,
+  sessionId: 'session-a',
+  streamEpoch: 0,
+  telemetrySeq: 1,
+});
+const sessionBFirstSig = spectrumFrameSignature({
+  ...baseFrame,
+  selected: null,
+  sessionId: 'session-b',
+  streamEpoch: 0,
+  telemetrySeq: 1,
+});
+const epoch1FirstSig = spectrumFrameSignature({
+  ...baseFrame,
+  selected: null,
+  sessionId: 'session-a',
+  streamEpoch: 1,
+  telemetrySeq: 1,
+});
+assert.notEqual(
+  sessionBFirstSig,
+  sessionALastSig,
+  'new session first frame with identical telemetrySeq and layout must not skip redraw'
+);
+assert.notEqual(
+  epoch1FirstSig,
+  sessionALastSig,
+  'new streamEpoch first frame with identical telemetrySeq and layout must not skip redraw'
+);
+
+// Distinct history objects must invalidate signature, while background live scope/seq ticks stay static in history view
+const historySigA = spectrumFrameSignature({...baseFrame, window: 600, history: historyA, sessionId: 'session-a', streamEpoch: 0, telemetrySeq: 42});
+const historySigATick = spectrumFrameSignature({...baseFrame, window: 600, history: historyA, sessionId: 'session-b', streamEpoch: 1, telemetrySeq: 43});
+const historySigB = spectrumFrameSignature({...baseFrame, window: 600, history: historyB, sessionId: 'session-b', streamEpoch: 1, telemetrySeq: 43});
+assert.equal(historySigA, historySigATick, 'history view signature stays static across live scope/telemetrySeq updates');
 assert.notEqual(historySigA, historySigB, 'new history object must invalidate spectrum frame signature');
 
 console.log(`PASS spectrum-field tests (7.1.4 maxDelta=${delta714.toExponential(3)}, 9.1.6 maxDelta=${delta916.toExponential(3)}, partial maxDelta=${deltaPartial.toExponential(3)})`);

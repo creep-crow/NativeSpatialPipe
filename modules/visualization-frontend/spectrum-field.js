@@ -191,10 +191,15 @@ export function spectrumFrameSignature({
   history,
   layoutOk,
   layoutSignature,
+  routeId,
+  sessionId,
+  streamEpoch,
   telemetrySeq,
 }) {
   const activeHistory = Boolean(window && history);
-  const seqToken = activeHistory ? '' : (telemetrySeq ?? '');
+  const liveToken = activeHistory
+    ? ''
+    : JSON.stringify([routeId ?? '', sessionId ?? '', streamEpoch ?? '', telemetrySeq ?? '']);
   return [
     mode ?? '',
     width ?? 0,
@@ -208,6 +213,6 @@ export function spectrumFrameSignature({
     historyToken(history),
     layoutOk ? 1 : 0,
     layoutSignature ?? '',
-    seqToken,
+    liveToken,
   ].join('|');
 }

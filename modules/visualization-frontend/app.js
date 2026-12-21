@@ -91,7 +91,7 @@ function accept(m){
   if(state.source==='socket')assert(negotiated,'服务需先返回 negotiated 再发送快照');
   const scope=JSON.stringify([m.routeId,m.sessionId,m.streamEpoch]);
   if(state.scope===scope&&state.snapshot){assert(m.telemetrySeq>state.snapshot.telemetrySeq&&m.sourceSequenceRange.start>=state.snapshot.sourceSequenceRange.endExclusive,'已忽略重复或倒序快照');}
-  if(state.scope!==scope){state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
+  if(state.scope!==scope){lastSpectrumSignature=null;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
   if(state.snapshot&&state.snapshot.meterRevision!==m.meterRevision){heading.reset();weakInertia.reset();toiletFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
   if(state.snapshot&&(m.sourceTimeUs<=state.snapshot.sourceTimeUs||m.sourceTimeUs-state.snapshot.sourceTimeUs>550000))forecast.reset();
   const estimateStart=performance.now();if(!baseline){navigation.ingest(m,{stableScale:state.source==='demo'&&metricScenario(scenario),sourceSpace:state.source==='replay'||state.source==='socket'&&m.dataOrigin==='measured'});pattern.ingest(m);}record('estimate',performance.now()-estimateStart);
@@ -425,7 +425,9 @@ function draw(now){
   const spectrumSignature=state.mode==='spectrum'?spectrumFrameSignature({
     mode:state.mode,width:w,height:h,dpr,yaw:state.yaw,tilt:state.tilt,zoom:state.zoom,
     selected:state.selected,window:state.window,history:state.history,layoutOk,
-    layoutSignature:spectrumLayoutSignature(state.layout),telemetrySeq:state.snapshot?.telemetrySeq??null
+    layoutSignature:spectrumLayoutSignature(state.layout),
+    routeId:state.snapshot?.routeId??null,sessionId:state.snapshot?.sessionId??null,
+    streamEpoch:state.snapshot?.streamEpoch??null,telemetrySeq:state.snapshot?.telemetrySeq??null
   }):null;
   if(state.mode==='spectrum'){
     if(canvas.width===w&&canvas.height===h&&spectrumSignature===lastSpectrumSignature)return;

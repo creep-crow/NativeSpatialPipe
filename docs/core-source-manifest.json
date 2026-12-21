@@ -4645,7 +4645,7 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "207e688cfb26c73fd61695d9ad3cad94b498fada4b83c1fb7dedd0ec57abe54d",
-      "sha256": "73c261eb90bfd80d2c0bf8270867a4eafe8a32b73856f80f81f7e14baa7ec1ac"
+      "sha256": "d3f1abd1737130d261e00e503bb4e4ace90c060a2cb44ac4b9984c3482871d41"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4826,7 +4826,7 @@
     },
     {
       "path": "modules/visualization-frontend/spectrum-field.js",
-      "sha256": "6b3ec457b0df0a42d750b28d8e196145acdea9d6bf516b8122369d6105405edc",
+      "sha256": "b12eefc57cf9496d20745038f9c5b9c29c9777f88db5a743f050fcad03ea98ce",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -4910,7 +4910,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-spectrum-field.js",
-      "sha256": "4557020193fa6d455283bf0823823ad5102626a03e3f4d1a0b9cc64bf4ce98a7",
+      "sha256": "d9a7755ae9f3ae65e66ec021644c3e0dd91e56341c8068dc871c857de1390f70",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
