@@ -1279,6 +1279,7 @@ struct Pipeline {
     reference: f64,
     sink: Arc<Mutex<Option<OutputSink>>>,
     pool_sink: Arc<Mutex<Option<crate::output_pool::Sink>>>,
+    live_dsp: Arc<Mutex<Option<Arc<crate::output_processing::LiveControl>>>>,
     #[cfg(feature = "aoip-output")]
     aoip: Option<Arc<crate::output_pool::aoip_source::Metrics>>,
     telemetry: Arc<telemetry::Control>,
@@ -1963,6 +1964,7 @@ impl Pipeline {
             reference,
             sink,
             pool_sink,
+            live_dsp: Arc::new(Mutex::new(None)),
             #[cfg(feature = "aoip-output")]
             aoip: None,
             telemetry,
@@ -2232,11 +2234,13 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
             )?);
         }
         processor.enable_live_control(p.unified);
+        let live = processor.attach_live_control();
         if p.unified
             && let Some(trace) = PcmTrace::from_sink(publish.unwrap(), context)
         {
             let _ = p.trace.set(trace);
         }
+        *p.live_dsp.lock().unwrap() = Some(live);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq,
             process: None,
@@ -2256,6 +2260,34 @@ pub unsafe extern "C" fn nsp_pipeline_set_hardware_volume_db(p: *mut c_void, db:
     if let Some(p) = unsafe { p.cast::<Pipeline>().as_ref() } {
         p.hardware_volume_db.store(db.to_bits(), Ordering::Relaxed);
     }
+}
+
+/// Control caller only: validates and pushes a live output DSP configuration
+/// snapshot to the running output pool processor without blocking the audio thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_update_output_dsp(
+    p: *mut c_void,
+    config: *const crate::output_processing::Config,
+) -> i32 {
+    status(|| {
+        if p.is_null() || config.is_null() {
+            return err("Null output DSP configuration");
+        }
+        let p = unsafe { &*(p as *const Pipeline) };
+        let cfg = unsafe { *config };
+        cfg.validate()?;
+        if cfg.channels as usize != p.layout.channels {
+            return err("Native DSP/output channel mismatch");
+        }
+        let live = p
+            .live_dsp
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "Output DSP not configured".to_string())?;
+        live.publish(cfg)
+    })
 }
 /// Experimental native network destination; configure before any input submit.
 /// Both configurations are copied during this call; no PCM crosses this ABI.
@@ -2287,9 +2319,11 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_output(
         if network.prebuffer_frames > p.capacity.saturating_sub(1) * p.n {
             return err("AoIP prebuffer exceeds available native pool capacity");
         }
-        let processor = crate::output_processing::Processor::new(dsp)?;
+        let mut processor = crate::output_processing::Processor::new(dsp)?;
+        let live = processor.attach_live_control();
         let output = crate::output_pool::aoip::Output::start(network, dsp.channels as usize)?;
         p.aoip = Some(output.metrics());
+        *p.live_dsp.lock().unwrap() = Some(live);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,
             process: None,
@@ -2325,7 +2359,8 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         if legacy.is_some() || pool.is_some() {
             return err("Output already configured");
         }
-        let processor = crate::output_processing::Processor::new(dsp)?;
+        let mut processor = crate::output_processing::Processor::new(dsp)?;
+        let live = processor.attach_live_control();
         let output = unsafe {
             crate::output_pool::aoip::RoutedOutput::attach(
                 route,
@@ -2335,6 +2370,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
             )
         }?;
         p.aoip = Some(output.metrics());
+        *p.live_dsp.lock().unwrap() = Some(live);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,
             process: None,
