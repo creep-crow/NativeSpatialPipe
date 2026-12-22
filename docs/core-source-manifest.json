@@ -4788,7 +4788,7 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "d8c8c3dde02e5d80327f772482a16e619dc1b11d3e490cf3ea41da1017c6121e"
+      "sha256": "2d12c43b2778f7cccdd7a2ecdb64a4598b15c5636cbe0fcdc889b5fe5cf51ed1"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4947,7 +4947,7 @@
       "path": "modules/visualization-frontend/test-a11y.js",
       "sourcePath": "modules/visualization-frontend/test-a11y.js",
       "sourceSha256": "578e39ea0adc96c35b9f1c43170ab2bec73b44886c6f4a1ad9898d089e8e589c",
-      "sha256": "578e39ea0adc96c35b9f1c43170ab2bec73b44886c6f4a1ad9898d089e8e589c"
+      "sha256": "d8c6c63bbc34fb8fb9ffee5f05579ae41e7a631a041318c3d72e05ffff55c397"
     },
     {
       "path": "modules/visualization-frontend/test-cloud-field.js",

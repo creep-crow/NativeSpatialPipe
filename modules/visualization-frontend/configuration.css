@@ -70,7 +70,7 @@
 .config-field .field-error{margin:2px 0 0;font-size:12px;line-height:1.45;color:#ffb4ab;display:flex;align-items:flex-start;gap:6px}
 .config-field .field-error::before{content:'!';display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;border:1px solid #ffb4ab;font-size:10px;font-weight:700;flex-shrink:0;margin-top:1px}
 .configuration input:not([type=checkbox]),.configuration select,.configuration textarea{background:#0f1417;color:#dfe3e7;border:1px solid var(--border-control);border-radius:6px;padding:8px 10px;min-width:0;width:100%;box-sizing:border-box;font:13px/1.4 Consolas,'JetBrains Mono',monospace;font-variant-numeric:tabular-nums}
-.configuration input:not([type=checkbox]):focus,.configuration select:focus,.configuration textarea:focus{border-color:#4fd1a5;outline:none}
+.configuration input:not([type=checkbox]):focus,.configuration select:focus,.configuration textarea:focus{border-color:#4fd1a5}
 .configuration [aria-invalid=true]{border-color:#ffb4ab!important;box-shadow:0 0 0 1px rgba(255,180,171,.35)}
 .configuration [aria-invalid=true]:focus{border-color:#ffb4ab!important}
 .configuration input[type=checkbox]{align-self:flex-start;width:18px;height:18px;accent-color:#4fd1a5}
@@ -105,5 +105,5 @@
 .route-preview{white-space:pre-line;line-height:1.8!important;background:#0f1417;border-left:3px solid #4fd1a5;border-radius:6px;padding:12px 14px;overflow-wrap:anywhere;color:#d6eeea!important;font:12px/1.7 Consolas,'JetBrains Mono',monospace}
 .configuration .config-channels select{min-width:100px}
 .configuration .config-channels td label{margin:0}
-@media(forced-colors:active){.configuration [aria-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}}
+@media(forced-colors:active){.configuration [aria-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}}
 @media(max-width:720px){.config-fields{grid-template-columns:1fr}.configuration main{padding:16px}.configuration header{padding:16px;gap:14px}.config-status,.config-editor{padding:16px}.config-actions{flex-direction:column;align-items:flex-start}}

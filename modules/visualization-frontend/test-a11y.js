@@ -102,8 +102,37 @@ assert.equal(statusEl.textContent,'');
 const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const configHtml=readFileSync(new URL('./configuration.html',import.meta.url),'utf8');
 const styleCss=readFileSync(new URL('./style.css',import.meta.url),'utf8');
+const configCss=readFileSync(new URL('./configuration.css',import.meta.url),'utf8');
+
+function extractMediaBlock(css,header){
+  const start=css.indexOf(header);
+  if(start===-1)return null;
+  const open=css.indexOf('{',start);
+  if(open===-1)return null;
+  let depth=0;
+  for(let i=open;i<css.length;i+=1){
+    if(css[i]==='{')depth+=1;
+    else if(css[i]==='}'){
+      depth-=1;
+      if(depth===0)return css.slice(open+1,i);
+    }
+  }
+  return null;
+}
 
 assert.ok(styleCss.includes('.sr-only{'),'style.css defines .sr-only');
+assert.doesNotMatch(configCss,/outline\s*:\s*(?:none|0(?:\b|px))/i,'configuration.css must not suppress focus outlines with outline:none or outline:0');
+assert.ok(configCss.includes('.configuration :focus-visible{outline:2px solid var(--accent);outline-offset:2px}'),'configuration.css keeps .configuration :focus-visible accent outline');
+const configForcedColors=extractMediaBlock(configCss,'@media(forced-colors:active)');
+assert.ok(configForcedColors,'configuration.css defines @media(forced-colors:active)');
+assert.ok(
+  configForcedColors.includes('.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}'),
+  'configuration.css defines forced-colors :focus-visible Highlight outline for valid and invalid controls',
+);
+assert.ok(
+  configForcedColors.indexOf('.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{')>configForcedColors.indexOf('.configuration [aria-invalid=true]{'),
+  'forced-colors :focus-visible rule appears after .configuration [aria-invalid=true]',
+);
 assert.ok(!indexHtml.includes('aria-label="NSp 首页"'),'.brand link omits mismatched aria-label');
 assert.ok(indexHtml.includes('data-mode="navigation" aria-pressed="true"'),'navigation mode button has initial aria-pressed="true"');
 assert.ok(indexHtml.includes('data-mode="spectrum" aria-pressed="false"'),'spectrum mode button has initial aria-pressed="false"');
