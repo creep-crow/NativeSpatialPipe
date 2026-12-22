@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "audio_platform.h"
+#include "asio_test_driver.h"
 #include "asio_backend.h"
 #include "speaker_layout.h"
 #include "diagnostics.h"
@@ -7,7 +7,6 @@
 #include "audio_gap_ramp.h"
 #include "clock_sync.h"
 #include "sinc_resampler.h"
-#include "iasiodrv.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -22,93 +21,10 @@
 #include <fstream>
 #include <thread>
 
-namespace {
-void Expect(bool value, const char* text) { if (!value) throw std::runtime_error(text); }
-const auto kTestStartTime = std::chrono::steady_clock::now();
-void LogStage(const std::string& message) {
-    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - kTestStartTime).count();
-    std::ostringstream out;
-    out << "[asio-legacy " << std::fixed << std::setprecision(2) << elapsed << "s] " << message << '\n';
-    std::cout << out.str() << std::flush;
-}
-struct ThreadStopGuard {
-    std::atomic<bool>& stopFlag;
-    std::thread& worker;
-    ~ThreadStopGuard() noexcept {
-        stopFlag.store(true, std::memory_order_release);
-        if (worker.joinable()) worker.join();
-    }
-};
-template <class Pred>
-bool WaitUntil(Pred&& predicate, std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (!predicate()) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::yield();
-    }
-    return true;
-}
-void RethrowIfWorkerExited(const std::atomic<bool>& exited, const std::exception_ptr& ex) {
-    if (exited.load(std::memory_order_acquire) && ex) std::rethrow_exception(ex);
-}
-long preferred=128, failCreate=0;
-double driverRate=48000;
-bool allow48k=true;
-std::uint64_t testClockNs=0;
-bool slowStart=false;
-int opens=0, releases=0, disposes=0, stops=0;
-class FakeDriver : public IASIO {
-public:
-    ASIOCallbacks callbacks{};
-    std::vector<ASIOBufferInfo> buffers;
-    std::vector<std::vector<float>> memory;
-    bool running=false;
-    ULONG refs=1;
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void**) override { return E_NOINTERFACE; }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
-    ULONG STDMETHODCALLTYPE Release() override { auto n=--refs; if (!n) { ++releases; delete this; } return n; }
-    ASIOBool init(void*) override { return ASIOTrue; }
-    void getDriverName(char* s) override { strcpy_s(s,32,"Test"); }
-    long getDriverVersion() override { return 1; }
-    void getErrorMessage(char* s) override { strcpy_s(s,124,"Test error"); }
-    ASIOError start() override {
-        running=true;
-        if(slowStart) { Sleep(500);callbacks.bufferSwitch(0,ASIOTrue); }
-        return ASE_OK;
-    }
-    ASIOError stop() override { running=false; ++stops; return ASE_OK; }
-    ASIOError getChannels(long* i,long* o) override { *i=0;*o=32;return ASE_OK; }
-    ASIOError getLatencies(long* i,long* o) override { *i=*o=0;return ASE_OK; }
-    ASIOError getBufferSize(long* a,long* b,long* p,long* g) override { *a=64;*b=256;*p=preferred;*g=64;return ASE_OK; }
-    ASIOError canSampleRate(double r) override { return (r==44100||(r==48000&&allow48k)||r==96000||r==192000)?ASE_OK:ASE_NoClock; }
-    ASIOError getSampleRate(double* r) override { *r=driverRate;return ASE_OK; }
-    ASIOError setSampleRate(double r) override {if(canSampleRate(r)!=ASE_OK)return ASE_NoClock;driverRate=r;return ASE_OK;}
-    ASIOError getClockSources(ASIOClockSource*,long* n) override { *n=0;return ASE_OK; }
-    ASIOError setClockSource(long) override { return ASE_NotPresent; }
-    ASIOError getSamplePosition(ASIOSamples*,ASIOTimeStamp*) override { return ASE_NotPresent; }
-    ASIOError getChannelInfo(ASIOChannelInfo* i) override { i->type=ASIOSTFloat32LSB;return ASE_OK; }
-    ASIOError createBuffers(ASIOBufferInfo* out,long n,long size,ASIOCallbacks* cb) override {
-        if (failCreate) return ASE_InvalidMode;
-        callbacks=*cb; memory.assign(n*2,std::vector<float>(size,123));
-        for(long c=0;c<n;++c) for(int half=0;half<2;++half) out[c].buffers[half]=memory[c*2+half].data();
-        buffers.assign(out,out+n); return ASE_OK;
-    }
-    ASIOError disposeBuffers() override { Expect(!running,"dispose while started"); ++disposes; return ASE_OK; }
-    ASIOError controlPanel() override { return ASE_OK; }
-    ASIOError future(long,void*) override { return ASE_NotPresent; }
-    ASIOError outputReady() override { return ASE_OK; }
-    void Tick(int index=0) { Expect(running,"callback without start"); callbacks.bufferSwitch(index,ASIOTrue); }
-};
-FakeDriver* current=nullptr;
-}
-namespace spatial {
-IASIO* MakeTestAsioDriver() { ++opens; return current=new FakeDriver; }
-std::uint64_t TestAsioClockNs(){return testClockNs;}
-}
 int main() {
     using namespace spatial;
     try {
-        LogStage("stage 1/10: AudioGapRamp and InterleavedPcmQueue precision");
+        LogStage("asio-legacy", "stage 1/10: AudioGapRamp and InterleavedPcmQueue precision");
         for(double rate:{44100.,48000.,96000.,192000.}) {
             AudioGapRamp ramp;ramp.Reset(rate);
             std::array<float,3> preAudio{.25f,-.125f,0.f};
@@ -133,7 +49,7 @@ int main() {
         InterleavedPcmQueue precision(2);
         precision.AppendFloat({1e-8F, -1e-8F});
         Expect(precision.Sample(0,0)==1e-8F && precision.Sample(0,1)==-1e-8F,"float PCM quantized before ASIO");
-        LogStage("stage 2/10: 16-channel mapping, pause, underrun, reset, diagnostics, failure cleanup");
+        LogStage("asio-legacy", "stage 2/10: 16-channel mapping, pause, underrun, reset, diagnostics, failure cleanup");
         SpeakerLayout layout;
         for(int i=0;i<16;++i) { SpeakerDefinition speaker; speaker.name=L"S"+std::to_wstring(i); layout.speakers.push_back(speaker); }
         OutputRouteDefinition route; route.name=L"ASIO";route.endpointFilter=L"asio:test";
@@ -186,7 +102,7 @@ int main() {
         Expect(header.kind==3&&info.frames==128&&info.channels==16&&info.missing==0,"ASIO evidence header mismatch");
         std::array<float,128> channel{};for(int c=0;c<16;++c){recorded.read(reinterpret_cast<char*>(channel.data()),sizeof(channel));for(auto sample:channel)Expect(sample==(c+1)/32.f,"diagnostics differs from actual driver buffer");}
         recorded.close();Expect(std::filesystem::weakly_canonical(diagRoot).parent_path()==std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()),"unsafe cleanup");std::filesystem::remove_all(diagRoot);
-        LogStage("stage 3/10: silent start and clock-drift pacing");
+        LogStage("asio-legacy", "stage 3/10: silent start and clock-drift pacing");
         // Reproduce gradual depletion with a +500 ppm callback clock and a
         // QPC-paced worker. The corrected scheduling must retain every sample,
         // without changing the ASIO buffer size or interpolating at 48 kHz.
@@ -229,7 +145,7 @@ int main() {
         };
         Expect(clockRun(false)>100,"clock drift regression did not reproduce old starvation");
         Expect(clockRun(true)==0,"sample-clock pacing still starves");
-        LogStage("stage 4/10: synchronized underrun and HQ ASIO 44.1/48/96/192 kHz EOF/reset");
+        LogStage("asio-legacy", "stage 4/10: synchronized underrun and HQ ASIO 44.1/48/96/192 kHz EOF/reset");
         {
             // In synchronized live mode a real underrun is elapsed output
             // time, not permission to play old source samples late afterwards.
@@ -279,7 +195,7 @@ int main() {
             std::cout<<"HQ ASIO "<<rate<<" Hz: EOF frames="<<nonzero<<", buffer reset passed\n"<<std::flush;
         }
         Expect(opens==releases,"HQ reset/EOF leaked driver");
-        LogStage("stage 5/10: legacy calibration and direct ClockRateServo verification");
+        LogStage("asio-legacy", "stage 5/10: legacy calibration and direct ClockRateServo verification");
         {
             SpeakerLayout calibrated;
             calibrated.speakers={{L"L",0,0,-6.020599913279624},{L"R",0,0,0}};
@@ -367,7 +283,7 @@ int main() {
         // Synthetic-signal AsioRenderer matrix: 1 kHz sine and linear ramp,
         // 48 kHz and 96 kHz, 64/128/256 buffer frames, full (50.67 ms) and
         // partial (half-buffer) underruns with advanceOnStarvation = false.
-        LogStage("stage 6/10: starvation clock-servo matrix (24 cells)");
+        LogStage("asio-legacy", "stage 6/10: starvation clock-servo matrix (24 cells)");
         {
             constexpr double kTwoPi=6.28318530717958647692;
             const auto runCell=[&](int signalKind,double rate,long bufFrames,bool partialFault){
@@ -497,7 +413,7 @@ int main() {
                             ++matrixCell;
                             runCell(signalKind,rate,bufFrames,partialFault);
                             if(matrixCell%6==0){
-                                LogStage("stage 6/10 progress: completed "+std::to_string(matrixCell)+"/24 cells (last signal="+std::string(signalKind==0?"sine":"ramp")+" rate="+std::to_string(static_cast<int>(rate))+" buf="+std::to_string(bufFrames)+" partial="+std::to_string(partialFault?1:0)+")");
+                                LogStage("asio-legacy", "stage 6/10 progress: completed "+std::to_string(matrixCell)+"/24 cells (last signal="+std::string(signalKind==0?"sine":"ramp")+" rate="+std::to_string(static_cast<int>(rate))+" buf="+std::to_string(bufFrames)+" partial="+std::to_string(partialFault?1:0)+")");
                             }
                         }
             preferred=128;driverRate=48000;testClockNs=0;
@@ -507,7 +423,7 @@ int main() {
         // Recovery path when a device reset arrives during a starvation stall
         // (both serviced stall with format change 48 kHz/128 -> 96 kHz/256 and
         // unserviced stall before Fill observes clockGapEpoch).
-        LogStage("stage 7/10: stall-during-reset recovery (serviced + unserviced)");
+        LogStage("asio-legacy", "stage 7/10: stall-during-reset recovery (serviced + unserviced)");
         {
             constexpr double kTwoPi=6.28318530717958647692;
             const auto runStallReset=[&](bool serviceDuringStall){
@@ -633,7 +549,7 @@ int main() {
             Expect(opens==releases,"Stall-reset recovery leaked driver");
             std::cout<<"ASIO stall-during-reset recovery (serviced + unserviced, 48k/128 -> 96k/256) passed\n"<<std::flush;
         }
-        LogStage("stage 8/10: prime/hold concurrent BufferSwitch handoff and reset-during-prime");
+        LogStage("asio-legacy", "stage 8/10: prime/hold concurrent BufferSwitch handoff and reset-during-prime");
         {
             constexpr double kTwoPi = 6.283185307179586476925286766559;
             auto sineAt48k = [](std::uint64_t f) -> float {
@@ -1086,9 +1002,9 @@ int main() {
             preferred = 128;
             driverRate = 48000;
             Expect(opens == releases, "Prime/hold signal tests leaked driver");
-            LogStage("stage 8/10 passed: prime/hold handoff and reset-during-prime");
+            LogStage("asio-legacy", "stage 8/10 passed: prime/hold handoff and reset-during-prime");
         }
-        LogStage("stage 9/10: non-48 kHz and fractional delay spectral/reset tests");
+        LogStage("asio-legacy", "stage 9/10: non-48 kHz and fractional delay spectral/reset tests");
         {
             // Verify HighQualitySinc is used for non-48 kHz rates and fractional
             // delays even with clockSync disabled, while integer-aligned 48 kHz
@@ -1327,7 +1243,7 @@ int main() {
                 std::cout << "ASIO 44.1->48 kHz reset (clockSync=false): 19 kHz error=" << passbandDb << " dB\n" << std::flush;
             }
         }
-        LogStage("stage 10/10: unified armed/held/realStarvation clock-sync gating tests");
+        LogStage("asio-legacy", "stage 10/10: unified armed/held/realStarvation clock-sync gating tests");
         {
             // Verify unified armed/held/resetPending/realStarvation gating under clockSync:
             // pre-prime silence and Hold(true) silence must not trigger clock re-anchoring
@@ -1466,7 +1382,7 @@ int main() {
             std::cout << "ASIO unified armed/held/realStarvation clock-sync gating tests passed\n" << std::flush;
         }
         Expect(opens==releases,"Non-48 kHz / fractional delay tests leaked driver");
-        LogStage("all 10 stages completed");
+        LogStage("asio-legacy", "all 10 stages completed");
         std::cout<<"ASIO 16-channel callback mapping, silence, underrun, reset, stop and failure cleanup passed\n"<<std::flush;
         return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'<<std::flush;return 1; }
