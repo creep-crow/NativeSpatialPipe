@@ -26,10 +26,15 @@ MetadataRenderer::MetadataRenderer(const SpeakerLayout& layout, unsigned rate, u
     oldCoefficient_=static_cast<float>(std::exp(static_cast<double>(exponent)));
     newCoefficient_=1.f-oldCoefficient_;
     lanes_.resize(objects_);
-    for (auto& lane:lanes_) lane.frames.resize(period_);
+    livePos_.fill(-1);
+    for (auto& lane:lanes_) {
+        lane.pcm.resize(period_);
+        lane.segments.reserve(8);
+    }
     ready_.resize(period_*channels_);
     // Validate and prepare directly for the selected output geometry.
-    PanAdmOarPoint(layout_,0,0,0);
+    std::array<float,16> warmupGains{};
+    PanAdmOarPointInto(layout_,0,0,0,warmupGains);
     const auto semantics=Canonical916Layout();
     const std::array<std::array<double,3>,16> positions{{
         {-1,1,0},{1,1,0},{0,1,0},{0,0,0},
@@ -37,23 +42,31 @@ MetadataRenderer::MetadataRenderer(const SpeakerLayout& layout, unsigned rate, u
         {-1,1-2*5285./32767,0},{1,1-2*5285./32767,0},
         {2*7928./32767-1,1-2*7928./32767,1},{2*24840./32767-1,1-2*7928./32767,1},
         {2*7928./32767-1,0,1},{2*24840./32767-1,0,1},
-        {2*7928./32767-1,1-2*24840./32767,1},{2*24840./32767-1,1-2*24840./32767,1}}};
+        {2*7928./32767-1,1-2*7928./32767,1},{2*24840./32767-1,1-2*24840./32767,1}}};
     for(unsigned source=0;source<16;++source) {
         if(auto destination=layout_.FindSpeaker(semantics.speakers[source].name)) bedGains_[source][*destination]=1;
         else if(source!=3) { // Never invent full-range or LFE content for absent LFE.
             const auto& p=positions[source];
-            const auto gains=PanAdmOarPoint(layout_,p[0],p[1],p[2]);
-            for(unsigned c=0;c<channels_;++c)bedGains_[source][c]=static_cast<float>(gains[c]);
+            std::array<float,16> gains{};
+            PanAdmOarPointInto(layout_,p[0],p[1],p[2],gains);
+            for(unsigned c=0;c<channels_;++c)bedGains_[source][c]=gains[c];
         }
     }
 }
 void MetadataRenderer::Reset() {
     position_=0; fill_=0; finished_=false;
     std::fill(ready_.begin(),ready_.end(),0.f);
+    liveCount_=0;
+    livePos_.fill(-1);
+    touchedCount_=0;
+    touchedMask_.fill(false);
     for (auto& lane:lanes_) {
-        auto storage=std::move(lane.frames);
+        auto pcmStorage=std::move(lane.pcm);
+        auto segStorage=std::move(lane.segments);
+        segStorage.clear();
         lane=Lane{};
-        lane.frames=std::move(storage);
+        lane.pcm=std::move(pcmStorage);
+        lane.segments=std::move(segStorage);
     }
 }
 double MetadataRenderer::Amplitude(const Lane& lane) const {
@@ -64,6 +77,10 @@ void MetadataRenderer::Apply(const MetadataEvent& e) {
     auto& lane=lanes_[e.object];
     const bool begin=(e.flags&MetadataBegin)!=0;
     if (begin) {
+        if (!lane.live) {
+            livePos_[e.object]=static_cast<int>(liveCount_);
+            liveLanes_[liveCount_++]=e.object;
+        }
         lane.live=true; ++lane.generation;
         lane.position={0,1,0}; lane.bed=-1; lane.inactive=false;
         lane.initial=lane.target=1; lane.ramp=0; lane.gainStart=position_;
@@ -78,13 +95,34 @@ void MetadataRenderer::Apply(const MetadataEvent& e) {
         lane.gainStart=position_;
         lane.inactive=inactive;
     }
-    if (e.flags&MetadataEnd) lane.live=false;
+    if (e.flags&MetadataEnd) {
+        if (lane.live) {
+            const int idx=livePos_[e.object];
+            const unsigned lastObj=liveLanes_[--liveCount_];
+            liveLanes_[idx]=lastObj;
+            livePos_[lastObj]=idx;
+            livePos_[e.object]=-1;
+        }
+        lane.live=false;
+    }
 }
-void MetadataRenderer::Process(std::span<const float> input, unsigned frames,
-    std::span<const MetadataEvent> events, std::span<float> output) {
-    if (finished_ || frames>65536 || input.size()!=static_cast<std::size_t>(frames)*objects_ ||
-        output.size()!=static_cast<std::size_t>(frames)*channels_ || events.size()>1048576)
-        throw std::invalid_argument("Invalid metadata stream block dimensions or finished stream");
+void MetadataRenderer::AppendSegment(unsigned object, unsigned start, unsigned end) {
+    auto& lane=lanes_[object];
+    if (!touchedMask_[object]) {
+        touchedMask_[object]=true;
+        touchedLanes_[touchedCount_++]=object;
+    }
+    if (!lane.segments.empty()) {
+        auto& back=lane.segments.back();
+        if (back.end==start && back.generation==lane.generation && back.bed==lane.bed) {
+            back.end=end;
+            back.position=lane.position;
+            return;
+        }
+    }
+    lane.segments.push_back({start,end,lane.generation,lane.bed,lane.position});
+}
+void MetadataRenderer::ValidateEvents(unsigned frames, std::span<const MetadataEvent> events) const {
     unsigned previous=0;
     for (const auto& e:events) {
         if (e.offset>frames || e.offset<previous || e.object>=objects_ || (e.flags&~63U) ||
@@ -95,27 +133,135 @@ void MetadataRenderer::Process(std::span<const float> input, unsigned frames,
             throw std::invalid_argument("Invalid metadata event or unsorted event timestamps");
         previous=e.offset;
     }
-    for (float value:input) if (!std::isfinite(value)) throw std::invalid_argument("Nonfinite object PCM");
-    // Never-touched lanes are silent. Keep this high-water mark across Reset:
-    // previously used frame storage must still be overwritten after a reset.
-    for (const auto& e:events) usedLanes_=std::max(usedLanes_,e.object+1);
+}
+void MetadataRenderer::ProcessPlanar(std::span<const PlanarLaneInput> activeLanes, unsigned frames,
+    std::span<const MetadataEvent> events, std::span<float> output) {
+    if (finished_ || frames>65536 || output.size()!=static_cast<std::size_t>(frames)*channels_ ||
+        events.size()>1048576 || activeLanes.size()>objects_)
+        throw std::invalid_argument("Invalid metadata stream block dimensions or finished stream");
+    ValidateEvents(frames,events);
+    std::array<const PlanarLaneInput*,160> laneInputs{};
+    for (const auto& entry:activeLanes) {
+        if (entry.lane>=objects_ || entry.pcm.size()!=frames || laneInputs[entry.lane]!=nullptr)
+            throw std::invalid_argument("Invalid planar lane input");
+        laneInputs[entry.lane]=&entry;
+    }
     std::size_t event=0;
-    for (unsigned frame=0; frame<frames; ++frame) {
-        while (event<events.size() && events[event].offset==frame) Apply(events[event++]);
-        std::copy_n(ready_.data()+fill_*channels_,channels_,output.data()+frame*channels_);
-        for (unsigned object=0;object<usedLanes_;++object) {
+    unsigned chunkStart=0;
+    while (chunkStart<frames) {
+        while (event<events.size() && events[event].offset==chunkStart) Apply(events[event++]);
+        unsigned nextStop=frames;
+        if (event<events.size() && events[event].offset<nextStop) nextStop=events[event].offset;
+        const unsigned periodSpace=period_-fill_;
+        if (chunkStart+periodSpace<nextStop) nextStop=chunkStart+periodSpace;
+        const unsigned n=nextStop-chunkStart;
+        std::copy_n(ready_.data()+fill_*channels_,static_cast<std::size_t>(n)*channels_,
+                    output.data()+static_cast<std::size_t>(chunkStart)*channels_);
+        std::size_t activeIngested=0;
+        for (unsigned li=0;li<liveCount_;++li) {
+            const unsigned object=liveLanes_[li];
             auto& lane=lanes_[object];
-            auto& value=lane.frames[fill_];
-            value.generation=lane.live ? lane.generation : 0;
-            value.position=lane.position; value.bed=lane.bed;
-            value.pcm=lane.live ? input[frame*objects_+object]*static_cast<float>(Amplitude(lane)) : 0.f;
+            AppendSegment(object,fill_,fill_+n);
+            float* dst=lane.pcm.data()+fill_;
+            const PlanarLaneInput* input=laneInputs[object];
+            if (!input) {
+                std::fill_n(dst,n,0.f);
+                continue;
+            }
+            ++activeIngested;
+            const float* src=input->pcm.data()+chunkStart;
+            bool nz=false;
+            const bool ramping=lane.ramp!=0 && lane.initial!=lane.target &&
+                position_<lane.gainStart+lane.ramp;
+            if (!ramping) {
+                const float amp=static_cast<float>(lane.target);
+                for (unsigned k=0;k<n;++k) {
+                    const float s=src[k];
+                    if (!std::isfinite(s)) throw std::invalid_argument("Nonfinite object PCM");
+                    nz|=(s!=0.f);
+                    dst[k]=s*amp;
+                }
+            } else {
+                const double diff=lane.target-lane.initial;
+                const double rampDenom=static_cast<double>(lane.ramp);
+                for (unsigned k=0;k<n;++k) {
+                    const float s=src[k];
+                    if (!std::isfinite(s)) throw std::invalid_argument("Nonfinite object PCM");
+                    nz|=(s!=0.f);
+                    const double alpha=std::min(1.0,static_cast<double>((position_+k)-lane.gainStart)/rampDenom);
+                    dst[k]=s*static_cast<float>(lane.initial+diff*alpha);
+                }
+            }
+            if (input->nonzero && nz) *input->nonzero=true;
         }
-        ++position_;
-        if (++fill_==period_) { RenderPeriod(period_); fill_=0; }
+        if (activeIngested<activeLanes.size()) {
+            for (const auto& entry:activeLanes) {
+                if (livePos_[entry.lane]>=0) continue;
+                const float* src=entry.pcm.data()+chunkStart;
+                for (unsigned k=0;k<n;++k) {
+                    if (!std::isfinite(src[k])) throw std::invalid_argument("Nonfinite object PCM");
+                }
+            }
+        }
+        position_+=n;
+        fill_+=n;
+        if (fill_==period_) { RenderPeriod(period_); fill_=0; }
+        chunkStart=nextStop;
     }
     while (event<events.size()) Apply(events[event++]); // zero-duration boundary events
 }
-void MetadataRenderer::GainBlock(Lane& lane, const std::array<float,16>& target, bool changed) {
+void MetadataRenderer::Process(std::span<const float> input, unsigned frames,
+    std::span<const MetadataEvent> events, std::span<float> output) {
+    if (finished_ || frames>65536 || input.size()!=static_cast<std::size_t>(frames)*objects_ ||
+        output.size()!=static_cast<std::size_t>(frames)*channels_ || events.size()>1048576)
+        throw std::invalid_argument("Invalid metadata stream block dimensions or finished stream");
+    ValidateEvents(frames,events);
+    for (float value:input) if (!std::isfinite(value)) throw std::invalid_argument("Nonfinite object PCM");
+    std::size_t event=0;
+    unsigned chunkStart=0;
+    while (chunkStart<frames) {
+        while (event<events.size() && events[event].offset==chunkStart) Apply(events[event++]);
+        unsigned nextStop=frames;
+        if (event<events.size() && events[event].offset<nextStop) nextStop=events[event].offset;
+        const unsigned periodSpace=period_-fill_;
+        if (chunkStart+periodSpace<nextStop) nextStop=chunkStart+periodSpace;
+        const unsigned n=nextStop-chunkStart;
+        std::copy_n(ready_.data()+fill_*channels_,static_cast<std::size_t>(n)*channels_,
+                    output.data()+static_cast<std::size_t>(chunkStart)*channels_);
+        for (unsigned li=0;li<liveCount_;++li) {
+            const unsigned object=liveLanes_[li];
+            auto& lane=lanes_[object];
+            AppendSegment(object,fill_,fill_+n);
+            float* dst=lane.pcm.data()+fill_;
+            const bool ramping=lane.ramp!=0 && lane.initial!=lane.target &&
+                position_<lane.gainStart+lane.ramp;
+            if (!ramping) {
+                const float amp=static_cast<float>(lane.target);
+                for (unsigned k=0;k<n;++k) {
+                    dst[k]=input[static_cast<std::size_t>(chunkStart+k)*objects_+object]*amp;
+                }
+            } else {
+                const double diff=lane.target-lane.initial;
+                const double rampDenom=static_cast<double>(lane.ramp);
+                for (unsigned k=0;k<n;++k) {
+                    const double alpha=std::min(1.0,static_cast<double>((position_+k)-lane.gainStart)/rampDenom);
+                    dst[k]=input[static_cast<std::size_t>(chunkStart+k)*objects_+object]*
+                        static_cast<float>(lane.initial+diff*alpha);
+                }
+            }
+        }
+        position_+=n;
+        fill_+=n;
+        if (fill_==period_) { RenderPeriod(period_); fill_=0; }
+        chunkStart=nextStop;
+    }
+    while (event<events.size()) Apply(events[event++]); // zero-duration boundary events
+}
+bool MetadataRenderer::GainBlock(Lane& lane, const std::array<float,16>& target, bool changed,
+                                 std::array<float,16>& steadyGains, unsigned blockLen) {
+    bool anyRamp=false;
+    std::array<bool,16> chSkip{};
+    std::array<bool,16> chRamp{};
     for (unsigned c=0;c<channels_;++c) {
         const bool skip=std::abs(target[c])<1e-6f && std::abs(lane.old[c])<1e-6f;
         const float diff=target[c]-lane.old[c];
@@ -126,45 +272,102 @@ void MetadataRenderer::GainBlock(Lane& lane, const std::array<float,16>& target,
             lane.delta[c]=diff*(1.f/static_cast<float>(period_/32));
         }
         const bool ramp=lane.remaining[c]>0 && !skip;
-        for (unsigned f=0;f<32;++f)
-            lane.cache[f*16+c]=skip ? 0.f : ramp ? (static_cast<float>(f)/32.f)*lane.delta[c]+lane.old[c] : target[c];
-        if (ramp) { lane.old[c]+=lane.delta[c]; --lane.remaining[c]; }
-        else if (!skip) lane.old[c]=target[c];
+        chSkip[c]=skip;
+        chRamp[c]=ramp;
+        if (ramp) {
+            anyRamp=true;
+        } else {
+            steadyGains[c]=skip ? 0.f : target[c];
+            if (!skip) lane.old[c]=target[c];
+        }
     }
+    if (!anyRamp) return false;
+    for (unsigned c=0;c<channels_;++c) {
+        const bool skip=chSkip[c];
+        const bool ramp=chRamp[c];
+        if (skip) {
+            for (unsigned f=0;f<blockLen;++f) lane.cache[f*16+c]=0.f;
+        } else if (ramp) {
+            const float d=lane.delta[c];
+            const float o=lane.old[c];
+            for (unsigned f=0;f<blockLen;++f)
+                lane.cache[f*16+c]=(static_cast<float>(f)/32.f)*d+o;
+            lane.old[c]+=d;
+            --lane.remaining[c];
+        } else {
+            const float g=target[c];
+            for (unsigned f=0;f<blockLen;++f) lane.cache[f*16+c]=g;
+        }
+    }
+    return true;
 }
 void MetadataRenderer::RenderPeriod(unsigned frames) {
     std::fill(ready_.begin(),ready_.end(),0.f);
-    for (unsigned object=0;object<usedLanes_;++object) {
+    for (unsigned ti=0;ti<touchedCount_;++ti) {
+        const unsigned object=touchedLanes_[ti];
         auto& lane=lanes_[object];
-        unsigned start=0;
-        while (start<frames) {
-            const auto& first=lane.frames[start];
-            if (!first.generation) { ++start; continue; }
-            unsigned end=start+1;
-            while (end<frames && lane.frames[end].generation==first.generation && lane.frames[end].bed==first.bed) ++end;
-            const bool restart=lane.renderedGeneration!=first.generation;
-            lane.renderedGeneration=first.generation;
+        for (const auto& seg:lane.segments) {
+            const unsigned start=seg.start;
+            const unsigned end=std::min(seg.end,frames);
+            if (start>=end) continue;
+            const bool restart=lane.renderedGeneration!=seg.generation;
+            lane.renderedGeneration=seg.generation;
             std::array<float,16> target{};
-            if (first.bed>=0) target=bedGains_[first.bed];
+            if (seg.bed>=0) target=bedGains_[seg.bed];
             else {
-                auto xyz=lane.frames[end-1].position;
+                auto xyz=seg.position;
                 xyz[0]=(xyz[0]+1.f)*.5f;
                 xyz[1]=(1.f-xyz[1])*.5f;
                 for (unsigned c=0;c<3;++c)
                     lane.smoothed[c]=restart ? xyz[c] : oldCoefficient_*lane.smoothed[c]+newCoefficient_*xyz[c];
-                const auto gains=PanAdmOarPoint(layout_,2.0*lane.smoothed[0]-1,1.0-2.0*lane.smoothed[1],lane.smoothed[2]);
-                for (unsigned c=0;c<channels_;++c) target[c]=static_cast<float>(gains[c]);
+                PanAdmOarPointInto(layout_,2.0*lane.smoothed[0]-1,1.0-2.0*lane.smoothed[1],lane.smoothed[2],target);
             }
-            if (restart || first.bed>=0) { lane.old=target; lane.remaining.fill(0); lane.delta.fill(0); }
-            for (unsigned f=start;f<end;++f) {
-                const unsigned phase=(f-start)%32;
-                if (!phase) GainBlock(lane,target,f==start);
-                for (unsigned c=0;c<channels_;++c)
-                    ready_[f*channels_+c]+=lane.frames[f].pcm*lane.cache[phase*16+c];
+            if (restart || seg.bed>=0) { lane.old=target; lane.remaining.fill(0); lane.delta.fill(0); }
+            const float* pcm=lane.pcm.data();
+            unsigned blockStart=start;
+            while (blockStart<end) {
+                const unsigned blockLen=std::min(32u,end-blockStart);
+                std::array<float,16> steadyGains{};
+                if (!GainBlock(lane,target,blockStart==start,steadyGains,blockLen)) {
+                    std::array<unsigned,16> activeCh{};
+                    std::array<float,16> activeG{};
+                    unsigned nActive=0;
+                    for (unsigned c=0;c<channels_;++c) {
+                        if (steadyGains[c]!=0.f) {
+                            activeCh[nActive]=c;
+                            activeG[nActive]=steadyGains[c];
+                            ++nActive;
+                        }
+                    }
+                    if (nActive==1) {
+                        const unsigned c0=activeCh[0];
+                        const float g0=activeG[0];
+                        for (unsigned f=blockStart;f<end;++f)
+                            ready_[f*channels_+c0]+=pcm[f]*g0;
+                    } else if (nActive>1) {
+                        for (unsigned f=blockStart;f<end;++f) {
+                            const float s=pcm[f];
+                            float* out=ready_.data()+f*channels_;
+                            for (unsigned j=0;j<nActive;++j)
+                                out[activeCh[j]]+=s*activeG[j];
+                        }
+                    }
+                    break;
+                }
+                for (unsigned k=0;k<blockLen;++k) {
+                    const float s=pcm[blockStart+k];
+                    float* out=ready_.data()+(blockStart+k)*channels_;
+                    const float* cacheRow=lane.cache.data()+k*16;
+                    for (unsigned c=0;c<channels_;++c)
+                        out[c]+=s*cacheRow[c];
+                }
+                blockStart+=blockLen;
             }
-            start=end;
         }
+        lane.segments.clear();
+        touchedMask_[object]=false;
     }
+    touchedCount_=0;
     for(float sample:ready_) if(!std::isfinite(sample)) throw std::runtime_error("Metadata render overflow");
 }
 unsigned MetadataRenderer::Flush(std::span<float> output) {

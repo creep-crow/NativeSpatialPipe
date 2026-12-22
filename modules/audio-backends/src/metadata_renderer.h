@@ -31,20 +31,28 @@ SpeakerLayout Canonical916Layout();
 // or reference audio access occurs during Process.
 class MetadataRenderer {
 public:
+    struct PlanarLaneInput {
+        unsigned lane{};
+        std::span<const float> pcm;
+        bool* nonzero{};
+    };
     MetadataRenderer(const SpeakerLayout& layout, unsigned rate, unsigned objects);
     unsigned Period() const { return period_; }
     unsigned Channels() const { return channels_; }
     unsigned Objects() const { return objects_; }
     void Process(std::span<const float> interleaved, unsigned frames,
                  std::span<const MetadataEvent> events, std::span<float> output);
+    void ProcessPlanar(std::span<const PlanarLaneInput> activeLanes, unsigned frames,
+                       std::span<const MetadataEvent> events, std::span<float> output);
     unsigned Flush(std::span<float> output);
     void Reset();
 private:
-    struct Frame {
-        float pcm{};
-        std::array<float,3> position{};
+    struct Segment {
+        unsigned start{};
+        unsigned end{};
         std::uint64_t generation{};
         int bed{-1};
+        std::array<float,3> position{};
     };
     struct Lane {
         bool live{}, inactive{};
@@ -56,17 +64,27 @@ private:
         std::array<float,16> old{}, delta{};
         std::array<unsigned,16> remaining{};
         std::array<float,512> cache{};
-        std::vector<Frame> frames;
+        std::vector<float> pcm;
+        std::vector<Segment> segments;
     };
     double Amplitude(const Lane& lane) const;
     void Apply(const MetadataEvent& event);
+    void AppendSegment(unsigned object, unsigned start, unsigned end);
+    void ValidateEvents(unsigned frames, std::span<const MetadataEvent> events) const;
     void RenderPeriod(unsigned frames);
-    void GainBlock(Lane& lane, const std::array<float,16>& target, bool changed);
+    bool GainBlock(Lane& lane, const std::array<float,16>& target, bool changed,
+                   std::array<float,16>& steadyGains, unsigned blockLen);
     SpeakerLayout layout_;
     std::array<std::array<float,16>,16> bedGains_{};
     std::vector<Lane> lanes_;
     std::vector<float> ready_;
-    unsigned period_, channels_, objects_, fill_{}, usedLanes_{};
+    std::array<unsigned,160> liveLanes_{};
+    std::array<int,160> livePos_{};
+    unsigned liveCount_{};
+    std::array<unsigned,160> touchedLanes_{};
+    std::array<bool,160> touchedMask_{};
+    unsigned touchedCount_{};
+    unsigned period_, channels_, objects_, fill_{};
     std::uint64_t position_{};
     float oldCoefficient_, newCoefficient_;
     bool finished_{};

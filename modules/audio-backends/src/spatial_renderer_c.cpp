@@ -2,9 +2,12 @@
 #include "spatial_renderer_c.h"
 #include "native_scene.h"
 #include "layout_presets.h"
-#include <optional>
+#include <array>
+#include <cstdint>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 thread_local std::string error;
@@ -19,6 +22,8 @@ struct Renderer {
     spatial::NativeSpatialScene scene;
     explicit Renderer(unsigned code):channels(static_cast<unsigned>(NspLayoutIndices(code).size())),scene(Layout(code)){}
     std::optional<uint64_t> last;
+    std::array<spatial::NativeProperty,160> propScratch{};
+    std::vector<float> planarScratch;
     bool sealed{},failed{};
 };
 }
@@ -38,16 +43,29 @@ int nsp_spatial_process(void* handle,uint64_t sequence,uint32_t objects,uint32_t
         error.clear();
         if(!r||r->failed||r->sealed||!properties||!planar||!output||objects<1||objects>160||frames<1||frames>4096)
             throw std::runtime_error("Invalid spatial renderer input/state");
-        // Allow recoverable sequence discontinuity resync via NativeSpatialScene::Render;
+        // Allow recoverable sequence discontinuity resync via NativeSpatialScene::RenderInto;
         // fatal input, property, nonfinite PCM, and state errors still fail closed.
         spatial::NativePacketHeader h;h.stream=1;h.sequence=sequence;h.captureNs=1;
         h.objects=objects;h.frames=frames;h.bytes=objects*(32+frames*4);
-        std::vector<uint8_t> bytes(h.bytes);
-        std::memcpy(bytes.data(),properties,objects*32);
-        std::memcpy(bytes.data()+objects*32,planar,objects*frames*4);
-        const auto packet=spatial::DecodeNativePacket(h,bytes);
-        const auto pcm=r->scene.Render(packet);
-        std::memcpy(output,pcm.data(),pcm.size()*sizeof(float));r->last=sequence;
+        std::span<const spatial::NativeProperty> propSpan;
+        if((reinterpret_cast<std::uintptr_t>(properties)%alignof(spatial::NativeProperty))==0){
+            propSpan={static_cast<const spatial::NativeProperty*>(properties),objects};
+        } else {
+            std::memcpy(r->propScratch.data(),properties,static_cast<std::size_t>(objects)*sizeof(spatial::NativeProperty));
+            propSpan={r->propScratch.data(),objects};
+        }
+        const std::size_t sampleCount=static_cast<std::size_t>(objects)*frames;
+        std::span<const float> planarSpan;
+        if((reinterpret_cast<std::uintptr_t>(planar)%alignof(float))==0){
+            planarSpan={static_cast<const float*>(planar),sampleCount};
+        } else {
+            if(r->planarScratch.size()<sampleCount)r->planarScratch.resize(sampleCount);
+            std::memcpy(r->planarScratch.data(),planar,sampleCount*sizeof(float));
+            planarSpan={r->planarScratch.data(),sampleCount};
+        }
+        r->scene.RenderInto(h,propSpan,planarSpan,{},
+            std::span<float>(output,static_cast<std::size_t>(frames)*r->channels));
+        r->last=sequence;
         return 0;
     }catch(const std::exception& e){if(r)r->failed=true;error=e.what();return -1;}
     catch(...){if(r)r->failed=true;error="Spatial renderer failed";return -1;}
