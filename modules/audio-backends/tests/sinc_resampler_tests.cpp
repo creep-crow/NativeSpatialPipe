@@ -387,11 +387,40 @@ void TestPerformanceRegression() {
 
 }  // namespace
 
-int main() {
-    TestRadiusAndValidation();
-    TestReferenceAccuracyAndWrap();
-    TestSpectralFidelity();
-    TestPerformanceRegression();
-    std::cout << "ALL SINC RESAMPLER TESTS PASSED\n";
+int main(int argc, char** argv) {
+    bool runDeterministic = true;
+    bool runBenchmark = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg(argv[i]);
+        if (arg == "--deterministic") {
+            runDeterministic = true;
+            runBenchmark = false;
+        } else if (arg == "--benchmark" || arg == "--bench") {
+            runBenchmark = true;
+        } else if (arg == "--benchmark-only") {
+            runDeterministic = false;
+            runBenchmark = true;
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: sinc_resampler_tests [--deterministic | --benchmark | --benchmark-only]\n";
+            return 0;
+        } else {
+            std::cerr << "Unknown argument: " << arg
+                      << "\nUsage: sinc_resampler_tests [--deterministic | --benchmark | --benchmark-only]\n";
+            return 2;
+        }
+    }
+
+    if (runDeterministic) {
+        TestRadiusAndValidation();
+        TestReferenceAccuracyAndWrap();
+        TestSpectralFidelity();
+    }
+    if (runBenchmark) {
+        TestPerformanceRegression();
+    }
+
+    std::cout << (runBenchmark ? "ALL SINC RESAMPLER TESTS PASSED\n"
+                               : "ALL SINC RESAMPLER DETERMINISTIC TESTS PASSED\n");
     return 0;
 }

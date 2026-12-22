@@ -700,7 +700,8 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "68e7b6c05134fe249f8fb7c7e2816d40b51fe8716a33667bfa7f6cb67dc21cd2"
+      "sha256": "71d2e4b2405aeb6e99ac2857b40d000c1208536e504ea4ae8b3b180b24879649",
+      "size": 47591
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -758,9 +759,10 @@
     },
     {
       "path": "modules/audio-backends/tests/sinc_resampler_tests.cpp",
-      "sha256": "57284cf4621786ec37f87b728b7892afe2a2d04ebe61349193eea49155e4bc98",
+      "sha256": "826a6726e29cf3a9343f18e5bb85d9ce40e0c19cfc08f0f0098877d47dbe5465",
       "origin": "public-maintained",
-      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "size": 19678
     },
     {
       "path": "modules/audio-backends/tests/wasapi_mock_platform.h",
@@ -770,9 +772,10 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "2b7723291960d11a9f59a74d7eeb9374cc0437f1ced23e05098edc0e4a6a0fc8",
+      "sha256": "a615e26e55b96dace3f0cd7be18c1e30af79f488915bb4dd22c1a27bfa7e1232",
       "origin": "public-maintained",
-      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "size": 62050
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -5690,9 +5693,10 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "16e5126f0e0ba258826917238282c727a97a397b11ed775101a66b9d1f3848c9",
+      "sha256": "cae75d0b6ebb2ecdf53a79b4df55e23525fe4b44b5e48d6e5ed3570970299252",
       "origin": "public-maintained",
-      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "size": 11788
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",

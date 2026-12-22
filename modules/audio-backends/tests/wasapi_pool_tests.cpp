@@ -1109,12 +1109,163 @@ void testUnityBypass48kHz() {
   }
 }
 
+// Verify 48 kHz unity bypass preserves sinc lookahead during non-draining playback so that
+// minimal-prefill continuous input transitions cleanly to HighQualitySinc on the first
+// non-zero clock correction with zero underrun and smooth waveform continuity.
+void testUnityBypassToSincTransitionMinimalPrefill(double skewPpm) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 960;
+  cfg.skewPpm = skewPpm;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+  expect(ctx != nullptr, "open_v2 failed for minimal-prefill bypass-to-sinc test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t srcFrame = 0;
+
+  auto waitResamplerIdle = [&](uint64_t prevIdle) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) <= prevIdle &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) > prevIdle,
+           "Timed out waiting for resampler idle in bypass-to-sinc test");
+  };
+
+  // Prefill only two 480-frame blocks (960 frames == bufferFrames == prerollFrames).
+  // With lookahead preserved for subsequent sinc switching, the resampler must NOT exhaust
+  // all 960 frames or prematurely start playback with zero lookahead.
+  const uint64_t idleBeforePrefill = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+  for (int i = 0; i < 2; ++i) {
+    fillSineBlock(block, srcFrame, 480);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "minimal prefill publish failed");
+    srcFrame += 480;
+  }
+  waitResamplerIdle(idleBeforePrefill);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  expect(!cfg.deviceStarted.load(std::memory_order_acquire),
+         "Device started after 960 frames without retaining sinc lookahead margin");
+
+  // Publish the minimal 3rd 480-frame block (1440 frames total >= 960 preroll + 144 lookahead)
+  // so preroll completes while preserving sinc lookahead.
+  const uint64_t idleBeforeThird = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+  fillSineBlock(block, srcFrame, 480);
+  expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+         "3rd prefill block publish failed");
+  srcFrame += 480;
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire),
+         "Device did not start after minimal 3-block prefill");
+  waitResamplerIdle(idleBeforeThird);
+
+  const std::string statsAtStart = getStatsJson(ctx);
+  expect(parseJsonUint64(statsAtStart, "unityBypassFrames") > 0,
+         "Expected unity bypass frames during initial 48 kHz playback");
+  expect(parseJsonUint64(statsAtStart, "sincResampledFrames") == 0,
+         "Expected zero sinc frames before clock skew observation");
+
+  // Continue feeding one 480-frame block before each simulated period (paced to simulated QPC
+  // time with the minimal 3-block prefill) for 250 periods (2.5 simulated seconds) under skew.
+  const uint64_t simStartNs = cfg.simQpcNs.load(std::memory_order_acquire);
+  constexpr uint64_t kMinimalPrefillFrames = 480ULL * 3ULL;
+  constexpr uint64_t kPeriods = 250;
+
+  for (uint64_t p = 0; p < kPeriods; ++p) {
+    // Source audio arrives during the 10 ms period before the WASAPI period callback fires.
+    const uint64_t nextElapsedSimNs =
+        (cfg.simQpcNs.load(std::memory_order_acquire) - simStartNs) +
+        static_cast<uint64_t>(std::llround(480.0 * 1e9 / kSourceRate));
+    const uint64_t targetSrcFrames =
+        static_cast<uint64_t>(static_cast<double>(nextElapsedSimNs) * kSourceRate / 1e9) + kMinimalPrefillFrames;
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    bool published = false;
+    while (srcFrame < targetSrcFrames) {
+      fillSineBlock(block, srcFrame, 480);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+             "continuous publish failed during bypass-to-sinc test");
+      srcFrame += 480;
+      published = true;
+    }
+    if (published) {
+      const uint64_t idleAfterPub = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+      const uint64_t waitTarget = (std::max)(prevIdle + 1, idleAfterPub + 1);
+      const auto idleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < waitTarget &&
+             std::chrono::steady_clock::now() < idleDeadline) {
+        std::this_thread::yield();
+      }
+      expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= waitTarget,
+             "Timed out waiting for resampler idle after publish in bypass-to-sinc test");
+    }
+
+    cfg.grantSimPeriods(1);
+    const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1 &&
+           std::chrono::steady_clock::now() < periodDeadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= p + 1,
+           "Timed out waiting for simulated period in bypass-to-sinc test");
+  }
+
+  const std::string stats = getStatsJson(ctx);
+  const uint64_t bypassFrames = parseJsonUint64(stats, "unityBypassFrames");
+  const uint64_t sincFrames = parseJsonUint64(stats, "sincResampledFrames");
+  const uint64_t silenceFrames = parseJsonUint64(stats, "silenceFrames");
+  const uint64_t overflow = parseJsonUint64(stats, "overflow");
+  const double finalPpm = parseJsonDouble(stats, "clockPpm");
+  const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+
+  std::vector<float> captured;
+  {
+    std::lock_guard<std::mutex> lock(cfg.captureMu);
+    captured = cfg.capturedPcm;
+  }
+  nsp_wasapi_close(ctx);
+
+  const double idealMaxDelta = kSineAmp * 2.0 * kPi * kSineFreqHz / kSourceRate;
+  double maxObservedStep = 0.0;
+  const size_t totalFrames = captured.size() / 2;
+  for (size_t i = 1; i < totalFrames; ++i) {
+    const double dL = std::fabs(static_cast<double>(captured[i * 2]) - static_cast<double>(captured[(i - 1) * 2]));
+    const double dR = std::fabs(static_cast<double>(captured[i * 2 + 1]) - static_cast<double>(captured[(i - 1) * 2 + 1]));
+    maxObservedStep = (std::max)(maxObservedStep, (std::max)(dL, dR));
+  }
+  const double excessStep = maxObservedStep - idealMaxDelta;
+
+  std::cout << "[WASAPI Bypass->Sinc Minimal Prefill skew=" << skewPpm << "ppm] bypassFrames=" << bypassFrames
+            << " sincFrames=" << sincFrames << " silence=" << silenceFrames << " overflow=" << overflow
+            << " finalPpm=" << finalPpm << " excessStep=" << excessStep << " rtAllocs=" << rtAllocs << "\n";
+
+  expect(bypassFrames > 0, "Expected unity bypass path to execute before clock skew engaged");
+  expect(sincFrames > 0, "Expected HighQualitySinc path to execute once clock skew engaged");
+  expect(silenceFrames == 0, "Expected zero underrun silence across unity bypass to sinc transition");
+  expect(overflow == 0, "Expected zero overflow during minimal-prefill bypass-to-sinc test");
+  expect(rtAllocs == 0, "Expected zero RT allocations during minimal-prefill bypass-to-sinc test");
+  expect(excessStep <= 0.05, "Waveform discontinuity detected across unity bypass to sinc transition");
+}
+
 }  // namespace
 
 int main() {
   expect(nsp_wasapi_abi_version() == 1, "ABI version must remain 1");
   testPeriodBoundsAndUnsupportedFormat();
   testUnityBypass48kHz();
+  testUnityBypassToSincTransitionMinimalPrefill(100.0);
+  testUnityBypassToSincTransitionMinimalPrefill(-100.0);
   testSingleBlockDrain(128);
   testSingleBlockDrain(480);
   testUnderrunSmoothing(48000);

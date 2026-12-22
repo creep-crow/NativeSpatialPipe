@@ -622,8 +622,13 @@ struct WasapiPool {
         if (srcCursor >= static_cast<double>(srcHistory.end)) break;
         const bool unityBypass =
             (outRate == kSourceSampleRate) && (step == 1.0) && (std::floor(srcCursor) == srcCursor);
-        if (!unityBypass && !isDraining &&
-            srcCursor + static_cast<double>(radius) >= static_cast<double>(srcHistory.end)) {
+        // Reserve sinc lookahead for the full ClockRateServo positive range (ratio <= 1.002)
+        // so switching from 48 kHz unity bypass to HighQualitySinc on the first non-zero clock
+        // correction never starves the active period during non-draining playback.
+        const unsigned requiredLookahead =
+            unityBypass ? spatial::HighQualitySinc::Radius(1.002) : radius;
+        if (!isDraining &&
+            srcCursor + static_cast<double>(requiredLookahead) >= static_cast<double>(srcHistory.end)) {
           break;
         }
 
