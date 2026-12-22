@@ -1,6 +1,6 @@
 param(
  [Parameter(Mandatory=$true)][string]$Python,
- [ValidateSet('All','Core','Wasapi','NativeCapture','Asio','SpatialRenderer','FreeSurround','LsacAdapter','PackageRelease')]
+ [ValidateSet('All','Core','Wasapi','SincResampler','NativeCapture','Asio','SpatialRenderer','FreeSurround','LsacAdapter','PackageRelease')]
  [string[]]$Suite = @('All')
 )
 $ErrorActionPreference='Stop'
@@ -17,7 +17,7 @@ function Test-ShouldRun([string]$Name) {
 Start-Transcript build/ci-logs/contracts.txt
 try {
  $needsCargo = (Test-ShouldRun 'Core') -or (Test-ShouldRun 'LsacAdapter')
- $needsLlvm = $needsCargo -or (Test-ShouldRun 'Wasapi') -or (Test-ShouldRun 'NativeCapture') -or (Test-ShouldRun 'Asio') -or (Test-ShouldRun 'SpatialRenderer') -or (Test-ShouldRun 'FreeSurround')
+ $needsLlvm = $needsCargo -or (Test-ShouldRun 'Wasapi') -or (Test-ShouldRun 'SincResampler') -or (Test-ShouldRun 'NativeCapture') -or (Test-ShouldRun 'Asio') -or (Test-ShouldRun 'SpatialRenderer') -or (Test-ShouldRun 'FreeSurround')
 
  if (Test-ShouldRun 'Core') {
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
@@ -128,6 +128,21 @@ try {
   if($LASTEXITCODE){throw 'Offline suite build failed: Wasapi (wasapi_pool_tests.cpp)'}
   & $wasapiExe
   if($LASTEXITCODE){throw 'Offline suite failed: Wasapi (wasapi_pool_tests.exe)'}
+ }
+
+ if (Test-ShouldRun 'SincResampler') {
+  Write-Output 'Running offline suite: SincResampler'
+  $sincOut = Join-Path $root 'build/ci-test/sinc-resampler'
+  New-Item -ItemType Directory -Force $sincOut | Out-Null
+  $sincExe = Join-Path $sincOut 'sinc_resampler_tests.exe'
+  & $clangxxExe -std=c++20 -O2 -DNOMINMAX `
+   -Imodules/audio-backends/src `
+   modules/audio-backends/tests/sinc_resampler_tests.cpp `
+   modules/audio-backends/src/sinc_resampler.cpp `
+   -o $sincExe
+  if($LASTEXITCODE){throw 'Offline suite build failed: SincResampler (sinc_resampler_tests.cpp)'}
+  & $sincExe --deterministic
+  if($LASTEXITCODE){throw 'Offline suite failed: SincResampler (sinc_resampler_tests.exe)'}
  }
 
  if (Test-ShouldRun 'NativeCapture') {

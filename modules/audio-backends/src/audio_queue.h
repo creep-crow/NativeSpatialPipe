@@ -27,6 +27,9 @@ class InterleavedPcmQueue {
 public:
     explicit InterleavedPcmQueue(std::size_t channels):channels_(channels) { if(!channels || channels>32) throw std::invalid_argument("Channel count"); }
     std::size_t Channels() const { return channels_; }
+    std::uint64_t BaseFrame() const noexcept { return base_; }
+    std::size_t FrameCount() const noexcept { return data_.size() / channels_; }
+    const float* Data() const noexcept { return data_.data(); }
     std::uint64_t EndFrame() const { return base_+data_.size()/channels_; }
     std::uint64_t FramesAvailable(double from) const { return from>=static_cast<double>(EndFrame()) ? 0 : static_cast<std::uint64_t>(static_cast<double>(EndFrame())-std::max(0.,std::floor(from))); }
     double Sample(std::uint64_t f,std::size_t c) const { return f<base_ || f>=EndFrame() || c>=channels_ ? 0 : data_[(f-base_)*channels_+c]; }

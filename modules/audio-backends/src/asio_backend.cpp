@@ -433,7 +433,7 @@ struct AsioRenderer::Impl {
             const bool useSinc = UsesSinc();
             if (useSinc && !inputComplete && source + HighQualitySinc::Radius(step) >= double(queue.EndFrame())) break;
             gain += std::clamp(targetGain-gain,-1.0/(rate*.01),1.0/(rate*.01));
-            if (useSinc) HighQualitySinc::Sample(source,step,queue.Channels(),[&](std::int64_t f){return queue.Frame(f);},{sincFrame.data(),queue.Channels()});
+            if (useSinc) HighQualitySinc::SampleContiguous(source,step,queue.Channels(),queue.Data(),static_cast<std::int64_t>(queue.BaseFrame()),queue.FrameCount(),{sincFrame.data(),queue.Channels()});
             for (std::size_t c = 0; c < route.sourceChannelIndices.size(); ++c) {
                 double sample = 0;
                 if (useSinc) sample = sincFrame[route.sourceChannelIndices[c]];
