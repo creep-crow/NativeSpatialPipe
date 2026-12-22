@@ -383,7 +383,9 @@ void testUnderrunSmoothing(uint32_t endpointRate) {
     const double cur = captured[i * 2];
     const double prev = captured[(i - 1) * 2];
     const double step = std::fabs(cur - prev);
-    if (cur == 0.0 || prev == 0.0) {
+    // Skip i == 1 where the initial 1 kHz sine sample sin(0) == 0.0f transitions
+    // directly to sin(2*pi*1000/48000) == 0.06526f under 48 kHz unity bypass.
+    if (i > 1 && (cur == 0.0 || prev == 0.0)) {
       maxFadeStep = (std::max)(maxFadeStep, step);
     }
     maxExcessStep = (std::max)(maxExcessStep, step - idealMaxDelta);
@@ -1012,11 +1014,107 @@ void testExclusiveTimeoutInjectionRecovery() {
   expect(finalErr == S_OK && finalState == 1, "Expected healthy running state after exclusive timeout recovery");
 }
 
+// Verify 48 kHz unity playback takes the zero-convolution unity bypass path (bit-exact
+// impulse and Nyquist pass-through, unityBypassFrames > 0, sincResampledFrames == 0),
+// and that non-unity 44.1 kHz playback engages HighQualitySinc.
+void testUnityBypass48kHz() {
+  {
+    auto& cfg = wasapi_mock::config();
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = 480;
+    cfg.bufferFrames = 960;
+    cfg.skewPpm = 0.0;
+    cfg.fastSimMode = true;
+    cfg.capturePcm = true;
+    cfg.simPeriodBudget.store(UINT64_MAX, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+    expect(ctx != nullptr, "open_v2 failed for unity bypass test");
+
+    TokenCounter tokens;
+    std::vector<float> block(480 * 2, 0.0f);
+    // Frame 200: unit impulse (L=+1.0, R=-1.0). Sinc would smear peak to ~0.9657 with ringing.
+    block[200 * 2] = 1.0f;
+    block[200 * 2 + 1] = -1.0f;
+    // Frames 300..399: Nyquist alternating +/-0.5. Sinc stopband would attenuate to ~0.
+    for (uint32_t i = 300; i < 400; ++i) {
+      const float v = (i & 1u) ? -0.5f : 0.5f;
+      block[i * 2] = v;
+      block[i * 2 + 1] = -v;
+    }
+
+    expect(nsp_wasapi_publish(ctx, 0, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "unity bypass publish 0 failed");
+    expect(nsp_wasapi_publish(ctx, 480, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "unity bypass publish 1 failed");
+    expect(nsp_wasapi_drain(ctx, 2000) == 0, "unity bypass drain failed");
+
+    const std::string stats = getStatsJson(ctx);
+    const uint64_t bypassFrames = parseJsonUint64(stats, "unityBypassFrames");
+    const uint64_t sincFrames = parseJsonUint64(stats, "sincResampledFrames");
+
+    std::vector<float> captured;
+    {
+      std::lock_guard<std::mutex> lock(cfg.captureMu);
+      captured = cfg.capturedPcm;
+    }
+    nsp_wasapi_close(ctx);
+
+    std::cout << "[WASAPI 48kHz Unity Bypass] bypassFrames=" << bypassFrames
+              << " sincFrames=" << sincFrames << " capturedFrames=" << (captured.size() / 2) << "\n";
+    expect(bypassFrames == 960, "Expected all 960 frames at 48 kHz unity to use unity bypass");
+    expect(sincFrames == 0, "Expected zero sinc-resampled frames at 48 kHz unity");
+    expect(captured.size() >= 960 * 2, "Expected at least 960 captured frames");
+    // Bit-exact impulse and zero pre/post-ringing proves zero convolution occurred.
+    expect(captured[199 * 2] == 0.0f && captured[199 * 2 + 1] == 0.0f, "Unexpected pre-ringing before impulse");
+    expect(captured[200 * 2] == 1.0f && captured[200 * 2 + 1] == -1.0f, "Impulse was altered by convolution");
+    expect(captured[201 * 2] == 0.0f && captured[201 * 2 + 1] == 0.0f, "Unexpected post-ringing after impulse");
+    for (uint32_t i = 300; i < 400; ++i) {
+      const float expected = (i & 1u) ? -0.5f : 0.5f;
+      expect(captured[i * 2] == expected && captured[i * 2 + 1] == -expected,
+             "Nyquist alternating pattern was altered by convolution");
+    }
+  }
+
+  // Negative check: 44.1 kHz endpoint must NOT use unity bypass.
+  {
+    auto& cfg = wasapi_mock::config();
+    cfg.reset();
+    cfg.sampleRate = 44100;
+    cfg.periodFrames = 480;
+    cfg.bufferFrames = 960;
+    cfg.fastSimMode = true;
+    cfg.simPeriodBudget.store(UINT64_MAX, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+    expect(ctx != nullptr, "open_v2 failed for 44.1 kHz non-bypass check");
+
+    TokenCounter tokens;
+    std::vector<float> block;
+    fillSineBlock(block, 0, 480);
+    expect(nsp_wasapi_publish(ctx, 0, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "44.1 kHz publish failed");
+    expect(nsp_wasapi_drain(ctx, 2000) == 0, "44.1 kHz drain failed");
+
+    const std::string stats = getStatsJson(ctx);
+    const uint64_t bypassFrames = parseJsonUint64(stats, "unityBypassFrames");
+    const uint64_t sincFrames = parseJsonUint64(stats, "sincResampledFrames");
+    nsp_wasapi_close(ctx);
+
+    std::cout << "[WASAPI 44.1kHz Non-Bypass] bypassFrames=" << bypassFrames
+              << " sincFrames=" << sincFrames << "\n";
+    expect(bypassFrames == 0, "Expected zero unity-bypass frames at 44.1 kHz");
+    expect(sincFrames > 0, "Expected sinc-resampled frames at 44.1 kHz");
+  }
+}
+
 }  // namespace
 
 int main() {
   expect(nsp_wasapi_abi_version() == 1, "ABI version must remain 1");
   testPeriodBoundsAndUnsupportedFormat();
+  testUnityBypass48kHz();
   testSingleBlockDrain(128);
   testSingleBlockDrain(480);
   testUnderrunSmoothing(48000);
