@@ -616,7 +616,7 @@
       "path": "modules/audio-backends/src/metadata_renderer.cpp",
       "sourcePath": "modules/audio-backends/src/metadata_renderer.cpp",
       "sourceSha256": "7d9ec2b6f481d297ac2ec8756d20d0a070d6449c8e7b0b7c226d2ffb9c54007a",
-      "sha256": "4ff72f110e22d0dfb752f2124b9d4db56428ef2c34679cec7b764e4539dc56da"
+      "sha256": "2b2881601e6d63cfff5b225f876b74e5ccd5bb796679ba3a5067f87e3283c91c"
     },
     {
       "path": "modules/audio-backends/src/metadata_renderer.h",
@@ -664,7 +664,7 @@
       "path": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourcePath": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourceSha256": "9edbefb89a24b61837af7b33bc2c69207f7d2c28caaead18f6f968c83cbd7c9d",
-      "sha256": "fbf89db958f293b4f536e03016066a733df28a3a239c27b6d966f2dbf30da64e"
+      "sha256": "79ca288c8bd59083d4d07dae6043e40f0d383bdfc5a7945d8d8acf1a1304f07b"
     },
     {
       "path": "modules/audio-backends/src/spatial_renderer_c.h",
@@ -759,7 +759,7 @@
     {
       "path": "modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp",
       "origin": "public-maintained",
-      "sha256": "3a21eafee65c88bf83732cb293bbf94329c6c5a16f57afe8638f8370a6ea3e3f",
+      "sha256": "88293b8e4043615ad359fff8d03e9828e46e4381302e90f2f8eae8f99b34b1d0",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {

@@ -42,7 +42,7 @@ MetadataRenderer::MetadataRenderer(const SpeakerLayout& layout, unsigned rate, u
         {-1,1-2*5285./32767,0},{1,1-2*5285./32767,0},
         {2*7928./32767-1,1-2*7928./32767,1},{2*24840./32767-1,1-2*7928./32767,1},
         {2*7928./32767-1,0,1},{2*24840./32767-1,0,1},
-        {2*7928./32767-1,1-2*7928./32767,1},{2*24840./32767-1,1-2*24840./32767,1}}};
+        {2*7928./32767-1,1-2*24840./32767,1},{2*24840./32767-1,1-2*24840./32767,1}}};
     for(unsigned source=0;source<16;++source) {
         if(auto destination=layout_.FindSpeaker(semantics.speakers[source].name)) bedGains_[source][*destination]=1;
         else if(source!=3) { // Never invent full-range or LFE content for absent LFE.

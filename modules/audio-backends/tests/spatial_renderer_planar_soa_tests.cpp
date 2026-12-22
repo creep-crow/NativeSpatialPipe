@@ -396,6 +396,208 @@ void TestFailClosedValidation() {
     Expect(nsp_spatial_abi() == 1, "C ABI version must remain 1");
 }
 
+void TestOverlappingInputOutputBuffers() {
+    constexpr std::uint32_t kFrames = 512;
+    constexpr std::uint32_t kChannels = 12;
+    constexpr std::size_t kOutSamples = static_cast<std::size_t>(kFrames) * kChannels;
+    // Single active FL bed object (type = 2, flags = 3: create + gain, gain = 1.0).
+    const spatial::NativeProperty flProp{1, kFrames, 2, 3, 0.f, 0.f, 0.f, 1.0f};
+
+    // Reference non-overlapping impulse run.
+    std::vector<float> refPlanar(kFrames, 0.f);
+    refPlanar[0] = 0.75f;
+    refPlanar[255] = -0.5f;
+    refPlanar[511] = 0.25f;
+    std::vector<float> refOut(kOutSamples, 1.f);
+    std::vector<float> refTail(kOutSamples, 0.f);
+    {
+        void* h = nsp_spatial_create_layout(714);
+        Expect(h != nullptr, "Reference overlap renderer creation failed");
+        Expect(nsp_spatial_process(h, 0, 1, kFrames, &flProp, refPlanar.data(), refOut.data()) == 0,
+               "Reference overlap process failed");
+        Expect(nsp_spatial_flush(h, refTail.data(), kFrames) == static_cast<int>(kFrames),
+               "Reference overlap flush failed");
+        nsp_spatial_destroy(h);
+    }
+    // Sanity check: the FL channel (index 0) carries the impulse in the flushed tail.
+    Expect(std::abs(refTail[0] - 0.75f) < 1e-6f &&
+               std::abs(refTail[255 * kChannels] - (-0.5f)) < 1e-6f &&
+               std::abs(refTail[511 * kChannels] - 0.25f) < 1e-6f,
+           "Reference FL impulse missing from flushed tail");
+
+    struct OverlapCase {
+        const char* name;
+        std::size_t planarOffset;
+        std::size_t outputOffset;
+    };
+    const OverlapCase cases[] = {
+        {"full_overlap_same_buffer", 0, 0},
+        {"partial_overlap_output_before_planar", 128, 0},
+        {"partial_overlap_planar_before_output", 0, 256},
+        {"partial_overlap_output_tail_hits_planar_head", kOutSamples - 1, 0},
+        {"partial_overlap_planar_tail_hits_output_head", 0, kFrames - 1},
+    };
+
+    for (const auto& tc : cases) {
+        const std::size_t totalFloats =
+            std::max(tc.planarOffset + kFrames, tc.outputOffset + kOutSamples);
+
+        // 1. Impulse preservation under overlap.
+        {
+            std::vector<float> shared(totalFloats, 0.f);
+            std::copy(refPlanar.begin(), refPlanar.end(), shared.begin() + tc.planarOffset);
+            void* h = nsp_spatial_create_layout(714);
+            Expect(h != nullptr, std::string(tc.name) + ": renderer creation failed");
+            Expect(nsp_spatial_process(h, 0, 1, kFrames, &flProp,
+                                       shared.data() + tc.planarOffset,
+                                       shared.data() + tc.outputOffset) == 0,
+                   std::string(tc.name) + ": nsp_spatial_process failed: " + nsp_spatial_error());
+            for (std::size_t i = 0; i < kOutSamples; ++i) {
+                Expect(shared[tc.outputOffset + i] == refOut[i],
+                       std::string(tc.name) + ": initial output period mismatch");
+            }
+            std::vector<float> tail(kOutSamples, 0.f);
+            Expect(nsp_spatial_flush(h, tail.data(), kFrames) == static_cast<int>(kFrames),
+                   std::string(tc.name) + ": flush failed");
+            for (std::size_t i = 0; i < kOutSamples; ++i) {
+                Expect(std::abs(tail[i] - refTail[i]) <= 1e-6f,
+                       std::string(tc.name) + ": flushed impulse corrupted by overlapping output");
+            }
+            nsp_spatial_destroy(h);
+        }
+
+        // 2. Non-finite sample (NaN) detection under overlap.
+        for (const std::size_t nanFrame : {std::size_t{0}, std::size_t{256}, std::size_t{511}}) {
+            std::vector<float> shared(totalFloats, 0.f);
+            shared[tc.planarOffset + nanFrame] = std::numeric_limits<float>::quiet_NaN();
+            void* h = nsp_spatial_create_layout(714);
+            Expect(h != nullptr, std::string(tc.name) + ": NaN renderer creation failed");
+            Expect(nsp_spatial_process(h, 0, 1, kFrames, &flProp,
+                                       shared.data() + tc.planarOffset,
+                                       shared.data() + tc.outputOffset) == -1,
+                   std::string(tc.name) + ": NaN sample at frame " + std::to_string(nanFrame) +
+                       " was masked by overlapping output");
+            nsp_spatial_destroy(h);
+        }
+    }
+
+    // 3. Adjacent non-overlapping buffers remain zero-copy / zero-allocation in steady state.
+    {
+        std::vector<float> adjacent(kOutSamples + kFrames, 0.f);
+        void* h = nsp_spatial_create_layout(714);
+        Expect(h != nullptr, "Adjacent renderer creation failed");
+        Expect(nsp_spatial_process(h, 0, 1, kFrames, &flProp,
+                                   adjacent.data() + kOutSamples, adjacent.data()) == 0,
+               "Adjacent warmup failed");
+        const spatial::NativeProperty contProp{1, kFrames, 2, 0, 0.f, 0.f, 0.f, 1.0f};
+        int rc1 = 0;
+        int rc2 = 0;
+        std::uint64_t allocCount = 0;
+        {
+            ScopedAllocCounter allocs;
+            rc1 = nsp_spatial_process(h, 1, 1, kFrames, &contProp,
+                                      adjacent.data() + kOutSamples, adjacent.data());
+            rc2 = nsp_spatial_process(h, 2, 1, kFrames, &contProp,
+                                      adjacent.data(), adjacent.data() + kFrames);
+            allocCount = allocs.Count();
+        }
+        Expect(rc1 == 0 && rc2 == 0, "Adjacent steady-state process failed");
+        Expect(allocCount == 0,
+               "Adjacent non-overlapping buffers unexpectedly allocated " + std::to_string(allocCount) + " times");
+        nsp_spatial_destroy(h);
+    }
+}
+
+void TestTblDefaultCoordinateSymmetryWithoutRearTopSpeakers() {
+    const auto canonical = spatial::Canonical916Layout();
+    // Custom 7.1 layout (no top speakers at all -> no TBL/TBR; height beds project to floor).
+    spatial::SpeakerLayout custom71;
+    custom71.name = L"Custom 7.1 (no top speakers)";
+    constexpr std::size_t idx71[]{0, 1, 2, 3, 4, 5, 6, 7};
+    for (const auto idx : idx71) custom71.speakers.push_back(canonical.speakers[idx]);
+
+    // Custom 7.1.4-front-mid layout (TFL/TFR + TML/TMR, no rear top TBL/TBR).
+    spatial::SpeakerLayout custom714FrontMid;
+    custom714FrontMid.name = L"Custom 7.1.4 front+mid (no TBL/TBR)";
+    constexpr std::size_t idx714FrontMid[]{0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13};
+    for (const auto idx : idx714FrontMid) custom714FrontMid.speakers.push_back(canonical.speakers[idx]);
+
+    auto renderBedImpulse = [](const spatial::SpeakerLayout& layout, int bedIndex) {
+        constexpr unsigned kFrames = 512;
+        const std::size_t ch = layout.speakers.size();
+        spatial::MetadataRenderer renderer(layout, 48000, 1);
+        std::vector<float> pcm(kFrames, 0.f);
+        pcm[0] = 1.0f;
+        const std::array<spatial::MetadataEvent, 1> events{{
+            {0, 0, spatial::MetadataBegin | spatial::MetadataBed | spatial::MetadataGain, bedIndex,
+             0.f, 0.f, 0.f, 1.f, 0},
+        }};
+        const std::array<spatial::MetadataRenderer::PlanarLaneInput, 1> active{{{0, pcm, nullptr}}};
+        std::vector<float> out(kFrames * ch, 0.f);
+        renderer.ProcessPlanar(active, kFrames, events, out);
+        std::vector<float> tail(kFrames * ch, 0.f);
+        const unsigned flushed = renderer.Flush(tail);
+        Expect(flushed == kFrames, "Unexpected flush frame count in TBL symmetry test");
+        std::vector<float> gains(ch, 0.f);
+        for (std::size_t c = 0; c < ch; ++c) gains[c] = tail[c];
+        return gains;
+    };
+
+    const double expectedTblX = 2.0 * 7928.0 / 32767.0 - 1.0;
+    const double expectedTbrX = 2.0 * 24840.0 / 32767.0 - 1.0;
+    const double expectedBackTopY = 1.0 - 2.0 * 24840.0 / 32767.0;
+
+    struct LayoutCase {
+        spatial::SpeakerLayout layout;
+        bool hasFrontRearDistinction;
+    };
+    const LayoutCase cases[] = {
+        {custom71, true},
+        {custom714FrontMid, true},
+        {Layout512(), false},
+    };
+
+    for (const auto& tc : cases) {
+        const auto& layout = tc.layout;
+        const auto tbl = renderBedImpulse(layout, 14);
+        const auto tbr = renderBedImpulse(layout, 15);
+        const auto tfl = renderBedImpulse(layout, 10);
+
+        const auto expectedTbl = spatial::PanAdmOarPoint(layout, expectedTblX, expectedBackTopY, 1.0);
+        const auto expectedTbr = spatial::PanAdmOarPoint(layout, expectedTbrX, expectedBackTopY, 1.0);
+
+        for (std::size_t c = 0; c < layout.speakers.size(); ++c) {
+            Expect(std::abs(static_cast<double>(tbl[c]) - expectedTbl[c]) <= 1e-6,
+                   "TBL bed downmix did not match expected rear-top panner gains");
+            Expect(std::abs(static_cast<double>(tbr[c]) - expectedTbr[c]) <= 1e-6,
+                   "TBR bed downmix did not match expected rear-top panner gains");
+        }
+
+        // Verify left/right mirror symmetry between TBL and TBR on every L/R speaker pair.
+        auto checkMirrorPair = [&](const wchar_t* leftName, const wchar_t* rightName) {
+            const auto l = layout.FindSpeaker(leftName);
+            const auto r = layout.FindSpeaker(rightName);
+            if (!l || !r) return;
+            Expect(std::abs(tbl[*l] - tbr[*r]) <= 1e-4f && std::abs(tbl[*r] - tbr[*l]) <= 1e-4f,
+                   "TBL and TBR downmixes are not left/right symmetric");
+        };
+        checkMirrorPair(L"FL", L"FR");
+        checkMirrorPair(L"SL", L"SR");
+        checkMirrorPair(L"BL", L"BR");
+        checkMirrorPair(L"TFL", L"TFR");
+        checkMirrorPair(L"TML", L"TMR");
+
+        if (tc.hasFrontRearDistinction) {
+            // TBL must not collapse to the front-top TFL position when layout distinguishes front/rear.
+            double diffFromTfl = 0.0;
+            for (std::size_t c = 0; c < layout.speakers.size(); ++c) {
+                diffFromTfl = std::max(diffFromTfl, std::abs(static_cast<double>(tbl[c]) - static_cast<double>(tfl[c])));
+            }
+            Expect(diffFromTfl > 0.1, "TBL bed downmix unexpectedly matched front-top TFL");
+        }
+    }
+}
+
 void TestObjectCountScalingPerformanceCheck() {
     constexpr std::uint32_t kFrames = 480;
     constexpr std::uint32_t kChannels = 12;
@@ -459,6 +661,8 @@ int main() {
         TestZeroHeapAllocationsSteadyState(160);
         TestPlanarVsInterleavedEquivalence();
         TestFailClosedValidation();
+        TestOverlappingInputOutputBuffers();
+        TestTblDefaultCoordinateSymmetryWithoutRearTopSpeakers();
         TestObjectCountScalingPerformanceCheck();
         std::cout << "spatial_renderer_planar_soa_tests: all tests passed\n";
         return 0;

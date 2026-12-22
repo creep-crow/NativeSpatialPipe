@@ -17,6 +17,12 @@ spatial::SpeakerLayout Layout(unsigned code) {
     for(const auto i:NspLayoutIndices(code))result.speakers.push_back(canonical.speakers[i]);
     return result;
 }
+bool RangesOverlap(const void* a, std::size_t aBytes, const void* b, std::size_t bBytes) noexcept {
+    if (aBytes == 0 || bBytes == 0) return false;
+    const auto aBegin = reinterpret_cast<std::uintptr_t>(a);
+    const auto bBegin = reinterpret_cast<std::uintptr_t>(b);
+    return aBegin < bBegin ? (bBegin - aBegin) < aBytes : (aBegin - bBegin) < bBytes;
+}
 struct Renderer {
     unsigned channels;
     spatial::NativeSpatialScene scene;
@@ -47,24 +53,29 @@ int nsp_spatial_process(void* handle,uint64_t sequence,uint32_t objects,uint32_t
         // fatal input, property, nonfinite PCM, and state errors still fail closed.
         spatial::NativePacketHeader h;h.stream=1;h.sequence=sequence;h.captureNs=1;
         h.objects=objects;h.frames=frames;h.bytes=objects*(32+frames*4);
+        const std::size_t outCount=static_cast<std::size_t>(frames)*r->channels;
+        const std::size_t outBytes=outCount*sizeof(float);
+        const std::size_t propBytes=static_cast<std::size_t>(objects)*sizeof(spatial::NativeProperty);
         std::span<const spatial::NativeProperty> propSpan;
-        if((reinterpret_cast<std::uintptr_t>(properties)%alignof(spatial::NativeProperty))==0){
+        if((reinterpret_cast<std::uintptr_t>(properties)%alignof(spatial::NativeProperty))==0 &&
+            !RangesOverlap(properties,propBytes,output,outBytes)){
             propSpan={static_cast<const spatial::NativeProperty*>(properties),objects};
         } else {
-            std::memcpy(r->propScratch.data(),properties,static_cast<std::size_t>(objects)*sizeof(spatial::NativeProperty));
+            std::memcpy(r->propScratch.data(),properties,propBytes);
             propSpan={r->propScratch.data(),objects};
         }
         const std::size_t sampleCount=static_cast<std::size_t>(objects)*frames;
+        const std::size_t planarBytes=sampleCount*sizeof(float);
         std::span<const float> planarSpan;
-        if((reinterpret_cast<std::uintptr_t>(planar)%alignof(float))==0){
+        if((reinterpret_cast<std::uintptr_t>(planar)%alignof(float))==0 &&
+            !RangesOverlap(planar,planarBytes,output,outBytes)){
             planarSpan={static_cast<const float*>(planar),sampleCount};
         } else {
             if(r->planarScratch.size()<sampleCount)r->planarScratch.resize(sampleCount);
-            std::memcpy(r->planarScratch.data(),planar,sampleCount*sizeof(float));
+            std::memcpy(r->planarScratch.data(),planar,planarBytes);
             planarSpan={r->planarScratch.data(),sampleCount};
         }
-        r->scene.RenderInto(h,propSpan,planarSpan,{},
-            std::span<float>(output,static_cast<std::size_t>(frames)*r->channels));
+        r->scene.RenderInto(h,propSpan,planarSpan,{},std::span<float>(output,outCount));
         r->last=sequence;
         return 0;
     }catch(const std::exception& e){if(r)r->failed=true;error=e.what();return -1;}
