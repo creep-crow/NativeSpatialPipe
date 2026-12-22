@@ -24,7 +24,7 @@
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "17c29c119dacd06b538b51c4c7d44f498a9f8796b05469051b8b65f4edaa1e1d",
+      "sha256": "0ea3046bf7b90fb53001867897d5485be17c297ab4d09bd042ac0d5907d448fb",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -356,7 +356,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "5c21a7110fb0551003f14540a77693a62931575f4871242a06419e912c420f57",
+      "sha256": "268885392bd9c0c86fc21784abddea539b31a3cfa5117fff24a207d26b3ecebe",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

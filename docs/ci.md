@@ -51,19 +51,20 @@ to `true`). It keeps top-level permissions read-only (`contents: read`) and
 splits work into two least-privilege jobs with all actions pinned to full
 40-character commit SHAs:
 
-- `build-and-package` (`windows-2022`, `id-token: write`, `attestations: write`):
-  runs the same source verification, pinned bootstrap, product and FreeSurround
-  build, isolated contracts, and post-build manifest verification, then runs
+- `build-and-package` (`windows-2022`, `contents: read`): runs the same source
+  verification, pinned bootstrap, product and FreeSurround build, isolated
+  contracts, and post-build manifest verification, then runs
   `tools/ci/Package-Release.py` to produce deterministic binary and
-  corresponding-source ZIP archives plus `SHA256SUMS`, attests them with
-  `actions/attest-build-provenance`, uploads them under a run-scoped artifact
-  name (`release-bundle-<run_id>-<run_attempt>`), and exports the uploaded
-  artifact name and ID as job outputs.
-- `publish-release` (`ubuntu-latest`, `contents: write`): downloads the staged
-  artifact using the name exported by `build-and-package` (so re-running only a
-  failed `publish-release` job still fetches the original bundle), verifies
-  `SHA256SUMS` via `sha256sum -c SHA256SUMS`, and on `v*` tag pushes (when not
-  a dry run) creates a draft GitHub Release attaching both ZIP archives and
+  corresponding-source ZIP archives plus `SHA256SUMS`, uploads them under a
+  run-scoped artifact name (`release-bundle-<run_id>-<run_attempt>`), and
+  exports the uploaded artifact name and ID as job outputs.
+- `publish-release` (`ubuntu-latest`, `contents: write`, `id-token: write`,
+  `attestations: write`): downloads the staged artifact using the name exported
+  by `build-and-package` (so re-running only a failed `publish-release` job
+  still fetches the original bundle), verifies `SHA256SUMS` via
+  `sha256sum -c SHA256SUMS`, attests both ZIP archives and `SHA256SUMS` with
+  `actions/attest-build-provenance`, and on `v*` tag pushes (when not a dry
+  run) creates a draft GitHub Release attaching both ZIP archives and
   `SHA256SUMS`.
 
 Installer creation and audio hardware playback verification remain manual steps
