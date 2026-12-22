@@ -50,6 +50,11 @@ struct NativeSpatialStats {
 class NativeSpatialScene {
 public:
     explicit NativeSpatialScene(const SpeakerLayout& layout);
+    void RenderInto(const NativePacketHeader& header,
+                    std::span<const NativeProperty> properties,
+                    std::span<const float> planar,
+                    std::span<const NativeProperty> checkpoint,
+                    std::span<float> output);
     std::vector<float> Render(const NativePacket& packet);
     std::vector<float> FlushStream(std::uint64_t stream);
     std::vector<float> BreakRendering(std::uint64_t stream);
@@ -63,13 +68,20 @@ private:
         bool positionKnown{}, gainKnown{}, renderStarted{}, parked{};
         float x{}, y{}, z{}, gain{};
     };
+    struct SlotEntry {
+        std::uint64_t key{};
+        Slot slot{};
+    };
     struct Stream {
         bool seen{};
         std::uint64_t sequence{};
         // candidateId is lossy, not globally unique. Include object type.
         // Bit 63 denotes a packet-local collision lane, never retained as state.
         // Ordinary identities remain independent of packet slot order.
-        std::map<std::uint64_t, Slot> slots;
+        std::array<SlotEntry, 160> slots{};
+        std::size_t slotCount{};
+        std::vector<MetadataEvent> events;
+        std::vector<MetadataEvent> ends;
         std::unique_ptr<MetadataRenderer> renderer;
     };
     SpeakerLayout layout_;

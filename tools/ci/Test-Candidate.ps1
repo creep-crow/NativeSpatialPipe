@@ -182,6 +182,19 @@ try {
   if($LASTEXITCODE){throw 'Offline suite build failed: SpatialRenderer (native_scene_gain_ramp_tests.cpp)'}
   & $spatialExe
   if($LASTEXITCODE){throw 'Offline suite failed: SpatialRenderer (native_scene_gain_ramp_tests.exe)'}
+  $spatialPlanarExe = Join-Path $spatialOut 'spatial_renderer_planar_soa_tests.exe'
+  & $clangxxExe -std=c++20 -O2 -DUNICODE -D_UNICODE -DNOMINMAX `
+   -Imodules/audio-backends/src `
+   modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp `
+   modules/audio-backends/src/spatial_renderer_c.cpp `
+   modules/audio-backends/src/native_scene.cpp `
+   modules/audio-backends/src/metadata_renderer.cpp `
+   modules/audio-backends/src/point_geometry.cpp `
+   modules/audio-backends/src/speaker_identity.cpp `
+   -o $spatialPlanarExe
+  if($LASTEXITCODE){throw 'Offline suite build failed: SpatialRenderer (spatial_renderer_planar_soa_tests.cpp)'}
+  & $spatialPlanarExe
+  if($LASTEXITCODE){throw 'Offline suite failed: SpatialRenderer (spatial_renderer_planar_soa_tests.exe)'}
  }
 
  if (Test-ShouldRun 'FreeSurround') {

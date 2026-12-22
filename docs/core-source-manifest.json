@@ -616,25 +616,25 @@
       "path": "modules/audio-backends/src/metadata_renderer.cpp",
       "sourcePath": "modules/audio-backends/src/metadata_renderer.cpp",
       "sourceSha256": "7d9ec2b6f481d297ac2ec8756d20d0a070d6449c8e7b0b7c226d2ffb9c54007a",
-      "sha256": "7d9ec2b6f481d297ac2ec8756d20d0a070d6449c8e7b0b7c226d2ffb9c54007a"
+      "sha256": "28fb267b41c16d3eede5e9b35b4454a0f6b5b30c13d3c8f5a184f494a4b0f59f"
     },
     {
       "path": "modules/audio-backends/src/metadata_renderer.h",
       "sourcePath": "modules/audio-backends/src/metadata_renderer.h",
       "sourceSha256": "2aa81c1f054408b99be1b12f0299257665f599ec22f01ef7c701921ccfa28858",
-      "sha256": "2aa81c1f054408b99be1b12f0299257665f599ec22f01ef7c701921ccfa28858"
+      "sha256": "0e4214682c8979485af96d3462828778dc66aae44f967d28969f879657249e7f"
     },
     {
       "path": "modules/audio-backends/src/native_scene.cpp",
       "sourcePath": "modules/audio-backends/src/native_scene.cpp",
       "sourceSha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288",
-      "sha256": "5f70e09a57acd7c1f4a769070f9f4aa93a6b71ce1bb793d63dea15046df2f0f6"
+      "sha256": "3b83b74ce94f4c0f6ec7a93c9762f16639689e3a345b965eadfa14d2bca2d90c"
     },
     {
       "path": "modules/audio-backends/src/native_scene.h",
       "sourcePath": "modules/audio-backends/src/native_scene.h",
       "sourceSha256": "ea96d07cd0db2f7a1d24184170ec1b0d99c67c070ea3538a7701af907eaa77e9",
-      "sha256": "ea96d07cd0db2f7a1d24184170ec1b0d99c67c070ea3538a7701af907eaa77e9"
+      "sha256": "d34f7ab7533dfbcc641d582060169b099e5bee4623e6691c1ce7ba651d9fe084"
     },
     {
       "path": "modules/audio-backends/src/output_deadline.h",
@@ -646,7 +646,7 @@
       "path": "modules/audio-backends/src/point_geometry.cpp",
       "sourcePath": "modules/audio-backends/src/point_geometry.cpp",
       "sourceSha256": "e659e787973ceff47cc6ee7ec92f44955c72c99ea67ca2c7351078678c8e63ad",
-      "sha256": "e659e787973ceff47cc6ee7ec92f44955c72c99ea67ca2c7351078678c8e63ad"
+      "sha256": "b3d35bafdeb31dbad3f02c0d9b5991a2c55641ef08a3cd6dcbc0e6a761fa3dd4"
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler.cpp",
@@ -664,7 +664,7 @@
       "path": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourcePath": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourceSha256": "9edbefb89a24b61837af7b33bc2c69207f7d2c28caaead18f6f968c83cbd7c9d",
-      "sha256": "c262506301101179f799f63f3f0577448532815246063b5da55c0704d49dc654"
+      "sha256": "79ca288c8bd59083d4d07dae6043e40f0d383bdfc5a7945d8d8acf1a1304f07b"
     },
     {
       "path": "modules/audio-backends/src/spatial_renderer_c.h",
@@ -688,7 +688,7 @@
       "path": "modules/audio-backends/src/speaker_layout.h",
       "sourcePath": "modules/audio-backends/src/speaker_layout.h",
       "sourceSha256": "98025e8fcab1e89c9e49b860062c17e24a0b1da57b6ce4f03f25b550b430764f",
-      "sha256": "98025e8fcab1e89c9e49b860062c17e24a0b1da57b6ce4f03f25b550b430764f"
+      "sha256": "472a80280e0a4c7484e5cb6bcdf3b3e809bc2cbbbeed3a07d9b73ebcad3fa60e"
     },
     {
       "path": "modules/audio-backends/src/tpdf_dither.h",
@@ -763,6 +763,12 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 19678
+    },
+    {
+      "path": "modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp",
+      "origin": "public-maintained",
+      "sha256": "3370b90c2f56670f2600002b069447b4006414b57261cb4015895550be6782e9",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/audio-backends/tests/wasapi_mock_platform.h",
@@ -5693,10 +5699,10 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "cae75d0b6ebb2ecdf53a79b4df55e23525fe4b44b5e48d6e5ed3570970299252",
+      "sha256": "7f6ea729ce3d9ecdadb9e815421b50c85ee72390b36f3f697a74af5e722c3b30",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "size": 11788
+      "size": 12571
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",

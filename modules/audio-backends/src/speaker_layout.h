@@ -30,5 +30,7 @@ struct SpeakerLayout {
     std::optional<std::size_t> FindSpeaker(std::wstring_view name) const;
 };
 SpeakerLayout LoadSpeakerLayout(const std::filesystem::path& path);
+std::size_t PanAdmOarPointInto(const SpeakerLayout&,double x,double y,double z,
+                               std::array<float,16>& out,double anchorTolerance=0);
 std::vector<double> PanAdmOarPoint(const SpeakerLayout&,double x,double y,double z,double anchorTolerance=0);
 }
