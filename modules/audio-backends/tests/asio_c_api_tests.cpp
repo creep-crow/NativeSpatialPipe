@@ -17,38 +17,9 @@ extern "C" uint32_t nsp_asio_c_config_size(void);
 extern "C" uint32_t nsp_asio_c_stats_size(void);
 extern "C" int32_t nsp_asio_c_open(const nsp_asio_config*,nsp_asio_handle*);
 extern "C" uint32_t nsp_asio_test_has_scheduling(nsp_asio_handle);
-namespace {
-const auto kCApiTestStartTime = std::chrono::steady_clock::now();
-void LogStage(const std::string& message) {
-    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - kCApiTestStartTime).count();
-    std::ostringstream out;
-    out << "[asio-c-api " << std::fixed << std::setprecision(2) << elapsed << "s] " << message << '\n';
-    std::cout << out.str() << std::flush;
-}
-struct ThreadStopGuard {
-    std::atomic<bool>& stopFlag;
-    std::thread& worker;
-    ~ThreadStopGuard() noexcept {
-        stopFlag.store(true, std::memory_order_release);
-        if (worker.joinable()) worker.join();
-    }
-};
-template <class Pred>
-bool WaitUntil(Pred&& predicate, std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (!predicate()) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::yield();
-    }
-    return true;
-}
-void RethrowIfWorkerExited(const std::atomic<bool>& exited, const std::exception_ptr& ex) {
-    if (exited.load(std::memory_order_acquire) && ex) std::rethrow_exception(ex);
-}
-}
 int main(){
     try {
-        LogStage("stage 1/8: ABI layout, config/thread guards, lifecycle, hold, EOF, and fault latch");
+        LogStage("asio-c-api", "stage 1/8: ABI layout, config/thread guards, lifecycle, hold, EOF, and fault latch");
         Expect(nsp_asio_c_config_size()==sizeof(nsp_asio_config)&&nsp_asio_c_stats_size()==sizeof(nsp_asio_stats),"C/C++ structure mismatch");
         Expect(nsp_asio_abi_version()==1,"ABI version");
         uint32_t sources[]{1,0};int32_t physical[]{7,3};
@@ -120,7 +91,7 @@ int main(){
         Expect(nsp_asio_c_open(&config,&h)==NSP_ASIO_DEVICE_ERROR&&!h&&opens==releases,"Open failure leaked driver");
         failCreate=0;
         Expect(nsp_asio_c_open(&config,&h)==0&&nsp_asio_close(&h)==0,"Failed open poisoned later open");
-        LogStage("stage 2/8: 12-channel 7.1.4 480-frame continuity, prime, drain, and cleanup");
+        LogStage("asio-c-api", "stage 2/8: 12-channel 7.1.4 480-frame continuity, prime, drain, and cleanup");
         // NSP's existing writer hands off 480-frame, 12-channel interleaved PCM.
         uint32_t layout[]{11,10,9,8,7,6,5,4,3,2,1,0};
         int32_t ports[]{0,2,4,6,8,10,12,14,16,18,20,22};
@@ -161,7 +132,7 @@ int main(){
         }
         Expect(drained,"714 EOF did not drain");
         Expect(nsp_asio_stop(h)==0&&nsp_asio_close(&h)==0&&!h&&opens==releases,"714 lifecycle leaked");
-        LogStage("stage 3/8: 12-channel format transition (48k/128 -> 96k/256) and bounded reset loop");
+        LogStage("asio-c-api", "stage 3/8: 12-channel format transition (48k/128 -> 96k/256) and bounded reset loop");
         // Format transition test: 12-channel 7.1.4 with NSP_ASIO_REOPEN_ON_RESET
         // transitioning from 48 kHz / 128 frames to 96 kHz / 256 frames.
         {
@@ -237,7 +208,7 @@ int main(){
             Expect(nsp_asio_stop(h)==NSP_ASIO_OK&&nsp_asio_close(&h)==NSP_ASIO_OK&&!h&&opens==releases,"Reset recovery cleanup leaked");
             driverRate=48000;preferred=128;
         }
-        LogStage("stage 4/8: faulted stop recovery, scheduling reset, reopen, and sample format checks");
+        LogStage("asio-c-api", "stage 4/8: faulted stop recovery, scheduling reset, reopen, and sample format checks");
         // Faulted stop and reopen test: IASIO::stop() returns ASE_HWMalfunction.
         {
             driverRate=48000;preferred=128;failStop=0;
@@ -305,7 +276,7 @@ int main(){
         Expect(floating==1.f,"Legacy format behavior changed");
         spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true);
         Expect(integer==32767,"Integer format did not saturate");
-        LogStage("stage 5/8: prime/hold signal tests, concurrent start-then-prime handoff, and 16-bit hold silence");
+        LogStage("asio-c-api", "stage 5/8: prime/hold signal tests, concurrent start-then-prime handoff, and 16-bit hold silence");
         {
             constexpr double kTwoPi = 6.283185307179586476925286766559;
             auto sineAt48k = [](std::uint64_t f) -> float {
@@ -629,9 +600,9 @@ int main(){
                 driverSampleType = ASIOSTFloat32LSB;
             }
             Expect(opens == releases, "C API prime/hold signal tests leaked driver");
-            LogStage("stage 5/8 passed: prime/hold signal tests and concurrent handoff");
+            LogStage("asio-c-api", "stage 5/8 passed: prime/hold signal tests and concurrent handoff");
         }
-        LogStage("stage 6/8: 16-bit TPDF dither saturation, idle silence, and -80/-98 dBFS spectral tests");
+        LogStage("asio-c-api", "stage 6/8: 16-bit TPDF dither saturation, idle silence, and -80/-98 dBFS spectral tests");
         // 16-bit TPDF dither: saturation, idle silence, -80 dBFS harmonic suppression, -98 dBFS tone recovery.
         std::uint64_t dither=spatial::TpdfChannelSeed(0);
         for(int i=0;i<1024;++i){
@@ -698,7 +669,7 @@ int main(){
             Expect(std::abs(f1-(-98.0))<2.0,"Dithered -98 dBFS tone level mismatch");
             Expect(f1-noiseFloor>20.0,"Dithered -98 dBFS tone did not rise above noise floor");
         }
-        LogStage("stage 7/8: C API starvation clock-sync matrix (24 cells)");
+        LogStage("asio-c-api", "stage 7/8: C API starvation clock-sync matrix (24 cells)");
         // Synthetic-signal C API matrix with NSP_ASIO_CLOCK_SYNC enabled
         // (advanceOnStarvation = false): 1 kHz sine and linear ramp, 48/96 kHz,
         // 64/128/256 buffer frames, full (50.67 ms) and partial underruns.
@@ -864,14 +835,14 @@ int main(){
                             runCApiCell(signalKind,rate,bufFrames,partialFault);
                             ++matrixCell;
                             if(matrixCell%6==0||matrixCell==24){
-                                LogStage("stage 7/8 progress: completed "+std::to_string(matrixCell)+"/24 cells (last signal="+std::string(signalKind==0?"sine":"ramp")+" rate="+std::to_string(static_cast<int>(rate))+" buf="+std::to_string(bufFrames)+" partial="+std::to_string(partialFault?1:0)+")");
+                                LogStage("asio-c-api", "stage 7/8 progress: completed "+std::to_string(matrixCell)+"/24 cells (last signal="+std::string(signalKind==0?"sine":"ramp")+" rate="+std::to_string(static_cast<int>(rate))+" buf="+std::to_string(bufFrames)+" partial="+std::to_string(partialFault?1:0)+")");
                             }
                         }
             preferred=128;driverRate=48000;testClockNs=0;
             Expect(opens==releases,"Matrix C API leaked driver");
             std::cout<<"ASIO C API starvation matrix (24 cells: sine/ramp x 48/96 kHz x 64/128/256 x full/partial) passed\n"<<std::flush;
         }
-        LogStage("stage 8/8: C API stall-during-reset recovery (48k/128 -> 96k/256)");
+        LogStage("asio-c-api", "stage 8/8: C API stall-during-reset recovery (48k/128 -> 96k/256)");
         // C API recovery when a format-changing device reset arrives during a
         // starvation stall with NSP_ASIO_CLOCK_SYNC | NSP_ASIO_REOPEN_ON_RESET.
         {
@@ -1023,7 +994,7 @@ int main(){
             Expect(opens==releases,"Stall-reset C API leaked driver");
             std::cout<<"ASIO C API stall-during-reset recovery (48k/128 -> 96k/256) passed\n"<<std::flush;
         }
-        LogStage("all 8 stages completed");
+        LogStage("asio-c-api", "all 8 stages completed");
         std::cout<<"ASIO C ABI: C layout/calls, config/PCM ownership, thread/lifecycle guards, fault latch and cleanup passed\n"<<std::flush;
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

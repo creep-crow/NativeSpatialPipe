@@ -3,7 +3,14 @@
 #include "audio_platform.h"
 #include "iasiodrv.h"
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <exception>
+#include <iomanip>
+#include <sstream>
+#include <string>
+#include <thread>
 #include <vector>
 #include <cmath>
 #include <cstring>
@@ -13,8 +20,36 @@
 
 namespace {
 void Expect(bool value, const char* text) { if (!value) throw std::runtime_error(text); }
+void LogStage(const char* prefix, const std::string& message) {
+    static const auto kStartTime = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - kStartTime).count();
+    std::ostringstream out;
+    out << '[' << prefix << ' ' << std::fixed << std::setprecision(2) << elapsed << "s] " << message << '\n';
+    std::cout << out.str() << std::flush;
+}
+struct ThreadStopGuard {
+    std::atomic<bool>& stopFlag;
+    std::thread& worker;
+    ~ThreadStopGuard() noexcept {
+        stopFlag.store(true, std::memory_order_release);
+        if (worker.joinable()) worker.join();
+    }
+};
+template <class Pred>
+bool WaitUntil(Pred&& predicate, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+void RethrowIfWorkerExited(const std::atomic<bool>& exited, const std::exception_ptr& ex) {
+    if (exited.load(std::memory_order_acquire) && ex) std::rethrow_exception(ex);
+}
 long preferred=128, failCreate=0, failStop=0, driverSampleType=ASIOSTFloat32LSB;
 double driverRate=48000;
+bool allow48k=true;
 std::uint64_t testClockNs=0;
 bool slowStart=false, earlyResetOnCreate=false;
 double earlyResetRate=96000;
@@ -42,7 +77,7 @@ public:
     ASIOError getChannels(long* i,long* o) override { *i=0;*o=32;return ASE_OK; }
     ASIOError getLatencies(long* i,long* o) override { *i=*o=0;return ASE_OK; }
     ASIOError getBufferSize(long* a,long* b,long* p,long* g) override { *a=64;*b=256;*p=preferred;*g=64;return ASE_OK; }
-    ASIOError canSampleRate(double r) override { return r==44100||r==48000||r==96000||r==192000?ASE_OK:ASE_NoClock; }
+    ASIOError canSampleRate(double r) override { return (r==44100||(r==48000&&allow48k)||r==96000||r==192000)?ASE_OK:ASE_NoClock; }
     ASIOError getSampleRate(double* r) override { *r=driverRate;return ASE_OK; }
     ASIOError setSampleRate(double r) override {if(canSampleRate(r)!=ASE_OK)return ASE_NoClock;driverRate=r;return ASE_OK;}
     ASIOError getClockSources(ASIOClockSource*,long* n) override { *n=0;return ASE_OK; }
