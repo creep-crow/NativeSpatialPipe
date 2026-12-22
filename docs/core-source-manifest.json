@@ -508,7 +508,7 @@
       "path": "modules/audio-backends/src/asio_backend.cpp",
       "sourcePath": "modules/audio-backends/src/asio_backend.cpp",
       "sourceSha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76",
-      "sha256": "f75304ca6209c64d3a77c2bb414d67fadf3de6f2c23b53691f1a6cfaa66fd45e"
+      "sha256": "999627976cee3c5a2629a43fcc83836f8287faea5c6202cc718ccd4e7957bbea"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -568,7 +568,7 @@
       "path": "modules/audio-backends/src/audio_queue.h",
       "sourcePath": "modules/audio-backends/src/audio_queue.h",
       "sourceSha256": "cab2fd38eee9349dd809c53b44f1a9c298802b814f8d7a0d3269e295d20b66a1",
-      "sha256": "cab2fd38eee9349dd809c53b44f1a9c298802b814f8d7a0d3269e295d20b66a1"
+      "sha256": "777a7295d113741691de3a488c877e9399bbf4efcd89563c97bdcb1e5212dc51"
     },
     {
       "path": "modules/audio-backends/src/audio_scheduling.h",
@@ -652,13 +652,13 @@
       "path": "modules/audio-backends/src/sinc_resampler.cpp",
       "sourcePath": "modules/audio-backends/src/sinc_resampler.cpp",
       "sourceSha256": "3b48875f8aefc28fac8d275e7a8237576184740e676e5b655b800dec9fc1c123",
-      "sha256": "3b48875f8aefc28fac8d275e7a8237576184740e676e5b655b800dec9fc1c123"
+      "sha256": "931ac7e9cb7f044b670021d65066cd59e9eac0753b51e896ca5989df56894253"
     },
     {
       "path": "modules/audio-backends/src/sinc_resampler.h",
       "sourcePath": "modules/audio-backends/src/sinc_resampler.h",
       "sourceSha256": "d9b29ba2a85ef2b366af3964b1ea30a9e2f924a91a9b1e4a1b694a1830b24392",
-      "sha256": "d9b29ba2a85ef2b366af3964b1ea30a9e2f924a91a9b1e4a1b694a1830b24392"
+      "sha256": "f0ea7981cc8443b41e76cbbbeb193b969affb51fe595d96f31544003818f4096"
     },
     {
       "path": "modules/audio-backends/src/spatial_renderer_c.cpp",
@@ -700,7 +700,8 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "cd772f0de5d901fa99c284748b84fb5dd5f30a5096dee6cabeeb77d7d66947d6"
+      "sha256": "71d2e4b2405aeb6e99ac2857b40d000c1208536e504ea4ae8b3b180b24879649",
+      "size": 47591
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -757,6 +758,13 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "modules/audio-backends/tests/sinc_resampler_tests.cpp",
+      "sha256": "826a6726e29cf3a9343f18e5bb85d9ce40e0c19cfc08f0f0098877d47dbe5465",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "size": 19678
+    },
+    {
       "path": "modules/audio-backends/tests/wasapi_mock_platform.h",
       "sha256": "35775170258d63cdd4ce2fdcbdc222df40e23cff115e20acaae352e2269098c7",
       "origin": "public-maintained",
@@ -764,9 +772,10 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "e2fa1c01b2d47f0514c6e5d4238f763acc5a5167bba175ee3804f6122683c646",
+      "sha256": "a615e26e55b96dace3f0cd7be18c1e30af79f488915bb4dd22c1a27bfa7e1232",
       "origin": "public-maintained",
-      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "size": 62050
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -4218,7 +4227,7 @@
       "path": "modules/pcm-capture/pcm_ingress.cpp",
       "sourcePath": "modules/pcm-capture/pcm_ingress.cpp",
       "sourceSha256": "fc6387fcc57ecfcaffe6b4fee4b1b18ab2fdacefe6ee3f8dca4a34a9c8ccc2ec",
-      "sha256": "1dc7f40164303fc56f3548edbd0774619c28c34eadc9dd0977a61940b3720f09"
+      "sha256": "8995fcd0a4f7fb8cf4ef6ec8b44926b8ce41ac60d1ed405a1f313ec870c9925d"
     },
     {
       "path": "modules/pcm-capture/pcm_profile.h",
@@ -5684,9 +5693,10 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "16e5126f0e0ba258826917238282c727a97a397b11ed775101a66b9d1f3848c9",
+      "sha256": "cae75d0b6ebb2ecdf53a79b4df55e23525fe4b44b5e48d6e5ed3570970299252",
       "origin": "public-maintained",
-      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "size": 11788
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",

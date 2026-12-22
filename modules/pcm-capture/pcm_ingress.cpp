@@ -175,12 +175,9 @@ struct PcmIngress {
    while(true){
     const double position=static_cast<double>(resampleOutFrames)*static_cast<double>(sampleRate)/48000.0;
     if(static_cast<int64_t>(std::floor(position))+radius>=resampleTail)break;
-    spatial::HighQualitySinc::Sample(
+    spatial::HighQualitySinc::SampleRing(
      position,step,outChannels,
-     [&](std::int64_t f)->const float*{
-      if(f<resampleHead||f>=resampleTail)return nullptr;
-      return resampleRing.data()+static_cast<size_t>(f&(RESAMPLE_RING_FRAMES-1))*outChannels;
-     },
+     resampleRing.data(),RESAMPLE_RING_FRAMES,resampleHead,resampleTail,
      std::span<float>(outFrame.data(),outChannels));
     resampleOutFrames++;
     if(!push_output_frame(outFrame.data(),plan))return false;

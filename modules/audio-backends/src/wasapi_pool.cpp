@@ -289,6 +289,8 @@ struct WasapiPool {
   // Cached servo stats for JSON reporting.
   std::atomic<double> reportedClockPpm{0.0};
   std::atomic<double> reportedClockPhaseMs{0.0};
+  std::atomic<uint64_t> unityBypassFrames{0};
+  std::atomic<uint64_t> sincResampledFrames{0};
 
   // Synchronization events (no std::mutex / std::condition_variable).
   HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -618,17 +620,45 @@ struct WasapiPool {
       while (renderRing.available() < targetFill || isDraining) {
         if (renderRing.freeSpace() == 0) break;
         if (srcCursor >= static_cast<double>(srcHistory.end)) break;
-        if (!isDraining && srcCursor + static_cast<double>(radius) >= static_cast<double>(srcHistory.end)) break;
+        const bool unityBypass =
+            (outRate == kSourceSampleRate) && (step == 1.0) && (std::floor(srcCursor) == srcCursor);
+        // Reserve sinc lookahead for the full ClockRateServo positive range (ratio <= 1.002)
+        // so switching from 48 kHz unity bypass to HighQualitySinc on the first non-zero clock
+        // correction never starves the active period during non-draining playback.
+        const unsigned requiredLookahead =
+            unityBypass ? spatial::HighQualitySinc::Radius(1.002) : radius;
+        if (!isDraining &&
+            srcCursor + static_cast<double>(requiredLookahead) >= static_cast<double>(srcHistory.end)) {
+          break;
+        }
 
-        spatial::HighQualitySinc::Sample(
-            srcCursor,
-            step,
-            2,
-            [this](std::int64_t f) noexcept { return srcHistory.frame(f); },
-            std::span<float>(outFrame.data(), 2));
+        if (unityBypass) {
+          if (const float* srcFrame = srcHistory.frame(static_cast<std::int64_t>(srcCursor))) {
+            outFrame[0] = srcFrame[0];
+            outFrame[1] = srcFrame[1];
+          } else {
+            outFrame[0] = 0.f;
+            outFrame[1] = 0.f;
+          }
+        } else {
+          spatial::HighQualitySinc::SampleRing(
+              srcCursor,
+              step,
+              2,
+              srcHistory.data.data(),
+              kSrcHistoryFrames,
+              static_cast<std::int64_t>(srcHistory.base),
+              static_cast<std::int64_t>(srcHistory.end),
+              std::span<float>(outFrame.data(), 2));
+        }
 
         const double nextCursor = srcCursor + step;
         if (!renderRing.push(outFrame[0], outFrame[1], nextCursor)) break;
+        if (unityBypass) {
+          unityBypassFrames.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          sincResampledFrames.fetch_add(1, std::memory_order_relaxed);
+        }
         srcCursor = nextCursor;
         produced = true;
       }
@@ -1063,7 +1093,7 @@ extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UIN
       "\"deviceFloat\":%s,\"deviceBufferFrames\":%u,\"devicePeriodMs\":%.6f,\"reportedStreamLatencyMs\":%.6f,"
       "\"receivedFrames\":%llu,\"writtenFrames\":%llu,\"releasedBlocks\":%llu,\"blocks\":%llu,"
       "\"silenceFrames\":%llu,\"overflow\":%llu,\"queueHighWater\":%llu,\"nativeCopiesBeforeWasapi\":1,"
-      "\"recoveries\":%llu,\"clockPpm\":%.3f,\"clockPhaseMs\":%.4f,\"phase\":%u,\"stallPhase\":%u,\"hr\":%ld}",
+      "\"recoveries\":%llu,\"clockPpm\":%.3f,\"clockPhaseMs\":%.4f,\"unityBypassFrames\":%llu,\"sincResampledFrames\":%llu,\"phase\":%u,\"stallPhase\":%u,\"hr\":%ld}",
       p->exclusive ? "exclusive" : "shared",
       stateName(p->state.load(std::memory_order_acquire)),
       p->endpointSampleRate.load(std::memory_order_acquire),
@@ -1083,6 +1113,8 @@ extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UIN
       (unsigned long long)p->recoveries.load(std::memory_order_relaxed),
       p->reportedClockPpm.load(std::memory_order_relaxed),
       p->reportedClockPhaseMs.load(std::memory_order_relaxed),
+      (unsigned long long)p->unityBypassFrames.load(std::memory_order_relaxed),
+      (unsigned long long)p->sincResampledFrames.load(std::memory_order_relaxed),
       p->phase.load(std::memory_order_relaxed),
       p->stallPhase.load(std::memory_order_relaxed),
       (long)p->error.load(std::memory_order_acquire));
