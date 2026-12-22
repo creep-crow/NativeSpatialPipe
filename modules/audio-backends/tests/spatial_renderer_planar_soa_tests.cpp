@@ -598,6 +598,256 @@ void TestTblDefaultCoordinateSymmetryWithoutRearTopSpeakers() {
     }
 }
 
+void TestStableSlotAccumulationOrderAcrossRetirementAndReuse() {
+    constexpr std::uint32_t kFrames = 512;
+    constexpr std::uint32_t kChannels = 12;
+    constexpr std::uint32_t kObjects = 160;
+    const auto layout = Layout714();
+
+    // Independent legacy float32 reference for the 160 FL bed objects in ascending slot order:
+    // slots 0..39 = +1.0f, 40..79 = 1e-6f, 80..119 = -1.0f, 120..159 = 0.0f.
+    auto block2SampleForSlot = [](unsigned slot) -> float {
+        if (slot < 40) return 1.0f;
+        if (slot < 80) return 1e-6f;
+        if (slot < 120) return -1.0f;
+        return 0.0f;
+    };
+    float legacyAscendingFl = 0.0f;
+    for (unsigned s = 0; s < kObjects; ++s) {
+        legacyAscendingFl += block2SampleForSlot(s);
+    }
+    Expect(legacyAscendingFl == 0.0f, "Independent legacy ascending FL sum must be exactly 0.0f");
+
+    // Sanity check: the buggy swap-and-pop order (159..80, 0..79) diverges by ~4e-5 (> 1e-5).
+    float swapPopOrderFl = 0.0f;
+    for (int s = 159; s >= 80; --s) swapPopOrderFl += block2SampleForSlot(static_cast<unsigned>(s));
+    for (unsigned s = 0; s < 80; ++s) swapPopOrderFl += block2SampleForSlot(s);
+    Expect(std::abs(swapPopOrderFl - legacyAscendingFl) > 3e-5f,
+           "Test case must distinguish swap-and-pop order from ascending slot order");
+
+    // 1. Direct MetadataRenderer::ProcessPlanar: two 512-frame blocks, 160 FL bed objects,
+    //    recreating slots 0..79 on block 2.
+    {
+        spatial::MetadataRenderer renderer(layout, 48000, kObjects);
+        std::vector<std::vector<float>> block1Pcm(kObjects, std::vector<float>(kFrames, 0.0f));
+        std::vector<std::vector<float>> block2Pcm(kObjects, std::vector<float>(kFrames, 0.0f));
+        std::vector<spatial::MetadataEvent> block1Events;
+        std::vector<spatial::MetadataEvent> block2Events;
+        std::vector<spatial::MetadataRenderer::PlanarLaneInput> active1;
+        std::vector<spatial::MetadataRenderer::PlanarLaneInput> active2;
+        block1Events.reserve(kObjects);
+        block2Events.reserve(kObjects);
+        active1.reserve(kObjects);
+        active2.reserve(kObjects);
+
+        for (unsigned s = 0; s < kObjects; ++s) {
+            std::fill(block2Pcm[s].begin(), block2Pcm[s].end(), block2SampleForSlot(s));
+            block1Events.push_back({0, s, spatial::MetadataBegin | spatial::MetadataBed | spatial::MetadataGain,
+                                    0, 0.f, 0.f, 0.f, 1.f, 0});
+            active1.push_back({s, block1Pcm[s], nullptr});
+            if (s < 80) {
+                block2Events.push_back({0, s, spatial::MetadataEnd, -1, 0.f, 0.f, 0.f, 0.f, 0});
+                block2Events.push_back({0, s, spatial::MetadataBegin | spatial::MetadataBed | spatial::MetadataGain,
+                                        0, 0.f, 0.f, 0.f, 1.f, 0});
+            }
+            active2.push_back({s, block2Pcm[s], nullptr});
+        }
+
+        std::vector<float> out1(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        std::vector<float> out2(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        std::vector<float> tail(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        renderer.ProcessPlanar(active1, kFrames, block1Events, out1);
+        renderer.ProcessPlanar(active2, kFrames, block2Events, out2);
+        Expect(renderer.Flush(tail) == kFrames, "Flush frame count mismatch in 160-object FL test");
+
+        double maxErr = 0.0;
+        for (unsigned f = 0; f < kFrames; ++f) {
+            maxErr = std::max(maxErr, std::abs(static_cast<double>(tail[f * kChannels]) -
+                                               static_cast<double>(legacyAscendingFl)));
+            for (unsigned c = 1; c < kChannels; ++c) {
+                Expect(tail[f * kChannels + c] == 0.0f,
+                       "Non-FL channel must remain silent for FL-only bed mix");
+            }
+        }
+        Expect(maxErr <= 1e-6,
+               "MetadataRenderer::ProcessPlanar FL accumulation diverged from ascending legacy reference: " +
+                   std::to_string(maxErr));
+    }
+
+    // 2. End-to-end nsp_spatial_process: two 512-frame blocks, 160 FL bed objects (type = 2),
+    //    recreating slots 0..79 on block 2 via flags = 3 (create + gain).
+    {
+        void* h = nsp_spatial_create_layout(714);
+        Expect(h != nullptr, "Failed to create C renderer for 160-object FL test");
+
+        std::vector<spatial::NativeProperty> props1(kObjects);
+        std::vector<spatial::NativeProperty> props2(kObjects);
+        std::vector<float> planar1(static_cast<std::size_t>(kObjects) * kFrames, 0.0f);
+        std::vector<float> planar2(static_cast<std::size_t>(kObjects) * kFrames, 0.0f);
+        for (std::uint32_t s = 0; s < kObjects; ++s) {
+            props1[s] = {s + 1, kFrames, 2U, 3U, 0.f, 0.f, 0.f, 1.0f};
+            props2[s] = {s + 1, kFrames, 2U, (s < 80) ? 3U : 0U, 0.f, 0.f, 0.f, 1.0f};
+            const float val = block2SampleForSlot(s);
+            std::fill_n(planar2.data() + static_cast<std::size_t>(s) * kFrames, kFrames, val);
+        }
+
+        std::vector<float> out1(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        std::vector<float> out2(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        std::vector<float> tail(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        Expect(nsp_spatial_process(h, 0, kObjects, kFrames, props1.data(), planar1.data(), out1.data()) == 0,
+               std::string("Block 1 nsp_spatial_process failed: ") + nsp_spatial_error());
+        Expect(nsp_spatial_process(h, 1, kObjects, kFrames, props2.data(), planar2.data(), out2.data()) == 0,
+               std::string("Block 2 nsp_spatial_process failed: ") + nsp_spatial_error());
+        Expect(nsp_spatial_flush(h, tail.data(), kFrames) == static_cast<int>(kFrames),
+               "nsp_spatial_flush failed in 160-object FL test");
+
+        double maxErr = 0.0;
+        for (unsigned f = 0; f < kFrames; ++f) {
+            maxErr = std::max(maxErr, std::abs(static_cast<double>(tail[f * kChannels]) -
+                                               static_cast<double>(legacyAscendingFl)));
+            for (unsigned c = 1; c < kChannels; ++c) {
+                Expect(tail[f * kChannels + c] == 0.0f,
+                       "Non-FL channel must remain silent in C API FL-only bed mix");
+            }
+        }
+        Expect(maxErr <= 1e-6,
+               "nsp_spatial_process FL accumulation diverged from ascending legacy reference: " +
+                   std::to_string(maxErr));
+        nsp_spatial_destroy(h);
+    }
+
+    // 3. Independent legacy reference across multi-block retirement and slot reuse
+    //    mixing bed objects and static point objects (no shared RenderPeriod comparison).
+    {
+        struct VoiceSpec {
+            std::uint32_t candidateId;
+            bool isBed;
+            float x, y, z;  // Native coords for point object (type=1): x right, y up, z back
+            float gain;
+            float sample;
+            bool create;
+        };
+
+        auto runIndependentLegacyBlock = [&](const std::array<const VoiceSpec*, kObjects>& slotMap) {
+            std::vector<float> ref(static_cast<std::size_t>(kFrames) * kChannels, 0.0f);
+            for (unsigned slot = 0; slot < kObjects; ++slot) {
+                const VoiceSpec* v = slotMap[slot];
+                if (!v) continue;
+                std::array<float, kChannels> chGains{};
+                if (v->isBed) {
+                    chGains[0] = 1.0f;  // FL bed
+                } else {
+                    // Match NativeSpatialScene coordinate mapping: admX = x, admY = -z, admZ = y
+                    const auto g = spatial::PanAdmOarPoint(layout, v->x, -v->z, v->y);
+                    for (unsigned c = 0; c < kChannels; ++c) chGains[c] = static_cast<float>(g[c]);
+                }
+                const float pcm = v->sample * v->gain;
+                for (unsigned f = 0; f < kFrames; ++f) {
+                    for (unsigned c = 0; c < kChannels; ++c) {
+                        ref[f * kChannels + c] += pcm * chGains[c];
+                    }
+                }
+            }
+            return ref;
+        };
+
+        void* h = nsp_spatial_create_layout(714);
+        Expect(h != nullptr, "Failed to create C renderer for retirement/reuse legacy reference test");
+
+        // Block 0: 120 voices created in slots 0..119 (40 FL beds + 40 point objects + 40 FL beds).
+        std::vector<VoiceSpec> b0;
+        b0.reserve(120);
+        for (std::uint32_t i = 0; i < 120; ++i) {
+            const bool isPoint = (i >= 40 && i < 80);
+            b0.push_back({1000 + i, !isPoint, isPoint ? 0.35f : 0.f, isPoint ? 0.2f : 0.f,
+                          isPoint ? -0.6f : 0.f, isPoint ? 0.5f : 1.0f, 0.25f, true});
+        }
+        // Block 1: retire IDs 1000..1039 (freeing slots 0..39), keep 1040..1119 in slots 40..119,
+        //          and introduce 40 brand-new IDs 2000..2039 that reuse slots 0..39.
+        //          Put +1 on reused slots 0..39, point objects on slots 40..79, -1 on surviving 80..119.
+        std::vector<VoiceSpec> b1;
+        b1.reserve(120);
+        for (std::uint32_t i = 40; i < 120; ++i) {
+            const bool isPoint = (i < 80);
+            const float sample = isPoint ? 0.05f : -1.0f;
+            const float gain = isPoint ? 0.5f : 1.0f;
+            b1.push_back({1000 + i, !isPoint, isPoint ? 0.35f : 0.f, isPoint ? 0.2f : 0.f,
+                          isPoint ? -0.6f : 0.f, gain, sample, false});
+        }
+        for (std::uint32_t i = 0; i < 40; ++i) {
+            b1.push_back({2000 + i, true, 0.f, 0.f, 0.f, 1.0f, 1.0f, true});
+        }
+        // Block 2: retire IDs 1040..1079 (freeing slots 40..79) and reuse slots 40..79 with
+        //          new FL bed IDs 3000..3039 carrying 1e-6f while slots 0..39 carry +1.0f and 80..119 carry -1.0f.
+        std::vector<VoiceSpec> b2;
+        b2.reserve(120);
+        for (std::uint32_t i = 0; i < 40; ++i) {
+            b2.push_back({2000 + i, true, 0.f, 0.f, 0.f, 1.0f, 1.0f, false});
+        }
+        for (std::uint32_t i = 80; i < 120; ++i) {
+            b2.push_back({1000 + i, true, 0.f, 0.f, 0.f, 1.0f, -1.0f, false});
+        }
+        for (std::uint32_t i = 0; i < 40; ++i) {
+            b2.push_back({3000 + i, true, 0.f, 0.f, 0.f, 1.0f, 1e-6f, true});
+        }
+
+        auto submitBlock = [&](std::uint64_t seq, const std::vector<VoiceSpec>& voices, std::vector<float>& out) {
+            const std::uint32_t n = static_cast<std::uint32_t>(voices.size());
+            std::vector<spatial::NativeProperty> props(n);
+            std::vector<float> planar(static_cast<std::size_t>(n) * kFrames, 0.0f);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto& v = voices[i];
+                const std::uint32_t type = v.isBed ? 2U : 1U;
+                const std::uint32_t flags = v.create ? (v.isBed ? 3U : 7U) : 0U;
+                props[i] = {v.candidateId, kFrames, type, flags, v.x, v.y, v.z, v.gain};
+                std::fill_n(planar.data() + static_cast<std::size_t>(i) * kFrames, kFrames, v.sample);
+            }
+            Expect(nsp_spatial_process(h, seq, n, kFrames, props.data(), planar.data(), out.data()) == 0,
+                   std::string("Retirement/reuse block failed: ") + nsp_spatial_error());
+        };
+
+        std::vector<float> out0(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        std::vector<float> out1(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        std::vector<float> out2(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        std::vector<float> tail(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        submitBlock(0, b0, out0);
+        submitBlock(1, b1, out1);  // emits rendered Block 0
+        submitBlock(2, b2, out2);  // emits rendered Block 1
+        Expect(nsp_spatial_flush(h, tail.data(), kFrames) == static_cast<int>(kFrames),
+               "Retirement/reuse flush failed");  // emits rendered Block 2
+
+        // Build independent expected slot maps for Blocks 0, 1, 2:
+        std::array<const VoiceSpec*, kObjects> map0{};
+        for (unsigned i = 0; i < 120; ++i) map0[i] = &b0[i];
+
+        std::array<const VoiceSpec*, kObjects> map1{};
+        for (unsigned i = 0; i < 40; ++i) map1[i] = &b1[80 + i];      // new IDs 2000..2039 reused slots 0..39
+        for (unsigned i = 40; i < 120; ++i) map1[i] = &b1[i - 40];    // surviving IDs 1040..1119 in slots 40..119
+
+        std::array<const VoiceSpec*, kObjects> map2{};
+        for (unsigned i = 0; i < 40; ++i) map2[i] = &b2[i];           // IDs 2000..2039 in slots 0..39
+        for (unsigned i = 0; i < 40; ++i) map2[40 + i] = &b2[80 + i]; // new IDs 3000..3039 reused slots 40..79
+        for (unsigned i = 0; i < 40; ++i) map2[80 + i] = &b2[40 + i]; // IDs 1080..1119 in slots 80..119
+
+        const auto ref0 = runIndependentLegacyBlock(map0);
+        const auto ref1 = runIndependentLegacyBlock(map1);
+        const auto ref2 = runIndependentLegacyBlock(map2);
+
+        double maxErr = 0.0;
+        for (std::size_t i = 0; i < ref0.size(); ++i) {
+            maxErr = std::max(maxErr, std::abs(static_cast<double>(out1[i]) - static_cast<double>(ref0[i])));
+            maxErr = std::max(maxErr, std::abs(static_cast<double>(out2[i]) - static_cast<double>(ref1[i])));
+            maxErr = std::max(maxErr, std::abs(static_cast<double>(tail[i]) - static_cast<double>(ref2[i])));
+        }
+        Expect(maxErr <= 1e-5,
+               "Multi-block retirement/reuse output diverged from independent legacy reference: " +
+                   std::to_string(maxErr));
+        // Specifically verify Block 2 FL cancellation matches legacy 0.0f.
+        Expect(tail[0] == 0.0f, "Block 2 FL cancellation after slot reuse did not match legacy 0.0f");
+        nsp_spatial_destroy(h);
+    }
+}
+
 void TestObjectCountScalingPerformanceCheck() {
     constexpr std::uint32_t kFrames = 480;
     constexpr std::uint32_t kChannels = 12;
@@ -663,6 +913,7 @@ int main() {
         TestFailClosedValidation();
         TestOverlappingInputOutputBuffers();
         TestTblDefaultCoordinateSymmetryWithoutRearTopSpeakers();
+        TestStableSlotAccumulationOrderAcrossRetirementAndReuse();
         TestObjectCountScalingPerformanceCheck();
         std::cout << "spatial_renderer_planar_soa_tests: all tests passed\n";
         return 0;

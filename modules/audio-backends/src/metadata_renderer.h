@@ -78,12 +78,8 @@ private:
     std::array<std::array<float,16>,16> bedGains_{};
     std::vector<Lane> lanes_;
     std::vector<float> ready_;
-    std::array<unsigned,160> liveLanes_{};
-    std::array<int,160> livePos_{};
-    unsigned liveCount_{};
-    std::array<unsigned,160> touchedLanes_{};
-    std::array<bool,160> touchedMask_{};
-    unsigned touchedCount_{};
+    std::array<std::uint64_t,3> liveMask_{};
+    std::array<std::uint64_t,3> touchedMask_{};
     unsigned period_, channels_, objects_, fill_{};
     std::uint64_t position_{};
     float oldCoefficient_, newCoefficient_;
