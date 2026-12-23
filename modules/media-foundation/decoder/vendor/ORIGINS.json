@@ -8,5 +8,5 @@
     "repository": "https://github.com/harletty/truehdd",
     "commit": "5c8b880405946e7ff1aee884cf9988415fe2c3a9"
   },
-  "adaptation": "Cargo path dependencies only; codec implementation unchanged"
+  "adaptation": "Cargo path dependencies plus in-tree bridge-family-dolby OAMD patch on top of harletty-bridge v0.9.0: E-AC-3 multi-block OAMD frame emission, bed channel gain translation (including -inf dB mutes) and PCM channel mapping for mixed and bed-only presentations, sparse first-block object_channels declaration, TrueHD RMetadataFrame.sample_pos alignment to evo_base + sample_offset, and upstream-fixtures feature gating for non-vendored binary fixture tests."
 }

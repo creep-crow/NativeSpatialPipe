@@ -219,6 +219,9 @@ struct MockConfig {
   std::atomic<uint64_t> simPeriodsCompleted{0};
   std::atomic<uint64_t> simPeriodBudget{UINT64_MAX};
   std::atomic<uint64_t> resamplerIdleSeq{0};
+  std::atomic<uint64_t> resamplerPublishedBlocks{0};
+  std::atomic<uint64_t> resamplerConsumedBlocks{0};
+  std::atomic<uint64_t> resamplerIdleConsumedBlocks{0};
 
   std::mutex simMu;
   std::condition_variable simCv;
@@ -258,6 +261,9 @@ struct MockConfig {
     simPeriodsCompleted.store(0);
     simPeriodBudget.store(UINT64_MAX);
     resamplerIdleSeq.store(0);
+    resamplerPublishedBlocks.store(0);
+    resamplerConsumedBlocks.store(0);
+    resamplerIdleConsumedBlocks.store(0);
     g_rtAllocCount.store(0);
     std::lock_guard<std::mutex> lock(captureMu);
     capturedPcm.clear();
@@ -289,9 +295,26 @@ inline MockConfig& config() {
   return instance;
 }
 
+inline void notifyInputPublished() {
+  auto& cfg = config();
+  if (cfg.fastSimMode) {
+    cfg.resamplerPublishedBlocks.fetch_add(1, std::memory_order_release);
+  }
+}
+
+inline void notifyInputConsumed() {
+  auto& cfg = config();
+  if (cfg.fastSimMode) {
+    cfg.resamplerConsumedBlocks.fetch_add(1, std::memory_order_release);
+  }
+}
+
 inline void notifyResamplerIdle() {
   auto& cfg = config();
   if (cfg.fastSimMode) {
+    cfg.resamplerIdleConsumedBlocks.store(
+        cfg.resamplerConsumedBlocks.load(std::memory_order_relaxed),
+        std::memory_order_release);
     cfg.resamplerIdleSeq.fetch_add(1, std::memory_order_release);
   }
 }

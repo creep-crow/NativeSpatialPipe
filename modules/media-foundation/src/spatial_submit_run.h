@@ -410,7 +410,8 @@ inline void SpatialSubmitter::run() {
         }
         auto &f = active.view;
         if (active.start + f.samples <= UINT64(sample)) {
-          if (!mix.apply(f, active.event, active.start + f.samples)) {
+          if (!mix.skipFrame(f, active.start, active.event, &active.loudness,
+                             activeRendered)) {
             hr = MF_E_INVALID_STREAM_DATA;
             break;
           }

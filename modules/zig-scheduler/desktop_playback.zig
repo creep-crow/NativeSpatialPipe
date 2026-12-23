@@ -3,7 +3,7 @@ const std = @import("std");
 const processing = @import("output_processing.zig");
 const layout = @import("output_layout.zig");
 const module_guard = @import("module_guard.zig");
-pub const Limiter = struct { enabled: bool = true, ceiling: f64 = 0.99, releaseMs: f64 = 50, lookaheadFrames: u32 = 0 };
+pub const Limiter = struct { enabled: bool = true, ceiling: f64 = 0.99, releaseMs: f64 = 50, lookaheadFrames: u32 = 48 };
 pub const LoudnessLevel = extern struct { splDb: f64, lowDb: f64, highDb: f64 };
 pub const Loudness = struct {
     referenceSplDb: f64,

@@ -2,7 +2,7 @@
 //! bounded channel; only the network thread touches Source or flow cursors.
 use super::{
     Block,
-    network::{Error, MAX_FLOWS, Prepared, Source},
+    network::{Error, MAX_FLOWS, Prepared, SINC_HALF_WIDTH, Source},
 };
 use std::sync::{
     Arc,
@@ -19,6 +19,7 @@ const PI_OMEGA_N: f64 = 0.1;
 const PI_LPF_TAU_SEC: f64 = 0.5;
 const PI_KP: f64 = 2.0 * PI_ZETA * PI_OMEGA_N / SAMPLE_RATE_HZ;
 const PI_KI: f64 = PI_OMEGA_N * PI_OMEGA_N / SAMPLE_RATE_HZ;
+const ASRC_SKEW_HEADROOM: usize = 64;
 
 pub enum Message {
     Block {
@@ -263,8 +264,10 @@ pub struct Adapter {
     source: Source,
     rx: Receiver<Message>,
     metrics: Arc<Metrics>,
+    capacity: usize,
     prebuffer: usize,
     channels: usize,
+    block_frames: usize,
     flows: [Option<Flow>; MAX_FLOWS],
     prepared: [Option<(Option<Prepared>, u64)>; MAX_FLOWS],
     anchor: Option<(u64, u64)>,
@@ -296,8 +299,10 @@ impl Adapter {
             source: Source::new(channels, capacity).map_err(|e| format!("{e:?}"))?,
             rx,
             metrics,
+            capacity,
             prebuffer,
             channels,
+            block_frames: 0,
             flows: std::array::from_fn(|_| None),
             prepared: [None; MAX_FLOWS],
             anchor: None,
@@ -370,6 +375,29 @@ impl Adapter {
         }
         self.prepared.fill(None);
     }
+    fn min_sinc_trough(frames: usize) -> usize {
+        SINC_HALF_WIDTH + 1 + ASRC_SKEW_HEADROOM.max(frames)
+    }
+    fn pi_target_fill(&self, frames: usize) -> f64 {
+        let block = self.block_frames.max(frames);
+        let sawtooth_half = (block.saturating_sub(frames) as f64) * 0.5;
+        let min_target = sawtooth_half + (Self::min_sinc_trough(frames) as f64);
+        (self.prebuffer as f64).max(min_target)
+    }
+    fn min_start_frames(&self, frames: usize, asrc_active: bool) -> u64 {
+        if self.prebuffer <= frames && !asrc_active {
+            return self.prebuffer as u64;
+        }
+        let block = self.block_frames.max(frames);
+        let cadence_required = block.saturating_add(Self::min_sinc_trough(frames));
+        let queue_budget = self.capacity.saturating_sub(1).max(1).saturating_mul(block);
+        let effective = self.prebuffer.max(cadence_required.min(queue_budget));
+        if asrc_active {
+            effective.max(frames + SINC_HALF_WIDTH + 1) as u64
+        } else {
+            effective as u64
+        }
+    }
     fn update_pi(&mut self, frames: usize) {
         if self.source.is_finished() {
             return;
@@ -380,9 +408,17 @@ impl Adapter {
         }
         let dt = (frames as f64) / SAMPLE_RATE_HZ;
         let fill = (self.source.next_frame() as f64) - self.timeline_next_src;
-        let error = fill - (self.prebuffer as f64);
+        let target_fill = self.pi_target_fill(frames);
+        let error = fill - target_fill;
         let alpha = dt / (PI_LPF_TAU_SEC + dt);
         self.pi_error_lpf += alpha * (error - self.pi_error_lpf);
+        let engage_fill = (self.block_frames.max(frames) + SINC_HALF_WIDTH + 1) as f64;
+        if (self.asrc_ratio - 1.0).abs() == 0.0
+            && self.timeline_next_src.fract() == 0.0
+            && fill < engage_fill
+        {
+            return;
+        }
         let prop = PI_KP * self.pi_error_lpf;
         let unclamped = prop + self.pi_integral;
         let saturated_high = unclamped >= ASRC_MAX_PPM && self.pi_error_lpf > 0.0;
@@ -409,7 +445,13 @@ impl Adapter {
         }
         self.seen_channel_drops = self.seen_channel_drops.max(drops);
         match self.source.push(adjusted, frames, tail, block) {
-            Ok(()) => {}
+            Ok(()) => {
+                if !tail {
+                    self.block_frames = self.block_frames.max(frames);
+                } else if self.block_frames == 0 {
+                    self.block_frames = frames;
+                }
+            }
             Err(rejected) if rejected.error == Error::QueueFull => {
                 self.metrics.overflows.fetch_add(1, Ordering::Relaxed);
                 if let Some(oldest) = self.source.evict_oldest() {
@@ -419,6 +461,10 @@ impl Adapter {
                         self.metrics.fail(2);
                         self.source.abort();
                         self.faulted = true;
+                    } else if !tail {
+                        self.block_frames = self.block_frames.max(frames);
+                    } else if self.block_frames == 0 {
+                        self.block_frames = frames;
                     }
                 } else {
                     recycle(rejected.block);
@@ -506,6 +552,7 @@ impl Adapter {
         self.source.reset_in_place();
         self.prepared.fill(None);
         self.anchor = None;
+        self.block_frames = 0;
         self.reset_asrc_state();
         self.input_frame_offset = 0;
         self.seen_channel_drops = self
@@ -567,7 +614,13 @@ impl Adapter {
         }
         if !f.started {
             let available = self.source.available(index).map_err(|e| format!("{e:?}"))?;
-            if available < self.prebuffer as u64 && !self.source.is_finished() {
+            let asrc_active = (self.asrc_ratio - 1.0).abs() != 0.0
+                || self.anchor.is_some()
+                    && self
+                        .lookup_or_extrapolate_src_pos(timestamp)
+                        .is_some_and(|p| p.fract() != 0.0);
+            let min_start = self.min_start_frames(frames, asrc_active);
+            if available < min_start && !self.source.is_finished() {
                 return self.silence(flow, timestamp, frames, payload);
             }
             if available == 0 {
@@ -1579,19 +1632,25 @@ mod tests {
         let mut adapter = Adapter::new(CHANNELS, 8, PREBUFFER, rx, metrics.clone()).unwrap();
         let (free_tx, free_rx) = sync_channel(4);
 
-        let mut data = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
-        for f in 0..BLOCK_FRAMES {
-            let sine =
-                (2.0 * std::f64::consts::PI * 1000.0 * (f as f64) / 48_000.0).sin() as f32 * 0.5;
-            for c in 0..CHANNELS {
-                data[f * CHANNELS + c] = sine;
+        let make_block = |base_frame: usize| {
+            let mut data = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
+            for f in 0..BLOCK_FRAMES {
+                let sine = (2.0 * std::f64::consts::PI * 1000.0 * ((base_frame + f) as f64)
+                    / 48_000.0)
+                    .sin() as f32
+                    * 0.5;
+                for c in 0..CHANNELS {
+                    data[f * CHANNELS + c] = sine;
+                }
             }
-        }
-        let blk = Box::new(Block {
-            channels: CHANNELS,
-            data,
-            recycle: free_tx.clone(),
-        });
+            Box::new(Block {
+                channels: CHANNELS,
+                data,
+                recycle: free_tx.clone(),
+            })
+        };
+        let blk0 = make_block(0);
+        let blk1 = make_block(BLOCK_FRAMES);
 
         let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
         let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
@@ -1613,8 +1672,11 @@ mod tests {
         );
         adapter.commit(1);
 
-        // Publish prebuffered audio.
-        publisher.publish(0, BLOCK_FRAMES, false, blk).unwrap();
+        // Publish prebuffered audio (two blocks to satisfy cadence + sinc lookahead start threshold).
+        publisher.publish(0, BLOCK_FRAMES, false, blk0).unwrap();
+        publisher
+            .publish(BLOCK_FRAMES as u64, BLOCK_FRAMES, false, blk1)
+            .unwrap();
 
         // Flow 0 anchors at ts = 4800.
         assert!(
@@ -1743,5 +1805,187 @@ mod tests {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
+    }
+
+    fn run_empty_queue_cadence_case(
+        prebuffer: usize,
+        block_frames: usize,
+        fpp: usize,
+        ppm: f64,
+        packets: usize,
+    ) {
+        let (tx, rx) = sync_channel(32);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(2, 32, prebuffer, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(40);
+        for _ in 0..40 {
+            free_tx
+                .send(Box::new(Block {
+                    channels: 2,
+                    data: vec![0.25; block_frames * 2],
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+        let mut payload = vec![0u8; fpp * 2 * 3];
+        // Register stereo flow at timestamp 0 from an empty queue.
+        adapter
+            .prepare(0, 0, fpp, &[Some(0), Some(1)], 3, &mut payload)
+            .unwrap();
+
+        let host_rate = 1.0 + ppm * 1e-6;
+        let mut host_accum = 0.0f64;
+        let mut next_in = 0u64;
+        let mut net_ts = 0u64;
+        let mut audio_started = false;
+        let mut silence_after_start = 0u64;
+        let mut prev_silence = metrics.silence_packets.load(Ordering::Relaxed);
+
+        for pkt in 0..packets {
+            host_accum += (fpp as f64) * host_rate;
+            while host_accum + 1e-9 >= block_frames as f64 {
+                host_accum -= block_frames as f64;
+                let blk = free_rx.try_recv().expect("free pool must not exhaust");
+                publisher
+                    .publish(next_in, block_frames, false, blk)
+                    .unwrap();
+                next_in += block_frames as u64;
+            }
+            adapter
+                .prepare(0, net_ts, fpp, &[Some(0), Some(1)], 3, &mut payload)
+                .unwrap();
+            let is_audio = payload.iter().any(|&b| b != 0);
+            adapter.commit(0);
+            let cur_silence = metrics.silence_packets.load(Ordering::Relaxed);
+            if audio_started && cur_silence > prev_silence {
+                silence_after_start += cur_silence - prev_silence;
+            }
+            if is_audio {
+                audio_started = true;
+            }
+            prev_silence = cur_silence;
+            net_ts += fpp as u64;
+            assert_eq!(
+                metrics.underflows.load(Ordering::Acquire),
+                0,
+                "underflow at pkt {pkt} (prebuffer={prebuffer}, block={block_frames}, fpp={fpp}, ppm={ppm})"
+            );
+        }
+
+        assert!(
+            audio_started,
+            "audio never started (prebuffer={prebuffer}, block={block_frames}, fpp={fpp}, ppm={ppm})"
+        );
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+        assert_eq!(
+            silence_after_start, 0,
+            "unexpected silence after audio started (prebuffer={prebuffer}, block={block_frames}, fpp={fpp}, ppm={ppm})"
+        );
+    }
+
+    #[test]
+    fn exact_rate_480_to_32_empty_queue_has_zero_underflows() {
+        // Primary regression case: 480-frame blocks with prebuffer exactly 480 at 0 ppm for 40,000 packets.
+        run_empty_queue_cadence_case(480, 480, 32, 0.0, 40_000);
+        for &prebuffer in &[32usize, 64, 128, 960] {
+            run_empty_queue_cadence_case(prebuffer, 480, 32, 0.0, 3_000);
+        }
+    }
+
+    #[test]
+    fn small_prebuffer_active_asrc_does_not_trigger_spurious_underflow() {
+        // Primary regression case: 32-frame blocks, 32 fpp, prebuffer 64, -100 ppm for 40,000 packets.
+        run_empty_queue_cadence_case(64, 32, 32, -100.0, 40_000);
+        // Additional small-prebuffer coverage across 32-frame and 480-frame producer blocks
+        // and negative/positive clock skews (12 s = 18,000 packets covers the PI peak dip).
+        for &(prebuffer, block_frames, ppm) in &[
+            (64usize, 32usize, 50.0),
+            (64, 480, -100.0),
+            (128, 480, -100.0),
+            (480, 480, -100.0),
+        ] {
+            run_empty_queue_cadence_case(prebuffer, block_frames, 32, ppm, 18_000);
+        }
+    }
+
+    #[test]
+    fn rebuffer_after_clock_jump_reserves_cadence_and_lookahead() {
+        const FPP: usize = 32;
+        const BLOCK_FRAMES: usize = 480;
+        const PREBUFFER: usize = 128;
+
+        let (tx, rx) = sync_channel(32);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(2, 32, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(40);
+        for _ in 0..40 {
+            free_tx
+                .send(Box::new(Block {
+                    channels: 2,
+                    data: vec![0.25; BLOCK_FRAMES * 2],
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+        let mut payload = [0u8; FPP * 2 * 3];
+        adapter
+            .prepare(0, 0, FPP, &[Some(0), Some(1)], 3, &mut payload)
+            .unwrap();
+
+        let host_rate = 1.0 - 50e-6;
+        let mut host_accum = 0.0f64;
+        let mut next_in = 0u64;
+        let mut net_ts = 0u64;
+        let mut resumed_after_jump = false;
+        let mut silence_after_resume = 0u64;
+        let mut prev_silence = 0u64;
+
+        for pkt in 0..3_000 {
+            host_accum += (FPP as f64) * host_rate;
+            while host_accum + 1e-9 >= BLOCK_FRAMES as f64 {
+                host_accum -= BLOCK_FRAMES as f64;
+                let blk = free_rx.try_recv().unwrap();
+                publisher
+                    .publish(next_in, BLOCK_FRAMES, false, blk)
+                    .unwrap();
+                next_in += BLOCK_FRAMES as u64;
+            }
+            if pkt == 500 {
+                // Inject a clock jump to force Adapter::rebuffer() mid-stream.
+                net_ts += 1024;
+            }
+            adapter
+                .prepare(0, net_ts, FPP, &[Some(0), Some(1)], 3, &mut payload)
+                .unwrap();
+            let is_audio = payload.iter().any(|&b| b != 0);
+            adapter.commit(0);
+            let cur_silence = metrics.silence_packets.load(Ordering::Relaxed);
+            if pkt > 500 {
+                if resumed_after_jump && cur_silence > prev_silence {
+                    silence_after_resume += cur_silence - prev_silence;
+                }
+                if is_audio {
+                    resumed_after_jump = true;
+                }
+            }
+            prev_silence = cur_silence;
+            net_ts += FPP as u64;
+        }
+        assert!(resumed_after_jump);
+        assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 1);
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+        assert_eq!(silence_after_resume, 0);
     }
 }

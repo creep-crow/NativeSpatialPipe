@@ -1,8 +1,9 @@
 // Bounded, seekable replay. Chunk loading never creates an unbounded frame queue.
+import {t} from './i18n.js';
 export class Replay {
   constructor(manifest,load,onFrame,onStatus=()=>{},now=()=>performance.now()){
-    if(manifest.replayVersion!==1||manifest.frameRateHz!==10||!Number.isInteger(manifest.frameCount)||manifest.frameCount<1||manifest.frameCount>36000||manifest.framesPerChunk!==10||manifest.durationUs!==manifest.frameCount*100000||manifest.chunks.length!==Math.ceil(manifest.frameCount/10))throw Error('不支持的回放清单');
-    if(!manifest.chunks.every((c,i)=>c.file===`chunk-${String(i).padStart(3,'0')}.json`&&c.firstFrame===i*10&&c.frames===Math.min(10,manifest.frameCount-i*10)&&c.bytes<4*1024*1024))throw Error('回放分块清单不一致');
+    if(manifest.replayVersion!==1||manifest.frameRateHz!==10||!Number.isInteger(manifest.frameCount)||manifest.frameCount<1||manifest.frameCount>36000||manifest.framesPerChunk!==10||manifest.durationUs!==manifest.frameCount*100000||manifest.chunks.length!==Math.ceil(manifest.frameCount/10))throw Error(t('replay.error.unsupportedManifest'));
+    if(!manifest.chunks.every((c,i)=>c.file===`chunk-${String(i).padStart(3,'0')}.json`&&c.firstFrame===i*10&&c.frames===Math.min(10,manifest.frameCount-i*10)&&c.bytes<4*1024*1024))throw Error(t('replay.error.chunkData'));
     this.manifest=manifest;this.load=load;this.onFrame=onFrame;this.onStatus=onStatus;this.now=now;
     this.cache=new Map();this.pending=new Map();this.frame=-1;this.position=0;this.playing=false;this.version=0;this.busy=false;this.disposed=false;
   }
@@ -10,7 +11,7 @@ export class Replay {
     if(this.cache.has(index))return this.cache.get(index);
     if(this.pending.has(index))return this.pending.get(index);
     const pending=this.load(this.manifest.chunks[index].file).then(frames=>{
-      if(!Array.isArray(frames)||frames.length!==this.manifest.chunks[index].frames||frames.some((f,i)=>f.telemetrySeq!==index*10+i))throw Error('回放分块缺帧或乱序');
+      if(!Array.isArray(frames)||frames.length!==this.manifest.chunks[index].frames||frames.some((f,i)=>f.telemetrySeq!==index*10+i))throw Error(t('replay.error.chunkOrder'));
       if(!this.disposed){this.cache.set(index,frames);this.trim(index);}return frames;
     }).finally(()=>this.pending.delete(index));
     this.pending.set(index,pending);return pending;

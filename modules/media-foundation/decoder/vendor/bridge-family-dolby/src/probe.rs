@@ -168,7 +168,9 @@ mod tests {
     use bridge_common::probe::{replay, replay_split};
     use truehd::process::{EXAMPLE_DATA, EXAMPLE_DATA_FBB};
 
+    #[cfg(feature = "upstream-fixtures")]
     const EAC3: &[u8] = include_bytes!("../../harletty/tests/fixtures/joc_atmos_1s.eac3");
+    #[cfg(feature = "upstream-fixtures")]
     const DTS: &[u8] = include_bytes!("../../harletty/tests/fixtures/dts_core_tone_10f.dts");
 
     /// Every way a host can cut the opening of `stream`: one read of every
@@ -237,6 +239,7 @@ mod tests {
         assert_ne!(probe_raw(&au).offset, 0);
     }
 
+    #[cfg(feature = "upstream-fixtures")]
     #[test]
     fn an_eac3_stream_is_claimed_at_its_first_frame() {
         assert_eq!(probe_raw(EAC3), RProbe::claim(0));
@@ -250,6 +253,7 @@ mod tests {
         assert_claimed_however_cut(&EAC3[100..], first - 100, EAC3_MAX_PROBE);
     }
 
+    #[cfg(feature = "upstream-fixtures")]
     #[test]
     fn a_corrupt_eac3_frame_is_not_claimed() {
         let size = ((usize::from(EAC3[2] & 0x07) << 8) | usize::from(EAC3[3])) * 2 + 2;
@@ -260,6 +264,7 @@ mod tests {
         assert!(answer.offset > 0, "{answer:?}");
     }
 
+    #[cfg(feature = "upstream-fixtures")]
     #[test]
     fn other_families_streams_are_not_claimed() {
         let answer = probe_raw(DTS);

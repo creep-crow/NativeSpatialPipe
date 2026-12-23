@@ -3,6 +3,7 @@
 #include <dwmapi.h>
 #include <stdio.h>
 static int phase,failed;
+static const FSA_Language test_language=FSA_ZH;
 static COLORREF background=RGB(0,0,0),before[2];
 static COLORREF sample(HWND hwnd) {
     RECT r;GetWindowRect(hwnd,&r);HDC dc=GetDC(NULL);
@@ -12,7 +13,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==WM_PAINT){PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);RECT r;GetClientRect(hwnd,&r);HBRUSH brush=CreateSolidBrush(background);FillRect(dc,&r,brush);DeleteObject(brush);EndPaint(hwnd,&ps);return 0;}
     if(msg==WM_TIMER) {
         HWND root=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio");
-        HWND child=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio Advanced");
+        HWND child=FindWindowW(L"FSAFluentPopup",fsa_text(test_language,TXT_SUBMENU_ADVANCED));
         if(!root){failed=1;KillTimer(hwnd,1);PostQuitMessage(1);return 0;}
         if(phase==0){SendMessageW(root,WM_KEYDOWN,VK_LEFT,0);phase=1;SetTimer(hwnd,1,400,NULL);return 0;}
         if(!child){failed=1;KillTimer(hwnd,1);SendMessageW(root,WM_CLOSE,0,0);return 0;}
@@ -40,7 +41,7 @@ int main(void) {
     POINT cursor;GetCursorPos(&cursor);MONITORINFO mi={.cbSize=sizeof(mi)};GetMonitorInfoW(MonitorFromPoint(cursor,MONITOR_DEFAULTTONEAREST),&mi);
     HWND owner=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,wc.lpszClassName,L"FSA compositor test",WS_POPUP,mi.rcWork.left,mi.rcWork.bottom-500,800,500,NULL,NULL,instance,NULL);
     ShowWindow(owner,SW_SHOWNOACTIVATE);UpdateWindow(owner);SetCursorPos(mi.rcWork.left+600,mi.rcWork.bottom);
-    SetTimer(owner,1,400,NULL);FSA_MenuState state={2,1,0,31,FSA_ZH,0,0,0,0};fsa_popup(owner,&state);
+    SetTimer(owner,1,400,NULL);FSA_MenuState state={2,1,0,31,test_language,0,0,0,0,0};fsa_popup(owner,&state);
     if(phase!=2)failed=1;
     KillTimer(owner,1);DestroyWindow(owner);SetCursorPos(cursor.x,cursor.y);
     printf("Compositor transparency: %s\n",failed?"FAIL":"PASS");return failed;

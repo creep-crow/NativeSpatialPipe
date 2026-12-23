@@ -2,7 +2,7 @@
 
 The web host takes its language from FSA at startup and defaults to English.
 Both languages share the same pages, configuration model and responsive layout.
-`i18n.js` applies the display translations in `i18n-en.js`, including dynamic
+`i18n.js` applies keyed English and Chinese templates from `i18n-messages.js`, including dynamic
 messages; configuration values and user device names keep their original text.
 Run `node test-i18n.js` for the language contract.
 

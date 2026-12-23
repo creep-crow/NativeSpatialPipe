@@ -3,11 +3,175 @@
 //! PTP scheduling / resampling belong above this source-frame layer.
 use super::Block;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_FLOWS: usize = 32;
 pub const MAX_CHANNELS_PER_FLOW: usize = 8;
+pub const SINC_HALF_WIDTH: usize = 48;
+
+const SINC_TAPS: usize = SINC_HALF_WIDTH * 2;
+const SINC_PHASES: usize = 512;
+const SINC_CUTOFF: f64 = 0.458;
+const SINC_KAISER_BETA: f64 = 11.5;
+
+static SINC_TABLE: OnceLock<Box<[[f32; SINC_TAPS]]>> = OnceLock::new();
+
+fn bessel_i0(x: f64) -> f64 {
+    let half_x_sq = 0.25 * x * x;
+    let mut sum = 1.0f64;
+    let mut term = 1.0f64;
+    let mut k = 1.0f64;
+    loop {
+        term *= half_x_sq / (k * k);
+        sum += term;
+        if term <= sum * 1e-16 {
+            break;
+        }
+        k += 1.0;
+    }
+    sum
+}
+
+fn sinc_table() -> &'static [[f32; SINC_TAPS]] {
+    SINC_TABLE.get_or_init(|| {
+        let inv_i0_beta = 1.0 / bessel_i0(SINC_KAISER_BETA);
+        let half_w = SINC_HALF_WIDTH as f64;
+        let first_offset = -((SINC_HALF_WIDTH - 1) as isize);
+        let mut table = vec![[0.0f32; SINC_TAPS]; SINC_PHASES + 1].into_boxed_slice();
+        let mut raw = [0.0f64; SINC_TAPS];
+        for (p, row) in table.iter_mut().enumerate() {
+            let frac = (p as f64) / (SINC_PHASES as f64);
+            let mut dc = 0.0f64;
+            for (tap, raw_slot) in raw.iter_mut().enumerate() {
+                let d = (first_offset + tap as isize) as f64 - frac;
+                let ratio = d / half_w;
+                let w = if ratio.abs() <= 1.0 {
+                    let arg = (1.0 - ratio * ratio).max(0.0).sqrt();
+                    let kaiser = bessel_i0(SINC_KAISER_BETA * arg) * inv_i0_beta;
+                    let sinc = if d.abs() < 1e-12 {
+                        2.0 * SINC_CUTOFF
+                    } else {
+                        (2.0 * std::f64::consts::PI * SINC_CUTOFF * d).sin()
+                            / (std::f64::consts::PI * d)
+                    };
+                    sinc * kaiser
+                } else {
+                    0.0
+                };
+                *raw_slot = w;
+                dc += w;
+            }
+            let inv_dc = if dc != 0.0 { 1.0 / dc } else { 1.0 };
+            for (dst, &src) in row.iter_mut().zip(raw.iter()) {
+                *dst = (src * inv_dc) as f32;
+            }
+        }
+        table
+    })
+}
+
+enum MappingPlan {
+    Contiguous {
+        base: usize,
+        len: usize,
+    },
+    General {
+        pairs: [(usize, usize); MAX_CHANNELS_PER_FLOW],
+        count: usize,
+    },
+}
+
+impl MappingPlan {
+    fn new(mapping: &[Option<usize>]) -> Self {
+        if let Some(Some(base)) = mapping.first() {
+            let contiguous = mapping
+                .iter()
+                .enumerate()
+                .all(|(i, &ch)| ch == Some(base + i));
+            if contiguous {
+                return Self::Contiguous {
+                    base: *base,
+                    len: mapping.len(),
+                };
+            }
+        }
+        let mut pairs = [(0usize, 0usize); MAX_CHANNELS_PER_FLOW];
+        let mut count = 0usize;
+        for (slot, &ch) in mapping.iter().enumerate() {
+            if let Some(c) = ch {
+                pairs[count] = (slot, c);
+                count += 1;
+            }
+        }
+        Self::General { pairs, count }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accumulate_span(
+    data: &[f32],
+    channels: usize,
+    plan: &MappingPlan,
+    row0: &[f32; SINC_TAPS],
+    row1: Option<&[f32; SINC_TAPS]>,
+    alpha: f32,
+    tap_start: usize,
+    frame_count: usize,
+    acc: &mut [f32; MAX_CHANNELS_PER_FLOW],
+) {
+    let r0 = &row0[tap_start..tap_start + frame_count];
+    match (plan, row1) {
+        (MappingPlan::Contiguous { base, len }, Some(r1_full)) => {
+            let r1 = &r1_full[tap_start..tap_start + frame_count];
+            let base = *base;
+            let len = *len;
+            let acc_slice = &mut acc[..len];
+            for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
+                let w0 = r0[n];
+                let w = w0 + alpha * (r1[n] - w0);
+                let src = &frame[base..base + len];
+                for (dst, &s) in acc_slice.iter_mut().zip(src.iter()) {
+                    *dst += w * s;
+                }
+            }
+        }
+        (MappingPlan::Contiguous { base, len }, None) => {
+            let base = *base;
+            let len = *len;
+            let acc_slice = &mut acc[..len];
+            for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
+                let w = r0[n];
+                let src = &frame[base..base + len];
+                for (dst, &s) in acc_slice.iter_mut().zip(src.iter()) {
+                    *dst += w * s;
+                }
+            }
+        }
+        (MappingPlan::General { pairs, count }, Some(r1_full)) => {
+            let r1 = &r1_full[tap_start..tap_start + frame_count];
+            let active = &pairs[..*count];
+            for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
+                let w0 = r0[n];
+                let w = w0 + alpha * (r1[n] - w0);
+                for &(slot, c) in active {
+                    acc[slot] += w * frame[c];
+                }
+            }
+        }
+        (MappingPlan::General { pairs, count }, None) => {
+            let active = &pairs[..*count];
+            for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
+                let w = r0[n];
+                for &(slot, c) in active {
+                    acc[slot] += w * frame[c];
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -65,8 +229,9 @@ pub struct Source {
     closed: bool,
     accepted: u64,
     recycled: u64,
-    last_reclaimed_frame: Vec<f32>,
-    last_reclaimed_index: Option<u64>,
+    reclaimed_history: Vec<f32>,
+    reclaimed_end: u64,
+    reclaimed_len: usize,
 }
 
 impl Source {
@@ -77,6 +242,7 @@ impl Source {
         let id = NEXT_SOURCE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::InvalidConfig)?;
+        let _ = sinc_table();
         Ok(Self {
             id,
             channels,
@@ -90,8 +256,9 @@ impl Source {
             closed: false,
             accepted: 0,
             recycled: 0,
-            last_reclaimed_frame: vec![0.0; channels],
-            last_reclaimed_index: None,
+            reclaimed_history: vec![0.0; SINC_HALF_WIDTH * channels],
+            reclaimed_end: 0,
+            reclaimed_len: 0,
         })
     }
 
@@ -110,8 +277,9 @@ impl Source {
         self.closed = false;
         self.accepted = 0;
         self.recycled = 0;
-        self.last_reclaimed_frame.fill(0.0);
-        self.last_reclaimed_index = None;
+        self.reclaimed_history.fill(0.0);
+        self.reclaimed_end = 0;
+        self.reclaimed_len = 0;
     }
 
     /// Evicts and recycles the oldest queued block on queue saturation,
@@ -264,9 +432,10 @@ impl Source {
         self.prepare(index, frames, mapping, payload, true)
     }
 
-    /// Retry-safe resampled S24 preparation using 4-point Catmull-Rom cubic
-    /// interpolation anchored at `start_pos` with per-output-frame stride `step`.
-    /// Delegates to `prepare` when `step == 1.0` and `start_pos` is integer-aligned.
+    /// Retry-safe resampled S24 preparation using a zero-phase 96-tap polyphase
+    /// Kaiser-windowed sinc filter anchored at `start_pos` with per-output-frame
+    /// stride `step`. Delegates to `prepare` when `step == 1.0` and `start_pos`
+    /// is integer-aligned.
     pub fn prepare_s24_resampled(
         &self,
         index: usize,
@@ -324,7 +493,9 @@ impl Source {
             if idx >= self.next_frame {
                 break;
             }
-            if !(pad_tail && self.finished) && pos.fract() > 0.0 && idx + 1 >= self.next_frame {
+            if !(pad_tail && self.finished)
+                && idx.saturating_add(SINC_HALF_WIDTH as u64) >= self.next_frame
+            {
                 return Err(Error::SourceUnavailable);
             }
             valid_frames += 1;
@@ -332,10 +503,24 @@ impl Source {
         if valid_frames == 0 || (!(pad_tail && self.finished) && valid_frames < frames) {
             return Err(Error::SourceUnavailable);
         }
-        // Validate the complete source range before touching the destination.
+        // Validate every source and history tap before touching the destination.
         let last_pos = start_pos + ((valid_frames - 1) as f64) * step;
-        let last_idx = (last_pos.floor() as u64 + 2).min(max_valid_frame);
-        let check_start = first_idx.saturating_sub(1).max(oldest);
+        let last_idx = (last_pos.floor() as u64)
+            .saturating_add(SINC_HALF_WIDTH as u64)
+            .min(max_valid_frame);
+        let tap_start = first_idx.saturating_sub((SINC_HALF_WIDTH - 1) as u64);
+        if tap_start < oldest {
+            for frame in tap_start..oldest {
+                if let Some(hist_frame) = self.history_frame(frame) {
+                    for &channel in mapping.iter().flatten() {
+                        if !hist_frame[channel].is_finite() {
+                            return Err(Error::NonFinite);
+                        }
+                    }
+                }
+            }
+        }
+        let check_start = tap_start.max(oldest);
         let mut hint = 0usize;
         for frame in check_start..=last_idx {
             let (b, offset) = self.find_hint(frame, &mut hint)?;
@@ -345,71 +530,110 @@ impl Source {
                 }
             }
         }
-        if let Some(prev_idx) = first_idx.checked_sub(1)
-            && prev_idx < oldest
-            && self.last_reclaimed_index == Some(prev_idx)
-        {
-            for &channel in mapping.iter().flatten() {
-                if !self.last_reclaimed_frame[channel].is_finite() {
-                    return Err(Error::NonFinite);
-                }
-            }
-        }
+
+        let table = sinc_table();
+        let plan = MappingPlan::new(mapping);
         let mut output = 0;
-        let mut hint = 0usize;
+        let mut block_hint = 0usize;
+        let history_start = self.reclaimed_end.saturating_sub(self.reclaimed_len as u64);
         for k in 0..valid_frames {
             let pos = start_pos + (k as f64) * step;
             let i = pos.floor() as u64;
             let t = pos - (i as f64);
-            let (b1, o1) = self.find_hint(i, &mut hint)?;
-            if t == 0.0 {
-                for &channel in mapping {
-                    let sample = channel.map_or(0.0, |c| b1.data[o1 * self.channels + c]);
-                    let value = ((sample as f64).clamp(-1.0, 1.0) * 8_388_608.0)
-                        .round()
-                        .clamp(-8_388_608.0, 8_388_607.0) as i32;
-                    payload[output..output + 3].copy_from_slice(&value.to_be_bytes()[1..]);
-                    output += 3;
-                }
+
+            let phase_pos = t * (SINC_PHASES as f64);
+            let p_idx = phase_pos as usize;
+            let (row0, row1, alpha) = if p_idx >= SINC_PHASES {
+                (&table[SINC_PHASES], None, 0.0f32)
             } else {
-                let mut h2 = hint;
-                let (b2, o2) = self.find_hint((i + 1).min(max_valid_frame), &mut h2)?;
-                let mut h3 = h2;
-                let (b3, o3) = self.find_hint((i + 2).min(max_valid_frame), &mut h3)?;
-                let prev = i.checked_sub(1);
-                let prev_block = prev.and_then(|p| {
-                    let mut h0 = hint.saturating_sub(1);
-                    self.find_hint(p, &mut h0).ok()
-                });
-                let use_reclaimed =
-                    prev_block.is_none() && prev.is_some() && self.last_reclaimed_index == prev;
-                for &channel in mapping {
-                    let sample = match channel {
-                        None => 0.0,
-                        Some(c) => {
-                            let y1 = b1.data[o1 * self.channels + c] as f64;
-                            let y0 = if let Some((b0, o0)) = prev_block {
-                                b0.data[o0 * self.channels + c] as f64
-                            } else if use_reclaimed {
-                                self.last_reclaimed_frame[c] as f64
-                            } else {
-                                y1
-                            };
-                            let y2 = b2.data[o2 * self.channels + c] as f64;
-                            let y3 = b3.data[o3 * self.channels + c] as f64;
-                            let c0 = y1;
-                            let c1 = 0.5 * (y2 - y0);
-                            let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-                            let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-                            ((c3 * t + c2) * t + c1) * t + c0
-                        }
-                    };
-                    let value = (sample.clamp(-1.0, 1.0) * 8_388_608.0)
-                        .round()
-                        .clamp(-8_388_608.0, 8_388_607.0) as i32;
-                    payload[output..output + 3].copy_from_slice(&value.to_be_bytes()[1..]);
-                    output += 3;
+                let a = phase_pos - (p_idx as f64);
+                if a <= 1e-7 {
+                    (&table[p_idx], None, 0.0f32)
+                } else if a >= 1.0 - 1e-7 {
+                    (&table[p_idx + 1], None, 0.0f32)
+                } else {
+                    (&table[p_idx], Some(&table[p_idx + 1]), a as f32)
                 }
+            };
+
+            let mut acc = [0.0f32; MAX_CHANNELS_PER_FLOW];
+            let first_frame = i.saturating_sub((SINC_HALF_WIDTH - 1) as u64);
+            let mut tap = if i < (SINC_HALF_WIDTH - 1) as u64 {
+                ((SINC_HALF_WIDTH - 1) as u64 - i) as usize
+            } else {
+                0
+            };
+            let end_frame = i
+                .saturating_add(SINC_HALF_WIDTH as u64 + 1)
+                .min(self.next_frame);
+            let mut frame = first_frame;
+
+            if frame < oldest {
+                let hist_limit = end_frame.min(oldest);
+                if frame < history_start {
+                    let skip = (hist_limit.min(history_start) - frame) as usize;
+                    frame += skip as u64;
+                    tap += skip;
+                }
+                let avail_end = hist_limit.min(self.reclaimed_end);
+                while frame < avail_end {
+                    let slot = (frame as usize) % SINC_HALF_WIDTH;
+                    let contiguous = ((avail_end - frame) as usize).min(SINC_HALF_WIDTH - slot);
+                    let data_start = slot * self.channels;
+                    let data_end = (slot + contiguous) * self.channels;
+                    accumulate_span(
+                        &self.reclaimed_history[data_start..data_end],
+                        self.channels,
+                        &plan,
+                        row0,
+                        row1,
+                        alpha,
+                        tap,
+                        contiguous,
+                        &mut acc,
+                    );
+                    frame += contiguous as u64;
+                    tap += contiguous;
+                }
+                if frame < hist_limit {
+                    let skip = (hist_limit - frame) as usize;
+                    frame += skip as u64;
+                    tap += skip;
+                }
+            }
+
+            while block_hint < self.blocks.len() && self.blocks[block_hint].end <= frame {
+                block_hint += 1;
+            }
+            let mut b_idx = block_hint;
+            while frame < end_frame {
+                let stored = self.blocks.get(b_idx).ok_or(Error::SourceUnavailable)?;
+                let offset = (frame - stored.first) as usize;
+                let contiguous = (end_frame.min(stored.end) - frame) as usize;
+                let data_start = offset * self.channels;
+                let data_end = (offset + contiguous) * self.channels;
+                accumulate_span(
+                    &stored.block.data[data_start..data_end],
+                    self.channels,
+                    &plan,
+                    row0,
+                    row1,
+                    alpha,
+                    tap,
+                    contiguous,
+                    &mut acc,
+                );
+                frame += contiguous as u64;
+                tap += contiguous;
+                b_idx += 1;
+            }
+
+            for &sample in acc.iter().take(mapping.len()) {
+                let value = ((sample as f64).clamp(-1.0, 1.0) * 8_388_608.0)
+                    .round()
+                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
+                payload[output..output + 3].copy_from_slice(&value.to_be_bytes()[1..]);
+                output += 3;
             }
         }
         payload[output..bytes].fill(0);
@@ -556,17 +780,51 @@ impl Source {
         self.find(frame)
     }
 
-    fn save_reclaimed_tail(&mut self, stored: &Stored) {
-        if stored.end > stored.first {
-            let last_offset = (stored.end - stored.first - 1) as usize;
-            let start = last_offset * self.channels;
-            let end = start + self.channels;
-            if end <= stored.block.data.len() {
-                self.last_reclaimed_frame
-                    .copy_from_slice(&stored.block.data[start..end]);
-                self.last_reclaimed_index = Some(stored.end - 1);
-            }
+    #[inline]
+    fn history_frame(&self, frame: u64) -> Option<&[f32]> {
+        let start = self.reclaimed_end.saturating_sub(self.reclaimed_len as u64);
+        if frame >= start && frame < self.reclaimed_end {
+            let slot = (frame as usize) % SINC_HALF_WIDTH;
+            let offset = slot * self.channels;
+            Some(&self.reclaimed_history[offset..offset + self.channels])
+        } else {
+            None
         }
+    }
+
+    fn save_reclaimed_tail(&mut self, stored: &Stored) {
+        if stored.end <= stored.first {
+            return;
+        }
+        let block_frames = (stored.end - stored.first) as usize;
+        let needed_samples = block_frames.saturating_mul(self.channels);
+        if needed_samples > stored.block.data.len() {
+            return;
+        }
+        if stored.first != self.reclaimed_end {
+            self.reclaimed_len = 0;
+        }
+        let to_copy = block_frames.min(SINC_HALF_WIDTH);
+        let mut frame = stored.end - (to_copy as u64);
+        let mut remaining = to_copy;
+        while remaining > 0 {
+            let slot = (frame as usize) % SINC_HALF_WIDTH;
+            let chunk = remaining.min(SINC_HALF_WIDTH - slot);
+            let src_frame = (frame - stored.first) as usize;
+            let src_start = src_frame * self.channels;
+            let src_end = (src_frame + chunk) * self.channels;
+            let dst_start = slot * self.channels;
+            let dst_end = (slot + chunk) * self.channels;
+            self.reclaimed_history[dst_start..dst_end]
+                .copy_from_slice(&stored.block.data[src_start..src_end]);
+            frame += chunk as u64;
+            remaining -= chunk;
+        }
+        self.reclaimed_end = stored.end;
+        self.reclaimed_len = self
+            .reclaimed_len
+            .saturating_add(block_frames)
+            .min(SINC_HALF_WIDTH);
     }
 
     fn reclaim(&mut self) {
@@ -817,30 +1075,378 @@ mod tests {
         s.commit(p).unwrap();
         assert!(rx.try_recv().is_ok());
     }
+    fn decode_s24(b: &[u8]) -> f64 {
+        let v = ((b[0] as i32) << 24 | (b[1] as i32) << 16 | (b[2] as i32) << 8) >> 8;
+        (v as f64) / 8_388_608.0
+    }
+
     #[test]
     fn resampled_prepare_interpolates_ramp_and_is_retry_safe() {
         let (tx, rx) = pool();
         let mut s = Source::new(1, 2).unwrap();
         let f = s.add_flow(0).unwrap();
-        let ramp: Vec<f32> = (0..16).map(|i| (i as f32) / 32.0).collect();
-        push(&mut s, 0, 16, block(1, ramp, &tx));
+        let total = 128usize;
+        let ramp: Vec<f32> = (0..total).map(|i| (i as f32) / (total as f32)).collect();
+        push(&mut s, 0, total, block(1, ramp, &tx));
         let mut out1 = [0u8; 12];
         let mut out2 = [0u8; 12];
         let p1 = s
-            .prepare_s24_resampled(f, 2.5, 1.0, 4, &[Some(0)], &mut out1, false)
+            .prepare_s24_resampled(f, 50.5, 1.0, 4, &[Some(0)], &mut out1, false)
             .unwrap();
         let p2 = s
-            .prepare_s24_resampled(f, 2.5, 1.0, 4, &[Some(0)], &mut out2, false)
+            .prepare_s24_resampled(f, 50.5, 1.0, 4, &[Some(0)], &mut out2, false)
             .unwrap();
         assert_eq!(out1, out2);
         assert!(rx.try_recv().is_err());
-        let decode = |b: &[u8]| -> f64 {
-            let v = ((b[0] as i32) << 24 | (b[1] as i32) << 16 | (b[2] as i32) << 8) >> 8;
-            (v as f64) / 8_388_608.0
-        };
-        assert!((decode(&out1[0..3]) - 2.5 / 32.0).abs() < 1e-5);
-        assert!((decode(&out1[3..6]) - 3.5 / 32.0).abs() < 1e-5);
+        assert!((decode_s24(&out1[0..3]) - 50.5 / (total as f64)).abs() < 1e-5);
+        assert!((decode_s24(&out1[3..6]) - 51.5 / (total as f64)).abs() < 1e-5);
+        assert!((decode_s24(&out1[6..9]) - 52.5 / (total as f64)).abs() < 1e-5);
+        assert!((decode_s24(&out1[9..12]) - 53.5 / (total as f64)).abs() < 1e-5);
         s.commit(p1).unwrap();
         assert_eq!(s.commit(p2), Err(Error::StalePacket));
+    }
+
+    #[test]
+    fn resampled_prepare_rejects_insufficient_lookahead_without_touching_payload() {
+        let (tx, _) = pool();
+        let mut s = Source::new(1, 2).unwrap();
+        let f = s.add_flow(0).unwrap();
+        // Need last idx (3) + SINC_HALF_WIDTH < next_frame, so 4 + SINC_HALF_WIDTH frames.
+        // Push 1 frame short: 3 + SINC_HALF_WIDTH frames.
+        let short_len = 3 + SINC_HALF_WIDTH;
+        push(&mut s, 0, short_len, block(1, vec![0.25; short_len], &tx));
+        let mut out = [0xab; 12];
+        assert!(matches!(
+            s.prepare_s24_resampled(f, 0.25, 1.0, 4, &[Some(0)], &mut out, false),
+            Err(Error::SourceUnavailable)
+        ));
+        assert_eq!(out, [0xab; 12]);
+        // Also reject when start_pos is integer-aligned but step != 1.0.
+        assert!(matches!(
+            s.prepare_s24_resampled(f, 0.0, 1.0 + 100e-6, 4, &[Some(0)], &mut out, false),
+            Err(Error::SourceUnavailable)
+        ));
+        assert_eq!(out, [0xab; 12]);
+        // Pushing 1 more frame satisfies full lookahead (idx=3, 3 + 48 = 51 < 52).
+        push(&mut s, short_len as u64, 1, block(1, vec![0.25], &tx));
+        assert!(
+            s.prepare_s24_resampled(f, 0.25, 1.0, 4, &[Some(0)], &mut out, false)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn resampled_prepare_rejects_non_finite_in_history_and_lookahead() {
+        let (tx, rx) = pool();
+        let mut s = Source::new(1, 4).unwrap();
+        let f = s.add_flow(0).unwrap();
+        let mut blk0 = vec![0.1f32; 64];
+        blk0[30] = f32::NAN; // Within H - 1 = 47 frames of frame 64.
+        push(&mut s, 0, 64, block(1, blk0, &tx));
+        push(&mut s, 64, 128, block(1, vec![0.1; 128], &tx));
+        // Advance cursor to 64 via seek so blk0 is reclaimed into the H-frame history ring.
+        s.seek(f, 64).unwrap();
+        assert!(rx.try_recv().is_ok());
+        let mut out = [0xcd; 12];
+        assert!(matches!(
+            s.prepare_s24_resampled(f, 64.25, 1.0, 4, &[Some(0)], &mut out, false),
+            Err(Error::NonFinite)
+        ));
+        assert_eq!(out, [0xcd; 12]);
+
+        // Also test NonFinite in the lookahead window of an active block.
+        s.reset_in_place();
+        let f2 = s.add_flow(0).unwrap();
+        let mut blk = vec![0.1f32; 128];
+        blk[3 + SINC_HALF_WIDTH] = f32::INFINITY;
+        push(&mut s, 0, 128, block(1, blk, &tx));
+        let mut out2 = [0xef; 12];
+        assert!(matches!(
+            s.prepare_s24_resampled(f2, 0.25, 1.0, 4, &[Some(0)], &mut out2, false),
+            Err(Error::NonFinite)
+        ));
+        assert_eq!(out2, [0xef; 12]);
+    }
+
+    #[test]
+    fn resampled_prepare_reclaimed_history_matches_contiguous_and_resets_cleanly() {
+        let (tx, rx) = pool();
+        let total = 256usize;
+        let signal: Vec<f32> = (0..total)
+            .map(|i| {
+                (2.0 * std::f64::consts::PI * 3_000.0 * (i as f64) / 48_000.0).sin() as f32 * 0.5
+            })
+            .collect();
+
+        // Reference: single contiguous block, no reclamation.
+        let mut ref_src = Source::new(1, 4).unwrap();
+        let ref_f = ref_src.add_flow(0).unwrap();
+        push(&mut ref_src, 0, total, block(1, signal.clone(), &tx));
+        let mut ref_out = [0u8; 32 * 3];
+        ref_src
+            .prepare_s24_resampled(
+                ref_f,
+                96.37,
+                1.0 + 100e-6,
+                32,
+                &[Some(0)],
+                &mut ref_out,
+                false,
+            )
+            .unwrap();
+
+        // Chunked source: 32-frame blocks, first 3 blocks (0..96) reclaimed into history.
+        let mut s = Source::new(1, 16).unwrap();
+        let f = s.add_flow(0).unwrap();
+        for chunk_idx in 0..(total / 32) {
+            let start = chunk_idx * 32;
+            push(
+                &mut s,
+                start as u64,
+                32,
+                block(1, signal[start..start + 32].to_vec(), &tx),
+            );
+        }
+        s.seek(f, 96).unwrap();
+        for _ in 0..3 {
+            assert!(rx.try_recv().is_ok());
+        }
+        let mut chunk_out = [0u8; 32 * 3];
+        s.prepare_s24_resampled(
+            f,
+            96.37,
+            1.0 + 100e-6,
+            32,
+            &[Some(0)],
+            &mut chunk_out,
+            false,
+        )
+        .unwrap();
+        assert_eq!(chunk_out, ref_out);
+
+        // Verify reset_in_place clears reclaimed history so stale samples never leak.
+        s.reset_in_place();
+        let f2 = s.add_flow(0).unwrap();
+        push(&mut s, 0, 128, block(1, vec![0.0; 128], &tx));
+        let mut zero_out = [0xff; 12];
+        s.prepare_s24_resampled(f2, 0.5, 1.0, 4, &[Some(0)], &mut zero_out, false)
+            .unwrap();
+        assert_eq!(zero_out, [0u8; 12]);
+    }
+
+    #[test]
+    fn resampled_prepare_zero_pads_startup_and_eof_tails() {
+        let (tx, _) = pool();
+        let mut s = Source::new(1, 2).unwrap();
+        let f = s.add_flow(0).unwrap();
+        push(&mut s, 0, 128, block(1, vec![0.5; 128], &tx));
+        let mut start_out = [0u8; 12];
+        // At pos = 0.5, left taps before frame 0 are zero-padded rather than clamped.
+        s.prepare_s24_resampled(f, 0.5, 1.0, 4, &[Some(0)], &mut start_out, false)
+            .unwrap();
+        let row_half = &sinc_table()[SINC_PHASES / 2];
+        let expected_y0: f64 = row_half[(SINC_HALF_WIDTH - 1)..]
+            .iter()
+            .map(|&w| 0.5 * (w as f64))
+            .sum();
+        let y0 = decode_s24(&start_out[0..3]);
+        assert!(
+            (y0 - expected_y0).abs() < 1e-5 && (y0 - 0.5).abs() > 0.05,
+            "startup tap should zero-pad (expected {expected_y0}, got {y0})"
+        );
+
+        // At EOF with pad_tail, right taps beyond next_frame are zero-padded.
+        s.finish();
+        let mut tail_out = [0u8; 12];
+        s.prepare_s24_resampled(f, 126.5, 1.0, 4, &[Some(0)], &mut tail_out, true)
+            .unwrap();
+        let expected_y_tail: f64 = row_half[..SINC_HALF_WIDTH]
+            .iter()
+            .map(|&w| 0.5 * (w as f64))
+            .sum();
+        let y_tail = decode_s24(&tail_out[3..6]); // pos = 127.5
+        assert!(
+            (y_tail - expected_y_tail).abs() < 1e-5 && (y_tail - 0.5).abs() > 0.05,
+            "EOF tap should zero-pad (expected {expected_y_tail}, got {y_tail})"
+        );
+        // Frames past next_frame (pos = 128.5, 129.5) are padded with silence.
+        assert_eq!(&tail_out[6..12], &[0u8; 6]);
+    }
+
+    #[test]
+    fn resampled_prepare_spectral_fidelity_under_100ppm_drift() {
+        const FS: f64 = 48_000.0;
+        const STEP: f64 = 1.0 + 100e-6;
+        const BLOCK_FRAMES: usize = 480;
+        const FPP: usize = 32;
+        const SETTLE: usize = 128;
+        const MEASURE_FRAMES: usize = 4096;
+        const TOTAL_OUT: usize = SETTLE + MEASURE_FRAMES;
+        const TOTAL_IN: usize =
+            ((TOTAL_OUT as f64) * STEP) as usize + SINC_HALF_WIDTH + BLOCK_FRAMES * 2;
+
+        let run_stream = |gen_sample: &dyn Fn(f64) -> f64| -> Vec<(f64, f64)> {
+            let (tx, rx) = sync_channel(64);
+            let mut s = Source::new(1, 32).unwrap();
+            let f = s.add_flow(0).unwrap();
+            let mut pushed = 0usize;
+            let push_next = |s: &mut Source, pushed: &mut usize| {
+                while rx.try_recv().is_ok() {}
+                let data: Vec<f32> = (0..BLOCK_FRAMES)
+                    .map(|k| gen_sample((*pushed + k) as f64) as f32)
+                    .collect();
+                push(s, *pushed as u64, BLOCK_FRAMES, block(1, data, &tx));
+                *pushed += BLOCK_FRAMES;
+            };
+            // Pre-fill 2 blocks so lookahead is always available.
+            push_next(&mut s, &mut pushed);
+            push_next(&mut s, &mut pushed);
+
+            let mut results = Vec::with_capacity(MEASURE_FRAMES);
+            let mut pos = 0.0f64;
+            let mut payload = [0u8; FPP * 3];
+            let mut out_idx = 0usize;
+            while out_idx < TOTAL_OUT {
+                while (pushed as f64) < pos + (FPP as f64) * STEP + (SINC_HALF_WIDTH as f64) + 16.0
+                    && pushed < TOTAL_IN
+                {
+                    push_next(&mut s, &mut pushed);
+                }
+                let p = s
+                    .prepare_s24_resampled(f, pos, STEP, FPP, &[Some(0)], &mut payload, false)
+                    .unwrap();
+                for k in 0..FPP {
+                    if out_idx >= SETTLE && results.len() < MEASURE_FRAMES {
+                        let sample_pos = pos + (k as f64) * STEP;
+                        results.push((sample_pos, decode_s24(&payload[k * 3..k * 3 + 3])));
+                    }
+                    out_idx += 1;
+                }
+                s.commit(p).unwrap();
+                pos += (FPP as f64) * STEP;
+            }
+            results
+        };
+
+        // 1. Single-tone tests at 1, 10, 18, and 20 kHz under +100 ppm drift.
+        for &freq_hz in &[1_000.0, 10_000.0, 18_000.0, 20_000.0] {
+            let amp = 0.5;
+            let samples =
+                run_stream(&|t| amp * (2.0 * std::f64::consts::PI * freq_hz * t / FS).sin());
+            let mut sig_pow = 0.0f64;
+            let mut err_pow = 0.0f64;
+            let mut cos_sum = 0.0f64;
+            let mut sin_sum = 0.0f64;
+            for &(p, y) in &samples {
+                let phase = 2.0 * std::f64::consts::PI * freq_hz * p / FS;
+                let ideal = amp * phase.sin();
+                sig_pow += ideal * ideal;
+                let err = y - ideal;
+                err_pow += err * err;
+                sin_sum += y * phase.sin();
+                cos_sum += y * phase.cos();
+            }
+            let n = samples.len() as f64;
+            let measured_amp = 2.0 * (sin_sum * sin_sum + cos_sum * cos_sum).sqrt() / n;
+            let gain_err_db = 20.0 * (measured_amp / amp).log10();
+            let sinad_db = 10.0 * (sig_pow / err_pow.max(1e-30)).log10();
+
+            // Check AM ripple across 16 consecutive 256-sample windows using exact 2x2
+            // least-squares sinusoidal fit (immune to non-integer cycle leakage).
+            let mut min_env_db = f64::INFINITY;
+            let mut max_env_db = f64::NEG_INFINITY;
+            for window_idx in 0..(samples.len() / 256) {
+                let chunk = &samples[window_idx * 256..(window_idx + 1) * 256];
+                let mut ss = 0.0f64;
+                let mut cc = 0.0f64;
+                let mut sc = 0.0f64;
+                let mut ys = 0.0f64;
+                let mut yc = 0.0f64;
+                for &(p, y) in chunk {
+                    let phase = 2.0 * std::f64::consts::PI * freq_hz * p / FS;
+                    let s = phase.sin();
+                    let c = phase.cos();
+                    ss += s * s;
+                    cc += c * c;
+                    sc += s * c;
+                    ys += y * s;
+                    yc += y * c;
+                }
+                let det = ss * cc - sc * sc;
+                let a = (cc * ys - sc * yc) / det;
+                let b = (ss * yc - sc * ys) / det;
+                let env = (a * a + b * b).sqrt();
+                let env_db = 20.0 * (env / amp).log10();
+                min_env_db = min_env_db.min(env_db);
+                max_env_db = max_env_db.max(env_db);
+            }
+            let am_ripple_db = max_env_db - min_env_db;
+
+            assert!(
+                gain_err_db.abs() <= 0.10,
+                "{freq_hz} Hz gain error {gain_err_db:.4} dB exceeded +/-0.10 dB"
+            );
+            assert!(
+                sinad_db >= 100.0,
+                "{freq_hz} Hz SINAD {sinad_db:.2} dB below 100 dB"
+            );
+            assert!(
+                am_ripple_db <= 0.05,
+                "{freq_hz} Hz AM ripple {am_ripple_db:.4} dB p-p exceeded 0.05 dB"
+            );
+        }
+
+        // 2. Multitone (1, 10, 18, 20 kHz) under +100 ppm drift.
+        let tones = [1_000.0, 10_000.0, 18_000.0, 20_000.0];
+        let tone_amp = 0.2;
+        let multi = run_stream(&|t| {
+            tones
+                .iter()
+                .map(|&f| tone_amp * (2.0 * std::f64::consts::PI * f * t / FS).sin())
+                .sum()
+        });
+        let mut sig_pow = 0.0f64;
+        let mut err_pow = 0.0f64;
+        for &(p, y) in &multi {
+            let ideal: f64 = tones
+                .iter()
+                .map(|&f| tone_amp * (2.0 * std::f64::consts::PI * f * p / FS).sin())
+                .sum();
+            sig_pow += ideal * ideal;
+            let err = y - ideal;
+            err_pow += err * err;
+        }
+        let multi_sinad_db = 10.0 * (sig_pow / err_pow.max(1e-30)).log10();
+        assert!(
+            multi_sinad_db >= 100.0,
+            "multitone SINAD {multi_sinad_db:.2} dB below 100 dB"
+        );
+
+        // 3. Verify stopband rejection >= 100 dB at Nyquist (0.50 * Fs) across phases.
+        let table = sinc_table();
+        for &p in &[0usize, 128, 256, 384, 512] {
+            let row = &table[p];
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (tap, &w) in row.iter().enumerate() {
+                let angle = std::f64::consts::PI * (tap as f64); // f = 0.50 * Fs
+                re += (w as f64) * angle.cos();
+                im += (w as f64) * angle.sin();
+            }
+            let mag_db = 20.0 * (re * re + im * im).sqrt().max(1e-15).log10();
+            assert!(
+                mag_db <= -100.0,
+                "phase {p} Nyquist stopband {mag_db:.2} dB did not meet <= -100 dB"
+            );
+        }
+    }
+
+    #[test]
+    fn sinc_table_initialized_before_streaming() {
+        let _src = Source::new(2, 8).unwrap();
+        assert!(
+            SINC_TABLE.get().is_some(),
+            "polyphase sinc table must be initialized in Source::new before streaming"
+        );
     }
 }

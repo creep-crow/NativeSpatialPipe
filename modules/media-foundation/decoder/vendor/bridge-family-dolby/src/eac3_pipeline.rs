@@ -13,7 +13,7 @@ use crate::dolby::DolbyPipeline;
 use crate::frame_builders::float_to_pcm_i32;
 use crate::labels::bed_channel_to_r;
 use crate::logging::bridge_log;
-use crate::metadata::build_eac3_metadata_frame;
+use crate::metadata::build_eac3_metadata_frames;
 use crate::shared::SharedState;
 
 const LEGACY_AC3_SAMPLE_COUNT: u32 = 1536;
@@ -904,10 +904,11 @@ fn build_eac3_frame_from_object(
 
     // A bed-only presentation carries no positional object metadata: the
     // reconstructed channels ARE the 7.1.x bed. When present, label the channels
-    // (so the channel-render path spatialises them) and skip OAMD event
-    // generation — emitting dynamic-object events for bed channels would route
-    // nothing (no matching object channel in the renderer) and the whole bed
-    // would render silent.
+    // (so the channel-render path spatialises them) and emit OAMD bed gain
+    // automation (`channel_gains`) while keeping `object_channels` and dynamic
+    // `events` empty — emitting dynamic-object events for bed channels would
+    // route nothing (no matching object channel in the renderer) and the whole
+    // bed would render silent.
     let bed_object_labels = eac3_pure_bed_object_labels(pcm_frame);
     let (pcm, channel_labels) =
         build_eac3_object_output_pcm_and_labels(pcm_frame, bed_object_labels.as_deref());
@@ -918,19 +919,20 @@ fn build_eac3_frame_from_object(
     let mut metadata: RVec<RMetadataFrame> = RVec::new();
     #[cfg(feature = "bridge-perf")]
     let mut metadata_events = 0usize;
-    if bed_object_labels.is_none() {
-        let num_bed_channels = usize::from(core.lfe_channel.is_some());
-        for (oamd, sample_offset) in &pcm_frame.oamd_payloads {
-            let evo_base = base_sample_pos + sample_offset.unwrap_or(0) as u64;
-            let oamd_ref: &OamdPayload = oamd;
-            let meta = build_eac3_metadata_frame(
-                oamd_ref,
-                evo_base,
-                base_sample_pos,
-                num_bed_channels,
-                object_channels,
-                shared,
-            );
+    let bed_only = bed_object_labels.is_some();
+    let num_bed_channels = usize::from(core.lfe_channel.is_some());
+    for (oamd, sample_offset) in &pcm_frame.oamd_payloads {
+        let evo_base = base_sample_pos + sample_offset.unwrap_or(0) as u64;
+        let oamd_ref: &OamdPayload = oamd;
+        for meta in build_eac3_metadata_frames(
+            oamd_ref,
+            evo_base,
+            base_sample_pos,
+            num_bed_channels,
+            object_channels,
+            bed_only,
+            shared,
+        ) {
             #[cfg(feature = "bridge-perf")]
             {
                 metadata_events += meta.events.len();
@@ -1117,8 +1119,15 @@ pub(crate) fn build_eac3_frame_from_core(
     for payload in info.payloads() {
         if let ParsedEmdfPayloadData::Oamd(oamd) = &payload.parsed {
             let evo_base = base_sample_pos + payload.info.sample_offset.unwrap_or(0) as u64;
-            let meta = build_eac3_metadata_frame(oamd, evo_base, base_sample_pos, 0, 0, shared);
-            metadata.push(meta);
+            metadata.extend(build_eac3_metadata_frames(
+                oamd,
+                evo_base,
+                base_sample_pos,
+                0,
+                0,
+                false,
+                shared,
+            ));
         }
     }
 
@@ -1577,6 +1586,78 @@ mod tests {
     }
 
     #[test]
+    fn pure_bed_frame_emits_oamd_channel_gains_without_objects_or_events() {
+        use eac3::{
+            OamdBlockUpdate, OamdElement, OamdElementKind, OamdObjectBlock, OamdObjectElement,
+        };
+
+        let mut bridge = TestBridge::new(false);
+        let core = CorePcmFrame {
+            sample_rate: 48_000,
+            fullband_channel_order: vec![BedChannel::FrontLeft, BedChannel::FrontRight],
+            fullband_channels: vec![vec![0.0], vec![0.0]],
+            lfe_channel: Some(vec![0.0]),
+        };
+        let mut oamd = bed_only_oamd(full_714_bed());
+        oamd.element_count = 1;
+        oamd.elements = vec![OamdElement {
+            element_index: 1,
+            byte_length: 0,
+            kind: OamdElementKind::Object(OamdObjectElement {
+                sample_offset: 0,
+                block_updates: vec![OamdBlockUpdate {
+                    offset: 64,
+                    ramp_duration: 128,
+                }],
+                object_blocks: (0..12)
+                    .map(|idx| {
+                        let gain_db = if idx == 3 {
+                            Some(f32::NEG_INFINITY)
+                        } else {
+                            Some(-(idx as f32))
+                        };
+                        vec![OamdObjectBlock {
+                            gain_db,
+                            ..Default::default()
+                        }]
+                    })
+                    .collect(),
+            }),
+        }];
+
+        let mut pcm = object_pcm_frame(core, vec![vec![0.0]; 11]);
+        pcm.oamd_payloads = vec![(oamd, Some(32))];
+        let result = ObjectPcmPushResult {
+            frames_seen: 1,
+            info: minimal_access_unit_info(),
+            pcm,
+        };
+
+        let decoded =
+            build_eac3_frame_from_object(result, 1000, &mut bridge.dolby, &mut bridge.shared);
+        assert_eq!(decoded.channel_count, 12);
+        assert_eq!(decoded.channel_labels[0], RChannelLabel::LFE);
+        assert_eq!(decoded.metadata.len(), 1);
+        let meta = &decoded.metadata[0];
+        assert_eq!(meta.sample_pos, 1096);
+        assert_eq!(meta.ramp_duration, 128);
+        assert!(meta.object_channels.is_empty());
+        assert!(meta.events.is_empty());
+        assert_eq!(meta.channel_gains.len(), 12);
+        assert!(
+            meta.channel_gains
+                .iter()
+                .all(|cg| cg.channel < decoded.channel_count)
+        );
+        // Bed index 3 is LFE -> PCM channel 0, muted to i8::MIN.
+        assert_eq!(meta.channel_gains[3].channel, 0);
+        assert_eq!(meta.channel_gains[3].gain_db, i8::MIN);
+        // Bed index 0 is FrontLeft -> PCM channel 1, gain 0 dB.
+        assert_eq!(meta.channel_gains[0].channel, 1);
+        assert_eq!(meta.channel_gains[0].gain_db, 0);
+    }
+
+    #[test]
     fn legacy_ac3_not_eac3_frame_can_advance_as_silence() {
         let mut bridge = TestBridge::new(false);
         let mut frame = vec![0u8; 1234];
@@ -1768,7 +1849,7 @@ mod tests {
 /// the routing - which core a dependent is offered to, and how many frames come
 /// out - but not the decoded result of a genuine pair, which still needs a
 /// captured stream (see `aladdin_eac3_pair_emits_nonsilent_bed`).
-#[cfg(test)]
+#[cfg(all(test, feature = "upstream-fixtures"))]
 mod presentation_assembly {
     use crate::dolby::test_bridge::TestBridge;
     use abi_stable::std_types::RSlice;

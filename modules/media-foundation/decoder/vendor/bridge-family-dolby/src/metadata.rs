@@ -10,44 +10,145 @@ use crate::shared::SharedState;
 
 pub(crate) use bridge_common::objects::declare_object_channels;
 
-/// Build an [`RMetadataFrame`] from an OAMD payload parsed from E-AC3.
+/// Build [`RMetadataFrame`]s from an OAMD payload parsed from E-AC3, one per
+/// sub-frame update block (`block_updates` `0..N`) across every object element.
 ///
-/// Fixed channels are described by the frame's channel labels; here we emit
-/// the dynamic-object events plus the sparse object↔channel declaration
-/// (objects sit after the `num_bed_channels` fixed channels, in PCM order).
+/// Fixed channels are described by the frame's channel labels. For mixed
+/// presentations (`bed_only == false`), we emit dynamic-object events, sparse
+/// object↔channel declarations (on the first block only, with objects sitting
+/// after the `num_bed_channels` fixed channels in PCM order), and bed gain
+/// automation for any exposed fixed channel (LFE at channel 0 when present).
+/// For bed-only presentations (`bed_only == true`), `object_channels` and
+/// dynamic `events` remain empty while every exposed bed channel receives its
+/// OAMD `channel_gains` mapped to its PCM channel index.
+///
 /// Names are not emitted: the engine derives fixed-channel names from labels
 /// and falls back to `Obj_<id>` for unnamed objects, which matches the
 /// legacy generated names exactly.
-pub(crate) fn build_eac3_metadata_frame(
+pub(crate) fn build_eac3_metadata_frames(
     oamd: &OamdPayload,
     evo_base: u64,
     frame_sample_pos: u64,
     num_bed_channels: usize,
     object_channel_count: usize,
+    bed_only: bool,
     shared: &mut SharedState,
-) -> RMetadataFrame {
-    let events = extract_eac3_events(oamd, evo_base, object_channel_count);
+) -> Vec<RMetadataFrame> {
+    let bed_pcm_channels =
+        eac3_bed_pcm_channel_map(oamd, num_bed_channels, object_channel_count, bed_only);
 
-    let dynamic_objects = oamd
-        .object_count
-        .saturating_sub(oamd.bed_or_isf_objects)
-        .min(object_channel_count);
-    let current: RVec<bridge_api::RObjectChannel> = (0..dynamic_objects)
-        .map(|k| bridge_api::RObjectChannel {
-            id: (10 + k) as u32,
-            channel: (num_bed_channels + k) as u32,
-        })
-        .collect();
-    let object_channels = declare_object_channels(&mut shared.declared_object_channels, current);
+    let dynamic_objects = if bed_only {
+        0
+    } else {
+        oamd.object_count
+            .saturating_sub(oamd.bed_or_isf_objects)
+            .min(object_channel_count)
+    };
+    let mut declared_this_payload = false;
+    let mut take_object_channels = |shared: &mut SharedState| -> RVec<bridge_api::RObjectChannel> {
+        if bed_only || declared_this_payload {
+            return RVec::new();
+        }
+        declared_this_payload = true;
+        let current: RVec<bridge_api::RObjectChannel> = (0..dynamic_objects)
+            .map(|k| bridge_api::RObjectChannel {
+                id: (10 + k) as u32,
+                channel: (num_bed_channels + k) as u32,
+            })
+            .collect();
+        declare_object_channels(&mut shared.declared_object_channels, current)
+    };
 
-    RMetadataFrame {
-        events,
-        object_channels,
-        channel_gains: RVec::new(),
-        name_updates: RVec::new(),
-        sample_pos: frame_sample_pos,
-        ramp_duration: 0,
+    let mut frames = Vec::new();
+    for element in &oamd.elements {
+        let eac3::OamdElementKind::Object(ref obj_element) = element.kind else {
+            continue;
+        };
+        for (block_idx, block_update) in obj_element.block_updates.iter().enumerate() {
+            let sample_offset = u64::try_from(block_update.offset).unwrap_or(0);
+            let sample_pos = evo_base + sample_offset;
+            let ramp_duration = u32::try_from(block_update.ramp_duration).unwrap_or(0);
+            let (events, channel_gains) = extract_eac3_block(
+                oamd,
+                obj_element,
+                block_idx,
+                sample_pos,
+                sample_offset,
+                ramp_duration,
+                object_channel_count,
+                bed_only,
+                &bed_pcm_channels,
+            );
+            let object_channels = take_object_channels(shared);
+            frames.push(RMetadataFrame {
+                events,
+                object_channels,
+                channel_gains,
+                name_updates: RVec::new(),
+                sample_pos,
+                ramp_duration,
+            });
+        }
     }
+
+    if frames.is_empty() {
+        let object_channels = take_object_channels(shared);
+        frames.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: frame_sample_pos,
+            ramp_duration: 0,
+        });
+    }
+
+    frames
+}
+
+/// Map each flattened E-AC-3 `oamd.bed_assignment` index to its PCM channel
+/// index in `build_eac3_object_output_pcm_and_labels`:
+/// - `BedChannel::LowFrequencyEffects` -> `Some(0)` when `num_bed_channels > 0`
+///   (i.e. `core.lfe_channel.is_some()`).
+/// - `BedChannel::LowFrequencyEffects2` -> `None` (excluded from `CorePcmFrame`
+///   and `eac3_pure_bed_object_labels`).
+/// - Non-LFE bed channels -> `Some((num_bed_channels + non_lfe_idx) as u32)`
+///   only in bed-only presentations (`bed_only == true`) when
+///   `non_lfe_idx < object_channel_count`; unexposed core bed channels in mixed
+///   presentations map to `None`.
+fn eac3_bed_pcm_channel_map(
+    oamd: &OamdPayload,
+    num_bed_channels: usize,
+    object_channel_count: usize,
+    bed_only: bool,
+) -> Vec<Option<u32>> {
+    let mut map = Vec::new();
+    let mut non_lfe_idx = 0usize;
+    let mut lfe_mapped = false;
+    for &ch in oamd.bed_assignment.iter().flatten() {
+        match ch {
+            eac3::BedChannel::LowFrequencyEffects => {
+                if num_bed_channels > 0 && !lfe_mapped {
+                    lfe_mapped = true;
+                    map.push(Some(0));
+                } else {
+                    map.push(None);
+                }
+            }
+            eac3::BedChannel::LowFrequencyEffects2 => {
+                map.push(None);
+            }
+            _ => {
+                if bed_only && non_lfe_idx < object_channel_count {
+                    map.push(Some((num_bed_channels + non_lfe_idx) as u32));
+                } else {
+                    map.push(None);
+                }
+                non_lfe_idx += 1;
+            }
+        }
+    }
+    map
 }
 
 /// An E-AC3 object gain (dB, −∞ for a muted object) as an event's `gain_db`:
@@ -61,121 +162,157 @@ fn event_gain_db(gain_db: Option<f32>) -> i8 {
     }
 }
 
-/// Convert an E-AC3 OAMD payload into the dynamic-object event list
-/// (`id = 10 + dynamic_idx`, matching the object↔channel declaration).
+/// Extract dynamic-object events and bed `channel_gains` for one sub-frame
+/// update block of an E-AC-3 OAMD object element.
+#[allow(clippy::too_many_arguments)]
+fn extract_eac3_block(
+    oamd: &OamdPayload,
+    obj_element: &eac3::OamdObjectElement,
+    block_idx: usize,
+    sample_pos: u64,
+    sample_offset: u64,
+    ramp_duration: u32,
+    object_channel_count: usize,
+    bed_only: bool,
+    bed_pcm_channels: &[Option<u32>],
+) -> (RVec<bridge_api::REvent>, RVec<bridge_api::RChannelGain>) {
+    let dynamic_objects = if bed_only {
+        0
+    } else {
+        oamd.object_count
+            .saturating_sub(oamd.bed_or_isf_objects)
+            .min(object_channel_count)
+    };
+    let mut events: RVec<bridge_api::REvent> = RVec::with_capacity(dynamic_objects);
+    let mut channel_gains: RVec<bridge_api::RChannelGain> = RVec::new();
+
+    for (obj_idx, blocks) in obj_element.object_blocks.iter().enumerate() {
+        let Some(block) = blocks.get(block_idx) else {
+            continue;
+        };
+
+        if obj_idx < oamd.bed_or_isf_objects {
+            if let Some(Some(channel)) = bed_pcm_channels.get(obj_idx) {
+                channel_gains.push(bridge_api::RChannelGain {
+                    channel: *channel,
+                    gain_db: event_gain_db(block.gain_db),
+                });
+            }
+            continue;
+        }
+        if bed_only {
+            continue;
+        }
+
+        let dynamic_idx = obj_idx - oamd.bed_or_isf_objects;
+        if dynamic_idx >= object_channel_count {
+            continue;
+        }
+        let id = (10 + dynamic_idx) as u32;
+        let has_pos = block.valid_position;
+        let pos: [f64; 3] = if has_pos {
+            match block.position.as_ref() {
+                Some(p) if !block.differential_position => [
+                    ((p.x as f64).clamp(0.0, 1.0) - 0.5) * 2.0,
+                    (0.5 - (p.y as f64).clamp(0.0, 1.0)) * 2.0,
+                    (p.z as f64).clamp(-1.0, 1.0),
+                ],
+                Some(p) => [
+                    (p.x as f64).clamp(-1.0, 1.0),
+                    (-(p.y as f64)).clamp(-1.0, 1.0),
+                    (p.z as f64).clamp(-1.0, 1.0),
+                ],
+                None => [0.0; 3],
+            }
+        } else {
+            [0.0; 3]
+        };
+        let size: [f64; 3] = block
+            .size
+            .map(|s| [s[0] as f64, s[1] as f64, s[2] as f64])
+            .unwrap_or([0.0, 0.0, 0.0]);
+
+        if size != [0.0, 0.0, 0.0] {
+            bridge_log!(
+                log::Level::Info,
+                "[harletty][object-size] non-zero detected obj_idx={} dyn_idx={} id={} sample_pos={} sample_offset={} has_pos={} size={:?} ramp={}",
+                obj_idx,
+                dynamic_idx,
+                id,
+                sample_pos,
+                sample_offset,
+                has_pos,
+                size,
+                ramp_duration
+            );
+        }
+        if block.distance.is_some()
+            || block.screen_factor.is_some()
+            || block.depth_factor.is_some()
+            || block.anchor != eac3::ObjectAnchor::Room
+        {
+            bridge_log!(
+                log::Level::Info,
+                "[harletty][oamd] visual attrs obj_idx={} dyn_idx={} id={} sample_pos={} sample_offset={} anchor={:?} distance={:?} screen_factor={:?} depth_factor={:?} size={:?}",
+                obj_idx,
+                dynamic_idx,
+                id,
+                sample_pos,
+                sample_offset,
+                block.anchor,
+                block.distance,
+                block.screen_factor,
+                block.depth_factor,
+                size
+            );
+        }
+
+        events.push(bridge_api::REvent {
+            id,
+            sample_pos,
+            has_pos,
+            pos,
+            gain_db: event_gain_db(block.gain_db),
+            size,
+            ramp_duration,
+        });
+    }
+
+    (events, channel_gains)
+}
+
+/// Convert an E-AC3 OAMD payload into the dynamic-object event list across all
+/// sub-frame blocks (`id = 10 + dynamic_idx`, matching the object↔channel
+/// declaration).
+#[cfg(test)]
 fn extract_eac3_events(
     oamd: &OamdPayload,
     base_sample_pos: u64,
     object_channel_count: usize,
 ) -> RVec<bridge_api::REvent> {
-    let dynamic_objects = oamd
-        .object_count
-        .saturating_sub(oamd.bed_or_isf_objects)
-        .min(object_channel_count);
-    let mut events: RVec<bridge_api::REvent> = RVec::with_capacity(dynamic_objects);
-
+    let mut events = RVec::new();
     for element in &oamd.elements {
         let eac3::OamdElementKind::Object(ref obj_element) = element.kind else {
             continue;
         };
-
-        for obj_idx in 0..obj_element.object_blocks.len() {
-            let Some(blocks) = obj_element.object_blocks.get(obj_idx) else {
-                continue;
-            };
-            let Some(block) = blocks.first() else {
-                continue;
-            };
-
-            if obj_idx < oamd.bed_or_isf_objects {
-                continue;
-            }
-            let dynamic_idx = obj_idx - oamd.bed_or_isf_objects;
-            if dynamic_idx >= object_channel_count {
-                continue;
-            }
-            let id = (10 + dynamic_idx) as u32;
-            let has_pos = block.valid_position;
-            let pos: [f64; 3] = if has_pos {
-                match block.position.as_ref() {
-                    Some(p) if !block.differential_position => [
-                        ((p.x as f64).clamp(0.0, 1.0) - 0.5) * 2.0,
-                        (0.5 - (p.y as f64).clamp(0.0, 1.0)) * 2.0,
-                        (p.z as f64).clamp(-1.0, 1.0),
-                    ],
-                    Some(p) => [
-                        (p.x as f64).clamp(-1.0, 1.0),
-                        (-(p.y as f64)).clamp(-1.0, 1.0),
-                        (p.z as f64).clamp(-1.0, 1.0),
-                    ],
-                    None => [0.0; 3],
-                }
-            } else {
-                [0.0; 3]
-            };
-            let size: [f64; 3] = block
-                .size
-                .map(|s| [s[0] as f64, s[1] as f64, s[2] as f64])
-                .unwrap_or([0.0, 0.0, 0.0]);
-
-            let sample_offset = obj_element
-                .block_updates
-                .first()
-                .map(|u| u.offset as u64)
-                .unwrap_or(0);
-            let ramp_duration = obj_element
-                .block_updates
-                .first()
-                .map(|u| u.ramp_duration as u32)
-                .unwrap_or(0);
-
-            if size != [0.0, 0.0, 0.0] {
-                bridge_log!(
-                    log::Level::Info,
-                    "[harletty][object-size] non-zero detected obj_idx={} dyn_idx={} id={} sample_pos={} sample_offset={} has_pos={} size={:?} ramp={}",
-                    obj_idx,
-                    dynamic_idx,
-                    id,
-                    base_sample_pos + sample_offset,
-                    sample_offset,
-                    has_pos,
-                    size,
-                    ramp_duration
-                );
-            }
-            if block.distance.is_some()
-                || block.screen_factor.is_some()
-                || block.depth_factor.is_some()
-                || block.anchor != eac3::ObjectAnchor::Room
-            {
-                bridge_log!(
-                    log::Level::Info,
-                    "[harletty][oamd] visual attrs obj_idx={} dyn_idx={} id={} sample_pos={} sample_offset={} anchor={:?} distance={:?} screen_factor={:?} depth_factor={:?} size={:?}",
-                    obj_idx,
-                    dynamic_idx,
-                    id,
-                    base_sample_pos + sample_offset,
-                    sample_offset,
-                    block.anchor,
-                    block.distance,
-                    block.screen_factor,
-                    block.depth_factor,
-                    size
-                );
-            }
-
-            events.push(bridge_api::REvent {
-                id,
-                sample_pos: base_sample_pos + sample_offset,
-                has_pos,
-                pos,
-                gain_db: event_gain_db(block.gain_db),
-                size,
+        for (block_idx, block_update) in obj_element.block_updates.iter().enumerate() {
+            let sample_offset = u64::try_from(block_update.offset).unwrap_or(0);
+            let sample_pos = base_sample_pos + sample_offset;
+            let ramp_duration = u32::try_from(block_update.ramp_duration).unwrap_or(0);
+            let (block_events, _) = extract_eac3_block(
+                oamd,
+                obj_element,
+                block_idx,
+                sample_pos,
+                sample_offset,
                 ramp_duration,
-            });
+                object_channel_count,
+                false,
+                &[],
+            );
+            events.extend(block_events);
         }
     }
-
     events
 }
 
@@ -210,7 +347,9 @@ mod tests {
 
         // Two dynamic objects after one fixed (LFE) channel: ids 10/11 on
         // channels 1/2, declared on the first frame only.
-        let meta = build_eac3_metadata_frame(&payload, 0, 0, 1, 2, &mut bridge.shared);
+        let frames = build_eac3_metadata_frames(&payload, 0, 0, 1, 2, false, &mut bridge.shared);
+        assert_eq!(frames.len(), 1);
+        let meta = &frames[0];
         let decl: Vec<(u32, u32)> = meta
             .object_channels
             .iter()
@@ -220,8 +359,9 @@ mod tests {
         assert!(meta.name_updates.is_empty());
 
         // Unchanged declaration → sparse (empty) re-emission.
-        let again = build_eac3_metadata_frame(&payload, 0, 0, 1, 2, &mut bridge.shared);
-        assert!(again.object_channels.is_empty());
+        let again = build_eac3_metadata_frames(&payload, 0, 0, 1, 2, false, &mut bridge.shared);
+        assert_eq!(again.len(), 1);
+        assert!(again[0].object_channels.is_empty());
     }
 
     /// An object's OAMD gain reaches its event in dB, and a muted object as
@@ -342,6 +482,272 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn eac3_multi_block_oamd_emits_frame_per_block_with_timing_gains_and_sparse_decl() {
+        use eac3::{
+            BedChannel, OamdBlockUpdate, OamdElement, OamdElementKind, OamdObjectBlock,
+            OamdObjectElement, Vec3,
+        };
+
+        let mut bridge = TestBridge::new(false);
+        let mut payload = empty_oamd_payload();
+        payload.object_count = 2;
+        payload.bed_or_isf_objects = 1;
+        payload.dynamic_objects = 1;
+        payload.bed_assignment = vec![vec![BedChannel::LowFrequencyEffects]];
+        payload.element_count = 1;
+        payload.elements = vec![OamdElement {
+            element_index: 1,
+            byte_length: 0,
+            kind: OamdElementKind::Object(OamdObjectElement {
+                sample_offset: 0,
+                block_updates: vec![
+                    OamdBlockUpdate {
+                        offset: 0,
+                        ramp_duration: 64,
+                    },
+                    OamdBlockUpdate {
+                        offset: 256,
+                        ramp_duration: 128,
+                    },
+                ],
+                object_blocks: vec![
+                    // Bed object 0 (LFE): -3 dB then -9 dB
+                    vec![
+                        OamdObjectBlock {
+                            gain_db: Some(-3.0),
+                            ..OamdObjectBlock::default()
+                        },
+                        OamdObjectBlock {
+                            gain_db: Some(-9.0),
+                            ..OamdObjectBlock::default()
+                        },
+                    ],
+                    // Dynamic object 0 (id 10): block 0 vs block 1
+                    vec![
+                        OamdObjectBlock {
+                            gain_db: Some(0.0),
+                            valid_position: true,
+                            position: Some(Vec3 {
+                                x: 0.0,
+                                y: 0.5,
+                                z: 0.0,
+                            }),
+                            ..OamdObjectBlock::default()
+                        },
+                        OamdObjectBlock {
+                            gain_db: Some(-6.0),
+                            valid_position: true,
+                            position: Some(Vec3 {
+                                x: 1.0,
+                                y: 0.5,
+                                z: 0.5,
+                            }),
+                            ..OamdObjectBlock::default()
+                        },
+                    ],
+                ],
+            }),
+        }];
+
+        let frames =
+            build_eac3_metadata_frames(&payload, 1000, 1000, 1, 1, false, &mut bridge.shared);
+        assert_eq!(frames.len(), 2);
+
+        // Block 0: sparse object_channels declaration emitted here only.
+        assert_eq!(frames[0].sample_pos, 1000);
+        assert_eq!(frames[0].ramp_duration, 64);
+        assert_eq!(frames[0].object_channels.len(), 1);
+        assert_eq!(frames[0].object_channels[0].id, 10);
+        assert_eq!(frames[0].object_channels[0].channel, 1);
+        assert_eq!(frames[0].channel_gains.len(), 1);
+        assert_eq!(frames[0].channel_gains[0].channel, 0);
+        assert_eq!(frames[0].channel_gains[0].gain_db, -3);
+        assert_eq!(frames[0].events.len(), 1);
+        assert_eq!(frames[0].events[0].id, 10);
+        assert_eq!(frames[0].events[0].sample_pos, 1000);
+        assert_eq!(frames[0].events[0].ramp_duration, 64);
+        assert_eq!(frames[0].events[0].gain_db, 0);
+
+        // Block 1: distinct timing, gain, and empty object_channels.
+        assert_eq!(frames[1].sample_pos, 1256);
+        assert_eq!(frames[1].ramp_duration, 128);
+        assert!(frames[1].object_channels.is_empty());
+        assert_eq!(frames[1].channel_gains.len(), 1);
+        assert_eq!(frames[1].channel_gains[0].channel, 0);
+        assert_eq!(frames[1].channel_gains[0].gain_db, -9);
+        assert_eq!(frames[1].events.len(), 1);
+        assert_eq!(frames[1].events[0].id, 10);
+        assert_eq!(frames[1].events[0].sample_pos, 1256);
+        assert_eq!(frames[1].events[0].ramp_duration, 128);
+        assert_eq!(frames[1].events[0].gain_db, -6);
+    }
+
+    #[test]
+    fn eac3_mixed_bed_mutes_map_to_i8_min_and_unexposed_core_beds_are_omitted() {
+        use eac3::{
+            BedChannel, OamdBlockUpdate, OamdElement, OamdElementKind, OamdObjectBlock,
+            OamdObjectElement,
+        };
+
+        let mut bridge = TestBridge::new(false);
+        let bed = vec![
+            BedChannel::FrontLeft,
+            BedChannel::FrontRight,
+            BedChannel::Center,
+            BedChannel::LowFrequencyEffects,
+            BedChannel::SurroundLeft,
+            BedChannel::SurroundRight,
+        ];
+        let mut payload = empty_oamd_payload();
+        payload.object_count = 8; // 6 bed + 2 dynamic
+        payload.bed_or_isf_objects = 6;
+        payload.dynamic_objects = 2;
+        payload.bed_assignment = vec![bed];
+        payload.element_count = 1;
+        payload.elements = vec![OamdElement {
+            element_index: 1,
+            byte_length: 0,
+            kind: OamdElementKind::Object(OamdObjectElement {
+                sample_offset: 0,
+                block_updates: vec![OamdBlockUpdate {
+                    offset: 16,
+                    ramp_duration: 32,
+                }],
+                object_blocks: vec![
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-1.0),
+                        ..Default::default()
+                    }], // L (unexposed)
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-2.0),
+                        ..Default::default()
+                    }], // R (unexposed)
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-3.0),
+                        ..Default::default()
+                    }], // C (unexposed)
+                    vec![OamdObjectBlock {
+                        gain_db: Some(f32::NEG_INFINITY),
+                        ..Default::default()
+                    }], // LFE -> ch 0, muted
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-4.0),
+                        ..Default::default()
+                    }], // Ls (unexposed)
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-5.0),
+                        ..Default::default()
+                    }], // Rs (unexposed)
+                    vec![OamdObjectBlock {
+                        gain_db: Some(0.0),
+                        ..Default::default()
+                    }], // dyn 0
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-6.0),
+                        ..Default::default()
+                    }], // dyn 1
+                ],
+            }),
+        }];
+
+        // Mixed presentation: total PCM channels = 1 (LFE) + 2 (dynamic) = 3.
+        let frames =
+            build_eac3_metadata_frames(&payload, 500, 500, 1, 2, false, &mut bridge.shared);
+        assert_eq!(frames.len(), 1);
+        let meta = &frames[0];
+        assert_eq!(meta.channel_gains.len(), 1);
+        assert_eq!(meta.channel_gains[0].channel, 0);
+        assert_eq!(meta.channel_gains[0].gain_db, i8::MIN);
+        assert_eq!(meta.events.len(), 2);
+
+        // When core has no LFE (num_bed_channels = 0), no bed gains are emitted.
+        let no_lfe_frames =
+            build_eac3_metadata_frames(&payload, 500, 500, 0, 2, false, &mut bridge.shared);
+        assert_eq!(no_lfe_frames.len(), 1);
+        assert!(no_lfe_frames[0].channel_gains.is_empty());
+    }
+
+    #[test]
+    fn eac3_bed_only_presentation_emits_channel_gains_with_empty_objects_and_events() {
+        use eac3::{
+            BedChannel, OamdBlockUpdate, OamdElement, OamdElementKind, OamdObjectBlock,
+            OamdObjectElement,
+        };
+
+        let mut bridge = TestBridge::new(false);
+        let bed = vec![
+            BedChannel::FrontLeft,
+            BedChannel::FrontRight,
+            BedChannel::Center,
+            BedChannel::LowFrequencyEffects,
+            BedChannel::SurroundLeft,
+            BedChannel::SurroundRight,
+        ];
+        let mut payload = empty_oamd_payload();
+        payload.object_count = 6;
+        payload.bed_or_isf_objects = 6;
+        payload.dynamic_objects = 0;
+        payload.bed_assignment = vec![bed];
+        payload.element_count = 1;
+        payload.elements = vec![OamdElement {
+            element_index: 1,
+            byte_length: 0,
+            kind: OamdElementKind::Object(OamdObjectElement {
+                sample_offset: 0,
+                block_updates: vec![OamdBlockUpdate {
+                    offset: 32,
+                    ramp_duration: 256,
+                }],
+                object_blocks: vec![
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-1.0),
+                        ..Default::default()
+                    }], // L -> ch 1
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-2.0),
+                        ..Default::default()
+                    }], // R -> ch 2
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-3.0),
+                        ..Default::default()
+                    }], // C -> ch 3
+                    vec![OamdObjectBlock {
+                        gain_db: Some(f32::NEG_INFINITY),
+                        ..Default::default()
+                    }], // LFE -> ch 0
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-4.0),
+                        ..Default::default()
+                    }], // Ls -> ch 4
+                    vec![OamdObjectBlock {
+                        gain_db: Some(-5.0),
+                        ..Default::default()
+                    }], // Rs -> ch 5
+                ],
+            }),
+        }];
+
+        // With LFE in core (num_bed_channels = 1) and 5 JOC-reconstructed bed channels.
+        let frames = build_eac3_metadata_frames(&payload, 200, 200, 1, 5, true, &mut bridge.shared);
+        assert_eq!(frames.len(), 1);
+        let meta = &frames[0];
+        assert_eq!(meta.sample_pos, 232);
+        assert_eq!(meta.ramp_duration, 256);
+        assert!(meta.object_channels.is_empty());
+        assert!(meta.events.is_empty());
+
+        let gains: Vec<(u32, i8)> = meta
+            .channel_gains
+            .iter()
+            .map(|cg| (cg.channel, cg.gain_db))
+            .collect();
+        assert_eq!(
+            gains,
+            vec![(1, -1), (2, -2), (3, -3), (0, i8::MIN), (4, -4), (5, -5)]
+        );
+    }
 }
 
 /// The TrueHD object metadata the bridge could not use, since the last reset.
@@ -377,7 +783,6 @@ pub(crate) struct OamdWarnings {
 pub(crate) fn build_metadata_frame_from_oamd(
     oamd: &ObjectAudioMetadataPayload,
     evo_base: u64,
-    frame_sample_pos: u64,
     declared_object_channels: &mut Option<RVec<bridge_api::RObjectChannel>>,
     warnings: &mut OamdWarnings,
     #[cfg(feature = "bridge-perf")] perf: &mut crate::perf::PerfStats,
@@ -398,6 +803,11 @@ pub(crate) fn build_metadata_frame_from_oamd(
         .collect();
     let object_channels = declare_object_channels(declared_object_channels, current);
 
+    let sample_offset = oamd
+        .object_element
+        .as_ref()
+        .map(|e| e.md_update_info.sample_offset as u64)
+        .unwrap_or(0);
     let ramp_duration = oamd
         .object_element
         .as_ref()
@@ -410,7 +820,7 @@ pub(crate) fn build_metadata_frame_from_oamd(
         object_channels,
         channel_gains: extracted.channel_gains,
         name_updates: RVec::new(),
-        sample_pos: frame_sample_pos,
+        sample_pos: evo_base + sample_offset,
         ramp_duration,
     }
 }
@@ -707,5 +1117,41 @@ mod truehd_oamd_warnings {
         let mut oamd = usable();
         element(&mut oamd).object_data[1][0].b_object_in_bed_or_isf = true;
         assert_counted_per_frame(&oamd, |w| w.bed_index_out_of_range.count());
+    }
+
+    #[test]
+    fn truehd_metadata_frame_sample_pos_matches_dynamic_events() {
+        let mut oamd = usable();
+        oamd.evo_sample_offset = 8;
+        let elem = element(&mut oamd);
+        elem.md_update_info.sample_offset = 40;
+        elem.md_update_info.block_update_info[0].ramp_duration = 128;
+        elem.object_data[0][0].object_basic_info.object_gain = -6;
+        elem.object_data[1][0].object_basic_info.object_gain = -3;
+
+        let frame_start = 2000;
+        let evo_base = frame_start + oamd.evo_sample_offset;
+        let mut declared = None;
+        let mut warnings = OamdWarnings::default();
+        #[cfg(feature = "bridge-perf")]
+        let mut perf = crate::perf::PerfStats::default();
+        let meta = super::build_metadata_frame_from_oamd(
+            &oamd,
+            evo_base,
+            &mut declared,
+            &mut warnings,
+            #[cfg(feature = "bridge-perf")]
+            &mut perf,
+        );
+
+        assert_eq!(meta.sample_pos, 2048);
+        assert_eq!(meta.ramp_duration, 128);
+        assert_eq!(meta.channel_gains.len(), 1);
+        assert_eq!(meta.channel_gains[0].channel, 0);
+        assert_eq!(meta.channel_gains[0].gain_db, -6);
+        assert_eq!(meta.events.len(), 1);
+        assert_eq!(meta.events[0].sample_pos, meta.sample_pos);
+        assert_eq!(meta.events[0].ramp_duration, 128);
+        assert_eq!(meta.events[0].gain_db, -3);
     }
 }

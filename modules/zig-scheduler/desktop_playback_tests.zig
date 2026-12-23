@@ -238,13 +238,22 @@ test "legacy JSON defaults and partial DSP preserve the existing processing cont
     const old = valid();
     try old.validate();
     const default_dsp = old.processingConfig();
-    try std.testing.expect(default_dsp.limiter and default_dsp.ceiling == 0.99 and default_dsp.lookahead_frames == 0 and default_dsp.master == 1);
+    try std.testing.expect(default_dsp.limiter and default_dsp.ceiling == 0.99 and default_dsp.lookahead_frames == 48 and default_dsp.master == 1);
+    try std.testing.expectEqual(@as(u32, 48), default_dsp.timing().lookahead_frames);
+    try std.testing.expectEqualStrings("linked-true-peak-4x", default_dsp.limiterDetector());
     for (0..12) |ch| try std.testing.expect(default_dsp.trim[ch] == 1 and default_dsp.delay_frames[ch] == 0);
+    var zero_lookahead = valid();
+    zero_lookahead.outputProcessing = .{ .limiter = .{ .lookaheadFrames = 0 } };
+    try zero_lookahead.validate();
+    const zero_dsp = zero_lookahead.processingConfig();
+    try std.testing.expect(zero_dsp.limiter and zero_dsp.lookahead_frames == 0 and zero_dsp.timing().lookahead_frames == 0);
+    try std.testing.expectEqualStrings("linked-sample-peak", zero_dsp.limiterDetector());
     var opt_out = valid();
     opt_out.outputProcessing = .{ .limiter = .{ .enabled = false } };
     try opt_out.validate();
     const neutral = opt_out.processingConfig();
-    try std.testing.expect(!neutral.limiter and neutral.neutral() and neutral.lookahead_frames == 0 and neutral.master == 1);
+    try std.testing.expect(!neutral.limiter and neutral.neutral() and neutral.lookahead_frames == 48 and neutral.timing().lookahead_frames == 0 and neutral.master == 1);
+    try std.testing.expectEqualStrings("bypassed", neutral.limiterDetector());
 }
 
 test "DSP resource limits and malformed arrays reject before session creation" {

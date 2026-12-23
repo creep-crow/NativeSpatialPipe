@@ -4,6 +4,7 @@ import {execFileSync} from 'node:child_process';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
+import {getLanguage,setLanguage} from './i18n.js';
 function normalizeWindowsPath(value){
  return String(value??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 }
@@ -127,7 +128,7 @@ try{
  assert.equal(element('dirtyState').attrs.role,'status');
  assert.equal(element('dirtyState').attrs['aria-live'],'polite');
  assert.equal(element('dirtyState').textContent,'');
- assert.ok(preview().textContent.startsWith('声道排列：L → R → C → LFE'));
+ assert.ok(preview().textContent.startsWith('Channel order: L → R → C → LFE'));
  input('master').value='0.75';input('master').listeners.input();
  assert.equal(element('dirtyState').textContent,'Unsaved changes');
  await element('configForm').listeners.submit({preventDefault(){}});
@@ -137,21 +138,24 @@ try{
  assert.equal(playback.wasapiUpmix,undefined);
  assert.equal(playback.recording.pcm,true);assert.equal(playback.recording.telemetrySnapshots,false);
  assert.equal(playback.outputProcessing.trim.length,12);
- assert.deepEqual(playback.outputProcessing.limiter,{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:0});
+ assert.deepEqual(playback.outputProcessing.limiter,{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48});
  assert.equal(playback.routing.physicalChannels[0],0);
  input('outputProcessing.limiter.enabled').checked=false;
  input('outputProcessing.limiter.ceiling').value='0.85';
  await element('configForm').listeners.submit({preventDefault(){}});
- assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:0});
+ assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:48});
  input('master').value='0.8';input('master').listeners.input();
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.master,0.8);
+ assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:48});
+ input('outputProcessing.limiter.lookaheadFrames').value='0';
+ await element('configForm').listeners.submit({preventDefault(){}});
  assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:0});
  input('channelOrder').value='dvs-speakers';input('channelOrder').listeners.change();
- assert.ok(preview().textContent.startsWith('声道排列：L → C → R → Rs → Ls → Rrs → Lrs → LFE → Ltr → Ltf → Rtf → Rtr'));
- assert.ok(preview().textContent.includes('C → 第 2 路'));
+ assert.ok(preview().textContent.startsWith('Channel order: L → C → R → Rs → Ls → Rrs → Lrs → LFE → Ltr → Ltf → Rtf → Rtr'));
+ assert.ok(preview().textContent.includes('C → Channel 2'));
  input('routing.physicalChannels.1').value='5';input('routing.physicalChannels.1').listeners.input();
- assert.ok(preview().textContent.includes('C → 第 5 路'));
+ assert.ok(preview().textContent.includes('C → Channel 5'));
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.channelOrder,'dvs-speakers');assert.equal(playback.routing.physicalChannels[1],4);
  assert.equal(playback.outputProcessing.trim[2],1);
@@ -162,7 +166,7 @@ try{
  input('channelOrder').value='custom';input('channelOrder').listeners.change();
  assert.ok(input('routing.sourceChannelIndices.11'));
  input('routing.sourceChannelIndices.0').value='2';input('routing.sourceChannelIndices.0').listeners.change();
- assert.ok(preview().textContent.startsWith('声道排列：C →'));
+ assert.ok(preview().textContent.startsWith('Channel order: C →'));
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.routing.sourceChannelIndices.length,12);
  assert.equal(playback.routing.sourceChannelIndices[0],2);
@@ -548,3 +552,60 @@ try{
  }
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, and backend tab');
 }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
+
+// Offline non-JSON 404 bootstrap recovery contract (e.g. serve.py without Web API Host) in both en and zh.
+for(const expected of [
+ {locale:'en',hostOffline:'Web API Host offline',retryLabel:'Retry connection'},
+ {locale:'zh',hostOffline:'Web API Host 离线',retryLabel:'重试连接'},
+]){
+ const previousLanguage=getLanguage();
+ setLanguage(expected.locale);
+ const offlineElements=new Map();
+ const offlineEl=id=>{if(!offlineElements.has(id))offlineElements.set(id,new Element());return offlineElements.get(id);};
+ offlineEl('configForm').append(offlineEl('fields'));
+ offlineEl('runtime').textContent='Reading';
+ let offlineHostUp=false;
+ let offlineNextPoll=null;
+ let statusPolls=0;
+ globalThis.document={getElementById:offlineEl,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ globalThis.confirm=()=>true;
+ globalThis.setTimeout=fn=>{offlineNextPoll=fn;return 0;};
+ globalThis.fetch=async(url)=>{
+  if(!offlineHostUp){
+   return {
+    ok:false,
+    status:404,
+    headers:{get:name=>name.toLowerCase()==='content-type'?'text/html; charset=utf-8':null},
+    json:async()=>{throw new SyntaxError('Unexpected token <');},
+   };
+  }
+  const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+  if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'recovered-token'})};
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Recovered driver',driver:'asio:{recovered}'}]})};
+  if(url.endsWith('/config/playback'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'rev-1',config:structuredClone(playback),formDefaults})};
+  if(url.endsWith('/status')){statusPolls++;return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:null})};}
+  throw Error('Unexpected offline-recovery API '+url);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?offline-fixture=${expected.locale}-${Date.now()}`);
+  assert.equal(offlineEl('statusDot').dataset.state,'offline',`[${expected.locale}] #statusDot switches to offline on non-JSON 404 bootstrap`);
+  assert.equal(offlineEl('runtime').textContent,expected.hostOffline,`[${expected.locale}] #runtime leaves Reading and shows localized host offline text`);
+  assert.ok(!offlineEl('result').textContent.includes('SyntaxError'),`[${expected.locale}] #result does not surface raw SyntaxError`);
+  const retryBtn=offlineEl('fields').querySelectorAll('button').find(b=>b.id==='retryBootstrap');
+  assert.ok(retryBtn,`[${expected.locale}] #fields renders inline Retry connection button`);
+  assert.equal(retryBtn.textContent,expected.retryLabel,`[${expected.locale}] retry button uses localized label`);
+  assert.equal(offlineNextPoll,null,`[${expected.locale}] poll() does not run while bootstrap is offline`);
+
+  // Bring host online and click Retry connection.
+  offlineHostUp=true;
+  await retryBtn.onclick();
+  assert.ok(offlineEl('fields').querySelectorAll('[data-path]').some(el=>el.dataset.path==='outputBackend'),`[${expected.locale}] Retry connection reloads configuration form`);
+  assert.notEqual(offlineEl('statusDot').dataset.state,'offline',`[${expected.locale}] #statusDot recovers after Retry connection`);
+  assert.ok(statusPolls>=1&&offlineNextPoll!==null,`[${expected.locale}] Retry connection starts status polling`);
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry connection recovery (en & zh)');
