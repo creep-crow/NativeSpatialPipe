@@ -274,7 +274,7 @@ impl PriorityRoutes {
             && d.capture_qpc_ns > old.last_ns
             && old
                 .last
-                .is_some_and(|last| last.checked_add(1) != Some(d.sequence));
+                .is_some_and(|last| d.sequence == 0 || d.sequence < last);
         if existing.is_none() || source_restarted {
             if let Some(previous) = old.block {
                 // Keep bounded evidence for delayed packets after lane reuse.
@@ -1438,6 +1438,77 @@ mod tests {
         assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
         assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
         assert_eq!(routes.routes[0].last, Some(30));
+    }
+
+    fn route_packet_with_type(
+        routes: &mut PriorityRoutes,
+        block: u64,
+        sequence: u64,
+        time: u64,
+        object_type: u32,
+    ) -> Option<(usize, bool)> {
+        let wire = format!(
+            r#"{{"block":"0x{block:x}","sequence":{sequence},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
+        );
+        let descriptor = serde_json::from_str(&wire).unwrap();
+        let mut payload = [0; 32 + 480 * 4];
+        payload[4..8].copy_from_slice(&480u32.to_le_bytes());
+        payload[8..12].copy_from_slice(&object_type.to_le_bytes());
+        routes.select(&descriptor, &payload, 480).unwrap()
+    }
+
+    #[test]
+    fn leased_route_preserves_lease_across_forward_sequence_gap_and_recycles_on_restart() {
+        let mut routes = PriorityRoutes::new([1; 16], 4, 1_000_000);
+        routes.submit_all = true;
+        routes.allow_recycling = true;
+        for seq in 0u64..10 {
+            assert_eq!(
+                route_packet_with_type(&mut routes, 0x100, seq, 100 + seq, 1),
+                Some((0, true))
+            );
+        }
+        assert!(routes.routes[0].ever_dynamic);
+        // Forward packet drop (missing sequence 10) followed by static packets
+        // should preserve lease and ever_dynamic while counting a discontinuity.
+        for seq in 11u64..=15 {
+            assert_eq!(
+                route_packet_with_type(&mut routes, 0x100, seq, 100 + seq, 2),
+                Some((0, true))
+            );
+        }
+        assert_eq!(routes.routes[0].lease, 1);
+        assert_eq!(routes.recycled_routes, 0);
+        assert!(routes.routes[0].ever_dynamic);
+        assert_eq!(routes.routes[0].last, Some(15));
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+
+        // True same-address restart at sequence 0 with increasing capture_qpc_ns
+        // must still recycle the route and bump lease.
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x100, 0, 200, 2),
+            Some((0, true))
+        );
+        assert_eq!(routes.routes[0].lease, 2);
+        assert_eq!(routes.recycled_routes, 1);
+        assert!(!routes.routes[0].ever_dynamic);
+        assert_eq!(routes.routes[0].last, Some(0));
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+
+        // One-packet source restarting at sequence 0 with increasing capture_qpc_ns
+        // also recycles cleanly.
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x100, 0, 210, 1),
+            Some((0, true))
+        );
+        assert_eq!(routes.routes[0].lease, 3);
+        assert_eq!(routes.recycled_routes, 2);
+        assert!(routes.routes[0].ever_dynamic);
+        assert_eq!(routes.routes[0].last, Some(0));
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
     }
 
     #[test]
