@@ -25,6 +25,7 @@ struct SyntheticFrameData {
   std::vector<uint8_t> labels;
   std::vector<NspObject> objects;
   std::vector<NspEvent> events;
+  NspFrameLoudness loudness{1.f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
   UINT64 start = 0;
   INT64 pts = 0;
   NspFrame view{};
@@ -135,6 +136,13 @@ static int32_t mockViewFrame(const NspOwnedFrame *owned, NspFrame *out) {
 static uint64_t mockFrameStart(const NspOwnedFrame *owned) {
   return reinterpret_cast<const SyntheticFrameData *>(owned)->start;
 }
+static int32_t mockFrameLoudness(const NspOwnedFrame *owned,
+                                 NspFrameLoudness *out) {
+  if (!owned || !out)
+    return -1;
+  *out = reinterpret_cast<const SyntheticFrameData *>(owned)->loudness;
+  return 1;
+}
 
 static void wireMockDecoder(Decoder &d, MockDecoderContext *ctx) {
   d.context = reinterpret_cast<NspDecoder *>(ctx);
@@ -148,6 +156,7 @@ static void wireMockDecoder(Decoder &d, MockDecoderContext *ctx) {
   d.releaseFrame = mockReleaseFrame;
   d.viewFrame = mockViewFrame;
   d.frameStart = mockFrameStart;
+  d.frameLoudness = mockFrameLoudness;
 }
 
 // --- Mock COM Objects for SpatialSubmitter::run() ---
@@ -248,10 +257,20 @@ struct MockAudioHarness {
   std::atomic<bool> injectInvalidateOnSetPosition{false};
   std::atomic<bool> injectInvalidateOnReset{false};
   std::atomic<UINT32> periodFrames{kFrameSamples};
+  std::atomic<UINT32> staticMask{AudioObjectType_FrontLeft |
+                                 AudioObjectType_FrontRight |
+                                 AudioObjectType_LowFrequency};
   std::function<void()> onSetPosition;
   std::mutex eventLock;
   std::mutex objectLock;
   std::vector<MockAudioObject *> liveObjectList;
+  struct CapturedObject {
+    AudioObjectType type = AudioObjectType_None;
+    std::vector<float> samples;
+    std::array<float, 3> position{0.f, 0.f, 0.f};
+    bool positionSet = false;
+  };
+  std::vector<CapturedObject> lastCycleObjects;
   HANDLE audioEvent = nullptr;
   HANDLE cycleDoneEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
@@ -294,6 +313,8 @@ struct MockAudioObject final : ISpatialAudioObject {
   MockAudioHarness *harness = nullptr;
   MockRenderStream *ownerStream = nullptr;
   std::vector<float> buf;
+  std::array<float, 3> lastPosition{0.f, 0.f, 0.f};
+  bool positionSet = false;
   MockAudioObject(AudioObjectType t, MockAudioHarness *h, MockRenderStream *s)
       : type(t), harness(h), ownerStream(s), buf(4096, 0.f) {
     if (harness)
@@ -341,7 +362,9 @@ struct MockAudioObject final : ISpatialAudioObject {
     *t = type;
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE SetPosition(float, float, float) override {
+  HRESULT STDMETHODCALLTYPE SetPosition(float x, float y, float z) override {
+    lastPosition = {x, y, z};
+    positionSet = true;
     if (harness && harness->onSetPosition)
       harness->onSetPosition();
     if (harness && harness->injectInvalidateOnSetPosition.exchange(false))
@@ -399,6 +422,7 @@ struct MockRenderStream final : ISpatialAudioObjectRenderStream {
   }
   HRESULT STDMETHODCALLTYPE EndUpdatingAudioObjects() override {
     UINT64 nonzeroBuffers = 0;
+    std::vector<MockAudioHarness::CapturedObject> captured;
     {
       std::lock_guard g(harness->objectLock);
       UINT32 frames = harness->periodFrames.load();
@@ -414,11 +438,22 @@ struct MockRenderStream final : ISpatialAudioObjectRenderStream {
         }
         if (hasNonzero)
           nonzeroBuffers++;
+        MockAudioHarness::CapturedObject snap;
+        snap.type = obj->type;
+        UINT32 copyCount = std::min<UINT32>(frames, UINT32(obj->buf.size()));
+        snap.samples.assign(obj->buf.begin(), obj->buf.begin() + copyCount);
+        snap.position = obj->lastPosition;
+        snap.positionSet = obj->positionSet;
+        captured.push_back(std::move(snap));
       }
     }
     if (harness->injectInvalidateOnEnd.exchange(false)) {
       harness->nonzeroBuffersAtInvalidatedEnd.fetch_add(nonzeroBuffers);
       return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
+    {
+      std::lock_guard g(harness->objectLock);
+      harness->lastCycleObjects = std::move(captured);
     }
     harness->nonzeroBuffersAtEnd.fetch_add(nonzeroBuffers);
     harness->cyclesCompleted.fetch_add(1);
@@ -462,9 +497,7 @@ struct MockSpatialClient final : ISpatialAudioClient {
   }
   HRESULT STDMETHODCALLTYPE
   GetNativeStaticObjectTypeMask(AudioObjectType *m) override {
-    *m = AudioObjectType(AudioObjectType_FrontLeft |
-                         AudioObjectType_FrontRight |
-                         AudioObjectType_LowFrequency);
+    *m = AudioObjectType(harness->staticMask.load());
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetMaxDynamicObjectCount(UINT32 *v) override {
@@ -1165,6 +1198,284 @@ static void testCrossGenerationInvalidationNoOldBufferSubmit() {
          (unsigned long long)submit->deviceRecoveries.load());
 }
 
+// --- Test 7: Device recovery preserves OAMD poses and DRC ramps ---
+static void testDeviceRecoveryPreservesOamdAndDrc() {
+  Decoder decoder;
+  auto *decCtx = new MockDecoderContext();
+  wireMockDecoder(decoder, decCtx);
+
+  MockAudioHarness harness;
+  harness.periodFrames.store(240);
+  auto submit = std::make_unique<SpatialSubmitter>(decoder, {}, true);
+  submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+    *out = new MockDeviceEnumerator(&harness);
+    return S_OK;
+  };
+
+  auto *clock = new MockClock();
+  assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+  assert(harness.activations.load() == 1);
+
+  // Frame 0 (480 samples, 2 channels): FL bed muted (-128 dB) and dynamic
+  // object 101 at -6 dB, ADM (1.0, 1.0, 0.5) -> Windows (1.0, 0.5, -1.0),
+  // with a 480-sample DRC ramp from 1.0 to 0.5.
+  auto frame0 = std::make_unique<SyntheticFrameData>();
+  frame0->start = 0;
+  frame0->pts = 0;
+  frame0->pcm.assign(size_t(kFrameSamples) * 2, 8388608);
+  frame0->labels = {0, 24};
+  frame0->objects = {{101u, 1u}};
+  NspEvent bedMute{};
+  bedMute.id = NSP_BED_EVENT_ID_FLAG | 0u;
+  bedMute.flags = 0u;
+  bedMute.sample_pos = 0;
+  bedMute.gain_db = -128.f;
+  bedMute.ramp = 0;
+  NspEvent objPose{};
+  objPose.id = 101u;
+  objPose.flags = 1u;
+  objPose.sample_pos = 0;
+  objPose.pos[0] = 1.0;
+  objPose.pos[1] = 1.0;
+  objPose.pos[2] = 0.5;
+  objPose.gain_db = -6.f;
+  objPose.ramp = 0;
+  frame0->events = {bedMute, objPose};
+  frame0->loudness = {0.5f, kFrameSamples, NSP_DIALOGUE_LEVEL_NONE, 0};
+  frame0->view = {frame0->pcm.data(),
+                  frame0->labels.data(),
+                  frame0->objects.data(),
+                  frame0->events.data(),
+                  0,
+                  kRate,
+                  kFrameSamples,
+                  2u,
+                  UINT32(frame0->objects.size()),
+                  UINT32(frame0->events.size()),
+                  0u};
+  NspFrame view0 = frame0->view;
+  decCtx->frames.push_back(std::move(frame0));
+  assert(submit->enqueue(view0) == S_OK);
+
+  // Cycle 0: render samples 0..239 of Frame 0.
+  clock->time100ns.store(0);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(harness.liveObjects.load() == 2);
+
+  // Trigger mid-frame device invalidation at sample 240 (5 ms).
+  harness.injectInvalidateOnBegin.store(true);
+  auto t0 = std::chrono::steady_clock::now();
+  clock->time100ns.store(50000);
+  harness.triggerCycle();
+  while (harness.activations.load() < 2) {
+    assert(std::chrono::steady_clock::now() - t0 <
+           std::chrono::milliseconds(500));
+    Sleep(5);
+  }
+  assert(submit->error.load() == S_OK);
+  assert(submit->deviceRecoveries.load() == 1);
+
+  // Cycle 2: render remaining samples 240..479 of Frame 0 on the new stream.
+  clock->time100ns.store(50000);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(submit->error.load() == S_OK);
+
+  std::vector<MockAudioHarness::CapturedObject> snap;
+  {
+    std::lock_guard g(harness.objectLock);
+    snap = harness.lastCycleObjects;
+  }
+  assert(snap.size() == 2);
+  bool sawMutedBed = false, sawObject = false;
+  const double expectedObjGain = std::pow(10.0, -6.0 / 20.0);
+  for (const auto &obj : snap) {
+    assert(obj.samples.size() == 240);
+    if (obj.type == AudioObjectType_FrontLeft) {
+      sawMutedBed = true;
+      for (float v : obj.samples)
+        assert(v == 0.f);
+    } else if (obj.type == AudioObjectType_Dynamic) {
+      sawObject = true;
+      assert(obj.positionSet);
+      assert(obj.position == (std::array<float, 3>{1.0f, 0.5f, -1.0f}));
+      for (UINT32 i = 0; i < 240; i++) {
+        double drc =
+            1.0 + (0.5 - 1.0) * (double(240 + i) / double(kFrameSamples));
+        float expected = float(expectedObjGain * drc);
+        assert(std::fabs(obj.samples[i] - expected) < 1e-5f);
+      }
+    }
+  }
+  assert(sawMutedBed && sawObject);
+
+  submit->stop();
+  clock->Release();
+  decoder.close();
+  assert(harness.liveObjects.load() == 0);
+  assert(harness.objectsCreated.load() == harness.objectsReleased.load());
+  printf("{\"test\":\"deviceRecoveryPreservesOamdAndDrc\",\"passed\":true,"
+         "\"recoveries\":%llu}\n",
+         (unsigned long long)submit->deviceRecoveries.load());
+}
+
+// --- Test 8: TrueHD unknown-label recovery with changed endpoint mask ---
+static void testDeviceRecoveryTrueHdUnknownLabelAndChangedMask() {
+  Decoder decoder;
+  auto *decCtx = new MockDecoderContext();
+  wireMockDecoder(decoder, decCtx);
+
+  MockAudioHarness harness;
+  harness.staticMask.store(AudioObjectType_FrontLeft |
+                           AudioObjectType_FrontRight |
+                           AudioObjectType_LowFrequency);
+  auto submit = std::make_unique<SpatialSubmitter>(decoder);
+  submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+    *out = new MockDeviceEnumerator(&harness);
+    return S_OK;
+  };
+
+  auto *clock = new MockClock();
+  assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+  assert(harness.activations.load() == 1);
+
+  // Frame 0: full layout declaration (FL muted -128 dB, FR, LFE, object 301 at
+  // -6 dB and ADM (1.0, 1.0, 0.5)).
+  auto frame0 = std::make_unique<SyntheticFrameData>();
+  frame0->start = 0;
+  frame0->pts = 0;
+  frame0->pcm.assign(size_t(kFrameSamples) * 4, 8388608);
+  frame0->labels = {0, 1, 3, 24};
+  frame0->objects = {{301u, 3u}};
+  NspEvent bedMute{};
+  bedMute.id = NSP_BED_EVENT_ID_FLAG | 0u;
+  bedMute.flags = 0u;
+  bedMute.sample_pos = 0;
+  bedMute.gain_db = -128.f;
+  bedMute.ramp = 0;
+  NspEvent objPose{};
+  objPose.id = 301u;
+  objPose.flags = 1u;
+  objPose.sample_pos = 0;
+  objPose.pos[0] = 1.0;
+  objPose.pos[1] = 1.0;
+  objPose.pos[2] = 0.5;
+  objPose.gain_db = -6.f;
+  objPose.ramp = 0;
+  frame0->events = {bedMute, objPose};
+  frame0->view = {frame0->pcm.data(),
+                  frame0->labels.data(),
+                  frame0->objects.data(),
+                  frame0->events.data(),
+                  0,
+                  kRate,
+                  kFrameSamples,
+                  4u,
+                  UINT32(frame0->objects.size()),
+                  UINT32(frame0->events.size()),
+                  0u};
+  NspFrame view0 = frame0->view;
+  decCtx->frames.push_back(std::move(frame0));
+  assert(submit->enqueue(view0) == S_OK);
+
+  // Frame 1: TrueHD continuation frame with Unknown (255) labels and NO
+  // lookahead frame after it.
+  auto frame1 = std::make_unique<SyntheticFrameData>();
+  frame1->start = kFrameSamples;
+  frame1->pts = 100000;
+  frame1->pcm.assign(size_t(kFrameSamples) * 4, 8388608);
+  frame1->labels = {255, 255, 255, 255};
+  frame1->view = {frame1->pcm.data(),
+                  frame1->labels.data(),
+                  nullptr,
+                  nullptr,
+                  100000,
+                  kRate,
+                  kFrameSamples,
+                  4u,
+                  0u,
+                  0u,
+                  0u};
+  NspFrame view1 = frame1->view;
+  decCtx->frames.push_back(std::move(frame1));
+  assert(submit->enqueue(view1) == S_OK);
+
+  // Cycle 0: render Frame 0 on the initial 2.1 static mask endpoint.
+  clock->time100ns.store(0);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(harness.liveObjects.load() == 4);
+
+  // Switch fallback endpoint to stereo-only static mask (LFE becomes dynamic)
+  // and invalidate on BeginUpdatingAudioObjects before Frame 1.
+  harness.staticMask.store(AudioObjectType_FrontLeft |
+                           AudioObjectType_FrontRight);
+  harness.injectInvalidateOnBegin.store(true);
+  auto t0 = std::chrono::steady_clock::now();
+  clock->time100ns.store(100000);
+  harness.triggerCycle();
+  while (harness.activations.load() < 2) {
+    assert(std::chrono::steady_clock::now() - t0 <
+           std::chrono::milliseconds(500));
+    Sleep(5);
+  }
+  assert(submit->error.load() == S_OK);
+  assert(submit->deviceRecoveries.load() == 1);
+
+  // Cycle 2: Frame 1 (Unknown 255 labels, empty lookahead) must prepare and
+  // render on the new stereo-mask endpoint without MF_E_INVALIDMEDIATYPE.
+  clock->time100ns.store(100000);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(submit->error.load() == S_OK);
+
+  std::vector<MockAudioHarness::CapturedObject> snap;
+  {
+    std::lock_guard g(harness.objectLock);
+    snap = harness.lastCycleObjects;
+  }
+  assert(snap.size() == 4);
+  UINT32 staticCount = 0, dynamicCount = 0;
+  bool sawMutedFl = false, sawPositionedObj = false, sawDynamicLfe = false;
+  const float expectedObjGain = float(std::pow(10.0, -6.0 / 20.0));
+  for (const auto &obj : snap) {
+    assert(obj.samples.size() == kFrameSamples);
+    if (obj.type == AudioObjectType_Dynamic) {
+      dynamicCount++;
+      if (obj.positionSet &&
+          obj.position == (std::array<float, 3>{1.0f, 0.5f, -1.0f})) {
+        sawPositionedObj = true;
+        assert(std::fabs(obj.samples[0] - expectedObjGain) < 1e-5f);
+      } else if (obj.positionSet &&
+                 obj.position == (std::array<float, 3>{0.0f, 0.0f, 0.0f})) {
+        sawDynamicLfe = true;
+        assert(std::fabs(obj.samples[0] - 1.0f) < 1e-5f);
+      }
+    } else {
+      staticCount++;
+      if (obj.type == AudioObjectType_FrontLeft) {
+        sawMutedFl = true;
+        for (float v : obj.samples)
+          assert(v == 0.f);
+      }
+    }
+  }
+  assert(staticCount == 2 && dynamicCount == 2);
+  assert(sawMutedFl && sawPositionedObj && sawDynamicLfe);
+
+  submit->stop();
+  clock->Release();
+  decoder.close();
+  assert(harness.liveObjects.load() == 0);
+  assert(harness.objectsCreated.load() == harness.objectsReleased.load());
+  printf("{\"test\":\"deviceRecoveryTrueHdUnknownLabelAndChangedMask\","
+         "\"passed\":true,\"staticCount\":%u,\"dynamicCount\":%u,"
+         "\"recoveries\":%llu}\n",
+         staticCount, dynamicCount,
+         (unsigned long long)submit->deviceRecoveries.load());
+}
+
 } // namespace
 
 int main() {
@@ -1177,6 +1488,8 @@ int main() {
   testDeviceInvalidationRecovery();
   testRetiredSlotNotDoubleReleasedOnInvalidation();
   testCrossGenerationInvalidationNoOldBufferSubmit();
+  testDeviceRecoveryPreservesOamdAndDrc();
+  testDeviceRecoveryTrueHdUnknownLabelAndChangedMask();
   MFShutdown();
   CoUninitialize();
   puts("{\"allRecoveryTestsPassed\":true}");

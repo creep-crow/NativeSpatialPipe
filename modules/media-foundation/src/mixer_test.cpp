@@ -914,6 +914,224 @@ static void bedLabelTest() {
   puts("{\"case\":\"bed-label-positions-and-rejection\","
        "\"kernelHeapAllocations\":0,\"passed\":true}");
 }
+static void deviceRecoveryResetTest() {
+  constexpr uint32_t samples = 480;
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+
+  // 1. OAMD pose continuity (muted bed + attenuated positioned object) and
+  //    DRC ramp continuity across mid-frame device recovery and TrueHD
+  //    Unknown (255) continuation frames.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    mix->drcEnabled = true;
+    Buffers buffers;
+    auto prepareBuffer = [&](SpatialMixer::Slot &s, uint32_t n) {
+      s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+      memset(s.buffer, 0, n * 4);
+    };
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24 || fallbackBeds, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s, samples);
+      return s;
+    };
+
+    // Frame 0: 2 channels (L bed muted to -128 dB, dynamic object 101 at -6 dB
+    // and ADM (1.0, 1.0, 0.5) -> Windows (1.0, 0.5, -1.0)), with a 480-sample
+    // DRC ramp from 1.0 to 0.5.
+    std::vector<int32_t> pcm(size_t(samples) * 2, 8388608);
+    uint8_t labels0[2]{0, 24};
+    NspObject obj0[1]{{101, 1}};
+    NspEvent evs0[2]{};
+    evs0[0].id = NSP_BED_EVENT_ID_FLAG | 0;
+    evs0[0].flags = 0;
+    evs0[0].sample_pos = 0;
+    evs0[0].gain_db = -128.f;
+    evs0[0].ramp = 0;
+    evs0[1].id = 101;
+    evs0[1].flags = 1;
+    evs0[1].sample_pos = 0;
+    evs0[1].pos[0] = 1.0;
+    evs0[1].pos[1] = 1.0;
+    evs0[1].pos[2] = 0.5;
+    evs0[1].gain_db = -6.f;
+    evs0[1].ramp = 0;
+    NspFrame frame0{pcm.data(), labels0, obj0, evs0, 0, 48000,
+                    samples,    2,       1,    2,    0};
+    NspFrameLoudness loud0{0.5f, samples, NSP_DIALOGUE_LEVEL_NONE, 0};
+
+    uint64_t before = allocations.load();
+    uint32_t eventCursor = 0;
+    uint64_t nonzero = 0;
+
+    // Render first half of Frame 0 (samples 0..239).
+    mix->beginCycle();
+    assert(mix->prepare(frame0, 0, noFuture, resolve, fixed));
+    assert(mix->routesValid);
+    assert(mix->render(frame0, 0, eventCursor, 0, 240, 0, nonzero, &loud0));
+    mix->finishCycle();
+    assert(eventCursor == 2);
+
+    const uint64_t savedCycleIndex = mix->cycleIndex;
+    const uint32_t savedPoseCount = mix->poseCount;
+    const double savedDrcFrom = mix->drcFromGain;
+    const double savedDrcGain = mix->drcGain;
+    const int64_t savedDrcAt = mix->drcAt;
+    const uint32_t savedDrcRamp = mix->drcRamp;
+    const uint64_t savedDrcAppliedStart = mix->drcAppliedStart;
+
+    // Simulate output device recovery mid-frame.
+    mix->resetForDeviceRecovery();
+    assert(allocations.load() == before);
+    assert(mix->slotCount == 0);
+    assert(mix->activeSlotCount() == 0);
+    assert(!mix->routesValid);
+    assert(mix->mappedStart == UINT64_MAX);
+    assert(mix->channels == 2);
+    assert(mix->knownLabels[0] == 0 && mix->knownLabels[1] == 24);
+    assert(mix->knownIds[0] == UINT32_MAX && mix->knownIds[1] == 101);
+    assert(mix->cycleIndex == savedCycleIndex);
+    assert(mix->poseCount == savedPoseCount);
+    assert(mix->drcEnabled);
+    assert(mix->drcFromGain == savedDrcFrom);
+    assert(mix->drcGain == savedDrcGain);
+    assert(mix->drcAt == savedDrcAt);
+    assert(mix->drcRamp == savedDrcRamp);
+    assert(mix->drcAppliedStart == savedDrcAppliedStart);
+    for (uint32_t p = 0; p < mix->poseCount; p++)
+      if (mix->poses[p].inUse)
+        assert(mix->poses[p].slot == -1);
+
+    // Failed resolve immediately after recovery must roll back cleanly and
+    // leave routesValid false.
+    uint32_t cleaned = 0;
+    auto failingResolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      if (lbl == 24)
+        return nullptr;
+      return resolve(lbl, id);
+    };
+    mix->beginCycle();
+    assert(!mix->prepare(frame0, 0, noFuture, failingResolve, fixed,
+                         [&](SpatialMixer::Slot &) { cleaned++; }));
+    assert(cleaned == 1);
+    assert(!mix->routesValid);
+    assert(mix->mappedStart == UINT64_MAX);
+    assert(mix->activeSlotCount() == 0);
+
+    // Retry prepare on the same Frame 0 (same start == 0, events already
+    // consumed) and render samples 240..479.
+    assert(mix->prepare(frame0, 0, noFuture, resolve, fixed));
+    assert(mix->routesValid);
+    assert(mix->render(frame0, 0, eventCursor, 240, 240, 0, nonzero, &loud0));
+    mix->finishCycle();
+
+    const float expectedObjGain = float(std::pow(10.0, -6.0 / 20.0));
+    const std::array<float, 3> expectedWinPos{1.0f, 0.5f, -1.0f};
+    assert(mix->routes[0].slot != nullptr && mix->routes[1].slot != nullptr);
+    for (uint32_t i = 0; i < 240; i++) {
+      assert(mix->routes[0].slot->buffer[i] == 0.0f);
+      double drc = 1.0 + (0.5 - 1.0) * (double(240 + i) / double(samples));
+      float expected = float(double(expectedObjGain) * drc);
+      assert(std::fabs(mix->routes[1].slot->buffer[i] - expected) < 1e-6f);
+    }
+    assert(mix->routes[1].slot->positioned);
+    assert(mix->routes[1].slot->position == expectedWinPos);
+
+    // 2. TrueHD continuation frame with Unknown (255) labels and empty
+    //    lookahead after another device recovery.
+    mix->resetForDeviceRecovery();
+    uint8_t unknownLabels[2]{255, 255};
+    NspFrame contFrame{pcm.data(), unknownLabels, nullptr, nullptr, 0, 48000,
+                       samples,    2,             0,       0,       0};
+    NspFrameLoudness contLoud{0.5f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
+    uint32_t contEvent = 0;
+    mix->beginCycle();
+    assert(mix->prepare(contFrame, samples, noFuture, resolve, fixed));
+    assert(mix->routesValid);
+    assert(mix->activeSlotCount() == 2);
+    assert(mix->render(contFrame, samples, contEvent, 0, samples, 0, nonzero,
+                       &contLoud));
+    mix->finishCycle();
+    for (uint32_t i = 0; i < samples; i++) {
+      assert(mix->routes[0].slot->buffer[i] == 0.0f);
+      float expected = float(double(expectedObjGain) * 0.5);
+      assert(std::fabs(mix->routes[1].slot->buffer[i] - expected) < 1e-6f);
+    }
+    assert(mix->routes[1].slot->positioned);
+    assert(mix->routes[1].slot->position == expectedWinPos);
+    assert(allocations.load() == before);
+  }
+
+  // 3. Re-evaluate static vs dynamic slot assignment and dual-LFE 0.5f scaling
+  //    when recovering onto an endpoint with a different static speaker mask.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+      memset(s.buffer, 0, samples * 4);
+    };
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24 || fallbackBeds, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    std::vector<int32_t> pcm(size_t(samples) * 3, 8388608);
+    uint8_t bedLabels[3]{0, 3, 23}; // L, LFE, LFE2
+    uint8_t unknownLabels[3]{255, 255, 255};
+    NspFrame frame0{pcm.data(), bedLabels, nullptr, nullptr, 0, 48000,
+                    samples,    3,         0,       0,       0};
+    NspFrame frame1{pcm.data(), unknownLabels, nullptr, nullptr, 0, 48000,
+                    samples,    3,             0,       0,       0};
+    uint64_t before = allocations.load();
+    uint64_t nonzero = 0;
+    uint32_t ev = 0;
+
+    // Endpoint A: static beds -> LFE and LFE2 share one static slot at 0.5f.
+    fallbackBeds = false;
+    mix->beginCycle();
+    assert(mix->prepare(frame0, 0, noFuture, resolve, fixed));
+    assert(mix->activeSlotCount() == 2);
+    assert(!mix->routes[1].slot->dynamic && !mix->routes[2].slot->dynamic);
+    assert(mix->routes[1].slot == mix->routes[2].slot);
+    assert(mix->routes[1].scale == 0.5f && mix->routes[2].scale == 0.5f);
+    assert(mix->render(frame0, 0, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    assert(mix->routes[1].slot->buffer[0] == 1.0f);
+
+    // Recover onto Endpoint B: fallback dynamic beds -> separate dynamic slots
+    // with 1.0f scaling, even on an Unknown (255) continuation frame.
+    mix->resetForDeviceRecovery();
+    fallbackBeds = true;
+    mix->beginCycle();
+    assert(mix->prepare(frame1, samples, noFuture, resolve, fixed));
+    assert(mix->activeSlotCount() == 3);
+    assert(mix->routes[0].slot->dynamic && mix->routes[1].slot->dynamic &&
+           mix->routes[2].slot->dynamic);
+    assert(mix->routes[1].slot != mix->routes[2].slot);
+    assert(mix->routes[1].scale == 1.0f && mix->routes[2].scale == 1.0f);
+    assert(mix->render(frame1, samples, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    assert(mix->routes[1].slot->buffer[0] == 1.0f);
+    assert(mix->routes[2].slot->buffer[0] == 1.0f);
+
+    // Recover back onto Endpoint A: static LFE + LFE2 share 0.5f again.
+    mix->resetForDeviceRecovery();
+    fallbackBeds = false;
+    mix->beginCycle();
+    assert(mix->prepare(frame1, samples * 2, noFuture, resolve, fixed));
+    assert(mix->activeSlotCount() == 2);
+    assert(mix->routes[1].slot == mix->routes[2].slot);
+    assert(mix->routes[1].scale == 0.5f && mix->routes[2].scale == 0.5f);
+    assert(mix->render(frame1, samples * 2, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    assert(mix->routes[1].slot->buffer[0] == 1.0f);
+    assert(allocations.load() == before);
+  }
+  puts("{\"case\":\"device-recovery-reset\",\"kernelHeapAllocations\":0,"
+       "\"passed\":true}");
+}
 static void runAllTests() {
   ringTest();
   churnTest();
@@ -923,6 +1141,7 @@ static void runAllTests() {
   bedGainAndMuteSentinelTest();
   dualLfeHeadroomTest();
   drcGainRampingTest();
+  deviceRecoveryResetTest();
   for (uint32_t channels : {16u, 32u, 128u})
     for (uint32_t period : {32u, 480u, 4096u}) {
       Synthetic data(channels, 40, true, channels == 16);

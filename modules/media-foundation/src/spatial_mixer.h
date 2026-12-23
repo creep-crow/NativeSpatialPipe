@@ -58,6 +58,7 @@ struct SpatialMixer {
   uint32_t slotCount = 0, poseCount = 0, channels = 0;
   uint64_t mappedStart = UINT64_MAX, cycleIndex = 0;
   uint64_t mappingChecks = 0, routeBuilds = 0, positionCalculations = 0;
+  bool routesValid = false;
   bool drcEnabled = false;
   double drcFromGain = 1., drcGain = 1.;
   int64_t drcAt = 0;
@@ -277,6 +278,16 @@ struct SpatialMixer {
       if (slots[i].inUse)
         finishPosition(slots[i]);
   }
+  void resetForDeviceRecovery() {
+    slots.fill(Slot{});
+    slotCount = 0;
+    routes.fill(Route{});
+    mappedStart = UINT64_MAX;
+    routesValid = false;
+    for (uint32_t p = 0; p < poseCount; p++)
+      if (poses[p].inUse)
+        poses[p].slot = -1;
+  }
   bool apply(const NspFrame &f, uint32_t &event, uint64_t sample) {
     while (event < f.event_count && f.events[event].sample_pos <= sample) {
       const auto &e = f.events[event++];
@@ -307,7 +318,7 @@ struct SpatialMixer {
             class Cleanup = NoopSlotCleanup>
   bool prepare(const NspFrame &f, uint64_t start, Future future,
                Resolve resolve, Fixed fixed, Cleanup cleanup = {}) {
-    if (mappedStart == start)
+    if (routesValid && mappedStart == start)
       return true;
     mappingChecks++;
     if (!f.channels || f.channels > maxSignals)
@@ -340,7 +351,7 @@ struct SpatialMixer {
     std::array<uint8_t, maxSignals> nextLabels{};
     std::array<uint32_t, maxSignals> nextIds{};
     nextIds.fill(UINT32_MAX);
-    bool changed = channels != nextChannels;
+    bool changed = !routesValid || channels != nextChannels;
     if (known) {
       if (declaration->object_count && !declaration->objects)
         return false;
@@ -354,6 +365,11 @@ struct SpatialMixer {
         nextLabels[ch] = declaration->labels[ch];
         changed |= knownLabels[ch] != nextLabels[ch] ||
                    knownIds[ch] != nextIds[ch];
+      }
+    } else if (!routesValid) {
+      for (uint32_t ch = 0; ch < nextChannels; ch++) {
+        nextLabels[ch] = knownLabels[ch];
+        nextIds[ch] = knownIds[ch];
       }
     }
     if (changed) {
@@ -446,6 +462,7 @@ struct SpatialMixer {
           routes[ch].pose->lastActiveCycle = cycleIndex;
         }
       }
+      routesValid = true;
       routeBuilds++;
     }
     mappedStart = start;
