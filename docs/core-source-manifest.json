@@ -700,8 +700,8 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "71d2e4b2405aeb6e99ac2857b40d000c1208536e504ea4ae8b3b180b24879649",
-      "size": 47591
+      "sha256": "a53dbdaecf7700bb88d2c380d810548bbb9140579678528521ae650a00699e37",
+      "size": 47944
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -772,16 +772,16 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_mock_platform.h",
-      "sha256": "35775170258d63cdd4ce2fdcbdc222df40e23cff115e20acaae352e2269098c7",
+      "sha256": "1f3a77cbd7014e7d26d0721748ce92bd260ea5cc1940efcf8dbf468e743bf1bf",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "a615e26e55b96dace3f0cd7be18c1e30af79f488915bb4dd22c1a27bfa7e1232",
+      "sha256": "3f8a4be7f05b8ec97925a84c2f023c42fa8a857da9d2a6925f26962fea2b10e2",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "size": 62050
+      "size": 68216
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -3491,13 +3491,13 @@
       "path": "modules/media-foundation/decoder/src/lib.rs",
       "sourcePath": "modules/media-foundation/decoder/src/lib.rs",
       "sourceSha256": "859583640cf709dfbf69a814968998dac90cbb02b279c2db30861cc8a42440da",
-      "sha256": "4ae0947ba8a6f0f82ce2b75abffbc95bef84d5c910a659b44ea0f21896ee0de5"
+      "sha256": "74a64fbc6bde15146b9ea3c2e1e6ce3231e5d7c03d12b70e4bc00a491d0076e5"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/ORIGINS.json",
       "sourcePath": "modules/media-foundation/decoder/vendor/ORIGINS.json",
       "sourceSha256": "870bcf43a42047b0ba9edc9d8ef9296d362104d7bb95815d4b2486a018490977",
-      "sha256": "870bcf43a42047b0ba9edc9d8ef9296d362104d7bb95815d4b2486a018490977"
+      "sha256": "4ca515c6b3e65a15be0c0baf776803f7ca148be6b36f34a8fb703be571ca8c1e"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-common/Cargo.toml",
@@ -3563,7 +3563,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/Cargo.toml",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/Cargo.toml",
       "sourceSha256": "9f8f1a3be2515e78ddb3548220795c4b8769310b46dd35b307ce6dab492f7328",
-      "sha256": "9f8f1a3be2515e78ddb3548220795c4b8769310b46dd35b307ce6dab492f7328"
+      "sha256": "88550e2f56485e9541e7b53320fa0c65722dda0d3e457664048fb96cb0113453"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/LICENSE",
@@ -3587,7 +3587,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourceSha256": "773e6834e20360f2be031b3d5ee61ccb5612214b9fa3eec7950284344e19136c",
-      "sha256": "773e6834e20360f2be031b3d5ee61ccb5612214b9fa3eec7950284344e19136c"
+      "sha256": "35986af4a8e436742eb5533dd26ea7e0d6e2deb24bac384d660e7e1929b6d6d9"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_spdif.rs",
@@ -3617,7 +3617,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/metadata.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/metadata.rs",
       "sourceSha256": "3b861040f7f962613a523bb1403d4c46a21c53db692de7183c555b3cb58bed5e",
-      "sha256": "3b861040f7f962613a523bb1403d4c46a21c53db692de7183c555b3cb58bed5e"
+      "sha256": "c2ab0ec587eed791eb53a49ebce4d0a33a83eca2470cddaba74ebfe56d11fc7f"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/perf.rs",
@@ -3629,13 +3629,13 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/probe.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/probe.rs",
       "sourceSha256": "8ec0c558517059dae2fb079521b7ec05d1376b0935ddc9c7cbfac5267d0af0db",
-      "sha256": "8ec0c558517059dae2fb079521b7ec05d1376b0935ddc9c7cbfac5267d0af0db"
+      "sha256": "4fafd768b9d8fa3751a76d03a0ad92053ea3a147be319dbcb924cb5c01a366e3"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/truehd_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/truehd_pipeline.rs",
       "sourceSha256": "df2e73197caae3319b73f1c95cdea3c7b624ef357aa925a4d273857e82f162a2",
-      "sha256": "df2e73197caae3319b73f1c95cdea3c7b624ef357aa925a4d273857e82f162a2"
+      "sha256": "65276788db441d388b105fb25a14369bd1d17a8a0b2f46bcaf67d57ce3fc6a44"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge_api/Cargo.toml",
@@ -4013,7 +4013,7 @@
       "path": "modules/media-foundation/src/mixer_test.cpp",
       "sourcePath": "modules/media-foundation/src/mixer_test.cpp",
       "sourceSha256": "40f4a6a7ff4bc76cd71eb4944342ecb134ddf40272c106637f023d91666a67e6",
-      "sha256": "a9c84355638963d304f4ad29c36b2b5447664168c1be315ecf1700c59eedd953"
+      "sha256": "48fbe38e74f427bb7ffabfb8e8cd5e1ba90f54f74f620f00519f505be918c80f"
     },
     {
       "path": "modules/media-foundation/src/progress_signal.h",
@@ -4530,7 +4530,7 @@
       "path": "modules/semantic-separator/joint_pipeline.h",
       "sourcePath": "modules/semantic-separator/joint_pipeline.h",
       "sourceSha256": "c1d61364f0b9dacfe09167f618b1fb49d6620a9dd2fb407a33c3edc2dfaccffe",
-      "sha256": "1e1ce9398e68f92a20248d6c871c4158e76f51af7669f489bbbb96d4d4783ef4"
+      "sha256": "bf2fe76628e96ea4a517b2f947b8e923bff487496c8a394d8065811fd99365b0"
     },
     {
       "path": "modules/semantic-separator/model_probe.cpp",

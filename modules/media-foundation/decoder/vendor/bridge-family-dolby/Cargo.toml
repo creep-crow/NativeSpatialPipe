@@ -11,6 +11,8 @@ publish = false
 [features]
 # Per-stage timings of the TrueHD and E-AC-3 paths (TRUEHD_BRIDGE_PERF_*).
 bridge-perf = ["truehd/perf"]
+# Tests that embed upstream binary stream fixtures not vendored in this tree.
+upstream-fixtures = []
 
 [dependencies]
 bridge_api = { version = "0.6.0", path = "../bridge_api" }
