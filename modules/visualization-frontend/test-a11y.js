@@ -91,7 +91,7 @@ ensureStatusRegion(statusEl);
 assert.equal(statusEl.attrs.role,'status');
 assert.equal(statusEl.attrs['aria-live'],'polite');
 
-const announced=announceStatus(statusEl,'画面已暂停 · 数据继续接收');
+const announced=announceStatus(statusEl,'app.pausedBadge');
 assert.equal(announced,'View paused · Data reception continues');
 assert.equal(statusEl.textContent,'View paused · Data reception continues');
 
