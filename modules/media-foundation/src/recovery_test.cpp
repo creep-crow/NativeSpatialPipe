@@ -1206,7 +1206,8 @@ static void testDeviceRecoveryPreservesOamdAndDrc() {
 
   MockAudioHarness harness;
   harness.periodFrames.store(240);
-  auto submit = std::make_unique<SpatialSubmitter>(decoder, {}, true);
+  auto submit = std::make_unique<SpatialSubmitter>(
+      decoder, std::shared_ptr<ProgressSignal>{}, true);
   submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
     *out = new MockDeviceEnumerator(&harness);
     return S_OK;
@@ -1491,7 +1492,8 @@ static void testDeviceRecoveryClockJumpDroppedFrameDrcAndLayout() {
   harness.periodFrames.store(kAuSamples);
   harness.staticMask.store(AudioObjectType_FrontLeft |
                            AudioObjectType_FrontRight);
-  auto submit = std::make_unique<SpatialSubmitter>(decoder, {}, true);
+  auto submit = std::make_unique<SpatialSubmitter>(
+      decoder, std::shared_ptr<ProgressSignal>{}, true);
   submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
     *out = new MockDeviceEnumerator(&harness);
     return S_OK;

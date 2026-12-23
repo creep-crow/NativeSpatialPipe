@@ -4031,7 +4031,7 @@
       "path": "modules/media-foundation/src/recovery_test.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "b247418fecd2b09055f801cfc56a8b3a19a74c1e86cfef0bacf5e11c67b222a1"
+      "sha256": "a22d5ef6b43e8aed03b4c28afaa95c2b227a0ddae38ba2542383d9f181809530"
     },
     {
       "path": "modules/media-foundation/src/registration.h",
