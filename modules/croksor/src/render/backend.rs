@@ -115,9 +115,6 @@ impl Backend {
         let mut sources = [(0, 0, &[][..], 0); crate::unified_input::LANES];
         let mut len = 0;
         for packet in packets.iter().flatten() {
-            if packet.lane == crate::unified_input::PCM && upmixed_bed.is_some() && !tap.active() {
-                continue;
-            }
             let raw_lease = packet.source_lease
                 | if packet.discontinuity {
                     super::SOURCE_LEASE_DISCONTINUITY
