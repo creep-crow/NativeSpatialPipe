@@ -1084,6 +1084,7 @@ mod tests {
             received,
             capture_ns,
             source_lease: 0,
+            discontinuity: false,
             upmix_ticket: None,
             upmix_eligible: false,
         }
@@ -1119,6 +1120,18 @@ mod tests {
         packet
     }
 
+    fn discontinuous_leased_packet(
+        lane: usize,
+        lease: u64,
+        seq: u64,
+        received: Instant,
+        capture_ns: u64,
+    ) -> Packet {
+        let mut packet = leased_packet(lane, lease, seq, received, capture_ns);
+        packet.discontinuity = true;
+        packet
+    }
+
     #[test]
     fn source_lease_purges_sealed_and_pending_audio_preserving_other_lanes() {
         let start = Instant::now();
@@ -1149,47 +1162,83 @@ mod tests {
     }
 
     #[test]
-    fn primary_lane_lease_bump_recovers_without_invalid_data() {
+    fn primary_lane_buffered_discontinuity_burst_preserves_accepted_audio_through_next() {
         let start = Instant::now();
+        let (tx, rx) = sync_channel(16);
         let (recycle, _pool) = sync_channel(64);
+        let wake = RenderWake::new().unwrap();
+        let trace = OnceLock::new();
         let mut ingress = primary_ingress(0);
 
-        // Enqueue two contiguous packets on lease 1.
-        ingress.enqueue(leased_packet(0, 1, 0, start, 100_000_000), &recycle, None);
-        let b0 = batch(&mut ingress, start, &recycle);
-        assert_eq!(b0[0].as_ref().unwrap().seq, 0);
-        assert_eq!(b0[0].as_ref().unwrap().source_lease, 1);
+        // Queue (seq, lease) = (0,1), (1,1), one -2 backpressure drop, then (2,1,disc), (3,1)
+        // on primary lane 0 before polling Ingress::next.
+        tx.send(leased_packet(0, 1, 0, start, 100_000_000)).unwrap();
+        tx.send(leased_packet(0, 1, 1, start + PERIOD, 110_000_000))
+            .unwrap();
+        tx.send(discontinuous_leased_packet(
+            0,
+            1,
+            2,
+            start + PERIOD * 3,
+            130_000_000,
+        ))
+        .unwrap();
+        tx.send(leased_packet(0, 1, 3, start + PERIOD * 4, 140_000_000))
+            .unwrap();
+        drop(tx);
 
+        let mut delivered = Vec::new();
+        while let Some(batch) = ingress.next(&rx, &recycle, &wake, &trace).unwrap() {
+            let pkt = batch[0].as_ref().unwrap();
+            delivered.push((pkt.seq, pkt.source_lease, pkt.discontinuity));
+        }
+
+        assert_eq!(
+            delivered,
+            vec![(0, 1, false), (1, 1, false), (2, 1, true), (3, 1, false),]
+        );
+        assert_eq!(ingress.discarded, 0);
+        assert_eq!(ingress.primary_dropped[0], 0);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+    }
+
+    #[test]
+    fn spatial_buffered_discontinuity_burst_preserves_earlier_frames() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+
+        ingress.enqueue(leased_packet(0, 1, 0, start, 100_000_000), &recycle, None);
         ingress.enqueue(
             leased_packet(0, 1, 1, start + PERIOD, 110_000_000),
             &recycle,
             None,
         );
-        let b1 = batch(&mut ingress, start + PERIOD, &recycle);
-        assert_eq!(b1[0].as_ref().unwrap().seq, 1);
-        assert_eq!(b1[0].as_ref().unwrap().source_lease, 1);
-
-        // Simulate a -2 backpressure drop in native-receiver: lease bumps to 2 while seq stays contiguous (2, 3).
         ingress.enqueue(
-            leased_packet(0, 2, 2, start + PERIOD * 3, 130_000_000),
+            discontinuous_leased_packet(0, 1, 2, start + PERIOD * 3, 130_000_000),
             &recycle,
             None,
         );
         ingress.enqueue(
-            leased_packet(0, 2, 3, start + PERIOD * 4, 140_000_000),
+            leased_packet(0, 1, 3, start + PERIOD * 4, 140_000_000),
             &recycle,
             None,
         );
-        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
 
-        let b2 = batch(&mut ingress, start + PERIOD * 3, &recycle);
-        assert_eq!(b2[0].as_ref().unwrap().seq, 2);
-        assert_eq!(b2[0].as_ref().unwrap().source_lease, 2);
-
-        let b3 = batch(&mut ingress, start + PERIOD * 4, &recycle);
-        assert_eq!(b3[0].as_ref().unwrap().seq, 3);
-        assert_eq!(b3[0].as_ref().unwrap().source_lease, 2);
-        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+        assert_eq!(ingress.discarded, 0);
+        assert_eq!(ingress.spatial.len(), 4);
+        let queued: Vec<_> = ingress
+            .spatial
+            .iter()
+            .map(|frame| {
+                let pkt = frame.packets[0].as_ref().unwrap();
+                (pkt.seq, pkt.source_lease, pkt.discontinuity)
+            })
+            .collect();
+        assert_eq!(
+            queued,
+            vec![(0, 1, false), (1, 1, false), (2, 1, true), (3, 1, false),]
+        );
     }
 
     #[test]

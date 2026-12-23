@@ -1132,7 +1132,7 @@
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "75f9e8d761c3272a03d0c6d3f8be416777c9c91df835ff801bff90ed68126ef0"
+      "sha256": "02e84bf12e3fd53aefe8e29c232b7e2f1e0dbb8e055bdd5f0546362039b28fb3"
     },
     {
       "path": "modules/croksor/src/lib.rs",
@@ -1186,13 +1186,13 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "bd85e1268f11d45c7ec74424b07562819257ca377b3c8730c94a42d3a1f1b5af"
+      "sha256": "264160c63a44db82e6ae927033a72e811ddbb95058594d09cd0586b5b76f8988"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
       "sourcePath": "modules/croksor/src/render/backend.rs",
       "sourceSha256": "b3c4290b8f26681ea923cd5dc7a11eba37cce7499131979d1eafcaf8c36a7c73",
-      "sha256": "a2cbea6419e0526d0220aad470ddadb1f6bfea30b253ef1b88b60b09fc8567a1"
+      "sha256": "97598efe323ac3aa753bf89931b877fea7d3b95607a504204f8f999d4bb83aff"
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
@@ -4202,7 +4202,7 @@
       "path": "modules/native-receiver/src/lib.rs",
       "sourcePath": "modules/native-receiver/src/lib.rs",
       "sourceSha256": "83527180a8dce7d3ee1fe072a8e344324735e890d4caa4f61c888e0a9043b762",
-      "sha256": "b130caffb33c14e7d6f4c4b56de1a304bd96c9c58c4f77591f7202e19d71f98e"
+      "sha256": "1f82ceb345b5395b1a81d2dc17144338822f09d60f68f269c9c36bcd5ccb3806"
     },
     {
       "path": "modules/pcm-capture/Build.ps1",

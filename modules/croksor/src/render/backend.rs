@@ -118,12 +118,13 @@ impl Backend {
             if packet.lane == crate::unified_input::PCM && upmixed_bed.is_some() && !tap.active() {
                 continue;
             }
-            sources[len] = (
-                packet.lane,
-                packet.count,
-                packet.data.as_slice(),
-                packet.source_lease,
-            );
+            let raw_lease = packet.source_lease
+                | if packet.discontinuity {
+                    super::SOURCE_LEASE_DISCONTINUITY
+                } else {
+                    0
+                };
+            sources[len] = (packet.lane, packet.count, packet.data.as_slice(), raw_lease);
             len += 1;
         }
         match self {

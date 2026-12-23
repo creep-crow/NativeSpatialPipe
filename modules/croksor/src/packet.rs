@@ -19,6 +19,14 @@ use std::{
 use crate::compact_storage::{CompactStorage, LaneKind, ObjectKey, PreparedLane};
 const COMPACT_OBJECTS: usize = crate::compact_storage::OBJECTS;
 const COMPACT_SLOTS: usize = COMPACT_OBJECTS + 12 * crate::unified_input::LANES;
+pub(crate) const SOURCE_LEASE_DISCONTINUITY: u64 = 1 << 63;
+
+fn unpack_source_lease(raw: u64) -> (u64, bool) {
+    (
+        raw & !SOURCE_LEASE_DISCONTINUITY,
+        raw & SOURCE_LEASE_DISCONTINUITY != 0,
+    )
+}
 
 fn compact_lane(lane: usize) -> (LaneKind, usize) {
     if lane < crate::unified_input::PCM {
@@ -539,7 +547,8 @@ impl Engine {
             let mut new_count = 0;
             let mut seen_lanes = 0u32;
             let mut assignments = [0; COMPACT_OBJECTS];
-            for &(lane, objects, data, source_lease) in sources {
+            for &(lane, objects, data, raw_lease) in sources {
+                let (source_lease, _) = unpack_source_lease(raw_lease);
                 if lane >= crate::unified_input::PCM || source_lease < self.source_leases[lane] {
                     continue;
                 }
@@ -604,9 +613,13 @@ impl Engine {
         let mut occupied = [0usize; SLOT_CAPACITY];
         let mut lane_counts = [None; crate::unified_input::LANES];
         let mut count = 0;
-        for &(lane, objects, data, source_lease) in sources {
+        for &(lane, objects, data, raw_lease) in sources {
+            let (source_lease, source_discontinuity) = unpack_source_lease(raw_lease);
             if source_lease < self.source_leases[lane] {
                 continue;
+            }
+            if source_discontinuity {
+                discontinuity = true;
             }
             if source_lease > self.source_leases[lane] {
                 if unified && self.source_leases[lane] != 0 {
@@ -1128,6 +1141,7 @@ pub(crate) struct Packet {
     pub(crate) received: Instant,
     pub(crate) capture_ns: u64,
     pub(crate) source_lease: u64,
+    pub(crate) discontinuity: bool,
     pub(crate) upmix_ticket: Option<(u64, u32)>,
     pub(crate) upmix_eligible: bool,
 }
@@ -2594,7 +2608,7 @@ pub unsafe extern "C" fn nsp_pipeline_submit(
     data: *const u8,
     len: usize,
 ) -> i32 {
-    unsafe { submit_packet(p, 0, seq, count, data, len, 0, 0) }
+    unsafe { submit_packet(p, 0, seq, count, data, len, 0, 0, false) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_submit_timed(
@@ -2608,7 +2622,7 @@ pub unsafe extern "C" fn nsp_pipeline_submit_timed(
     if capture_ns == 0 || capture_ns > qpc_ns() {
         return -1;
     }
-    unsafe { submit_packet(p, 0, seq, count, data, len, capture_ns, 0) }
+    unsafe { submit_packet(p, 0, seq, count, data, len, capture_ns, 0, false) }
 }
 
 #[unsafe(no_mangle)]
@@ -2635,10 +2649,22 @@ pub unsafe extern "C" fn nsp_pipeline_submit_input_leased(
     capture_ns: u64,
     source_lease: u64,
 ) -> i32 {
-    if source_lease == 0 {
+    let (lease, discontinuity) = unpack_source_lease(source_lease);
+    if lease == 0 {
         return -1;
     }
-    unsafe { submit_input(input, seq, count, data, len, capture_ns, source_lease) }
+    unsafe {
+        submit_input(
+            input,
+            seq,
+            count,
+            data,
+            len,
+            capture_ns,
+            lease,
+            discontinuity,
+        )
+    }
 }
 
 unsafe fn submit_input(
@@ -2649,6 +2675,7 @@ unsafe fn submit_input(
     len: usize,
     capture_ns: u64,
     source_lease: u64,
+    discontinuity: bool,
 ) -> i32 {
     if input.is_null() || (capture_ns != 0 && capture_ns > qpc_ns()) {
         return -1;
@@ -2664,6 +2691,7 @@ unsafe fn submit_input(
             len,
             capture_ns,
             source_lease,
+            discontinuity,
         )
     }
 }
@@ -2803,6 +2831,7 @@ unsafe fn submit_packet(
     len: usize,
     capture_ns: u64,
     source_lease: u64,
+    discontinuity: bool,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if p.is_null() || data.is_null() {
@@ -2842,6 +2871,7 @@ unsafe fn submit_packet(
             received: Instant::now(),
             capture_ns,
             source_lease,
+            discontinuity,
             upmix_ticket: None,
             upmix_eligible: false,
         };
@@ -3868,6 +3898,68 @@ mod source_lease_tests {
             assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
             assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
         }
+    }
+
+    #[test]
+    fn leased_unified_same_source_discontinuity_conceals_without_retiring_lease() {
+        let pkt = make_bed_packet(0.5);
+        for compact in [false, true] {
+            let mut engine = Engine::new_layout_with_storage(
+                480, 48000, false, false, false, 1.0, 714, !compact,
+            )
+            .unwrap();
+            if compact {
+                let (_expansion, prepared) = Expansion::new(480);
+                engine
+                    .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+                    .unwrap();
+            } else {
+                engine.enable_unified();
+            }
+
+            let out0 = engine
+                .process_sources(0, &[(0, 1, &pkt, 1)], None, true, None)
+                .unwrap();
+            assert!((out0[0] - 0.5).abs() < 1e-6);
+            let out1 = engine
+                .process_sources(1, &[(0, 1, &pkt, 1)], None, true, None)
+                .unwrap();
+            assert!((out1[0] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.mapping.retires, 0);
+
+            // Same-source discontinuity flag on lease 1 applies 64-sample fade-in concealment
+            // and increments discontinuity/resync counters without retiring the lane's state.
+            let out2 = engine
+                .process_sources(
+                    2,
+                    &[(0, 1, &pkt, 1 | SOURCE_LEASE_DISCONTINUITY)],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(out2[0], 0.0);
+            assert!((out2[32] - 0.25).abs() < 1e-6);
+            assert!((out2[64] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.source_leases[0], 1);
+            assert_eq!(engine.mapping.retires, 0);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+
+            let out3 = engine
+                .process_sources(3, &[(0, 1, &pkt, 1)], None, true, None)
+                .unwrap();
+            assert!((out3[0] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.source_leases[0], 1);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(unpack_source_lease(0), (0, false));
+        assert_eq!(unpack_source_lease(SOURCE_LEASE_DISCONTINUITY), (0, true));
+        assert_eq!(
+            unpack_source_lease(7 | SOURCE_LEASE_DISCONTINUITY),
+            (7, true)
+        );
     }
 
     #[test]

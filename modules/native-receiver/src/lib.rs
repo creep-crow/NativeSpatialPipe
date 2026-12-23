@@ -61,12 +61,16 @@ struct Route {
     first: Option<u64>,
     last_ns: u64,
     lease: u64,
+    discontinuity_pending: bool,
     dynamic_objects: u32,
     ever_dynamic: bool,
     submitted: u64,
     filtered: u64,
     unsupported: u64,
 }
+// High bit of the leased submission's source_lease signals a same-source
+// discontinuity on the first affected packet without changing source identity.
+const SOURCE_LEASE_DISCONTINUITY: u64 = 1 << 63;
 // One coherent per-route observation, reusing the existing property validation
 // pass. Microsecond QPC time leaves room for all 160 dynamic objects and a seen
 // bit; even u64::MAX nanoseconds fits without timestamp wraparound.
@@ -188,15 +192,6 @@ impl PriorityRoutes {
             (d.count, payload)
         }
     }
-    fn bump_lease_on_backpressure(&mut self, slot: usize) -> Result<(), String> {
-        let lease = self.routes[slot]
-            .lease
-            .checked_add(1)
-            .ok_or("Route lease exhausted")?;
-        self.routes[slot].lease = lease;
-        self.live.leases[slot].store(lease, Ordering::Release);
-        Ok(())
-    }
     // Slot zero is reserved for the first dynamic stream (the primary telemetry
     // route). Static-only streams use the other prewarmed pipelines.
     fn select(
@@ -301,6 +296,9 @@ impl PriorityRoutes {
             }
             // Keep lane submission order while changing source identity.
             let lease = old.lease.checked_add(1).ok_or("Route lease exhausted")?;
+            if lease & SOURCE_LEASE_DISCONTINUITY != 0 {
+                return Err("Route lease exhausted".into());
+            }
             self.routes[slot] = Route {
                 lease,
                 submitted: old.submitted,
@@ -322,6 +320,7 @@ impl PriorityRoutes {
         {
             self.live.discontinuities.fetch_add(1, Ordering::Relaxed);
             self.live.resync_count.fetch_add(1, Ordering::Relaxed);
+            self.routes[slot].discontinuity_pending = true;
         }
         if old.block.is_some() && d.capture_qpc_ns < old.last_ns {
             return Err("Source clock moved backwards".into());
@@ -719,13 +718,19 @@ fn run(
                         Submission::Leased(_) => route.submitted,
                         Submission::Plain(_) | Submission::Timed(_) => d.sequence,
                     };
+                    let submit_lease = match submit {
+                        Submission::Leased(_) if route.discontinuity_pending => {
+                            route.lease | SOURCE_LEASE_DISCONTINUITY
+                        }
+                        _ => route.lease,
+                    };
                     (
                         route.block.unwrap(),
                         routes.pipelines[slot],
                         submit_sequence,
                         keep,
                         Some(slot),
-                        route.lease,
+                        submit_lease,
                         count,
                         bytes.as_ptr(),
                         bytes.len(),
@@ -796,7 +801,7 @@ fn run(
                         if matches!(submit, Submission::Leased(_))
                             && let Some(slot) = route_slot
                         {
-                            routes.bump_lease_on_backpressure(slot)?;
+                            routes.routes[slot].discontinuity_pending = true;
                         }
                     }
                     stats.block = Some(block);
@@ -813,6 +818,7 @@ fn run(
                 if should_submit && let Some(slot) = route_slot {
                     let routes = stats.routes.as_mut().unwrap();
                     routes.routes[slot].submitted += 1;
+                    routes.routes[slot].discontinuity_pending = false;
                     if let Some(shapes) = &routes.live.packet_shapes {
                         let dynamic = u64::from(routes.routes[slot].dynamic_objects);
                         let bed = u64::from(submit_count) - dynamic;
@@ -1758,9 +1764,10 @@ mod tests {
     }
 
     #[test]
-    fn leased_priority_mode_bumps_lease_on_backpressure_and_keeps_submitted_contiguous() {
+    fn leased_priority_mode_signals_backpressure_and_upstream_gaps_without_bumping_lease() {
         struct LeasedSink {
             calls: AtomicU64,
+            drop_call: Option<u64>,
             attempts: std::sync::Mutex<Vec<(u64, u64, i32)>>,
         }
         unsafe extern "C" fn stub_leased(
@@ -1774,79 +1781,112 @@ mod tests {
         ) -> i32 {
             let sink = unsafe { &*(ctx as *const LeasedSink) };
             let n = sink.calls.fetch_add(1, Ordering::Relaxed);
-            let rc = if n == 1 { -2 } else { 0 };
+            let rc = if sink.drop_call == Some(n) { -2 } else { 0 };
             sink.attempts.lock().unwrap().push((seq, lease, rc));
             rc
         }
 
-        let mut ring = vec![0u8; RING];
-        let header_words = [0x3150534eu32, 1, CAP as u32, SLOT as u32];
-        for (i, word) in header_words.iter().enumerate() {
-            ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-        }
-        for (idx, seq) in [0u64, 1, 2, 3].into_iter().enumerate() {
-            let base = 16 + (idx % CAP) * SLOT;
-            let time = 100 + idx as u64 * 10;
-            let hdr = format!(
-                r#"{{"block":"0x123","sequence":{seq},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
+        let run_case = |seqs: &[u64], drop_call: Option<u64>| {
+            let mut ring = vec![0u8; RING];
+            let header_words = [0x3150534eu32, 1, CAP as u32, SLOT as u32];
+            for (i, word) in header_words.iter().enumerate() {
+                ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+            }
+            for (idx, &seq) in seqs.iter().enumerate() {
+                let base = 16 + (idx % CAP) * SLOT;
+                let time = 100 + idx as u64 * 10;
+                let hdr = format!(
+                    r#"{{"block":"0x123","sequence":{seq},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
+                );
+                let payload_len = 32 + 480 * 4;
+                ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
+                ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+                ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr.as_bytes());
+                let payload_base = base + 12 + HEADER;
+                ring[payload_base + 4..payload_base + 8].copy_from_slice(&480u32.to_le_bytes());
+                ring[payload_base + 8..payload_base + 12].copy_from_slice(&1u32.to_le_bytes());
+                let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
+                ready.store(1, Ordering::Release);
+            }
+
+            let sink = LeasedSink {
+                calls: AtomicU64::new(0),
+                drop_call,
+                attempts: std::sync::Mutex::new(Vec::new()),
+            };
+            let mut pool = [0usize; 16];
+            pool[0] = std::ptr::from_ref(&sink) as usize;
+            pool[1] = pool[0] + 1;
+            let mut routes = PriorityRoutes::new(pool, 2, 1_000_000);
+            routes.submit_all = true;
+            routes.allow_recycling = true;
+            let mut init_stats = Statistics::new();
+            init_stats.routes = Some(routes);
+
+            let map = Arc::new(Mapping {
+                handle: 0,
+                event: 0,
+                view: ring.as_ptr() as usize,
+            });
+            let received = Arc::new(AtomicU64::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let stats = run(
+                Arc::new(AtomicI32::new(-1)),
+                Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+                map,
+                Arc::new(AtomicBool::new(true)),
+                received.clone(),
+                failed.clone(),
+                pool[0],
+                Submission::Leased(stub_leased),
+                480,
+                1_000_000_000,
+                false,
+                false,
+                init_stats,
             );
-            let payload_len = 32 + 480 * 4;
-            ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
-            ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
-            ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr.as_bytes());
-            let payload_base = base + 12 + HEADER;
-            ring[payload_base + 4..payload_base + 8].copy_from_slice(&480u32.to_le_bytes());
-            ring[payload_base + 8..payload_base + 12].copy_from_slice(&1u32.to_le_bytes());
-            let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
-            ready.store(1, Ordering::Release);
-        }
-
-        let sink = LeasedSink {
-            calls: AtomicU64::new(0),
-            attempts: std::sync::Mutex::new(Vec::new()),
+            assert!(stats.error.is_none(), "unexpected error: {:?}", stats.error);
+            assert!(!failed.load(Ordering::Acquire));
+            assert_eq!(received.load(Ordering::Acquire), seqs.len() as u64);
+            let attempts = sink.attempts.lock().unwrap().clone();
+            (stats, attempts)
         };
-        let mut pool = [0usize; 16];
-        pool[0] = std::ptr::from_ref(&sink) as usize;
-        pool[1] = pool[0] + 1;
-        let mut routes = PriorityRoutes::new(pool, 2, 1_000_000);
-        routes.submit_all = true;
-        routes.allow_recycling = true;
-        let mut init_stats = Statistics::new();
-        init_stats.routes = Some(routes);
 
-        let map = Arc::new(Mapping {
-            handle: 0,
-            event: 0,
-            view: ring.as_ptr() as usize,
-        });
-        let received = Arc::new(AtomicU64::new(0));
-        let failed = Arc::new(AtomicBool::new(false));
-        let stats = run(
-            Arc::new(AtomicI32::new(-1)),
-            Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
-            map,
-            Arc::new(AtomicBool::new(true)),
-            received.clone(),
-            failed.clone(),
-            pool[0],
-            Submission::Leased(stub_leased),
-            480,
-            1_000_000_000,
-            false,
-            false,
-            init_stats,
-        );
-        assert!(stats.error.is_none(), "unexpected error: {:?}", stats.error);
-        assert!(!failed.load(Ordering::Acquire));
-        assert_eq!(received.load(Ordering::Acquire), 4);
+        // 1. -2 backpressure drop keeps route.lease at 1 and flags only the first affected packet.
+        let (stats, attempts) = run_case(&[0, 1, 2, 3, 4], Some(2));
         assert_eq!(stats.backpressure_drops.load(Ordering::Acquire), 1);
         let routes = stats.routes.as_ref().unwrap();
-        assert_eq!(routes.routes[0].submitted, 3);
-        assert_eq!(routes.routes[0].lease, 2);
-        assert_eq!(routes.live.leases[0].load(Ordering::Acquire), 2);
+        assert_eq!(routes.routes[0].submitted, 4);
+        assert_eq!(routes.routes[0].lease, 1);
+        assert_eq!(routes.live.leases[0].load(Ordering::Acquire), 1);
         assert_eq!(
-            *sink.attempts.lock().unwrap(),
-            vec![(0, 1, 0), (1, 1, -2), (1, 2, 0), (2, 2, 0)]
+            attempts,
+            vec![
+                (0, 1, 0),
+                (1, 1, 0),
+                (2, 1, -2),
+                (2, 1 | SOURCE_LEASE_DISCONTINUITY, 0),
+                (3, 1, 0),
+            ]
+        );
+
+        // 2. Upstream d.sequence gap reaches leased rendering even when route.submitted is contiguous.
+        let (stats, attempts) = run_case(&[0, 1, 5, 6], None);
+        assert_eq!(stats.backpressure_drops.load(Ordering::Acquire), 0);
+        let routes = stats.routes.as_ref().unwrap();
+        assert_eq!(routes.routes[0].submitted, 4);
+        assert_eq!(routes.routes[0].lease, 1);
+        assert_eq!(routes.live.leases[0].load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            attempts,
+            vec![
+                (0, 1, 0),
+                (1, 1, 0),
+                (2, 1 | SOURCE_LEASE_DISCONTINUITY, 0),
+                (3, 1, 0),
+            ]
         );
     }
     #[test]
