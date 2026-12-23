@@ -1388,7 +1388,7 @@
       "path": "modules/fsa-integration/Build-Integration.ps1",
       "sourcePath": "modules/fsa-integration/Build-Integration.ps1",
       "sourceSha256": "30bf81e24dcea3eabcf8fb9f80e91ea809f2f5073342aef285afdb44b8fbeebe",
-      "sha256": "ff71f72c9baf2065bad879b0d79df7137d4935e9cc1f0a07a868cfb84b2f3173",
+      "sha256": "c7d94aabe01be08aa9eae66892e033bac9fd92674b55f7f9dd50244d76f08a5e",
       "adaptations": [
         "Omit private enumeration builder and local installation default"
       ]
@@ -1547,7 +1547,7 @@
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "cea2ba748d55af5863f0d2e97b1bc29c19a418ea5f912eef89e175d23277a704"
+      "sha256": "412c4368b40cfe115d15e7eaed5661521100e02c08ff7ddb1edd2bd30c1de6b5"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1571,7 +1571,7 @@
       "path": "modules/fsa-integration/native/fluent_menu.c",
       "sourcePath": "modules/fsa-integration/native/fluent_menu.c",
       "sourceSha256": "02456bbc0e6ae7af889ed809fbf96bdc04ba0f18d8e5c847aabb900b9ec5cf51",
-      "sha256": "ac4c34892c42def536839fab85ee788c53b18e407130e39dc87a7a50b6b4e8b1",
+      "sha256": "906076adbf0f0c3513c7a5da1dc1ff36902445a5a9522a305cc73ddbd9be0787",
       "adaptations": [
         "Public submenu exposes only native HT support"
       ]
@@ -1592,13 +1592,13 @@
       "path": "modules/fsa-integration/native/language.h",
       "sourcePath": "modules/fsa-integration/native/language.h",
       "sourceSha256": "e4b0a9604397e51dbd5fa845e7462d1c7de3e5045538d98cbac89e2888f7529a",
-      "sha256": "8d29d0b93e6f1ae2d614c5c45ee615d35d774484d2cf221859cecbb5921d2002"
+      "sha256": "73a8de064bd31f53b09f3f4c7495f7d087c93f1ae25c101a13cac3c7df323ecc"
     },
     {
       "path": "modules/fsa-integration/native/language_test.c",
       "sourcePath": "modules/fsa-integration/native/language_test.c",
       "sourceSha256": "facf126792eb2080cdf2b8d44be4e068feb95c388cfb38682aeea4953b05d44a",
-      "sha256": "c9302273389b451468360decb04439734640fa53c0d141e940032417f191d473"
+      "sha256": "ea6b91e79d63ac702367a721c379e29932cb2c37bec0a1f7a79e4d211bb2302c"
     },
     {
       "path": "modules/fsa-integration/native/main.c",
@@ -1610,13 +1610,13 @@
       "path": "modules/fsa-integration/native/material_test.c",
       "sourcePath": "modules/fsa-integration/native/material_test.c",
       "sourceSha256": "da3880838aaed262757cc5ca45ebd214b86f1151daadb70f3b43af3db080e6af",
-      "sha256": "da3880838aaed262757cc5ca45ebd214b86f1151daadb70f3b43af3db080e6af"
+      "sha256": "b1fda297e3d0f184520326efa524abc76a9bcc254dcc49f76ef94478c809023a"
     },
     {
       "path": "modules/fsa-integration/native/menu_visibility_test.c",
       "sourcePath": "modules/fsa-integration/native/menu_visibility_test.c",
       "sourceSha256": "5082fca3361f9c9d65bc2b89c16a980eb12f6fba0db86e2a897cbaf7c1363309",
-      "sha256": "8e26d987fb9f225cd9219a6efea5f83e75011c2de9c3b144388be9818d0f2809",
+      "sha256": "2553c277e941e566813f3ae79c8accbdc436e4a1317cb11b0c179cb214549cc1",
       "adaptations": [
         "Verify public HT-only submenu and availability states"
       ]
@@ -1697,7 +1697,7 @@
       "path": "modules/fsa-integration/native/popup_test.c",
       "sourcePath": "modules/fsa-integration/native/popup_test.c",
       "sourceSha256": "0f6b0b6cff06a40ebbd2534875ee256ee561219a193a7ec8cb37aa8820505bdd",
-      "sha256": "c250cb09a62e8e117e10a62ebe955d1b4c2976b44b41e4af9171b6697e2247d5"
+      "sha256": "a98bee55f75d86714ad6b74eb64bd6e5356d0b4ea207563212d2cf9ca8b50f9c"
     },
     {
       "path": "modules/fsa-integration/native/profile_store.h",
@@ -4753,7 +4753,7 @@
     },
     {
       "path": "modules/visualization-frontend/README.md",
-      "sha256": "efe8c7598422d81fe60c6c1bb34ccd0b1b350c2d148aef0cdbe7242ad36f4204",
+      "sha256": "5966a3ba471e37724beb1701e5886c3e6fe8203074f5e4f5e943f2d72dd30d5e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -4761,13 +4761,13 @@
       "path": "modules/visualization-frontend/a11y.js",
       "sourcePath": "modules/visualization-frontend/a11y.js",
       "sourceSha256": "73958e04da87b190955a6871edc55998ef672b134f2f97974d9336dacb83d74e",
-      "sha256": "73958e04da87b190955a6871edc55998ef672b134f2f97974d9336dacb83d74e"
+      "sha256": "e5d08bb32e7e5c95770887a0fcd17d3a5cdf882f91b97027470ae6b702109087"
     },
     {
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "32cfd63ae897268e5c01fbcaa6003eefc6d0bc394e293ff150ac3e2ddfbab4e6"
+      "sha256": "9783de77036eb2595700f9d5611b1afa1324e1f900dd0d3cbd3fa5ec73209112"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4803,7 +4803,7 @@
       "path": "modules/visualization-frontend/configuration-model.js",
       "sourcePath": "modules/visualization-frontend/configuration-model.js",
       "sourceSha256": "3000996c39c9d8f35cded181654ec78c5a5de47b1cde2506109e588919b1ecbd",
-      "sha256": "9bdb35c2b95ced33eca4968e572383c83de7870db8a8cda00b9666b7f7e36e06"
+      "sha256": "7de29c2931bf068f7b5708f29ec8d8a669c1047792d9c5b3226dfe0e800aa915"
     },
     {
       "path": "modules/visualization-frontend/configuration.css",
@@ -4815,19 +4815,19 @@
       "path": "modules/visualization-frontend/configuration.html",
       "sourcePath": "modules/visualization-frontend/configuration.html",
       "sourceSha256": "d5e7eda51e6737fbb52919c5bec0daf76c4467eb6e7ff74f86b1126794548cf7",
-      "sha256": "383833a440ceb25daca243acb9917675efea5edc3aaec0928125c797b28fd08b"
+      "sha256": "4bb9409fa6ab42ab19f8a33c4604cf36373afb8d7761a64765ca47b825637b5f"
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "534ef323c7fc9296be1df80dff4138a0d23167066f0061ce9de18afdc69de16c"
+      "sha256": "aa971b74cd706b4d7f7002da6675460e0a141932a094718ea712f2a7523975a0"
     },
     {
       "path": "modules/visualization-frontend/data.js",
       "sourcePath": "modules/visualization-frontend/data.js",
       "sourceSha256": "6d8ccb5e4313eabcb92c92cdb4091a5003e11afd0e71183d0a02a9c95e2ad211",
-      "sha256": "1d1f2ce8e1ceaf8418910b2205b1d1589a1d52d5446008bb7ea902b898dccef5"
+      "sha256": "2830e2df67661b8e7c4fd9db18f30950914bdd3947eb47325cca9d5de05d2586"
     },
     {
       "path": "modules/visualization-frontend/diagnostics.js",
@@ -4842,22 +4842,22 @@
       "sha256": "b5973b6061fa8ee6c506e8c7452c322aab1783281f74d26193e14ad062df918e"
     },
     {
-      "path": "modules/visualization-frontend/i18n-en.js",
-      "sourcePath": "modules/visualization-frontend/i18n-en.js",
-      "sourceSha256": "ef15e0f30782f11c88d5035effb09c890b0eb90cc7f0bc1d7c725c90ace45839",
-      "sha256": "c7375ffd42df66d91d15879184792f228105e204e8ebd0f179b03fc2aa441027"
+      "path": "modules/visualization-frontend/i18n-messages.js",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "bef4c47685517512f2aa365eb9932aeac25f01b6824430c0c6955500615fa834"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
       "sourcePath": "modules/visualization-frontend/i18n.js",
       "sourceSha256": "3e1b0e0dce3ab571bb08b8d5b6a69035aab962759e8d8f778226c640a78c6120",
-      "sha256": "3e1b0e0dce3ab571bb08b8d5b6a69035aab962759e8d8f778226c640a78c6120"
+      "sha256": "0bccddfb781332a5f16113134dff05e3dc2d68e87f145f5c8ce7553b70acc48c"
     },
     {
       "path": "modules/visualization-frontend/index.html",
       "sourcePath": "modules/visualization-frontend/index.html",
       "sourceSha256": "2ad9e0c017d16a9a2987a5062a0feff3c0c90e3d3a9c6cc2283a70469e4762d2",
-      "sha256": "15245d7d9fd08e71a0ec455867795c5603592fd4f629f50b940d050915392186"
+      "sha256": "829162c68a40ccbd45e820854791bec3c64291d7c7845dc69375512ddf4d8c87"
     },
     {
       "path": "modules/visualization-frontend/layout-presets.js",
@@ -4893,7 +4893,7 @@
       "path": "modules/visualization-frontend/navigation-scenarios.js",
       "sourcePath": "modules/visualization-frontend/navigation-scenarios.js",
       "sourceSha256": "9300100c4b1c5a5a4dd745e27b734e36a5b02a002b189e118f425143eaa4ce86",
-      "sha256": "9300100c4b1c5a5a4dd745e27b734e36a5b02a002b189e118f425143eaa4ce86"
+      "sha256": "ab47f2c1efffb46c9b06350b5672ced5772351ab0371f3f2aa05baaa9642a9f2"
     },
     {
       "path": "modules/visualization-frontend/navigation-sparse.js",
@@ -4911,7 +4911,7 @@
       "path": "modules/visualization-frontend/navigation.js",
       "sourcePath": "modules/visualization-frontend/navigation.js",
       "sourceSha256": "0a3223dd77ea3ac2ae42606d063ac45e6f74abc9416e0da303e41ef2719a2eb3",
-      "sha256": "0a3223dd77ea3ac2ae42606d063ac45e6f74abc9416e0da303e41ef2719a2eb3"
+      "sha256": "8e885203a9d6425a1a432a559c35de2384011120bb658e4d4a26e8dde2af38fe"
     },
     {
       "path": "modules/visualization-frontend/package.json",
@@ -4932,7 +4932,7 @@
       "path": "modules/visualization-frontend/replay.js",
       "sourcePath": "modules/visualization-frontend/replay.js",
       "sourceSha256": "6bba58401eb388e8bafa4d8388c63b0160fc1c89eeb305801d9100045cede54d",
-      "sha256": "6bba58401eb388e8bafa4d8388c63b0160fc1c89eeb305801d9100045cede54d"
+      "sha256": "ac9ed3446310568943c6e43ef9ca579c323788f878081bcf6458d79fe25eaa64"
     },
     {
       "path": "modules/visualization-frontend/schema.json",
@@ -4968,7 +4968,7 @@
       "path": "modules/visualization-frontend/test-a11y.js",
       "sourcePath": "modules/visualization-frontend/test-a11y.js",
       "sourceSha256": "578e39ea0adc96c35b9f1c43170ab2bec73b44886c6f4a1ad9898d089e8e589c",
-      "sha256": "d8c6c63bbc34fb8fb9ffee5f05579ae41e7a631a041318c3d72e05ffff55c397"
+      "sha256": "7170efaad004c6d7230e16b8f6220cc76c98b72f92cf3d7a6441c4bbf3ef7668"
     },
     {
       "path": "modules/visualization-frontend/test-cloud-field.js",
@@ -4980,7 +4980,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "157904ebe6d1a5279e0d453ace56161ccc57d3353e6acce549c22d4c7171db72"
+      "sha256": "28d0c6e283bffa25d61ce7e2b5b6274595307955989b84a3714328ff1fd1f074"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -4996,13 +4996,13 @@
       "path": "modules/visualization-frontend/test-data.js",
       "sourcePath": "modules/visualization-frontend/test-data.js",
       "sourceSha256": "89d4d2e024ab5c1f487982e3346ddde812c558bb84d6f4cf30fed774bc986e3d",
-      "sha256": "bf5183e2a12a45185d3f954c123c1f4ea0b2ffab55e8b19ddeb81d47e1106430"
+      "sha256": "d0c471d2b8d9b65ba615f6494f428fcde9883747458d69ef53592bfb793c0843"
     },
     {
       "path": "modules/visualization-frontend/test-i18n.js",
       "sourcePath": "modules/visualization-frontend/test-i18n.js",
       "sourceSha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370",
-      "sha256": "0bdb3725c1429641c1035b19992cb1781619cc20fbb46fa34cae6464f4f6f89a"
+      "sha256": "1e5911d170f8f4d140f2fbd1e0307ac52b545b75f09c6f6afcae113633b18b89"
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
@@ -5146,7 +5146,7 @@
       "path": "modules/visualization-frontend/voice-labels.js",
       "sourcePath": "modules/visualization-frontend/voice-labels.js",
       "sourceSha256": "8d7a5a6dcdae3fccc5770845af98563384a00952ac2d7c230be43067b95e310a",
-      "sha256": "8d7a5a6dcdae3fccc5770845af98563384a00952ac2d7c230be43067b95e310a"
+      "sha256": "d15c1e472dfddd3a96af7e3da2e9140fd8268de1b427379322ae005a1fc54e9f"
     },
     {
       "path": "modules/visualization-frontend/voice-visual.js",
