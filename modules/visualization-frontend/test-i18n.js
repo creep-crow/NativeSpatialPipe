@@ -116,6 +116,24 @@ assert.equal(t('app.inspector.clipSnapshots', {}, 'zh'), '削波快照');
 assert.equal(t('common.unavailable', {}, 'en'), 'Unavailable');
 assert.equal(t('common.unavailable', {}, 'zh'), '不可用');
 
+// Parameterized DSP preset switcher templates across EN and ZH
+assert.equal(t('config.preset.optionLive', {name: 'Daytime 7.1.4'}, 'en'), 'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+assert.equal(t('config.preset.optionLive', {name: 'Daytime 7.1.4'}, 'zh'), 'Daytime 7.1.4（实时 DSP · 0 丢帧）');
+assert.equal(t('config.preset.optionRestart', {name: 'Studio Headphone'}, 'en'), 'Studio Headphone (Requires session restart)');
+assert.equal(t('config.preset.optionRestart', {name: 'Studio Headphone'}, 'zh'), 'Studio Headphone（需重启会话）');
+assert.equal(t('config.preset.abToggleTarget', {name: 'Late-Night Limiter'}, 'en'), 'A/B Toggle (Late-Night Limiter)');
+assert.equal(t('config.preset.abToggleTarget', {name: 'Late-Night Limiter'}, 'zh'), 'A/B 切换 (Late-Night Limiter)');
+assert.equal(t('config.preset.loadFailed', {error: 'HTTP 500'}, 'en'), 'Failed to load presets: HTTP 500');
+assert.equal(t('config.preset.loadFailed', {error: 'HTTP 500'}, 'zh'), '预设列表读取失败：HTTP 500');
+assert.equal(
+  t('config.preset.liveFailed', {error: 'NoDspPipelineAvailable'}, 'en'),
+  'Preset saved to playback.json, but live DSP reload failed: NoDspPipelineAvailable.',
+);
+assert.equal(
+  t('config.preset.liveFailed', {error: 'NoDspPipelineAvailable'}, 'zh'),
+  '预设已保存至 playback.json，但实时 DSP 应用失败：NoDspPipelineAvailable。',
+);
+
 // 5. Active language switching via setLanguage/getLanguage
 const previousLanguage = getLanguage();
 setLanguage('zh');

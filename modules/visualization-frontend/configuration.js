@@ -294,10 +294,11 @@ function renderPresetBar(){
     const option=document.createElement('option');
     option.value=item.name;
     option.dataset.i18nPreserve='';
-    let suffix='';
-    if(sessionRunning&&item.liveCompatible===true)suffix=` (${t('config.preset.badgeLive')})`;
-    else if(sessionRunning&&item.liveCompatible===false)suffix=` (${t('config.preset.badgeRestart')})`;
-    option.textContent=item.name+suffix;
+    option.textContent=sessionRunning&&item.liveCompatible===true
+     ?t('config.preset.optionLive',{name:item.name})
+     :sessionRunning&&item.liveCompatible===false
+      ?t('config.preset.optionRestart',{name:item.name})
+      :item.name;
     select.append(option);
    }
    if(!presets.some(item=>item.name===selectedPresetName)){

@@ -5,6 +5,7 @@ import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {hasStructuralChanges} from './configuration-model.js';
+import {setLanguage} from './i18n.js';
 function normalizeWindowsPath(value){
  return String(value??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 }
@@ -145,6 +146,10 @@ globalThis.fetch=async(url,options={})=>{
      pendingConfigurationRevision=currentRevision;
      dspReloadError=null;
      body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'live-pending',appliedLive:false,pendingLive:true,requiresRestart:false,liveCompatible:true,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
+    }else if(presetActivateMode==='failed'){
+     pendingConfigurationRevision=null;
+     dspReloadError='NoDspPipelineAvailable';
+     body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'live-failed',appliedLive:false,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
     }else{
      activeConfigurationRevision=currentRevision;
      pendingConfigurationRevision=null;
@@ -816,10 +821,20 @@ try{
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
  assert.equal(presetStore.has('Studio Headphone'),true);
  assert.equal(element('presetSelect').value,'Studio Headphone');
+ assert.equal(element('presetSelect').children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+ assert.equal(element('presetSelect').children.find(o=>o.value==='Studio Headphone').textContent,'Studio Headphone (Requires session restart)');
  assert.equal(element('applyPreset').dataset.restartRequired,'true');
  assert.equal(element('applyPreset').textContent,'Save for Next Session');
  assert.equal(element('presetHint').dataset.tone,'warn');
+ // Live reload failure preserves dynamic {error} parameter in EN.
+ presetActivateMode='failed';
+ element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(element('result').textContent,'Preset saved to playback.json, but live DSP reload failed: NoDspPipelineAvailable.');
+ presetActivateMode='applied';
  // Activating structural preset writes playback.json and informs user to restart via FSA.
+ element('presetSelect').value='Studio Headphone';element('presetSelect').listeners.change();
  await element('applyPreset').onclick();
  assert.equal(playback.driver,'asio:{other-driver}');
  assert.equal(element('dirtyState').dataset.tone,'warn');
@@ -832,5 +847,49 @@ try{
  // Backend tab hides Preset Switcher Bar.
  await element('backendTab').onclick();
  assert.equal(element('presetBar').hidden,true);
- console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, preset switcher bar, and backend tab');
-}finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
+ // Verify Chinese (zh) language setting across configuration form and Preset Switcher Bar.
+ setLanguage('zh');
+ playback={renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',channelOrder:'olr',sampleRate:48000,master:1,positionMapping:{mode:'scaled',reference:1},outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}};
+ currentRevision='fixture-zh-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await element('playbackTab').onclick();
+ assert.ok(preview().textContent.startsWith('声道排列：L → R → C → LFE'));
+ assert.ok(preview().textContent.includes('L → 第 1 路'));
+ input('master').value='0.85';input('master').listeners.input();
+ assert.equal(element('dirtyState').textContent,'有未保存修改');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(element('dirtyState').textContent,'已保存，未自动应用');
+ // Re-import structural preset under zh and verify parameterized option labels, buttons, hints, A/B target, and status messages.
+ element('importPresetFile').files=[{name:'Studio Headphone.json',text:async()=>structuralJson}];
+ await element('importPresetFile').listeners.change({target:element('importPresetFile')});
+ assert.equal(element('result').textContent,'预设已导入并保存。');
+ assert.equal(element('presetSelect').children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4（实时 DSP · 0 丢帧）');
+ assert.equal(element('presetSelect').children.find(o=>o.value==='Studio Headphone').textContent,'Studio Headphone（需重启会话）');
+ assert.equal(element('applyPreset').textContent,'保存供下次会话');
+ assert.equal(element('presetHint').textContent,'所选预设包含结构性变更，将保存至 playback.json 供下次会话通过 FSA 重启生效。');
+ element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
+ assert.equal(element('applyPreset').textContent,'应用预设');
+ assert.equal(element('presetHint').textContent,'所选预设与当前运行会话兼容，可实时切换且不中断音频。');
+ await element('applyPreset').onclick();
+ assert.equal(element('dirtyState').textContent,'已实时应用到当前会话（0 丢帧）');
+ assert.equal(element('result').textContent,'预设已实时应用到当前会话（0 丢帧）。');
+ element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(element('abTogglePreset').textContent,'A/B 切换 (Daytime 7.1.4)');
+ // Confirm prompt and live-reload failure preserve Chinese copy and dynamic {error} parameter.
+ let lastConfirmPrompt='';
+ globalThis.confirm=msg=>{lastConfirmPrompt=msg;return false;};
+ input('master').value='0.52';input('master').listeners.input();
+ await element('abTogglePreset').onclick();
+ assert.equal(lastConfirmPrompt,'放弃未保存的修改并应用所选预设？');
+ globalThis.confirm=()=>true;
+ presetActivateMode='failed';
+ await element('abTogglePreset').onclick();
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(element('result').textContent,'预设已保存至 playback.json，但实时 DSP 应用失败：NoDspPipelineAvailable。');
+ presetActivateMode='applied';
+ element('presetSelect').value='Studio Headphone';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(element('dirtyState').textContent,'预设已保存，需通过 FSA 重启会话生效');
+ assert.equal(element('result').textContent,'所选预设包含结构性变更，已保存至 playback.json，请通过 FSA 重启会话后生效。');
+ console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
+}finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
