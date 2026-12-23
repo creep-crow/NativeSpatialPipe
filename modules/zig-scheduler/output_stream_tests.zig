@@ -89,6 +89,9 @@ test "stream reports configured timing without owning sample processing" {
     var config = @import("output_processing.zig").Config{ .master = 0.5 };
     config.delay_frames[0] = 2;
     try value.configure(config);
-    try std.testing.expect(value.timing().tail_frames == 2);
+    const timing = value.timing();
+    try std.testing.expectEqual(@as(u32, 2), timing.calibration_max_frames);
+    try std.testing.expectEqual(@as(u32, 48), timing.lookahead_frames);
+    try std.testing.expectEqual(@as(u32, 50), timing.tail_frames);
     try std.testing.expect(!value.snapshot().dsp_bypassed);
 }

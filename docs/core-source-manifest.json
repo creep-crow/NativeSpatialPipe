@@ -5393,7 +5393,7 @@
       "path": "modules/zig-scheduler/output_stream_tests.zig",
       "sourcePath": "modules/zig-scheduler/output_stream_tests.zig",
       "sourceSha256": "f730059c163322157cb9815a58c00b9b15d21b5a016d575e31a07fd4f7236e46",
-      "sha256": "faf8ace405eed0025d96d8558e349e20a4186caa60be8303deea55d3d6dd5f14"
+      "sha256": "11eae84886c2ce58c1bc28f1ed7eac07eb1f32148b3f68ca2c1d23c773ad337a"
     },
     {
       "path": "modules/zig-scheduler/pcm_capture.zig",
