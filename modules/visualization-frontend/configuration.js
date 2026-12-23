@@ -6,8 +6,8 @@ const $=id=>document.getElementById(id);
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null;
 let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null;
 let registeredDrivers=[],lastStatus=null;
-let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false;
-let editGeneration=0,tabGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
+let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
+let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
 const openDisclosures=new Set();
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
 const errorGuidance={
@@ -227,6 +227,7 @@ function updateSyncStatus(){
  }
 }
 function updateActionButtons(){
+ if($('save'))$('save').disabled=loading||presetBusy||writeBusy||!loaded;
  const saveApply=$('saveApply');
  if(saveApply){
   if(id!=='playback'){saveApply.hidden=true;saveApply.disabled=true;}
@@ -237,7 +238,7 @@ function updateActionButtons(){
     try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
    }
    saveApply.dataset.structural=String(structural);
-   saveApply.disabled=loading||!loaded||(sessionRunning&&structural);
+   saveApply.disabled=loading||presetBusy||writeBusy||!loaded||(sessionRunning&&structural);
    if(sessionRunning&&structural){
     saveApply.setAttribute('title',translate('检测到结构性变更，需仅保存并重启会话'));
     if(dirty){$('dirtyState').dataset.tone='warn';announceStatus($('dirtyState'),'检测到结构性变更，请仅保存并重启会话');}
@@ -292,27 +293,28 @@ function renderPresetBar(){
    }
    select.value=selectedPresetName;
   }
-  select.disabled=loading||presetBusy||presets.length===0;
+  select.disabled=loading||presetBusy||writeBusy||presets.length===0;
  }
+ const busy=loading||presetBusy||writeBusy;
  const sel=selectedPreset();
  const restartRequired=Boolean(sessionRunning&&sel&&sel.liveCompatible===false);
  const applyBtn=$('applyPreset');
  if(applyBtn){
   applyBtn.dataset.restartRequired=String(restartRequired);
   applyBtn.textContent=translate(restartRequired?'保存供下次会话':'应用预设');
-  applyBtn.disabled=loading||presetBusy||!sel||sel.valid===false;
+  applyBtn.disabled=busy||!sel||sel.valid===false;
  }
  const abTarget=previousPresetName&&previousPresetName!==activePresetName&&presets.some(item=>item.name===previousPresetName)?previousPresetName:null;
  const abBtn=$('abTogglePreset');
  if(abBtn){
-  abBtn.disabled=loading||presetBusy||!abTarget;
+  abBtn.disabled=busy||!abTarget;
   abBtn.textContent=abTarget?`${translate('A/B 切换')} (${abTarget})`:translate('A/B 切换');
  }
- if($('savePresetAs'))$('savePresetAs').disabled=loading||presetBusy||!working;
- if($('overwritePreset'))$('overwritePreset').disabled=loading||presetBusy||!sel||!working;
- if($('importPreset'))$('importPreset').disabled=loading||presetBusy||!loaded;
- if($('exportPreset'))$('exportPreset').disabled=loading||presetBusy||(!sel&&!working);
- if($('deletePreset'))$('deletePreset').disabled=loading||presetBusy||!sel;
+ if($('savePresetAs'))$('savePresetAs').disabled=busy||!working;
+ if($('overwritePreset'))$('overwritePreset').disabled=busy||!sel||!working;
+ if($('importPreset'))$('importPreset').disabled=busy||!loaded;
+ if($('exportPreset'))$('exportPreset').disabled=busy||(!sel&&!working);
+ if($('deletePreset'))$('deletePreset').disabled=busy||!sel;
  const hint=$('presetHint');
  if(hint){
   if(restartRequired){
@@ -353,7 +355,7 @@ async function loadPresets(preferredName=null){
  }
 }
 async function savePreset(name,configOverride=null,successText='预设已保存。',{overwrite=false,allowConfirmOverwrite=false}={}){
- if(loading||presetBusy)return false;
+ if(loading||presetBusy||writeBusy)return false;
  const trimmed=String(name??'').trim();
  if(!trimmed){message('请输入预设名称。',true);return false;}
  clearFieldErrors();
@@ -382,18 +384,24 @@ async function savePreset(name,configOverride=null,successText='预设已保存�
  }finally{presetBusy=false;renderPresetBar();}
 }
 async function activatePreset(name){
- if(id!=='playback'||!name||loading||presetBusy||!loaded)return;
+ if(id!=='playback'||!name||loading||presetBusy||writeBusy||!loaded)return;
  if((dirty||rawDirty)&&!confirm(translate('放弃未保存的修改并应用所选预设？')))return;
  const startTabGen=tabGeneration;
  const startEditGen=editGeneration;
+ const startWriteGen=++writeGeneration;
  const startRevision=loaded.revision;
  clearFieldErrors();
  presetBusy=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
  try{
   const activated=await api(presetUrl(name)+'/activate',{method:'POST',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:startRevision})});
   recordActivatedPreset(name);
-  const staleView=id!=='playback'||tabGeneration!==startTabGen;
+  const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   const newerEdits=editGeneration!==startEditGen;
+  if(!currentRequest){
+   if(activated.pendingLive)schedulePoll(250);
+   return;
+  }
+  loaded=activated;
   if(activated.appliedLive){
    sessionRunning=true;
    activeSessionRevision=activated.activeConfigurationRevision??activated.revision;
@@ -418,14 +426,13 @@ async function activatePreset(name){
    pendingSessionRevision=null;
    dspReloadError=null;
   }
-  if(staleView||newerEdits){
-   if(!staleView){
-    updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
-    await loadPresets();
-   }
+  if(newerEdits){
+   if(activated.path)$('fileInfo').textContent=translate('文件：')+' '+activated.path;
+   updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
+   await loadPresets();
    return;
   }
-  loaded=activated;working=prepare(activated.config,'playback');dirty=false;rawDirty=false;editGeneration++;
+  working=prepare(activated.config,'playback');dirty=false;rawDirty=false;editGeneration++;
   $('fileInfo').textContent=translate('文件：')+' '+activated.path;
   $('rawConfig').value=JSON.stringify(activated.config,null,2);
   render();
@@ -454,11 +461,11 @@ async function activatePreset(name){
   updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
   await loadPresets(name);
  }catch(error){
-  if(id==='playback'&&tabGeneration===startTabGen)applyValidationError(error);
- }finally{presetBusy=false;if(!loading)$('save').disabled=!loaded;updateActionButtons();}
+  if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
+ }finally{presetBusy=false;updateActionButtons();}
 }
 async function deleteSelectedPreset(){
- if(loading||presetBusy)return;
+ if(loading||presetBusy||writeBusy)return;
  const sel=selectedPreset();
  if(!sel)return;
  if(!confirm(translate('确认删除所选预设？')))return;
@@ -502,7 +509,7 @@ async function exportSelectedPreset(){
  }
 }
 async function importPresetFile(file){
- if(!file||loading||presetBusy)return;
+ if(!file||loading||presetBusy||writeBusy)return;
  try{
   const text=typeof file.text==='function'?await file.text():String(file.content??'');
   const parsed=JSON.parse(text);
@@ -807,7 +814,7 @@ function updateRoutePreview(){if(!routePreview)return;try{const value=collect();
 function collect(options){if(!working)throw Error('配置尚未加载');const value=structuredClone(working);for(const input of $('fields').querySelectorAll('[data-path]')){if(input.disabled)continue;const path=input.dataset.path;const kind=input.dataset.kind;if(path==='pcmCapture.enabled'&&!input.checked&&!value.pcmCapture)continue;setPath(value,path,kind==='checkbox'?input.checked:(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value));}return id==='playback'?finish(value,options):value;}
 async function load(next=id){
  if(loading)return;if((dirty||rawDirty)&&!confirm(translate('放弃未保存的修改，重新读取配置？')))return;
- tabGeneration++;editGeneration++;loading=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
+ tabGeneration++;editGeneration++;writeGeneration++;loading=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
  try{const value=await api('config/'+next);id=next;loaded=value;dirty=false;working=null;
   if(value.config&&typeof value.config==='object'&&!Array.isArray(value.config)){try{working=prepare(value.config,id);}catch{working=null;}}
   if(id==='playback'&&sessionRunning&&activeSessionRevision&&value.revision===activeSessionRevision){activePlaybackBaseline=structuredClone(value.config);}
@@ -826,15 +833,23 @@ async function load(next=id){
  }catch(error){applyValidationError(error);}finally{loading=false;$('save').disabled=!loaded;updateActionButtons();}
 }
 async function applyLive(){
- if(id!=='playback'||!loaded||loading||presetBusy)return;
+ if(id!=='playback'||!loaded||loading||presetBusy||writeBusy)return;
  const startTabGen=tabGeneration;
  const startEditGen=editGeneration;
+ const startWriteGen=++writeGeneration;
  clearFieldErrors();
- $('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
+ writeBusy=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
  try{
   if(rawDirty)throw Error('请先将修改的 JSON 应用到表单，再保存。');
   const config=collect();
   const applied=await api('dsp/apply',{method:'POST',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});
+  const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
+  const newerEdits=editGeneration!==startEditGen;
+  if(!currentRequest){
+   if(applied.pendingLive)schedulePoll(250);
+   return;
+  }
+  loaded=applied;
   if(applied.appliedLive){
    sessionRunning=true;
    activeSessionRevision=applied.activeConfigurationRevision??applied.revision;
@@ -856,11 +871,13 @@ async function applyLive(){
    pendingSessionRevision=null;
    dspReloadError=null;
   }
-  if(id!=='playback'||tabGeneration!==startTabGen||editGeneration!==startEditGen){
-   if(id==='playback'&&tabGeneration===startTabGen){updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);await loadPresets();}
+  if(newerEdits){
+   if(applied.path)$('fileInfo').textContent=translate('文件：')+' '+applied.path;
+   updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
+   await loadPresets();
    return;
   }
-  loaded=applied;working=prepare(applied.config,id);dirty=false;rawDirty=false;editGeneration++;
+  working=prepare(applied.config,id);dirty=false;rawDirty=false;editGeneration++;
   $('fileInfo').textContent=translate('文件：')+' '+applied.path;
   $('rawConfig').value=JSON.stringify(applied.config,null,2);
   if(applied.appliedLive){
@@ -883,8 +900,8 @@ async function applyLive(){
   updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
   await loadPresets();
  }catch(error){
-  if(id==='playback'&&tabGeneration===startTabGen)applyValidationError(error);
- }finally{if(!loading)$('save').disabled=!loaded;updateActionButtons();}
+  if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
+ }finally{writeBusy=false;updateActionButtons();}
 }
 if($('saveApply'))$('saveApply').onclick=applyLive;
 if($('presetSelect'))$('presetSelect').addEventListener('change',()=>{selectedPresetName=$('presetSelect').value;renderPresetBar();});
@@ -906,13 +923,29 @@ if($('exportPreset'))$('exportPreset').onclick=exportSelectedPreset;
 if($('importPreset'))$('importPreset').onclick=()=>{const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
 if($('importPresetFile'))$('importPresetFile').addEventListener('change',event=>{const file=event?.target?.files?.[0]??$('importPresetFile')?.files?.[0];if(file)return importPresetFile(file);});
 $('configForm').addEventListener('submit',async event=>{
- event.preventDefault();if(loading||presetBusy)return;clearFieldErrors();$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
+ event.preventDefault();if(loading||presetBusy||writeBusy||!loaded)return;
+ const targetId=id;
+ const startTabGen=tabGeneration;
+ const startEditGen=editGeneration;
+ const startWriteGen=++writeGeneration;
+ clearFieldErrors();writeBusy=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
  try{
   if(rawDirty)throw Error('请先将修改的 JSON 应用到表单，再保存。');
   const config=collect();
-  const saved=await api('config/'+id,{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});
-  loaded=saved;working=prepare(saved.config,id);dirty=false;editGeneration++;$('dirtyState').dataset.tone='saved';announceStatus($('dirtyState'),'已保存，未自动应用');$('fileInfo').textContent=translate('文件：')+' '+saved.path;$('rawConfig').value=JSON.stringify(saved.config,null,2);updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);if(id==='playback')await loadPresets();message('校验通过，已保存。'+(id==='playback'?'输出方式或 AoIP 参数修改后重启 FSA；其他配置下次会话读取。':'重启后端服务后加载。'));
- }catch(error){applyValidationError(error);}finally{$('save').disabled=false;updateActionButtons();}
+  const saved=await api('config/'+targetId,{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});
+  const currentRequest=id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
+  if(!currentRequest)return;
+  loaded=saved;
+  if(editGeneration!==startEditGen){
+   if(saved.path)$('fileInfo').textContent=translate('文件：')+' '+saved.path;
+   updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
+   if(targetId==='playback')await loadPresets();
+   return;
+  }
+  working=prepare(saved.config,targetId);dirty=false;editGeneration++;$('dirtyState').dataset.tone='saved';announceStatus($('dirtyState'),'已保存，未自动应用');$('fileInfo').textContent=translate('文件：')+' '+saved.path;$('rawConfig').value=JSON.stringify(saved.config,null,2);updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);if(targetId==='playback')await loadPresets();message('校验通过，已保存。'+(targetId==='playback'?'输出方式或 AoIP 参数修改后重启 FSA；其他配置下次会话读取。':'重启后端服务后加载。'));
+ }catch(error){
+  if(id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
+ }finally{writeBusy=false;updateActionButtons();}
 });
 $('playbackTab').onclick=()=>load('playback');$('backendTab').onclick=()=>load('backend');$('reload').onclick=()=>load();
 $('toJson').onclick=()=>{try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message('表单已同步到 JSON，尚未保存。');}catch(error){message(error.message,true);}};

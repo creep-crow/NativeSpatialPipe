@@ -73,7 +73,7 @@ globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;
 globalThis.setTimeout=(fn,delay=0)=>{const id=++timerSeq;activeTimers.set(id,{fn,delay});nextPoll=()=>{activeTimers.delete(id);return fn();};return id;};
 globalThis.clearTimeout=id=>{activeTimers.delete(id);};
 let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
-let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null;
+let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
 const presetStore=new Map();
 let presetSeq=0;
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
@@ -85,9 +85,10 @@ globalThis.fetch=async(url,options={})=>{
  else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
  else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback)}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
  else if(url.endsWith('/dsp/apply')){
-  liveApplies++;
   const request=JSON.parse(options.body);
-  assert.equal(request.revision,currentRevision);
+  if(holdNextLiveApply){const gate=holdNextLiveApply;holdNextLiveApply=null;await gate;}
+  if(request.revision!==currentRevision)return {ok:false,status:409,json:async()=>({error:'RevisionConflict'})};
+  liveApplies++;
   playback=request.config;
   currentRevision='fixture-revision-live-'+liveApplies;
   const running=sessionState==='running';
@@ -100,7 +101,9 @@ globalThis.fetch=async(url,options={})=>{
  else if(url.endsWith('/config/playback')){
   if(options.method==='PUT'){
    if(nextPutError){const err=nextPutError;nextPutError=null;return {ok:false,status:400,json:async()=>err};}
-   saves++;const request=JSON.parse(options.body);assert.equal(request.revision,currentRevision);playback=request.config;
+   const request=JSON.parse(options.body);
+   if(request.revision!==currentRevision)return {ok:false,status:409,json:async()=>({error:'RevisionConflict'})};
+   saves++;playback=request.config;
   }
   const detail=nextGetValidationDetail;nextGetValidationDetail=null;
   body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,validationError:detail?.code??null,validationErrorDetail:detail??null};
@@ -704,7 +707,8 @@ try{
  assert.equal(element('result').dataset.error,'true');
  assert.equal(input('master').value,'0.65');
  currentRevision=savedRevBeforeStale;
- // Delayed activation must not clobber newer edits made while the request is in flight.
+ // Delayed activation must not clobber newer edits made while the request is in flight,
+ // and must advance the server revision baseline so an immediate Save succeeds.
  let releaseEditGate;
  holdNextActivation=new Promise(resolve=>{releaseEditGate=resolve;});
  element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
@@ -714,8 +718,57 @@ try{
  await delayedEditPromise;
  assert.equal(input('master').value,'0.42');
  assert.equal(element('dirtyState').dataset.tone,'dirty');
- // Delayed activation must not clobber the Backend tab if the user switches tabs while it is in flight.
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.42);
+ assert.equal(element('dirtyState').dataset.tone,'saved');
+ // An unrelated external revision change after a delayed activation must still produce 409 on Save.
+ let releaseConflictGate;
+ holdNextActivation=new Promise(resolve=>{releaseConflictGate=resolve;});
+ element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
+ const delayedConflictPromise=element('applyPreset').onclick();
+ input('master').value='0.39';input('master').listeners.input();
+ releaseConflictGate();
+ await delayedConflictPromise;
+ assert.equal(input('master').value,'0.39');
+ assert.equal(element('dirtyState').dataset.tone,'dirty');
+ const revAfterDelayedActivation=currentRevision;
+ currentRevision='unrelated-external-revision';
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(playback.master,0.65);
+ assert.equal(input('master').value,'0.39');
+ assert.equal(element('dirtyState').dataset.tone,'dirty');
+ currentRevision=revAfterDelayedActivation;
+ // Delayed applyLive must also preserve newer edits while advancing the server baseline so immediate Save succeeds.
  await element('reload').onclick();
+ let releaseLiveEditGate;
+ holdNextLiveApply=new Promise(resolve=>{releaseLiveEditGate=resolve;});
+ input('master').value='0.77';input('master').listeners.input();
+ const delayedLivePromise=element('saveApply').onclick();
+ input('master').value='0.38';input('master').listeners.input();
+ releaseLiveEditGate();
+ await delayedLivePromise;
+ assert.equal(playback.master,0.77);
+ assert.equal(input('master').value,'0.38');
+ assert.equal(element('dirtyState').dataset.tone,'dirty');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.38);
+ assert.equal(element('dirtyState').dataset.tone,'saved');
+ // Delayed applyLive must not clobber the Backend tab or its revision baseline if the user switches tabs while in flight.
+ let releaseLiveTabGate;
+ holdNextLiveApply=new Promise(resolve=>{releaseLiveTabGate=resolve;});
+ input('master').value='0.73';input('master').listeners.input();
+ const delayedLiveTabPromise=element('saveApply').onclick();
+ await element('backendTab').onclick();
+ releaseLiveTabGate();
+ await delayedLiveTabPromise;
+ assert.equal(element('presetBar').hidden,true);
+ assert.equal(element('saveApply').hidden,true);
+ assert.ok(input('fullTiming'));
+ assert.equal(input('master'),undefined);
+ assert.ok(element('revisionInfo').textContent.includes('fixture-revision'));
+ // Delayed activation must not clobber the Backend tab or its revision baseline if the user switches tabs while it is in flight.
+ await element('playbackTab').onclick();
  let releaseTabGate;
  holdNextActivation=new Promise(resolve=>{releaseTabGate=resolve;});
  element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
@@ -727,6 +780,7 @@ try{
  assert.equal(element('saveApply').hidden,true);
  assert.ok(input('fullTiming'));
  assert.equal(input('master'),undefined);
+ assert.ok(element('revisionInfo').textContent.includes('fixture-revision'));
  // Return to playback tab and verify single polling chain across consecutive pending activations.
  await element('playbackTab').onclick();
  presetActivateMode='pending';
