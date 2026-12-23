@@ -1355,6 +1355,45 @@ def main():
                         )
                         assert code == 200, (pname, code, body)
 
+                    # Create-only semantics: duplicate and case-only collisions return 409 without modifying existing file.
+                    daytime_path = home / "presets" / "Daytime.json"
+                    daytime_before = daytime_path.read_bytes()
+                    for dup_name in ("Daytime", "daytime", "DAYTIME"):
+                        code, body, _ = request(
+                            "PUT",
+                            f"/api/web/presets/{dup_name}",
+                            json.dumps({"config": {**daytime_cfg, "master": 0.42}}),
+                            headers,
+                        )
+                        assert code == 409, (dup_name, code, body)
+                        assert json.loads(body)["error"] == "PresetAlreadyExists", (
+                            dup_name,
+                            body,
+                        )
+                        assert daytime_path.read_bytes() == daytime_before
+                    # Explicit overwrite=true updates the existing preset.
+                    code, body, _ = request(
+                        "PUT",
+                        "/api/web/presets/Daytime",
+                        json.dumps(
+                            {
+                                "config": {**daytime_cfg, "master": 0.92},
+                                "overwrite": True,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    assert json.loads(daytime_path.read_text())["master"] == 0.92
+                    # Restore Daytime master back to 0.9 with explicit overwrite.
+                    code, body, _ = request(
+                        "PUT",
+                        "/api/web/presets/Daytime",
+                        json.dumps({"config": daytime_cfg, "overwrite": True}),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+
                     fetched = get("/api/web/presets/Late-Night%20Limiter")
                     assert fetched["name"] == "Late-Night Limiter"
                     assert fetched["config"]["master"] == 0.55
@@ -1372,13 +1411,48 @@ def main():
                     assert by_name["Late-Night Limiter"]["liveCompatible"] is True
                     assert by_name["Structural"]["liveCompatible"] is False
 
+                    # Stale revision activation is rejected with 409 before modifying playback.json or playback.json.bak.
+                    reloads_before_stale = len(mock_state["reloads"])
+                    playback_before_stale = saved_path.read_bytes()
+                    backup_before_stale = (
+                        backup_path.read_bytes() if backup_path.exists() else None
+                    )
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/presets/Late-Night%20Limiter/activate",
+                        json.dumps({"revision": "0" * 64}),
+                        headers,
+                    )
+                    assert code == 409, (code, body)
+                    assert json.loads(body)["error"] == "RevisionConflict", body
+                    assert saved_path.read_bytes() == playback_before_stale
+                    assert (
+                        backup_path.read_bytes() if backup_path.exists() else None
+                    ) == backup_before_stale
+                    assert len(mock_state["reloads"]) == reloads_before_stale
+
+                    # Missing revision body is rejected with 400 before modifying either file.
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/presets/Late-Night%20Limiter/activate",
+                        "{}",
+                        headers,
+                    )
+                    assert code == 400, (code, body)
+                    assert saved_path.read_bytes() == playback_before_stale
+                    assert (
+                        backup_path.read_bytes() if backup_path.exists() else None
+                    ) == backup_before_stale
+                    assert len(mock_state["reloads"]) == reloads_before_stale
+
                     # Activate live-compatible preset -> backs up playback.json, writes preset, calls reload-dsp.
+                    current_playback = get("/api/web/config/playback")
                     reloads_before = len(mock_state["reloads"])
                     before_activate_bytes = saved_path.read_bytes()
                     code, body, _ = request(
                         "POST",
                         "/api/web/presets/Late-Night%20Limiter/activate",
-                        "{}",
+                        json.dumps({"revision": current_playback["revision"]}),
                         headers,
                     )
                     assert code == 200, (code, body)
@@ -1408,7 +1482,7 @@ def main():
                     code, body, _ = request(
                         "POST",
                         "/api/web/presets/Structural/activate",
-                        "{}",
+                        json.dumps({"revision": activated["revision"]}),
                         headers,
                     )
                     assert code == 200, (code, body)

@@ -63,14 +63,17 @@ class Element {
 let focusedElement=null;
 const elements=new Map();
 const element=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
-const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,confirm:globalThis.confirm};
+const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,confirm:globalThis.confirm};
 globalThis.document={getElementById:element,createElement:tag=>new Element(tag),hidden:false};
 // Mirror the real form hierarchy used by configuration.js.
 element('configForm').append(element('fields'));
-let nextPoll=null;
-globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;globalThis.setTimeout=fn=>{nextPoll=fn;return 0;};
-let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',currentRevision='fixture-revision';
-let nextPutError=null,nextGetValidationDetail=null;
+let nextPoll=null,timerSeq=0;
+const activeTimers=new Map();
+globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;
+globalThis.setTimeout=(fn,delay=0)=>{const id=++timerSeq;activeTimers.set(id,{fn,delay});nextPoll=()=>{activeTimers.delete(id);return fn();};return id;};
+globalThis.clearTimeout=id=>{activeTimers.delete(id);};
+let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
+let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null;
 const presetStore=new Map();
 let presetSeq=0;
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
@@ -124,6 +127,9 @@ globalThis.fetch=async(url,options={})=>{
    return {ok:false,status:400,json:async()=>({error:'InvalidPresetName',field:'name',expected:'Safe preset name'})};
   }
   if(isActivate&&options.method==='POST'){
+   const request=JSON.parse(options.body||'{}');
+   if(holdNextActivation){const gate=holdNextActivation;holdNextActivation=null;await gate;}
+   if(request.revision!==currentRevision)return {ok:false,status:409,json:async()=>({error:'RevisionConflict'})};
    const entry=presetStore.get(name);
    if(!entry)return {ok:false,status:404,json:async()=>({error:'PresetNotFound',field:'name',expected:'Existing preset name'})};
    presetActivations++;
@@ -132,10 +138,16 @@ globalThis.fetch=async(url,options={})=>{
    playback=structuredClone(entry.config);
    currentRevision=entry.revision;
    if(running&&liveCompatible){
-    activeConfigurationRevision=currentRevision;
-    pendingConfigurationRevision=null;
-    dspReloadError=null;
-    body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'live-applied',appliedLive:true,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
+    if(presetActivateMode==='pending'){
+     pendingConfigurationRevision=currentRevision;
+     dspReloadError=null;
+     body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'live-pending',appliedLive:false,pendingLive:true,requiresRestart:false,liveCompatible:true,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
+    }else{
+     activeConfigurationRevision=currentRevision;
+     pendingConfigurationRevision=null;
+     dspReloadError=null;
+     body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'live-applied',appliedLive:true,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
+    }
    }else if(running){
     body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'restart-required',appliedLive:false,pendingLive:false,requiresRestart:true,liveCompatible:false,activeConfigurationRevision,pendingConfigurationRevision:null,dspReloadError:null};
    }else{
@@ -143,10 +155,15 @@ globalThis.fetch=async(url,options={})=>{
    }
   }else if(options.method==='PUT'){
    const request=JSON.parse(options.body);
+   const existingKey=[...presetStore.keys()].find(k=>k.toLowerCase()===name.toLowerCase());
+   if(existingKey&&request.overwrite!==true){
+    return {ok:false,status:409,json:async()=>({error:'PresetAlreadyExists',field:'name',expected:'Unique preset name or explicit overwrite=true'})};
+   }
+   const targetKey=existingKey??name;
    presetSeq++;
    const rev='preset-rev-'+presetSeq;
-   presetStore.set(name,{config:structuredClone(request.config),revision:rev,modifiedMs:1700000000000+presetSeq});
-   body={name,path:`D:/presets/${name}.json`,revision:rev,modifiedMs:1700000000000+presetSeq,config:structuredClone(request.config)};
+   presetStore.set(targetKey,{config:structuredClone(request.config),revision:rev,modifiedMs:1700000000000+presetSeq});
+   body={name:targetKey,path:`D:/presets/${targetKey}.json`,revision:rev,modifiedMs:1700000000000+presetSeq,config:structuredClone(request.config)};
   }else if(options.method==='DELETE'){
    if(!presetStore.has(name))return {ok:false,status:404,json:async()=>({error:'PresetNotFound',field:'name',expected:'Existing preset name'})};
    presetStore.delete(name);
@@ -608,25 +625,51 @@ try{
  sessionState='running';currentRevision='fixture-preset-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await element('reload').onclick();
  await element('configForm').listeners.submit({preventDefault(){}});
+ await nextPoll();
+ await element('reload').onclick();
  assert.equal(element('presetBar').hidden,false);
  assert.equal(element('applyPreset').disabled,true);
  assert.equal(element('abTogglePreset').disabled,true);
- // Save As "Daytime 7.1.4"
+ // Save As "Daytime 7.1.4" (input must start empty, never pre-filled with selected preset)
  element('savePresetAs').onclick();
  assert.equal(element('savePresetInline').hidden,false);
+ assert.equal(element('presetNameInput').value,'');
  element('presetNameInput').value='Daytime 7.1.4';
  await element('confirmSavePreset').onclick();
  assert.equal(element('savePresetInline').hidden,true);
  assert.equal(presetStore.has('Daytime 7.1.4'),true);
  assert.equal(element('presetSelect').value,'Daytime 7.1.4');
  assert.equal(element('applyPreset').disabled,false);
- // Edit live DSP master + limiter and Save As "Late-Night Limiter"
+ // Opening Save As again while "Daytime 7.1.4" is selected must still start empty.
+ element('savePresetAs').onclick();
+ assert.equal(element('presetNameInput').value,'');
+ // Duplicate & case-only Save As collision must reject without overwriting when confirm is cancelled.
  input('master').value='0.65';input('master').listeners.input();
  input('outputProcessing.limiter.ceiling').value='0.85';input('outputProcessing.limiter.ceiling').listeners.input();
- element('savePresetAs').onclick();
+ globalThis.confirm=()=>false;
+ element('presetNameInput').value='daytime 7.1.4';
+ await element('confirmSavePreset').onclick();
+ assert.equal(presetStore.get('Daytime 7.1.4').config.master,1);
+ assert.equal(element('savePresetInline').hidden,false);
+ assert.equal(element('result').dataset.error,'true');
+ globalThis.confirm=()=>true;
+ // Save As with a new unique name "Late-Night Limiter" succeeds.
  element('presetNameInput').value='Late-Night Limiter';
  await element('confirmSavePreset').onclick();
  assert.equal(presetStore.has('Late-Night Limiter'),true);
+ // Cancellation when dirty or rawDirty: Apply and A/B must prompt and preserve unsaved edits when cancelled.
+ const activationsBeforeCancel=presetActivations;
+ globalThis.confirm=()=>false;
+ element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(presetActivations,activationsBeforeCancel);
+ assert.equal(input('master').value,'0.65');
+ assert.equal(element('dirtyState').dataset.tone,'dirty');
+ element('rawConfig').value='{"unsaved":true}';element('rawConfig').listeners.input();
+ await element('applyPreset').onclick();
+ assert.equal(presetActivations,activationsBeforeCancel);
+ assert.equal(element('rawConfig').value,'{"unsaved":true}');
+ globalThis.confirm=()=>true;
  // Activate "Daytime 7.1.4" then "Late-Night Limiter" -> live-applied with 0 dropouts, enables A/B Toggle.
  element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
  assert.equal(element('applyPreset').dataset.restartRequired,'false');
@@ -638,16 +681,78 @@ try{
  assert.equal(playback.master,0.65);
  assert.equal(element('abTogglePreset').disabled,false);
  assert.ok(element('abTogglePreset').textContent.includes('Daytime 7.1.4'));
+ // A/B Toggle cancellation when dirty preserves edits and does not activate.
+ input('master').value='0.55';input('master').listeners.input();
+ const activationsBeforeAbCancel=presetActivations;
+ globalThis.confirm=()=>false;
+ await element('abTogglePreset').onclick();
+ assert.equal(presetActivations,activationsBeforeAbCancel);
+ assert.equal(input('master').value,'0.55');
+ assert.equal(element('dirtyState').dataset.tone,'dirty');
+ globalThis.confirm=()=>true;
  // A/B Toggle swaps back to "Daytime 7.1.4" and then back to "Late-Night Limiter" in one click each.
  await element('abTogglePreset').onclick();
  assert.equal(playback.master,1);
  assert.ok(element('abTogglePreset').textContent.includes('Late-Night Limiter'));
  await element('abTogglePreset').onclick();
  assert.equal(playback.master,0.65);
+ // Stale revision on activation returns 409 RevisionConflict without clobbering working state.
+ const savedRevBeforeStale=currentRevision;
+ currentRevision='external-stale-revision';
+ element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(input('master').value,'0.65');
+ currentRevision=savedRevBeforeStale;
+ // Delayed activation must not clobber newer edits made while the request is in flight.
+ let releaseEditGate;
+ holdNextActivation=new Promise(resolve=>{releaseEditGate=resolve;});
+ element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
+ const delayedEditPromise=element('applyPreset').onclick();
+ input('master').value='0.42';input('master').listeners.input();
+ releaseEditGate();
+ await delayedEditPromise;
+ assert.equal(input('master').value,'0.42');
+ assert.equal(element('dirtyState').dataset.tone,'dirty');
+ // Delayed activation must not clobber the Backend tab if the user switches tabs while it is in flight.
+ await element('reload').onclick();
+ let releaseTabGate;
+ holdNextActivation=new Promise(resolve=>{releaseTabGate=resolve;});
+ element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
+ const delayedTabPromise=element('applyPreset').onclick();
+ await element('backendTab').onclick();
+ releaseTabGate();
+ await delayedTabPromise;
+ assert.equal(element('presetBar').hidden,true);
+ assert.equal(element('saveApply').hidden,true);
+ assert.ok(input('fullTiming'));
+ assert.equal(input('master'),undefined);
+ // Return to playback tab and verify single polling chain across consecutive pending activations.
+ await element('playbackTab').onclick();
+ presetActivateMode='pending';
+ element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(element('dirtyState').dataset.tone,'pending');
+ assert.equal(activeTimers.size,1,'Pending activation must reuse a single polling timer');
+ element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(element('dirtyState').dataset.tone,'pending');
+ assert.equal(activeTimers.size,1,'Consecutive pending activations must not spawn additional polling chains');
+ presetActivateMode='applied';
  // Overwrite selected preset updates stored config.
  input('master').value='0.6';input('master').listeners.input();
  await element('overwritePreset').onclick();
  assert.equal(presetStore.get('Late-Night Limiter').config.master,0.6);
+ // Duplicate/case-only Import must require explicit overwrite confirmation.
+ globalThis.confirm=()=>false;
+ element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.33})}];
+ await element('importPresetFile').listeners.change({target:element('importPresetFile')});
+ assert.equal(presetStore.get('Daytime 7.1.4').config.master,1);
+ assert.equal(element('result').dataset.error,'true');
+ globalThis.confirm=()=>true;
+ element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.95})}];
+ await element('importPresetFile').listeners.change({target:element('importPresetFile')});
+ assert.equal(presetStore.get('Daytime 7.1.4').config.master,0.95);
  // Import a structurally different preset (different driver) -> marked as requiring session restart.
  const structuralJson=JSON.stringify({...playback,driver:'asio:{other-driver}',master:0.8});
  element('importPresetFile').files=[{name:'Studio Headphone.json',text:async()=>structuralJson}];

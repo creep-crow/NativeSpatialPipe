@@ -1136,4 +1136,11 @@ A/B 切换=A/B Toggle
 预设已导入并保存=Preset imported and saved
 预设列表读取失败：=Failed to load presets:
 预设列表读取失败=Failed to load presets
+放弃未保存的修改并应用所选预设？=Discard unsaved changes and apply the selected preset?
+放弃未保存的修改并应用所选预设=Discard unsaved changes and apply the selected preset
+同名预设已存在，是否覆盖保存？=A preset with this name already exists. Overwrite it?
+同名预设已存在=A preset with this name already exists
+是否覆盖保存=overwrite it
+同名预设已存在，请更换名称或使用覆盖保存。=A preset with this name already exists. Choose a different name or use Overwrite.
+请更换名称或使用覆盖保存=choose a different name or use Overwrite
 `.trim().split('\n').map(line=>{const at=line.indexOf('=');return [line.slice(0,at).trim(),line.slice(at+1).trim()];})));

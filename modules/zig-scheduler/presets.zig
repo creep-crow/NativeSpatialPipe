@@ -67,6 +67,10 @@ pub fn isValidName(name: []const u8) bool {
     return true;
 }
 
+pub fn namesCollide(lhs: []const u8, rhs: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(lhs, rhs);
+}
+
 pub fn decodeAndValidateName(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     if (raw.len == 0 or raw.len > max_name_len * 3) return error.InvalidPresetName;
     var out = std.ArrayList(u8).init(allocator);
@@ -146,4 +150,11 @@ test "decodeAndValidateName accepts safe names and rejects traversal, control ch
     for (invalid) |bad| {
         try std.testing.expectError(error.InvalidPresetName, decodeAndValidateName(allocator, bad));
     }
+}
+
+test "namesCollide detects exact and Windows case-only preset collisions" {
+    try std.testing.expect(namesCollide("Daytime", "Daytime"));
+    try std.testing.expect(namesCollide("Daytime", "daytime"));
+    try std.testing.expect(namesCollide("Late-Night Limiter", "late-night limiter"));
+    try std.testing.expect(!namesCollide("Daytime", "Nighttime"));
 }

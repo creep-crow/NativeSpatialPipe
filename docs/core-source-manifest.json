@@ -4815,7 +4815,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "0c85b87e8903b43ac4620d1af82abe2e52a138382abd0e5bf1a155b36a7f99cb"
+      "sha256": "2ddd24129f6f5bd906639337154366326e7a9661e192ac0be42dbc2b922c98e7"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4839,7 +4839,7 @@
       "path": "modules/visualization-frontend/i18n-en.js",
       "sourcePath": "modules/visualization-frontend/i18n-en.js",
       "sourceSha256": "ef15e0f30782f11c88d5035effb09c890b0eb90cc7f0bc1d7c725c90ace45839",
-      "sha256": "3a6d186a1f2c3d7687b1bc31709278336a3a4e1cf5dd2551475c1fdfe551e234"
+      "sha256": "a1a9ad405ba94daa4252fba59d3af5aa339ee2a6a14bea27801f344608b61309"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4974,7 +4974,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "fc848f5f8964ae84355f9587ac9c9461ca96eb78f8c29fa89198a8f620484113"
+      "sha256": "4468695d05ce3633193293901bc3e813988efb065722e075a5e97e2e126561dd"
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -5194,8 +5194,8 @@
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "f17300fbe56d9271ce3b5268af1fd3469fa623484a10a90b41d6bbc336e84b67",
-      "bytes": 68136
+      "sha256": "52c9bc665d64eca813493eec6b89db48e0e7e9230b289dcbcead71f2df7c7fcb",
+      "bytes": 72102
     },
     {
       "path": "modules/zig-scheduler/aoip_config.zig",
@@ -5442,7 +5442,7 @@
     },
     {
       "path": "modules/zig-scheduler/presets.zig",
-      "sha256": "2e1a8de9f1166bb106c8d044aeef089f3744bc7b94b9c2bd3f18ee49f0cb4757",
+      "sha256": "6e33eb3c6db523c837f8426d899063d312524151155bb1690a0f0a30fe131741",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5516,7 +5516,7 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "8bfabcc7862c7b92820aaebda40713e98143eefcb30f1e606bd06f788cc9b1fc"
+      "sha256": "5e8e25e4005ac8cf8eec29842c5a5fc1bf58b519d58978d4047b343249055821"
     },
     {
       "path": "ruff.toml",

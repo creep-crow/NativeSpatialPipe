@@ -399,6 +399,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
     if (err == error.UntrustedModulePath) return .{ .code = code, .field = null, .expected = "Allowlisted module path inside installation root" };
     if (err == error.InvalidPresetName) return .{ .code = code, .field = "name", .expected = "1..64 safe filename characters without path separators, '..', control characters, or reserved Windows names" };
     if (err == error.PresetNotFound) return .{ .code = code, .field = "name", .expected = "Existing preset name" };
+    if (err == error.PresetAlreadyExists) return .{ .code = code, .field = "name", .expected = "Unique preset name or explicit overwrite=true" };
     return .{ .code = code, .field = null, .expected = "Valid JSON matching playback configuration schema" };
 }
 fn describeValidationError(allocator: std.mem.Allocator, id: []const u8, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
@@ -745,8 +746,48 @@ fn getPreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !void {
         .validationErrorDetail = validation_detail,
     });
 }
+fn findCollidingPreset(dir_path: []const u8, name: []const u8) !bool {
+    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer dir.close();
+    var iter = dir.iterate();
+    while (try iter.next()) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.ascii.endsWithIgnoreCase(entry.name, ".json")) continue;
+        const stem = entry.name[0 .. entry.name.len - ".json".len];
+        if (presets.namesCollide(stem, name)) return true;
+    }
+    return false;
+}
+fn writeCreateOnly(path: []const u8, bytes: []const u8) !bool {
+    if (std.fs.path.dirname(path)) |parent| try std.fs.cwd().makePath(parent);
+    var nonce: [8]u8 = undefined;
+    std.crypto.random.bytes(&nonce);
+    const tmp = try u.fmt("{s}.{s}.tmp", .{ path, std.fmt.fmtSliceHexLower(&nonce) });
+    defer a.free(tmp);
+    const file = try std.fs.cwd().createFile(tmp, .{});
+    {
+        errdefer file.close();
+        try file.writeAll(bytes);
+        try file.sync();
+    }
+    file.close();
+    defer u.remove(tmp);
+    const from = try u.wide(tmp);
+    defer a.free(from);
+    const to = try u.wide(path);
+    defer a.free(to);
+    if (c.MoveFileExW(from.ptr, to.ptr, c.MOVEFILE_WRITE_THROUGH) == 0) {
+        const code = c.GetLastError();
+        if (code == c.ERROR_FILE_EXISTS or code == c.ERROR_ALREADY_EXISTS) return false;
+        return error.AtomicReplaceFailed;
+    }
+    return true;
+}
 fn putPreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
-    const Request = struct { config: u.Value };
+    const Request = struct { config: u.Value, overwrite: bool = false };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const name = presets.decodeAndValidateName(a, raw_name) catch |err| {
@@ -763,9 +804,28 @@ fn putPreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.
         return sendValidationError(stream, describePlaybackError(arena.allocator(), err, encoded));
     };
     validated.deinit();
+    const dir_path = try presetsDir(ctx);
+    defer a.free(dir_path);
+    try std.fs.cwd().makePath(dir_path);
+    const lockpath = try u.join(&.{ dir_path, ".presets.web.lock" });
+    defer a.free(lockpath);
+    const lockw = try u.wide(lockpath);
+    defer a.free(lockw);
+    const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+    if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
+    defer _ = c.CloseHandle(lock);
     const path = try presetPath(ctx, name);
     defer a.free(path);
-    try u.write(path, encoded);
+    if (!parsed.value.overwrite) {
+        if (try findCollidingPreset(dir_path, name)) {
+            return send(stream, 409, .{ .@"error" = "PresetAlreadyExists", .field = "name", .expected = "Unique preset name or explicit overwrite=true" });
+        }
+        if (!try writeCreateOnly(path, encoded)) {
+            return send(stream, 409, .{ .@"error" = "PresetAlreadyExists", .field = "name", .expected = "Unique preset name or explicit overwrite=true" });
+        }
+    } else {
+        try u.write(path, encoded);
+    }
     const rev = revision(encoded);
     const modified_ms = fileModifiedMs(path);
     try send(stream, 200, .{
@@ -791,13 +851,18 @@ fn deletePreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !voi
     };
     try send(stream, 200, .{ .deleted = true, .name = name });
 }
-fn activatePreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !void {
+fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
+    const Request = struct { revision: []const u8 };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const name = presets.decodeAndValidateName(a, raw_name) catch |err| {
         return sendValidationError(stream, describePlaybackError(arena.allocator(), err, null));
     };
     defer a.free(name);
+    var parsed_req = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch |err| {
+        return sendValidationError(stream, describeValidationError(arena.allocator(), "playback", err, null));
+    };
+    defer parsed_req.deinit();
     const preset_path = try presetPath(ctx, name);
     defer a.free(preset_path);
     const preset_bytes = u.read(preset_path) catch |err| switch (err) {
@@ -830,6 +895,9 @@ fn activatePreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !v
         else => return err,
     };
     defer if (prior) |value| a.free(value);
+    if (!std.mem.eql(u8, parsed_req.value.revision, &revision(prior))) {
+        return send(stream, 409, .{ .@"error" = "RevisionConflict" });
+    }
     if (prior) |value| {
         const backup = try u.fmt("{s}.bak", .{path});
         defer a.free(backup);
@@ -1124,7 +1192,7 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     const is_activate_preset = std.mem.eql(u8, method, "POST") and preset_route != null and preset_route.? == .activate;
     if (!is_put_config and !is_apply_dsp and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
-    const allow_empty_body = is_delete_preset or is_activate_preset;
+    const allow_empty_body = is_delete_preset;
     if ((!allow_empty_body and size == 0) or size > 65536) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
     while (used < end + size) {
         const count = try io.read(buffer[used .. end + size]);
@@ -1138,7 +1206,7 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     } else if (is_delete_preset) {
         try deletePreset(ctx, preset_route.?.item, stream);
     } else if (is_activate_preset) {
-        try activatePreset(ctx, preset_route.?.activate, stream);
+        try activatePreset(ctx, preset_route.?.activate, buffer[end .. end + size], stream);
     } else {
         try putConfig(ctx, path[16..], buffer[end .. end + size], stream);
     }
