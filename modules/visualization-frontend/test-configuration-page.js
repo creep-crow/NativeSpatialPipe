@@ -548,3 +548,52 @@ try{
  }
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, and backend tab');
 }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
+
+// Offline non-JSON 404 bootstrap recovery contract (e.g. serve.py without Web API Host).
+{
+ const offlineElements=new Map();
+ const offlineEl=id=>{if(!offlineElements.has(id))offlineElements.set(id,new Element());return offlineElements.get(id);};
+ offlineEl('configForm').append(offlineEl('fields'));
+ offlineEl('runtime').textContent='Reading';
+ let offlineHostUp=false;
+ let offlineNextPoll=null;
+ let statusPolls=0;
+ globalThis.document={getElementById:offlineEl,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ globalThis.confirm=()=>true;
+ globalThis.setTimeout=fn=>{offlineNextPoll=fn;return 0;};
+ globalThis.fetch=async(url)=>{
+  if(!offlineHostUp){
+   return {
+    ok:false,
+    status:404,
+    headers:{get:name=>name.toLowerCase()==='content-type'?'text/html; charset=utf-8':null},
+    json:async()=>{throw new SyntaxError('Unexpected token <');},
+   };
+  }
+  const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+  if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'recovered-token'})};
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Recovered driver',driver:'asio:{recovered}'}]})};
+  if(url.endsWith('/config/playback'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'rev-1',config:structuredClone(playback),formDefaults})};
+  if(url.endsWith('/status')){statusPolls++;return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:null})};}
+  throw Error('Unexpected offline-recovery API '+url);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+'?offline-fixture='+Date.now());
+  assert.equal(offlineEl('statusDot').dataset.state,'offline','#statusDot switches to offline on non-JSON 404 bootstrap');
+  assert.equal(offlineEl('runtime').textContent,'Web API Host offline','#runtime leaves Reading and shows Web API Host offline');
+  assert.ok(!offlineEl('result').textContent.includes('SyntaxError'),'#result does not surface raw SyntaxError');
+  const retryBtn=offlineEl('fields').querySelectorAll('button').find(b=>b.id==='retryBootstrap');
+  assert.ok(retryBtn,'#fields renders inline Retry connection button');
+  assert.equal(retryBtn.textContent,'Retry connection');
+  assert.equal(offlineNextPoll,null,'poll() does not run while bootstrap is offline');
+
+  // Bring host online and click Retry connection.
+  offlineHostUp=true;
+  await retryBtn.onclick();
+  assert.ok(offlineEl('fields').querySelectorAll('[data-path]').some(el=>el.dataset.path==='outputBackend'),'Retry connection reloads configuration form');
+  assert.notEqual(offlineEl('statusDot').dataset.state,'offline','#statusDot recovers after Retry connection');
+  assert.ok(statusPolls>=1&&offlineNextPoll!==null,'Retry connection starts status polling');
+  console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry connection recovery');
+ }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
+}

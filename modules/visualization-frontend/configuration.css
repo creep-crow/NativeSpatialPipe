@@ -14,7 +14,9 @@
 .status-dot{width:8px;height:8px;border-radius:50%;background:#6d8085;flex-shrink:0}
 .status-dot[data-state=online]{background:#4fd1a5;box-shadow:0 0 8px rgba(79,209,165,.45)}
 .status-dot[data-state=stale]{background:#f6c96b;box-shadow:0 0 8px rgba(246,201,107,.35)}
+.status-dot[data-state=offline]{background:#e5a95c;box-shadow:0 0 8px rgba(229,169,92,.35)}
 .status-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:6px;background:#1b2023;border:1px solid #3d4a43;font-size:12px;font-weight:500;color:#6feec0}
+.status-pill[data-tone=offline]{border-color:#5a4b32;color:#f6c96b}
 .runtime-summary{display:flex;flex-wrap:wrap;align-items:center;gap:10px 22px;margin-top:14px;padding-top:12px;border-top:1px solid #2b3835}
 .runtime-item{display:inline-flex;align-items:baseline;gap:8px;min-width:0}
 .runtime-label{font-size:11px;font-weight:600;letter-spacing:.04em;color:#bccac1}
@@ -101,6 +103,11 @@
 #result{font-size:13px;margin:12px 0 0}
 #result[data-error=true]{color:#ffb4ab}
 #result[data-error=false]{color:#6feec0}
+.config-offline{padding:18px 20px;border:1px solid #5a4b32;border-radius:8px;background:#12181c;display:flex;flex-direction:column;align-items:flex-start;gap:10px}
+.config-offline h3{margin:0;font-size:14px;font-weight:600;color:#dfe3e7}
+.config-offline p{margin:0;font-size:13px;line-height:1.55;color:#bccac1}
+.config-offline button{margin-top:4px;border-color:#4fd1a5;background:#1b3831;color:#baf1e2}
+.config-offline button:hover:not(:disabled){background:#244a41;color:#ffffff}
 .configuration :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .route-preview{white-space:pre-line;line-height:1.8!important;background:#0f1417;border-left:3px solid #4fd1a5;border-radius:6px;padding:12px 14px;overflow-wrap:anywhere;color:#d6eeea!important;font:12px/1.7 Consolas,'JetBrains Mono',monospace}
 .configuration .config-channels select{min-width:100px}
