@@ -700,8 +700,8 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "71d2e4b2405aeb6e99ac2857b40d000c1208536e504ea4ae8b3b180b24879649",
-      "size": 47591
+      "sha256": "a53dbdaecf7700bb88d2c380d810548bbb9140579678528521ae650a00699e37",
+      "size": 47944
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -772,16 +772,16 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_mock_platform.h",
-      "sha256": "35775170258d63cdd4ce2fdcbdc222df40e23cff115e20acaae352e2269098c7",
+      "sha256": "1f3a77cbd7014e7d26d0721748ce92bd260ea5cc1940efcf8dbf468e743bf1bf",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "a615e26e55b96dace3f0cd7be18c1e30af79f488915bb4dd22c1a27bfa7e1232",
+      "sha256": "3f8a4be7f05b8ec97925a84c2f023c42fa8a857da9d2a6925f26962fea2b10e2",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "size": 62050
+      "size": 68216
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
