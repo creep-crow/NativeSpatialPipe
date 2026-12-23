@@ -75,6 +75,12 @@ globalThis.setTimeout=(fn,delay=0)=>{const id=++timerSeq;activeTimers.set(id,{fn
 globalThis.clearTimeout=id=>{activeTimers.delete(id);};
 let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
 let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
+let mockEndpoints=[
+ {id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers (Realtek High Definition Audio)',isDefault:true},
+ {id:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}',name:'VB-Audio Virtual Cable',isDefault:false},
+ {id:'{0.0.0.00000000}.{33333333-4444-5555-6666-777777777777}',name:'Headphones (USB DAC)',isDefault:false}
+];
+let endpointsFetchCount=0;
 const presetStore=new Map();
 let presetSeq=0;
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
@@ -84,6 +90,7 @@ globalThis.fetch=async(url,options={})=>{
  let body;
  if(url.endsWith('/bootstrap'))body={token:'fixture'};
  else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
+ else if(url.endsWith('/endpoints')){endpointsFetchCount++;body={endpoints:structuredClone(mockEndpoints)};}
  else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback)}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
  else if(url.endsWith('/dsp/apply')){
   const request=JSON.parse(options.body);
@@ -891,7 +898,103 @@ try{
  await element('applyPreset').onclick();
  assert.equal(element('dirtyState').textContent,'预设已保存，需通过 FSA 重启会话生效');
  assert.equal(element('result').textContent,'所选预设包含结构性变更，已保存至 playback.json，请通过 FSA 重启会话后生效。');
- console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
+
+ // WASAPI live calibration & native endpoint picker (EN + ZH).
+ setLanguage('en');
+ const speakerId='{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}';
+ const cableId='{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}';
+ const usbDacId='{0.0.0.00000000}.{33333333-4444-5555-6666-777777777777}';
+ const disconnectedId='{0.0.0.00000000}.{99999999-8888-7777-6666-555555555555}';
+ sessionState='stopped';
+ await nextPoll();
+ sessionState='running';
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'wasapi',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',rendererDll:'D:/lira.dll',sampleRate:48000,master:1,drainTimeoutMs:200,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  wasapi:{dllPath:'D:/NSP.WasapiOutput.dll',endpointId:speakerId,mode:'shared',periodFrames:480},
+  lsac:{enabled:true,filterFile:'D:/filters/notebook.nbf',gain:1,trim:[1,1],delayFrames:[0,0],limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48},virtualBass:{enabled:false,amount:0.18,highpassHz:130}},
+  pcmCapture:{enabled:true,inputEndpointId:cableId,sourcePid:0,captureDll:'D:/capture.dll',ingressDll:'D:/ingress.dll'}
+ };
+ currentRevision='wasapi-live-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('playbackTab').onclick();
+ const endpointSelect=path=>element('fields').querySelectorAll('select').find(s=>s.dataset.endpointSelect===path);
+ const endpointRefresh=path=>element('fields').querySelectorAll('button').find(b=>b.dataset.endpointRefresh===path);
+ const endpointWarning=path=>input(path)?.parentElement?.querySelector('.field-warning');
+ assert.equal(endpointSelect('wasapi.endpointId').value,speakerId);
+ assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) — Default');
+ assert.equal(input('wasapi.endpointId').hidden,true);
+ // Live WASAPI calibration edits keep Save & Apply Live enabled and apply via POST /api/web/dsp/apply.
+ input('lsac.trim.0').value='0.85';input('lsac.trim.0').listeners.input();
+ input('lsac.delayFrames.0').value='12';input('lsac.delayFrames.0').listeners.input();
+ assert.equal(input('lsac.trim.0').dataset.modified,'true');
+ assert.equal(input('lsac.delayFrames.0').dataset.modified,'true');
+ assert.equal(element('saveApply').dataset.structural,'false');
+ assert.equal(element('saveApply').disabled,false);
+ const liveAppliesBeforeWasapi=liveApplies;
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeWasapi+1);
+ assert.deepEqual(playback.lsac.trim,[0.85,1]);
+ assert.deepEqual(playback.lsac.delayFrames,[12,0]);
+ assert.equal(input('lsac.trim.0').dataset.modified,undefined);
+ // Structural WASAPI edits disable Save & Apply Live while session is running.
+ endpointSelect('wasapi.endpointId').value=usbDacId;endpointSelect('wasapi.endpointId').listeners.change();
+ assert.equal(input('wasapi.endpointId').value,usbDacId);
+ assert.equal(element('saveApply').dataset.structural,'true');
+ assert.equal(element('saveApply').disabled,true);
+ // Revert endpoint and verify Refresh updates device list without clobbering dirty edits.
+ endpointSelect('wasapi.endpointId').value=speakerId;endpointSelect('wasapi.endpointId').listeners.change();
+ input('lsac.trim.1').value='0.91';input('lsac.trim.1').listeners.input();
+ assert.equal(element('dirtyState').textContent,'Unsaved changes');
+ const prevFetchCount=endpointsFetchCount;
+ const addedId='{0.0.0.00000000}.{44444444-5555-6666-7777-888888888888}';
+ mockEndpoints.push({id:addedId,name:'Studio Monitor DAC',isDefault:false});
+ await endpointRefresh('wasapi.endpointId').onclick();
+ assert.equal(endpointsFetchCount,prevFetchCount+1);
+ assert.ok(endpointSelect('wasapi.endpointId').children.some(o=>o.value===addedId&&o.textContent==='Studio Monitor DAC'));
+ assert.equal(input('lsac.trim.1').value,'0.91');
+ assert.equal(element('dirtyState').textContent,'Unsaved changes');
+ // PCM capture picker disables option matching WASAPI output and warns on collision.
+ const pcmSelect=endpointSelect('pcmCapture.inputEndpointId');
+ const pcmSpeakerOpt=pcmSelect.children.find(o=>o.value===speakerId);
+ assert.equal(pcmSpeakerOpt.disabled,true);
+ assert.ok(pcmSpeakerOpt.textContent.includes('In use by WASAPI output'));
+ assert.equal(endpointWarning('pcmCapture.inputEndpointId').hidden,true);
+ // Switch PCM to Custom ID and enter the colliding WASAPI endpoint ID -> shows inline warning.
+ pcmSelect.value='__custom__';pcmSelect.listeners.change();
+ assert.equal(input('pcmCapture.inputEndpointId').hidden,false);
+ input('pcmCapture.inputEndpointId').value=speakerId;input('pcmCapture.inputEndpointId').listeners.input();
+ assert.equal(endpointWarning('pcmCapture.inputEndpointId').hidden,false);
+ assert.ok(endpointWarning('pcmCapture.inputEndpointId').textContent.includes('WASAPI output'));
+ // Disconnected saved endpoint ID is preserved in dropdown.
+ playback.wasapi.endpointId=disconnectedId;
+ playback.pcmCapture.inputEndpointId=cableId;
+ await element('reload').onclick();
+ assert.equal(endpointSelect('wasapi.endpointId').value,disconnectedId);
+ assert.ok(endpointSelect('wasapi.endpointId').children.find(o=>o.value===disconnectedId).textContent.includes('Saved / disconnected'));
+ assert.equal(input('wasapi.endpointId').hidden,true);
+ // Empty endpoint list falls back cleanly to Custom ID input with guidance.
+ const savedMockEndpoints=structuredClone(mockEndpoints);
+ mockEndpoints=[];
+ playback.wasapi.endpointId='';
+ await element('reload').onclick();
+ await endpointRefresh('wasapi.endpointId').onclick();
+ assert.equal(endpointSelect('wasapi.endpointId').value,'__custom__');
+ assert.equal(input('wasapi.endpointId').hidden,false);
+ assert.equal(endpointWarning('wasapi.endpointId').hidden,false);
+ // Chinese (zh) localization for endpoint picker badges and collision warning.
+ mockEndpoints=savedMockEndpoints;
+ setLanguage('zh');
+ playback.wasapi.endpointId=speakerId;
+ playback.pcmCapture.inputEndpointId=speakerId;
+ await element('reload').onclick();
+ await endpointRefresh('wasapi.endpointId').onclick();
+ assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) — 默认');
+ assert.equal(endpointWarning('pcmCapture.inputEndpointId').hidden,false);
+ assert.ok(endpointWarning('pcmCapture.inputEndpointId').textContent.includes('WASAPI'));
+ console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 
 // Offline non-JSON 404 bootstrap recovery contract (e.g. serve.py without Web API Host) in both en and zh.
@@ -925,6 +1028,7 @@ for(const expected of [
   const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
   if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'recovered-token'})};
   if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Recovered driver',driver:'asio:{recovered}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
   if(url.endsWith('/config/playback'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'rev-1',config:structuredClone(playback),formDefaults})};
   if(url.endsWith('/presets'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})};
   if(url.endsWith('/status')){statusPolls++;return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:null})};}

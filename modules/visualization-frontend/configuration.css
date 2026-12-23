@@ -87,8 +87,14 @@
 .configuration legend[data-live-apply=true]::before{content:'';width:6px;height:6px;border-radius:50%;background:#4fd1a5;box-shadow:0 0 6px rgba(79,209,165,.55);display:inline-block}
 .config-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 18px}
 .config-field{display:flex;flex-direction:column;gap:6px;min-width:0;padding:0;border-radius:0;background:transparent;border:0}
-.config-field>span{font-size:12px;font-weight:500;color:#bccac1}
+.config-field>span,.config-field>label{font-size:12px;font-weight:500;color:#bccac1}
 .config-field small{color:#9db4ba;font-size:12px;line-height:1.45}
+.endpoint-picker-row{display:flex;align-items:center;gap:8px;min-width:0}
+.endpoint-picker-row select{flex:1 1 auto;min-width:0}
+.configuration .endpoint-refresh{flex-shrink:0;padding:8px 12px;font-size:12px;line-height:1.35;white-space:nowrap}
+.endpoint-custom-input{margin-top:2px}
+.config-field .field-warning{margin:2px 0 0;font-size:12px;line-height:1.45;color:#f6c96b;display:flex;align-items:flex-start;gap:6px}
+.config-field .field-warning::before{content:'!';display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;border:1px solid #f6c96b;font-size:10px;font-weight:700;flex-shrink:0;margin-top:1px}
 .config-field .field-error{margin:2px 0 0;font-size:12px;line-height:1.45;color:#ffb4ab;display:flex;align-items:flex-start;gap:6px}
 .config-field .field-error::before{content:'!';display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;border:1px solid #ffb4ab;font-size:10px;font-weight:700;flex-shrink:0;margin-top:1px}
 .configuration input:not([type=checkbox]),.configuration select,.configuration textarea{background:#0f1417;color:#dfe3e7;border:1px solid var(--border-control);border-radius:6px;padding:8px 10px;min-width:0;width:100%;box-sizing:border-box;font:13px/1.4 Consolas,'JetBrains Mono',monospace;font-variant-numeric:tabular-nums}
@@ -103,6 +109,9 @@
 .config-channels th,.config-channels td{text-align:left;padding:9px 14px;border-bottom:1px solid #222d2b}
 .config-channels tr:first-child th{background:#12181c;font-size:11px;font-weight:600;letter-spacing:.04em;color:#bccac1}
 .config-channels tbody tr:hover,.config-channels tr:not(:first-child):hover{background:#1b2023}
+.config-channels tr[data-modified=true]{background:rgba(246,201,107,.06)}
+.config-channels tr[data-modified=true]>th{box-shadow:inset 2px 0 0 #f6c96b;color:#f6c96b}
+.config-channels input[data-modified=true]{border-color:#f6c96b;color:#f6c96b}
 .config-channels td .config-field{padding:0;border:0;background:transparent}
 .config-channels input{max-width:150px;text-align:right}
 .config-footnote{font-size:12px;color:#8fa4aa}

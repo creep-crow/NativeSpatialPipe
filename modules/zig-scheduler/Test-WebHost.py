@@ -696,6 +696,21 @@ def main():
                 listing = get("/api/web/drivers")
                 assert isinstance(listing["drivers"], list)
                 checks.append("registry-only-driver-enumeration")
+                ep_started = time.monotonic()
+                endpoint_listing = get("/api/web/endpoints")
+                ep_elapsed_ms = (time.monotonic() - ep_started) * 1000.0
+                assert isinstance(endpoint_listing["endpoints"], list), endpoint_listing
+                for item in endpoint_listing["endpoints"]:
+                    assert isinstance(item["id"], str) and item["id"].startswith(
+                        "{0.0.0.00000000}."
+                    ), item
+                    assert isinstance(item["name"], str) and len(item["name"]) > 0, item
+                    assert isinstance(item["isDefault"], bool), item
+                assert ep_elapsed_ms < 2000.0, f"endpoints took {ep_elapsed_ms:.1f} ms"
+                assert not (home / "runtime.json").exists(), (
+                    "Endpoint enumeration must not start backend"
+                )
+                checks.append("read-only-wasapi-endpoint-enumeration")
                 minimal_asio = {
                     "outputBackend": "asio",
                     "driver": "asio:test",
@@ -1103,6 +1118,128 @@ def main():
                         == applied["revision"]
                     )
                     checks.append("live-dsp-apply-and-active-revision-tracking")
+
+                    # Live WASAPI calibration edits (lsac.trim and lsac.delayFrames) must apply live
+                    # with HTTP 200 while structural WASAPI edits still return HTTP 409.
+                    wasapi_live_base = {
+                        "outputBackend": "wasapi",
+                        "outputLayout": "7.1.4",
+                        "sampleRate": 48000,
+                        "renderer": "roar",
+                        "mode": "olr",
+                        "wasapi": {
+                            "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}",
+                            "mode": "shared",
+                            "periodFrames": 480,
+                        },
+                        "lsac": {
+                            "enabled": True,
+                            "filterFile": "C:/fixture/filters.nbf",
+                            "trim": [1.0, 1.0],
+                            "delayFrames": [0, 0],
+                        },
+                    }
+                    saved_path.write_text(
+                        json.dumps(wasapi_live_base), encoding="utf-8"
+                    )
+                    wasapi_web = get("/api/web/config/playback")
+                    assert wasapi_web["validationError"] is None, wasapi_web
+                    mock_state["session_state"] = "running"
+                    mock_state["mode"] = "apply"
+                    mock_state["active_rev"] = wasapi_web["revision"]
+                    mock_state["pending_rev"] = None
+                    mock_state["dsp_error"] = None
+                    mock_state["playback"] = {
+                        **wasapi_live_base,
+                        "bridgeDll": str(
+                            root / "build/nsp-product/runtime/release/nsp_croksor.dll"
+                        ),
+                        "wasapi": {
+                            **wasapi_live_base["wasapi"],
+                            "dllPath": str(wasapi_dll),
+                        },
+                    }
+                    reloads_before_wasapi = len(mock_state["reloads"])
+                    wasapi_calibrated = {
+                        **wasapi_live_base,
+                        "lsac": {
+                            **wasapi_live_base["lsac"],
+                            "trim": [0.95, 1.0],
+                            "delayFrames": [4, 2],
+                        },
+                    }
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": wasapi_web["revision"],
+                                "config": wasapi_calibrated,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    wasapi_applied = json.loads(body)
+                    assert wasapi_applied["apply"] == "live-applied", wasapi_applied
+                    assert wasapi_applied["appliedLive"] is True, wasapi_applied
+                    assert (
+                        wasapi_applied["activeConfigurationRevision"]
+                        == wasapi_applied["revision"]
+                    )
+                    assert len(mock_state["reloads"]) == reloads_before_wasapi + 1
+                    assert mock_state["reloads"][-1]["playback"]["lsac"]["trim"] == [
+                        0.95,
+                        1.0,
+                    ]
+                    assert mock_state["reloads"][-1]["playback"]["lsac"][
+                        "delayFrames"
+                    ] == [4, 2]
+                    for structural_delta in (
+                        {
+                            "wasapi": {
+                                **wasapi_calibrated["wasapi"],
+                                "endpointId": "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}",
+                            }
+                        },
+                        {
+                            "wasapi": {
+                                **wasapi_calibrated["wasapi"],
+                                "mode": "exclusive",
+                            }
+                        },
+                        {
+                            "wasapi": {
+                                **wasapi_calibrated["wasapi"],
+                                "periodFrames": 240,
+                            }
+                        },
+                        {
+                            "lsac": {
+                                **wasapi_calibrated["lsac"],
+                                "filterFile": "C:/fixture/other.nbf",
+                            }
+                        },
+                    ):
+                        code, body, _ = request(
+                            "POST",
+                            "/api/web/dsp/apply",
+                            json.dumps(
+                                {
+                                    "revision": wasapi_applied["revision"],
+                                    "config": {**wasapi_calibrated, **structural_delta},
+                                }
+                            ),
+                            headers,
+                        )
+                        assert code == 409, (structural_delta, code, body)
+                        assert (
+                            json.loads(body)["error"]
+                            == "RestartRequiredForStructuralChange"
+                        ), (structural_delta, body)
+                    checks.append(
+                        "wasapi-live-calibration-apply-and-structural-rejection"
+                    )
 
                     # Minimal config omitting module paths starts cleanly via control.zig
                     # and reports its first activeConfigurationRevision equal to Web's raw file revision.

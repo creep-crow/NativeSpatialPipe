@@ -193,6 +193,108 @@ test "reload-dsp separates pending and active revisions across unprocessed, fail
     try std.testing.expectEqualStrings(rev2, controller.session.?.activeConfigurationRevision.?);
 }
 
+test "reload-dsp accepts live WASAPI trim and delay updates and rejects structural WASAPI edits" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "wasapi-dsp-test" });
+    defer a.free(output);
+    const initial_rev = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const updated_rev = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    const initial_trim = [_]f64{ 1.0, 1.0 };
+    const initial_delay = [_]u32{ 0, 0 };
+    const initial_playback = Playback{
+        .bridgeDll = "C:\\fixture\\bridge.dll",
+        .outputBackend = "wasapi",
+        .outputLayout = "7.1.4",
+        .sampleRate = 48000,
+        .wasapi = .{
+            .dllPath = "C:\\fixture\\NSP.WasapiOutput.dll",
+            .endpointId = "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}",
+            .mode = "shared",
+            .periodFrames = 480,
+        },
+        .lsac = .{
+            .enabled = true,
+            .filterFile = "C:\\fixture\\filters.nbf",
+            .trim = &initial_trim,
+            .delayFrames = &initial_delay,
+        },
+    };
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{
+            .id = "wasapi-dsp-test",
+            .outputDirectory = output,
+            .config = .{},
+            .ownerPid = 123,
+            .endpoint = "fixture",
+            .orchestratorPid = 456,
+            .playback = initial_playback,
+            .activeConfigurationRevision = initial_rev,
+        },
+    };
+    defer if (controller.playback_owner) |*parsed| parsed.deinit();
+    defer if (controller.pending_playback_owner) |*parsed| parsed.deinit();
+
+    var live_req = try u.parse("{\"revision\":\"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"outputBackend\":\"wasapi\",\"outputLayout\":\"7.1.4\",\"sampleRate\":48000,\"wasapi\":{\"dllPath\":\"C:\\\\fixture\\\\NSP.WasapiOutput.dll\",\"endpointId\":\"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}\",\"mode\":\"shared\",\"periodFrames\":480},\"lsac\":{\"enabled\":true,\"filterFile\":\"C:\\\\fixture\\\\filters.nbf\",\"trim\":[0.95,1.0],\"delayFrames\":[4,2]}}}");
+    defer live_req.deinit();
+    const response = try controller.command("reload-dsp", live_req.value);
+    defer a.free(response);
+
+    const req_path = try u.join(&.{ output, "observed", "dsp-reload-request.json" });
+    defer a.free(req_path);
+    const req_id = controller.session.?.pendingDspRequestRevision.?;
+    {
+        var saved_req = try u.load(req_path);
+        defer saved_req.deinit();
+        const proc = u.field(saved_req.value, "processing");
+        try std.testing.expectEqual(@as(u64, 2), try u.number(u.field(proc, "channels")));
+        const trim = u.field(proc, "trim").array.items;
+        try std.testing.expectEqual(@as(usize, 2), trim.len);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.95), trim[0].float, 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), trim[1].float, 1e-9);
+        const delay = u.field(proc, "delayFrames").array.items;
+        try std.testing.expectEqual(@as(usize, 2), delay.len);
+        try std.testing.expectEqual(@as(i64, 4), delay[0].integer);
+        try std.testing.expectEqual(@as(i64, 2), delay[1].integer);
+    }
+
+    const ack_path = try u.join(&.{ output, "observed", "dsp-reload-status.json" });
+    defer a.free(ack_path);
+    try u.writeJson(ack_path, .{
+        .revision = req_id,
+        .configRevision = updated_rev,
+        .applied = true,
+        .@"error" = @as(?[]const u8, null),
+        .appliedRevision = req_id,
+        .appliedConfigRevision = updated_rev,
+    });
+    const status_after = try controller.status();
+    defer a.free(status_after);
+    try std.testing.expectEqualStrings(updated_rev, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expect(controller.session.?.pendingConfigurationRevision == null);
+
+    // Structural WASAPI edits must still be rejected.
+    var structural_endpoint = try u.parse("{\"revision\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"outputBackend\":\"wasapi\",\"outputLayout\":\"7.1.4\",\"sampleRate\":48000,\"wasapi\":{\"dllPath\":\"C:\\\\fixture\\\\NSP.WasapiOutput.dll\",\"endpointId\":\"{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}\",\"mode\":\"shared\",\"periodFrames\":480},\"lsac\":{\"enabled\":true,\"filterFile\":\"C:\\\\fixture\\\\filters.nbf\",\"trim\":[0.95,1.0],\"delayFrames\":[4,2]}}}");
+    defer structural_endpoint.deinit();
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, controller.command("reload-dsp", structural_endpoint.value));
+
+    var structural_mode = try u.parse("{\"revision\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"outputBackend\":\"wasapi\",\"outputLayout\":\"7.1.4\",\"sampleRate\":48000,\"wasapi\":{\"dllPath\":\"C:\\\\fixture\\\\NSP.WasapiOutput.dll\",\"endpointId\":\"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}\",\"mode\":\"exclusive\",\"periodFrames\":480},\"lsac\":{\"enabled\":true,\"filterFile\":\"C:\\\\fixture\\\\filters.nbf\",\"trim\":[0.95,1.0],\"delayFrames\":[4,2]}}}");
+    defer structural_mode.deinit();
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, controller.command("reload-dsp", structural_mode.value));
+
+    var structural_filter = try u.parse("{\"revision\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"outputBackend\":\"wasapi\",\"outputLayout\":\"7.1.4\",\"sampleRate\":48000,\"wasapi\":{\"dllPath\":\"C:\\\\fixture\\\\NSP.WasapiOutput.dll\",\"endpointId\":\"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}\",\"mode\":\"shared\",\"periodFrames\":480},\"lsac\":{\"enabled\":true,\"filterFile\":\"C:\\\\fixture\\\\other.nbf\",\"trim\":[0.95,1.0],\"delayFrames\":[4,2]}}}");
+    defer structural_filter.deinit();
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, controller.command("reload-dsp", structural_filter.value));
+}
+
 const Playback = @import("desktop_playback.zig").Config;
 
 pub fn sha256Hex(bytes: []const u8) [64]u8 {
@@ -218,6 +320,8 @@ fn stripLiveDsp(cfg: Playback) Playback {
     if (copy.lsac) |*lsac| {
         lsac.gain = null;
         lsac.limiter = null;
+        lsac.trim = null;
+        lsac.delayFrames = null;
     }
     return copy;
 }

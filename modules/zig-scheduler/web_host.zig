@@ -15,6 +15,95 @@ const c = @cImport({
 const a = u.a;
 // Predefined registry handles are tagged integers, not aligned HKEY objects.
 extern "advapi32" fn RegOpenKeyExW(key: ?*anyopaque, subkey: [*:0]const u16, options: u32, access: u32, result: *c.HKEY) callconv(std.os.windows.WINAPI) c_long;
+
+const ComGuid = extern struct {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [8]u8,
+};
+const PropertyKey = extern struct {
+    fmtid: ComGuid,
+    pid: u32,
+};
+const PropVariant = extern struct {
+    vt: u16 = 0,
+    wReserved1: u16 = 0,
+    wReserved2: u16 = 0,
+    wReserved3: u16 = 0,
+    pwszVal: ?[*:0]u16 = null,
+    _pad: u64 = 0,
+};
+const IPropertyStore = extern struct {
+    vtbl: *const Vtbl,
+    const Vtbl = extern struct {
+        queryInterface: *const anyopaque,
+        addRef: *const anyopaque,
+        release: *const fn (*IPropertyStore) callconv(std.os.windows.WINAPI) u32,
+        getCount: *const anyopaque,
+        getAt: *const anyopaque,
+        getValue: *const fn (*IPropertyStore, *const PropertyKey, *PropVariant) callconv(std.os.windows.WINAPI) i32,
+    };
+};
+const IMMDevice = extern struct {
+    vtbl: *const Vtbl,
+    const Vtbl = extern struct {
+        queryInterface: *const anyopaque,
+        addRef: *const anyopaque,
+        release: *const fn (*IMMDevice) callconv(std.os.windows.WINAPI) u32,
+        // Activate is intentionally opaque: /api/web/endpoints is strictly read-only
+        // and must never activate IAudioClient or disturb running playback.
+        activate: *const anyopaque,
+        openPropertyStore: *const fn (*IMMDevice, u32, *?*IPropertyStore) callconv(std.os.windows.WINAPI) i32,
+        getId: *const fn (*IMMDevice, *?[*:0]u16) callconv(std.os.windows.WINAPI) i32,
+    };
+};
+const IMMDeviceCollection = extern struct {
+    vtbl: *const Vtbl,
+    const Vtbl = extern struct {
+        queryInterface: *const anyopaque,
+        addRef: *const anyopaque,
+        release: *const fn (*IMMDeviceCollection) callconv(std.os.windows.WINAPI) u32,
+        getCount: *const fn (*IMMDeviceCollection, *u32) callconv(std.os.windows.WINAPI) i32,
+        item: *const fn (*IMMDeviceCollection, u32, *?*IMMDevice) callconv(std.os.windows.WINAPI) i32,
+    };
+};
+const IMMDeviceEnumerator = extern struct {
+    vtbl: *const Vtbl,
+    const Vtbl = extern struct {
+        queryInterface: *const anyopaque,
+        addRef: *const anyopaque,
+        release: *const fn (*IMMDeviceEnumerator) callconv(std.os.windows.WINAPI) u32,
+        enumAudioEndpoints: *const fn (*IMMDeviceEnumerator, u32, u32, *?*IMMDeviceCollection) callconv(std.os.windows.WINAPI) i32,
+        getDefaultAudioEndpoint: *const fn (*IMMDeviceEnumerator, u32, u32, *?*IMMDevice) callconv(std.os.windows.WINAPI) i32,
+    };
+};
+const CLSID_MMDeviceEnumerator = ComGuid{
+    .data1 = 0xbcde0395,
+    .data2 = 0xe52f,
+    .data3 = 0x467c,
+    .data4 = .{ 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e },
+};
+const IID_IMMDeviceEnumerator = ComGuid{
+    .data1 = 0xa95664d2,
+    .data2 = 0x9614,
+    .data3 = 0x4f35,
+    .data4 = .{ 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 },
+};
+const PKEY_Device_FriendlyName = PropertyKey{
+    .fmtid = .{
+        .data1 = 0xa45c254e,
+        .data2 = 0xdf1c,
+        .data3 = 0x4efd,
+        .data4 = .{ 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 },
+    },
+    .pid = 14,
+};
+extern "ole32" fn CoInitializeEx(pvReserved: ?*anyopaque, dwCoInit: u32) callconv(std.os.windows.WINAPI) i32;
+extern "ole32" fn CoUninitialize() callconv(std.os.windows.WINAPI) void;
+extern "ole32" fn CoCreateInstance(rclsid: *const ComGuid, pUnkOuter: ?*anyopaque, dwClsContext: u32, riid: *const ComGuid, ppv: *?*anyopaque) callconv(std.os.windows.WINAPI) i32;
+extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(std.os.windows.WINAPI) void;
+extern "ole32" fn PropVariantClear(pvar: *PropVariant) callconv(std.os.windows.WINAPI) i32;
 const Context = struct { root: []const u8, home: []const u8, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false };
 
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
@@ -1096,6 +1185,110 @@ fn drivers(stream: std.net.Stream) !void {
     }
     try send(stream, 200, .{ .drivers = result.items });
 }
+const RenderEndpoint = struct {
+    id: []const u8,
+    name: []const u8,
+    isDefault: bool,
+};
+fn endpointLessThan(_: void, lhs: RenderEndpoint, rhs: RenderEndpoint) bool {
+    if (lhs.isDefault != rhs.isDefault) return lhs.isDefault;
+    const min_len = @min(lhs.name.len, rhs.name.len);
+    for (0..min_len) |i| {
+        const a_ch = std.ascii.toLower(lhs.name[i]);
+        const b_ch = std.ascii.toLower(rhs.name[i]);
+        if (a_ch != b_ch) return a_ch < b_ch;
+    }
+    if (lhs.name.len != rhs.name.len) return lhs.name.len < rhs.name.len;
+    return std.mem.lessThan(u8, lhs.id, rhs.id);
+}
+fn endpoints(stream: std.net.Stream) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var result = std.ArrayList(RenderEndpoint).init(alloc);
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    const RPC_E_CHANGED_MODE: i32 = @bitCast(@as(u32, 0x80010106));
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const eRender: u32 = 0;
+    const eConsole: u32 = 0;
+    const DEVICE_STATE_ACTIVE: u32 = 0x1;
+    const STGM_READ: u32 = 0x0;
+    const VT_LPWSTR: u16 = 31;
+
+    const com_hr = CoInitializeEx(null, COINIT_MULTITHREADED);
+    const should_uninit = com_hr >= 0;
+    if (!should_uninit and com_hr != RPC_E_CHANGED_MODE) {
+        return send(stream, 200, .{ .endpoints = result.items });
+    }
+    defer if (should_uninit) CoUninitialize();
+
+    var raw_enum: ?*anyopaque = null;
+    if (CoCreateInstance(&CLSID_MMDeviceEnumerator, null, CLSCTX_INPROC_SERVER, &IID_IMMDeviceEnumerator, &raw_enum) < 0 or raw_enum == null) {
+        return send(stream, 200, .{ .endpoints = result.items });
+    }
+    const enumerator: *IMMDeviceEnumerator = @ptrCast(@alignCast(raw_enum.?));
+    defer _ = enumerator.vtbl.release(enumerator);
+
+    var default_id: ?[]u8 = null;
+    var default_dev: ?*IMMDevice = null;
+    if (enumerator.vtbl.getDefaultAudioEndpoint(enumerator, eRender, eConsole, &default_dev) >= 0 and default_dev != null) {
+        defer _ = default_dev.?.vtbl.release(default_dev.?);
+        var default_id_w: ?[*:0]u16 = null;
+        if (default_dev.?.vtbl.getId(default_dev.?, &default_id_w) >= 0 and default_id_w != null) {
+            defer CoTaskMemFree(default_id_w.?);
+            default_id = std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.span(default_id_w.?)) catch null;
+        }
+    }
+
+    var collection: ?*IMMDeviceCollection = null;
+    if (enumerator.vtbl.enumAudioEndpoints(enumerator, eRender, DEVICE_STATE_ACTIVE, &collection) < 0 or collection == null) {
+        return send(stream, 200, .{ .endpoints = result.items });
+    }
+    defer _ = collection.?.vtbl.release(collection.?);
+
+    var count: u32 = 0;
+    if (collection.?.vtbl.getCount(collection.?, &count) < 0) {
+        return send(stream, 200, .{ .endpoints = result.items });
+    }
+    const limit: u32 = @min(count, 256);
+    var idx: u32 = 0;
+    while (idx < limit) : (idx += 1) {
+        var dev: ?*IMMDevice = null;
+        if (collection.?.vtbl.item(collection.?, idx, &dev) < 0 or dev == null) continue;
+        defer _ = dev.?.vtbl.release(dev.?);
+
+        var id_w: ?[*:0]u16 = null;
+        if (dev.?.vtbl.getId(dev.?, &id_w) < 0 or id_w == null) continue;
+        defer CoTaskMemFree(id_w.?);
+
+        const id = std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.span(id_w.?)) catch continue;
+        if (!playback.validRenderEndpoint(id)) continue;
+
+        var friendly: []const u8 = id;
+        var store: ?*IPropertyStore = null;
+        if (dev.?.vtbl.openPropertyStore(dev.?, STGM_READ, &store) >= 0 and store != null) {
+            defer _ = store.?.vtbl.release(store.?);
+            var pv = PropVariant{};
+            if (store.?.vtbl.getValue(store.?, &PKEY_Device_FriendlyName, &pv) >= 0) {
+                defer _ = PropVariantClear(&pv);
+                if (pv.vt == VT_LPWSTR and pv.pwszVal != null) {
+                    if (std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.span(pv.pwszVal.?))) |label| {
+                        if (label.len > 0) friendly = label;
+                    } else |_| {}
+                }
+            }
+        }
+        const is_default = if (default_id) |def| std.ascii.eqlIgnoreCase(id, def) else false;
+        try result.append(.{
+            .id = id,
+            .name = friendly,
+            .isDefault = is_default,
+        });
+    }
+    std.mem.sort(RenderEndpoint, result.items, {}, endpointLessThan);
+    try send(stream, 200, .{ .endpoints = result.items });
+}
 fn staticRoutePath(path: []const u8) []const u8 {
     return if (std.mem.indexOfScalar(u8, path, '?')) |query| path[0..query] else path;
 }
@@ -1163,6 +1356,7 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
             if (std.mem.eql(u8, path, "/api/web/bootstrap")) return send(stream, 200, .{ .token = ctx.token, .language = ctx.language, .control = false, .pid = c.GetCurrentProcessId(), .ownerPid = ctx.owner, .elevated = false, .configs = .{ "playback", "backend" } });
             if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
             if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
+            if (std.mem.eql(u8, path, "/api/web/endpoints")) return endpoints(stream);
             if (std.mem.startsWith(u8, path, "/api/web/config/")) return getConfig(ctx, path[16..], stream);
             if (presets.parseRoute(path)) |preset_route| {
                 switch (preset_route) {
