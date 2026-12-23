@@ -119,7 +119,7 @@ async function flushMicrotasks(turns=10){
 }
 
 let sessionCounter=0;
-async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true}){
+async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true,onSocket=null}){
   const elements=new Map();
   const getEl=id=>{
     if(!elements.has(id))elements.set(id,new MockElement('div',id));
@@ -155,7 +155,9 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
       this.sent=[];
       this.closed=false;
       sockets.push(this);
-      if(autoOpenSocket){
+      if(onSocket){
+        onSocket(this);
+      }else if(autoOpenSocket){
         queueMicrotask(()=>{
           if(this.closed)return;
           this.readyState=MockWebSocket.OPEN;
@@ -585,6 +587,63 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     while(await session.fireNextTimeout()){}
     assert.equal(capsRequests,5,'socket disconnect caps automatic reconnect attempts at 5');
     assert.deepEqual(session.scheduledDelays,[2000,4000,8000,16000,30000],'socket disconnect exponential backoff reaches 30s');
+  }finally{session.cleanup();}
+}
+
+// Scenario I: Repeated WebSocket error + close before open preserves failure count, uses bounded delays, leaves no timers at the cap, and recovers via Retry now.
+{
+  let allowOpen=false;
+  let capsRequests=0;
+  const session=await runAppSession({
+    search:'',
+    hash:'',
+    onSocket:ws=>{
+      queueMicrotask(()=>{
+        if(ws.closed)return;
+        if(allowOpen){
+          ws.readyState=1;
+          ws.onopen?.();
+        }else{
+          ws.onerror?.({});
+          ws.readyState=3;
+          ws.onclose?.({code:1006,wasClean:false});
+        }
+      });
+    },
+    fetchHandler:async(url)=>{
+      if(url==='/replay/manifest.json')return {ok:false,status:404,json:async()=>({})};
+      if(url.endsWith('/v1/capabilities')){capsRequests++;return {ok:true,status:200,json:async()=>makeCaps('native-route')};}
+      if(url.endsWith('/layout'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
+      if(url.endsWith('/signal-path'))return {ok:false,status:404,json:async()=>null};
+      return {ok:false,status:404,json:async()=>({})};
+    },
+  });
+  try{
+    assert.equal(capsRequests,1,'initial WebSocket handshake failure sends 1 capabilities request');
+    assert.equal(session.sockets.length,1,'initial WebSocket handshake failure creates 1 socket');
+    const noticesAfterFirstFailure=session.noticeHistory.length;
+    assert.equal(session.timers.size,1,'initial WebSocket handshake failure schedules first retry timer');
+
+    while(await session.fireNextTimeout()){}
+
+    assert.equal(capsRequests,5,'repeated error + close before open caps at 5 automatic attempts');
+    assert.equal(session.sockets.length,5,'creates 5 WebSocket attempts before pausing');
+    assert.deepEqual(session.scheduledDelays,[2000,4000,8000,16000],'repeated error + close before open uses bounded exponential backoff delays');
+    assert.equal(session.timers.size,0,'no reconnect timers remain scheduled at the cap');
+    assert.ok(session.getEl('liveDetail').textContent.includes('已暂停自动重试'),'#liveDetail shows paused status at the cap');
+    assert.ok(session.getEl('notice').textContent.includes('Auto-retry paused')||session.getEl('notice').textContent.includes('已暂停自动重试'),'#notice announces paused state at the cap');
+    assert.equal(session.noticeHistory.length,noticesAfterFirstFailure+1,'#notice announces only on first failure and when paused at the cap');
+    assert.equal(session.getEl('liveDisconnect').hidden,true,'#liveDisconnect hides once automatic retries are paused');
+
+    // Recovery via Retry now resets counters and connects when WebSocket opens.
+    allowOpen=true;
+    session.getEl('liveReconnect').click();
+    await flushMicrotasks();
+    assert.equal(capsRequests,6,'Retry now resets failure count and issues a fresh capabilities request');
+    assert.equal(session.sockets.length,6,'Retry now opens a new WebSocket');
+    assert.equal(session.getEl('liveStatus').textContent,'已连接','Retry now recovers to connected state once WebSocket opens');
+    assert.equal(session.getEl('offlineOverlay').hidden,true,'offline overlay hides upon recovery');
+    assert.equal(session.timers.size,0,'no reconnect timers remain after recovery');
   }finally{session.cleanup();}
 }
 
