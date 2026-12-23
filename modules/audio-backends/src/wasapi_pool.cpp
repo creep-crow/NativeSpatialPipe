@@ -522,11 +522,19 @@ struct WasapiPool {
       // 1. Drain available 48 kHz input blocks from lock-free InputBlockRing into SourceHistory.
       bool ingested = false;
       while (const InputBlock* blk = inputRing.peek()) {
-        // Leave headroom in circular source history for sinc filter lookback.
+        // Leave headroom in circular source history for sinc filter lookback,
+        // including any gap silence that will be appended before this block.
         const uint64_t unreadSrc = (srcHistory.end > static_cast<uint64_t>(srcCursor))
                                        ? (srcHistory.end - static_cast<uint64_t>(srcCursor))
                                        : 0;
-        if (unreadSrc + blk->frames + 512 >= kSrcHistoryFrames) break;
+        uint64_t pendingGapFrames = 0;
+        if (hasFirstAnchor && blk->first > expectedFirst) {
+          const uint64_t gap = blk->first - expectedFirst;
+          if (gap <= kMaxBlockFrames) {
+            pendingGapFrames = gap;
+          }
+        }
+        if (unreadSrc + pendingGapFrames + blk->frames + 512 >= kSrcHistoryFrames) break;
 
         if (!hasFirstAnchor) {
           expectedFirst = blk->first;
@@ -549,6 +557,9 @@ struct WasapiPool {
             if (overlap >= blk->frames) {
               resampledInputFramesCount += blk->frames;
               inputRing.consume();
+#ifdef NSP_WASAPI_MOCK_TEST
+              wasapi_mock::notifyInputConsumed();
+#endif
               SetEvent(inputSpaceEvent);
               ingested = true;
               continue;
@@ -559,6 +570,9 @@ struct WasapiPool {
             expectedFirst = blk->first + blk->frames;
             resampledInputFramesCount += blk->frames;
             inputRing.consume();
+#ifdef NSP_WASAPI_MOCK_TEST
+            wasapi_mock::notifyInputConsumed();
+#endif
             SetEvent(inputSpaceEvent);
             ingested = true;
             continue;
@@ -569,6 +583,9 @@ struct WasapiPool {
         expectedFirst = blk->first + blk->frames;
         resampledInputFramesCount += blk->frames;
         inputRing.consume();
+#ifdef NSP_WASAPI_MOCK_TEST
+        wasapi_mock::notifyInputConsumed();
+#endif
         SetEvent(inputSpaceEvent);
         ingested = true;
       }
@@ -1099,6 +1116,9 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_publish(void* context, UINT64 first,
   }
   p->received.fetch_add(frames, std::memory_order_release);
   p->blocks.fetch_add(1, std::memory_order_relaxed);
+#ifdef NSP_WASAPI_MOCK_TEST
+  wasapi_mock::notifyInputPublished();
+#endif
 #ifdef NSP_WASAPI_TRACE
   p->trace.mark(wasapi_trace::sink_publish, first, frames,
                 p->received.load(std::memory_order_relaxed) - p->written.load(std::memory_order_relaxed));

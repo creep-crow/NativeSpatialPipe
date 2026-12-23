@@ -199,6 +199,8 @@ pub const Backend = struct {
             // an empty ring would manufacture another starvation before the
             // next owner service pass.
             try self.check(self.service_fn(self.handle));
+            try self.check(self.stats_fn(self.handle, &stats));
+            self.last_starved = stats.starvation_frames;
             try self.check(self.hold_fn(self.handle, 0));
             self.rebuffer_wait_ns += self.timer.?.read() - self.since;
             self.state = if (self.device_eof) .draining else .playing;

@@ -58,6 +58,8 @@ struct SpatialMixer {
   uint32_t slotCount = 0, poseCount = 0, channels = 0;
   uint64_t mappedStart = UINT64_MAX, cycleIndex = 0;
   uint64_t mappingChecks = 0, routeBuilds = 0, positionCalculations = 0;
+  bool routesValid = false;
+  bool pendingSegmentBoundary = false;
   bool drcEnabled = false;
   double drcFromGain = 1., drcGain = 1.;
   int64_t drcAt = 0;
@@ -175,7 +177,8 @@ struct SpatialMixer {
     int victim = -1;
     for (uint32_t i = 0; i < poseCount; i++) {
       if (!poses[i].inUse || poses[i].slot >= 0 ||
-          poses[i].lastActiveCycle >= cycleIndex)
+          poses[i].lastActiveCycle >= cycleIndex ||
+          isPoseReferenced(&poses[i]))
         continue;
       if (victim < 0 ||
           poses[i].lastActiveCycle < poses[victim].lastActiveCycle)
@@ -228,6 +231,12 @@ struct SpatialMixer {
   bool isSlotReferenced(const Slot *s) const {
     for (uint32_t ch = 0; ch < channels; ch++)
       if (routes[ch].slot == s)
+        return true;
+    return false;
+  }
+  bool isPoseReferenced(const PoseEntry *p) const {
+    for (uint32_t ch = 0; ch < channels; ch++)
+      if (routes[ch].pose == p)
         return true;
     return false;
   }
@@ -301,32 +310,100 @@ struct SpatialMixer {
     }
     return true;
   }
+  void applyDrc(uint64_t start, const NspFrameLoudness *loudness) {
+    if (!drcEnabled || drcAppliedStart == start)
+      return;
+    double current = drcGainAt(int64_t(start));
+    double target = (loudness && loudness->drc_gain > 0.f &&
+                     std::isfinite(loudness->drc_gain))
+                        ? double(loudness->drc_gain)
+                        : 1.;
+    drcFromGain = current;
+    drcGain = target;
+    drcAt = int64_t(start);
+    drcRamp = loudness ? loudness->drc_ramp_duration : 0u;
+    drcAppliedStart = start;
+  }
+  static bool hasCompleteLabels(const NspFrame &v) {
+    if (!v.labels)
+      return false;
+    for (uint32_t ch = 0; ch < v.channels; ch++)
+      if (v.labels[ch] == 255)
+        return false;
+    return true;
+  }
+  bool skipFrame(const NspFrame &f, uint64_t start, uint32_t &event,
+                 const NspFrameLoudness *loudness = nullptr,
+                 bool alreadyRendered = false) {
+    if (!f.channels || f.channels > maxSignals)
+      return false;
+    bool unrendered = !alreadyRendered && mappedStart != start;
+    bool nextPendingSegmentBoundary = pendingSegmentBoundary;
+    if (unrendered && (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0)
+      nextPendingSegmentBoundary = true;
+    bool updateLayout = false;
+    std::array<uint8_t, maxSignals> nextLabels{};
+    std::array<uint32_t, maxSignals> nextIds{};
+    if (hasCompleteLabels(f)) {
+      if (f.object_count && !f.objects)
+        return false;
+      nextIds.fill(UINT32_MAX);
+      for (uint32_t o = 0; o < f.object_count; o++) {
+        const auto &object = f.objects[o];
+        if (object.channel >= f.channels)
+          return false;
+        nextIds[object.channel] = object.id;
+      }
+      bool layoutChanged = channels != f.channels;
+      for (uint32_t ch = 0; ch < f.channels; ch++) {
+        uint8_t label = f.labels[ch];
+        uint32_t id = nextIds[ch];
+        if (label == 24 ? id == UINT32_MAX : !isKnownBedLabel(label))
+          return false;
+        nextLabels[ch] = label;
+        layoutChanged |= knownLabels[ch] != label || knownIds[ch] != id;
+      }
+      updateLayout = layoutChanged;
+      nextPendingSegmentBoundary = false;
+    }
+    if (!apply(f, event, start + f.samples))
+      return false;
+    applyDrc(start, loudness);
+    pendingSegmentBoundary = nextPendingSegmentBoundary;
+    if (updateLayout) {
+      channels = f.channels;
+      for (uint32_t ch = 0; ch < channels; ch++) {
+        knownLabels[ch] = nextLabels[ch];
+        knownIds[ch] = nextIds[ch];
+      }
+      routes.fill(Route{});
+      mappedStart = UINT64_MAX;
+      routesValid = false;
+    }
+    return true;
+  }
   // future(i, view) only borrows queued frames while the caller remains their
   // sole consumer. resolve(label,id) returns a prepared current-cycle slot.
   template <class Future, class Resolve, class Fixed,
             class Cleanup = NoopSlotCleanup>
   bool prepare(const NspFrame &f, uint64_t start, Future future,
                Resolve resolve, Fixed fixed, Cleanup cleanup = {}) {
-    if (mappedStart == start)
+    if (routesValid && mappedStart == start)
       return true;
     mappingChecks++;
     if (!f.channels || f.channels > maxSignals)
       return false;
     const NspFrame *declaration = &f;
     NspFrame lookahead{};
-    auto complete = [](const NspFrame &v) {
-      if (!v.labels)
-        return false;
-      for (uint32_t ch = 0; ch < v.channels; ch++)
-        if (v.labels[ch] == 255)
-          return false;
-      return true;
-    };
-    bool known = complete(f);
-    if (!known && channels != f.channels) {
+    bool newSegment = (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0;
+    bool known = hasCompleteLabels(f);
+    if (!known &&
+        (newSegment || pendingSegmentBoundary || channels != f.channels)) {
       bool found = false;
       for (size_t i = 0; future(i, lookahead); i++) {
-        if (lookahead.channels == f.channels && complete(lookahead)) {
+        if (lookahead.reserved & NSP_FRAME_FLAG_NEW_SEGMENT)
+          break;
+        if (lookahead.channels == f.channels && hasCompleteLabels(lookahead)) {
           found = true;
           break;
         }
@@ -340,7 +417,7 @@ struct SpatialMixer {
     std::array<uint8_t, maxSignals> nextLabels{};
     std::array<uint32_t, maxSignals> nextIds{};
     nextIds.fill(UINT32_MAX);
-    bool changed = channels != nextChannels;
+    bool changed = !routesValid || channels != nextChannels;
     if (known) {
       if (declaration->object_count && !declaration->objects)
         return false;
@@ -354,6 +431,11 @@ struct SpatialMixer {
         nextLabels[ch] = declaration->labels[ch];
         changed |= knownLabels[ch] != nextLabels[ch] ||
                    knownIds[ch] != nextIds[ch];
+      }
+    } else if (!routesValid) {
+      for (uint32_t ch = 0; ch < nextChannels; ch++) {
+        nextLabels[ch] = knownLabels[ch];
+        nextIds[ch] = knownIds[ch];
       }
     }
     if (changed) {
@@ -382,6 +464,8 @@ struct SpatialMixer {
         }
         slotCount = prevSlotCount;
       };
+      // Pass 1: validate channels, resolve slots, and reserve all existing
+      // poses needed by the incoming layout before allocating any missing ones.
       for (uint32_t ch = 0; ch < nextChannels; ch++) {
         uint8_t label = nextLabels[ch];
         uint32_t id = nextIds[ch];
@@ -396,6 +480,21 @@ struct SpatialMixer {
         }
         bool isObject = label == 24;
         uint32_t poseId = isObject ? id : (NSP_BED_EVENT_ID_FLAG | ch);
+        PoseEntry *p = findPose(poseId);
+        if (p && p->lastActiveCycle < cycleIndex) {
+          uint32_t idx = uint32_t(p - poses.data());
+          savedPoses[savedPoseCount++] = {idx, *p};
+          p->lastActiveCycle = cycleIndex;
+        }
+        nextRoutes[ch] = {s, p, windowsPosition(fixed(label)), isObject, 1.f};
+      }
+      // Pass 2: allocate missing poses now that all existing incoming poses
+      // have lastActiveCycle == cycleIndex and cannot be evicted.
+      for (uint32_t ch = 0; ch < nextChannels; ch++) {
+        if (nextRoutes[ch].pose)
+          continue;
+        bool isObject = nextRoutes[ch].dynamicPosition;
+        uint32_t poseId = isObject ? nextIds[ch] : (NSP_BED_EVENT_ID_FLAG | ch);
         PoseEntry *p = findPose(poseId);
         if (!p) {
           int idx = pickPoseIndex();
@@ -412,7 +511,7 @@ struct SpatialMixer {
           poses[idx].lastActiveCycle = cycleIndex;
           p = &poses[idx];
         }
-        nextRoutes[ch] = {s, p, windowsPosition(fixed(label)), isObject, 1.f};
+        nextRoutes[ch].pose = p;
       }
       Slot *lfeSlot = nullptr;
       bool hasLfe = false, hasLfe2 = false;
@@ -446,26 +545,17 @@ struct SpatialMixer {
           routes[ch].pose->lastActiveCycle = cycleIndex;
         }
       }
+      routesValid = true;
       routeBuilds++;
     }
     mappedStart = start;
+    pendingSegmentBoundary = false;
     return true;
   }
   bool render(const NspFrame &f, uint64_t start, uint32_t &event,
               uint32_t sourceOffset, uint32_t count, uint32_t destination,
               uint64_t &nonzero, const NspFrameLoudness *loudness = nullptr) {
-    if (drcEnabled && drcAppliedStart != start) {
-      double current = drcGainAt(int64_t(start));
-      double target = (loudness && loudness->drc_gain > 0.f &&
-                       std::isfinite(loudness->drc_gain))
-                          ? double(loudness->drc_gain)
-                          : 1.;
-      drcFromGain = current;
-      drcGain = target;
-      drcAt = int64_t(start);
-      drcRamp = loudness ? loudness->drc_ramp_duration : 0u;
-      drcAppliedStart = start;
-    }
+    applyDrc(start, loudness);
     uint32_t done = 0;
     while (done < count) {
       uint64_t at = start + sourceOffset + done;

@@ -305,15 +305,15 @@ static void request_exit(void) {
     InterlockedExchange(&capture_requested,0);
     AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
     InterlockedIncrement(&control_generation);
-    publish(-1,language==FSA_ZH?L"正在停止 NSp 并验证退出…":L"Stopping NSp and verifying exit...");
+    publish(-1,UI(TXT_EXIT_STOPPING_NSP));
     SetEvent(wake);
 }
 static int exit_ready(void) {
     if(!InterlockedCompareExchange(&exit_requested,0,0))return 0;
-    if(InterlockedCompareExchange(&edid_busy,0,0)){publish(-1,language==FSA_ZH?L"等待 EDID 操作完成后退出":L"Waiting for EDID operation before exit");return 0;}
+    if(InterlockedCompareExchange(&edid_busy,0,0)){publish(-1,UI(TXT_EXIT_WAITING_EDID));return 0;}
     int code=nsp_configured()?nsp_shutdown():InterlockedCompareExchange(&nsp_ui_locked,0,0)?NSP_UNKNOWN:NSP_STOPPED;
     if(code==NSP_STOPPED)return 1;
-    publish(-1,language==FSA_ZH?L"退出等待停止验证；可重试急停，托盘仍可操作":L"Exit awaiting stop verification; emergency stop remains available");
+    publish(-1,UI(TXT_EXIT_AWAITING_STOP));
     return 0;
 }
 static void retry_start_after_stop(LONG request,int code,int locked) {
@@ -634,7 +634,7 @@ static unsigned __stdcall worker(void *unused) {
                 swprintf(output,MAX_PATH,L"%ls\\edid-operations\\%lu-%llu",root,GetCurrentProcessId(),GetTickCount64());
                 log_line(output,S_OK);started=pipeline_edid_begin(requested,output,&edid_process);
             }
-            if(SUCCEEDED(started)){publish(-1,language==FSA_ZH?L"正在写入 EDID 并重载显示驱动":L"Writing EDID and reloading the display driver");continue;}
+            if(SUCCEEDED(started)){publish(-1,UI(TXT_EDID_WRITING));continue;}
             InterlockedExchange(&edid_busy,0);check_capabilities(p);
             log_line(L"Manual EDID request rejected before write",started);PostMessageW(window,WM_NOTICE,5,0);
         }
@@ -642,7 +642,7 @@ static unsigned __stdcall worker(void *unused) {
         if(lock_action){
             HRESULT changed=route_lock_change(p,lock_action);log_line(L"NSp Lock snapshot",changed);
             InterlockedExchange(&route_lock_busy,0);check_capabilities(p);InterlockedIncrement(&control_generation);InterlockedExchange(&reload_requested,1);
-            if(FAILED(changed)){int shown;AcquireSRWLockShared(&state_lock);shown=current;ReleaseSRWLockShared(&state_lock);publish(shown,L"NSp Lock: select an active spatial format first");}
+            if(FAILED(changed)){int shown;AcquireSRWLockShared(&state_lock);shown=current;ReleaseSRWLockShared(&state_lock);publish(shown,UI(TXT_NSP_LOCK_SELECT_FIRST));}
             PostMessageW(window,WM_STATUS,0,0);
         }
         LONG pipeline_action=InterlockedExchange(&pipeline_requested,0);
@@ -717,12 +717,12 @@ static unsigned __stdcall worker(void *unused) {
                     if(FAILED(endpoint_read) || wcscmp(default_endpoint.endpoint,profiles[0].endpoint))read=E_FAIL;
                 }
                 if(nsp_verified(code,SUCCEEDED(read) && pipeline_selected(&selection),nsp_fault)){
-                    InterlockedExchange(&nsp_starting,0);publish(MODE_NSP,L"NSp frontend: verified");
+                    InterlockedExchange(&nsp_starting,0);publish(MODE_NSP,UI(TXT_NSP_FRONTEND_VERIFIED));
                     if(!nsp_announced){InterlockedExchange(&nsp_success_requested,1);nsp_announced=1;PostMessageW(window,WM_STATUS,0,0);}
                 }
                 else {
                     if(code!=NSP_BUSY || nsp_fault)InterlockedExchange(&nsp_starting,0);
-                    publish(-1,code==11?L"NSp: starting / stopping":L"NSp: unknown / fault locked");
+                    publish(-1,UI(code==11?TXT_NSP_STARTING_STOPPING:TXT_NSP_UNKNOWN_FAULT));
                     if(code==0 && (FAILED(read) || !pipeline_selected(&selection)) && !nsp_fault){nsp_fault=1;nsp_control(L"emergency-stop");}
                 }
             }
@@ -868,7 +868,7 @@ static void request_manual_mode(int target) {
         InterlockedExchange(&nsp_starting,0);
         InterlockedExchange(&nsp_next_mode,target);
         nsp_queue_request(2);
-        publish(-1,L"NSp: stopping before audio mode switch");
+        publish(-1,UI(TXT_NSP_STOPPING_SWITCH));
     }else{
         AcquireSRWLockExclusive(&state_lock);manual=target;automatic=0;int already_selected=current==target;ReleaseSRWLockExclusive(&state_lock);
         int front=pipeline_format_for_mode(target);
@@ -951,7 +951,7 @@ static void menu(void) {
         InterlockedExchange(&nsp_starting,0);update_tray();
         InterlockedExchange(&nsp_next_mode,-1);
         InterlockedExchange(&nsp_ui_locked,1);
-        if(!nsp_emergency_dispatch())publish(-1,L"Sonic NSp: emergency dispatch failed");
+        if(!nsp_emergency_dispatch())publish(-1,UI(TXT_NSP_EMERGENCY_FAILED));
         nsp_queue_request(3);SetEvent(wake);return;
     }
     if(InterlockedCompareExchange(&nsp_ui_locked,0,0) && ((command==200 && InterlockedCompareExchange(&route_lock_index,0,0)<0) || command==206))return;
@@ -982,7 +982,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==WM_NOTICE) {
         if(w==8 || w==9){MessageBoxW(hwnd,w==8?UI(TXT_WEB_START_FAILED):UI(TXT_WEB_TIMEOUT),L"Final Spatial Audio",MB_OK|MB_ICONWARNING);return 0;}
         if(w==6 || w==7){MessageBoxW(hwnd,w==6?UI(TXT_CAPTURE_LAYOUT_UPDATED):UI(TXT_CAPTURE_LAYOUT_FAILED),L"Final Spatial Audio",MB_OK|(w==6?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
-        if(w==4 || w==5){MessageBoxW(hwnd,w==4?(language==FSA_ZH?L"HT 能力回验通过，菜单已刷新。":L"HT capability verified. The menu has been refreshed."):(language==FSA_ZH?L"EDID 初始化未通过。请查看 FSA 日志指向的 result.json；若已写入，事务与恢复记录会保留。":L"EDID initialization did not verify. See result.json at the path in the FSA log; any applied transaction is retained."),L"Final Spatial Audio",MB_OK|(w==4?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
+        if(w==4 || w==5){MessageBoxW(hwnd,UI(w==4?TXT_EDID_VERIFIED_NOTICE:TXT_EDID_FAILED_NOTICE),L"Final Spatial Audio",MB_OK|(w==4?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
         const wchar_t *message=w==1?UI(TXT_NO_SPATIAL):
             w==2?UI(TXT_CAPTURE_OK):UI(TXT_CAPTURE_FAILED);
         MessageBoxW(hwnd,message,L"Final Spatial Audio",MB_OK|(w==2?MB_ICONINFORMATION:MB_ICONWARNING));return 0;

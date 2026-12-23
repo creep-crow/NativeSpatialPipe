@@ -17,7 +17,7 @@ import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion
 import {projectViewPoint,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
 import {FrontendDiagnostics} from './diagnostics.js';
-import {uiReady} from './i18n.js';
+import {uiReady,t} from './i18n.js';
 import {syncToggleButton,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
 import {meterOnset,selectVisibleOnsets} from './transient-visual.js';
@@ -33,10 +33,11 @@ const stats={estimate:[],cpu:[],gpu:[]},record=(name,value)=>{stats[name].push(v
 const $ = id => document.getElementById(id);
 let channelIds = ['FL','FR','C','LFE','SL','SR','BL','BR','TFL','TFR','TBL','TBR'];
 const fixtureRoot = '/contracts/visualization/v0/';
-const labels = {live:'连续数据',gap:'有缺块',stale:'数据过期',warmup:'预热中',disconnected:'已断开'};
+const qualityLabel = q => t(`app.quality.${q}`);
 const keyOf = k => JSON.stringify([k.sessionId,k.streamEpoch,k.slot,k.generation]);
 const clamp = (x,a=0,b=1) => Math.max(a,Math.min(b,x));
 const dbText = x => x == null ? '—' : x.toFixed(1);
+const signedDbText = x => x == null ? '—' : `${x > 0 ? '+' : ''}${x.toFixed(1)}`;
 const upmixDirections = Object.fromEntries(Object.entries({FL:-30,FR:30,C:0,SL:-90,SR:90,BL:-150,BR:150}).map(([channel,az])=>[
   channel,[1.12*Math.sin(az*rad),0,-1.12*Math.cos(az*rad)]
 ]));
@@ -49,7 +50,7 @@ const readDefaultView=()=>{try{const value=JSON.parse(localStorage.getItem('nsp.
 const readCanvasShortcuts=()=>{try{return localStorage.getItem('nsp.canvasShortcuts')!=='false';}catch{return true;}};
 let defaultView=namedView('oblique',readDefaultView(),[],1);
 const state = {mode:'navigation', source:'socket', connectionState:'connecting', paused:false, reduced:matchMedia('(prefers-reduced-motion: reduce)').matches, canvasShortcuts:readCanvasShortcuts(),
-  snapshot:null, layout:null, selected:null, window:0, history:null, received:0, events:new Map(), objects:new Map(), weakEchoes:new Map(), transientUntil:new Map(), onsetHistory:new Map(), scope:'', ...defaultView, error:''};
+  snapshot:null, layout:null, selected:null, window:0, history:null, received:0, events:new Map(), objects:new Map(), weakEchoes:new Map(), transientUntil:new Map(), onsetHistory:new Map(), channelLatches:new Map(), scope:'', ...defaultView, error:''};
 let schema, validate, seed, demoStart=performance.now(), lastDemo=0, lastDraw=0, lastStatus=0, socket=null, socketGeneration=0, historyGeneration=0, negotiated=false, selectorSignature='';
 let replay=null,replayGeneration=0,replayManifest=null,hiddenReplayPlaying=false;
 let replayScrubbing=false,replayResumeAfterScrub=false;
@@ -57,7 +58,7 @@ const notice = text => { announceStatus($('notice'), text); };
 window.addEventListener('error',e=>diagnostic('runtime-error',e.message,{file:e.filename,line:e.lineno,stack:e.error?.stack}));
 window.addEventListener('unhandledrejection',e=>diagnostic('unhandled-rejection',e.reason?.message||String(e.reason),{stack:e.reason?.stack}));
 diagnostic('page-open','Frontend loaded');
-const identityText = k => `槽位 ${k.slot} / 代次 ${k.generation}`;
+const identityText = k => t('app.object.identity',{slot:k.slot,generation:k.generation});
 function meter(peak,n=4800){const mean=peak*peak/2;return {sampleCount:n,sumSquares:mean*n,meanSquare:mean,samplePeak:peak,rmsDbfs:peak?10*Math.log10(mean):null,peakDbfs:peak?20*Math.log10(peak):null,silent:peak===0,overFullScale:peak>1};}
 function spatial(p){const r=Math.hypot(...p)||1;return {position:p,positionValid:true,coordinateSystem:'listener-relative-x-right-y-up-z-back',provenance:'raw',units:'source-unverified',rendererPosition:[p[0]/r,-p[2]/r,p[1]/r],rendererTransform:'normalize-x-negz-y'};}
 function simulate(now){
@@ -83,16 +84,35 @@ function simulate(now){
 function visibleOnsets(sourceNow){
   return selectVisibleOnsets(state.events.values(),sourceNow,spaceScale);
 }
+function historyMatchesSnapshot(history,snapshot){
+  return Boolean(history&&snapshot&&['routeId','sessionId','streamEpoch','layoutRevision','meterRevision'].every(k=>history[k]===snapshot[k]));
+}
+function historyMatchesScope(history,snapshot){
+  return Boolean(history&&snapshot&&['routeId','sessionId','streamEpoch'].every(k=>history[k]===snapshot[k]));
+}
+function invalidateHistory(){
+  historyGeneration++;
+  state.history=null;
+  state.window=0;
+  syncHistoryWindow(0);
+}
 function accept(m,{validated=false}={}){
   if(!validated)validate(m);
   if(m.messageType==='layout'){state.layout=m;updateUI();return;}
-  if(m.messageType==='history'){state.history=m;updateUI();return;}
-  if(m.messageType==='negotiated'){negotiated=true;$('frameLabel').textContent=`${m.publishRateHz} Hz 数据 / 30 fps 画面`;return;}
+  if(m.messageType==='history'){if(state.source==='socket'&&state.snapshot&&!historyMatchesSnapshot(m,state.snapshot))return;state.history=m;updateUI();return;}
+  if(m.messageType==='negotiated'){negotiated=true;$('frameLabel').textContent=t('app.scene.frameRate',{rate:m.publishRateHz});return;}
   if(m.messageType!=='snapshot')return;
-  if(state.source==='socket')assert(negotiated,'服务需先返回 negotiated 再发送快照');
+  if(state.source==='socket')assert(negotiated,t('app.error.negotiatedFirst'));
   const scope=JSON.stringify([m.routeId,m.sessionId,m.streamEpoch]);
-  if(state.scope===scope&&state.snapshot){assert(m.telemetrySeq>state.snapshot.telemetrySeq&&m.sourceSequenceRange.start>=state.snapshot.sourceSequenceRange.endExclusive,'已忽略重复或倒序快照');}
-  if(state.scope!==scope){lastSpectrumSignature=null;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
+  if(state.scope===scope&&state.snapshot){assert(m.telemetrySeq>state.snapshot.telemetrySeq&&m.sourceSequenceRange.start>=state.snapshot.sourceSequenceRange.endExclusive,t('app.error.duplicateSnapshot'));}
+  if(state.scope!==scope){
+    const historyIncompatible=state.history&&!(state.source==='socket'?historyMatchesSnapshot(state.history,m):historyMatchesScope(state.history,m));
+    if(state.scope!==''||historyIncompatible||(state.window&&!state.history))invalidateHistory();
+    lastSpectrumSignature=null;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];
+  }else if(state.source==='socket'&&(state.window||state.history)&&((state.snapshot&&(state.snapshot.meterRevision!==m.meterRevision||state.snapshot.layoutRevision!==m.layoutRevision))||(state.history&&!historyMatchesSnapshot(state.history,m)))){
+    invalidateHistory();
+  }
+  for(const ch of m.taps['render-ready'].channels)observeChannelMeter(ch.channelId,ch.meter);
   if(state.snapshot&&state.snapshot.meterRevision!==m.meterRevision){heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
   if(state.snapshot&&(m.sourceTimeUs<=state.snapshot.sourceTimeUs||m.sourceTimeUs-state.snapshot.sourceTimeUs>550000))forecast.reset();
   const estimateStart=performance.now();if(!baseline){navigation.ingest(m,{stableScale:state.source==='demo'&&metricScenario(scenario),sourceSpace:state.source==='replay'||state.source==='socket'&&m.dataOrigin==='measured'});pattern.ingest(m);}record('estimate',performance.now()-estimateStart);
@@ -155,26 +175,49 @@ function accept(m,{validated=false}={}){
   for(const [k,v]of state.objects)if(state.received-v.seen>2000)state.objects.delete(k);
   if(!state.paused)updateUI();
 }
+function observeChannelMeter(channelId,meter){
+  const prev=state.channelLatches.get(channelId)||{peakHoldDbfs:null,clipped:false,clipSnapshots:0};
+  const next={...prev};
+  if(meter.sampleCount>0&&!meter.silent&&meter.peakDbfs!=null){
+    next.peakHoldDbfs=next.peakHoldDbfs==null?meter.peakDbfs:Math.max(next.peakHoldDbfs,meter.peakDbfs);
+  }
+  if(meter.overFullScale){
+    next.clipped=true;
+    next.clipSnapshots+=1;
+  }
+  state.channelLatches.set(channelId,next);
+}
 function quality(name){if(!state.snapshot)return 'disconnected';if(state.source==='socket'&&(!socket||socket.readyState!==WebSocket.OPEN))return 'disconnected';if(state.source==='socket'&&performance.now()-state.received>1500)return 'stale';return state.snapshot.taps[name].quality;}
-const displayedChannels=()=>state.window&&state.history?state.history.channels.map(c=>({...c,band:'all',meter:{meanSquare:c.meanSquare,rmsDbfs:c.meanSquare?10*Math.log10(c.meanSquare):null,samplePeak:c.samplePeak,silent:c.validSamples>0&&c.sumSquares===0,sampleCount:c.validSamples}})):state.snapshot?.taps['render-ready'].channels||[];
+const displayedChannels=()=>state.window&&state.history?state.history.channels.map(c=>{const peak=c.samplePeak,peakDbfs=peak!=null&&peak>0?20*Math.log10(peak):null;return {...c,band:'all',meter:{meanSquare:c.meanSquare,rmsDbfs:c.meanSquare?10*Math.log10(c.meanSquare):null,samplePeak:peak,peakDbfs,silent:c.validSamples>0&&c.sumSquares===0,overFullScale:peak!=null&&peak>1,sampleCount:c.validSamples}};}):state.snapshot?.taps['render-ready'].channels||[];
+function channelLatchState(channelId,meter){
+  const isHistory=Boolean(state.window&&state.history);
+  if(isHistory){
+    const peakHoldDbfs=meter.sampleCount>0&&!meter.silent&&meter.peakDbfs!=null?meter.peakDbfs:null;
+    const clipped=Boolean(meter.overFullScale);
+    const clipSnapshots=clipped?'≥1':(meter.sampleCount>0&&meter.samplePeak!=null?'0':t('common.unavailable'));
+    return {peakHoldDbfs,clipped,clipSnapshots,isHistory:true};
+  }
+  const latch=state.channelLatches.get(channelId);
+  return {peakHoldDbfs:latch?.peakHoldDbfs??null,clipped:Boolean(latch?.clipped),clipSnapshots:String(latch?.clipSnapshots??0),isHistory:false};
+}
 function displayedUpmix(){
   if(state.mode!=='navigation'||state.source==='socket'&&!hasLiveSnapshot())return [];
   return state.snapshot?.pcmUpmixedBed||[];
 }
 function hasLiveSnapshot(){return socket?.readyState===WebSocket.OPEN&&state.snapshot&&performance.now()-state.received<=1500;}
 let upmixAvailable=false,upmixActivity='';
-function rows(target,items){target.replaceChildren();for(const [a,b]of items){const row=document.createElement('div');row.className='status-row';const span=document.createElement('span'),strong=document.createElement('b');span.textContent=a;strong.textContent=b;row.append(span,strong);target.append(row);}}
+function rows(target,items){target.replaceChildren();for(const [a,b,tone]of items){const row=document.createElement('div');row.className='status-row';const span=document.createElement('span'),strong=document.createElement('b');span.textContent=a;strong.textContent=b;if(tone)strong.className=`tone-${tone}`;row.append(span,strong);target.append(row);}}
 function updateUpmixPanel(){
   const bed=displayedUpmix();
   if(state.source==='socket'&&bed.length)upmixAvailable=true;
   const panel=$('pcmUpmixedBed');
   panel.hidden=state.mode!=='navigation'||!(bed.length||state.source==='socket'&&upmixAvailable);
   if(panel.hidden)return;
-  $('pcmUpmixedBedStatus').textContent=bed.length?'上混中':!hasLiveSnapshot()?'等待数据':upmixActivity||'无上混帧';
+  $('pcmUpmixedBedStatus').textContent=bed.length?t('app.aside.upmixActive'):!hasLiveSnapshot()?t('common.waitingData'):upmixActivity||t('app.aside.upmixNone');
   const meters=$('pcmUpmixedBedRows');
   meters.hidden=!bed.length;
   if(bed.length&&panel.open)rows(meters,bed.map(({channelId,meter})=>[
-    channelId,meter.silent?'静音':`${dbText(meter.rmsDbfs)} dBFS`
+    channelId,meter.silent?t('common.silent'):`${dbText(meter.rmsDbfs)} dBFS`
   ]));
 }
 $('pcmUpmixedBed').addEventListener('toggle',()=>{if($('pcmUpmixedBed').open)updateUpmixPanel();});
@@ -191,8 +234,8 @@ function updateLiveBar(){
   $('liveEndpoint').hidden=!isSocket;
   $('liveBarSep').hidden=!isSocket;
   if(isSocket){
-    $('liveStatus').textContent=connected?'已连接':connecting?'正在连接':'已断开';
-    const detailText=connected?'':connecting?'正在连接实时遥测…':state.error||'后端未运行或连接失败';
+    $('liveStatus').textContent=connected?t('app.liveBar.connected'):connecting?t('app.liveBar.connecting'):t('app.liveBar.disconnected');
+    const detailText=connected?'':connecting?t('app.liveBar.connectingDetail'):state.error||t('app.liveBar.offlineFallback');
     $('liveDetail').textContent=detailText;
     $('liveDetail').hidden=!detailText;
     $('liveReconnect').hidden=connected;
@@ -201,7 +244,7 @@ function updateLiveBar(){
     $('liveSwitchDemo').hidden=false;
     $('liveConnectLive').hidden=true;
   }else if(state.source==='demo'){
-    $('liveStatus').textContent='模拟演示';
+    $('liveStatus').textContent=t('app.source.demo');
     $('liveDetail').hidden=true;
     $('liveReconnect').hidden=true;
     $('liveDisconnect').hidden=true;
@@ -209,7 +252,7 @@ function updateLiveBar(){
     $('liveSwitchDemo').hidden=true;
     $('liveConnectLive').hidden=false;
   }else{
-    $('liveStatus').textContent=state.source==='replay'?'录制数据回放':'离线记录';
+    $('liveStatus').textContent=state.source==='replay'?t('app.source.replay'):t('app.source.offlineRecord');
     $('liveDetail').hidden=true;
     $('liveReconnect').hidden=true;
     $('liveDisconnect').hidden=true;
@@ -223,71 +266,130 @@ function updateUI(){
   updateLiveBar();
   const ids=state.layout?.channels.map(c=>c.channelId);
   if(ids&&ids.join(',')!==channelIds.join(','))buildChannelButtons(ids);
-  $('channelCaption').textContent=`${channelIds.length} 声道 · 固定色标`;
+  $('channelCaption').textContent=t('app.channel.caption',{count:channelIds.length});
 
   const m=state.snapshot||state.history;
   if(!m){
     const connected=state.source==='socket'&&socket?.readyState===WebSocket.OPEN;
-    $('sourceLabel').textContent=state.source==='socket'?'实时遥测':state.source==='replay'?'录制数据回放':state.source==='import'?'离线记录':'模拟演示';
+    $('sourceLabel').textContent=state.source==='socket'?t('app.source.liveTelemetry'):state.source==='replay'?t('app.source.replay'):state.source==='import'?t('app.source.offlineRecord'):t('app.source.demo');
     document.querySelector('.source-tag').classList.toggle('measured',connected);
     document.querySelector('.live-dot')?.classList.toggle('measured',connected);
-    $('quality').textContent=state.source==='socket'?(connected?'已连接':state.connectionState==='connecting'?'正在连接':'已断开'):'等待数据';
-    $('inputQuality').textContent=labels[quality('decoded-input')];
-    $('outputQuality').textContent=labels[quality('render-ready')];
+    $('quality').textContent=state.source==='socket'?(connected?t('app.liveBar.connected'):state.connectionState==='connecting'?t('app.liveBar.connecting'):t('app.liveBar.disconnected')):t('common.waitingData');
+    $('inputQuality').textContent=qualityLabel(quality('decoded-input'));
+    $('outputQuality').textContent=qualityLabel(quality('render-ready'));
     $('objectCount').textContent='—';
     $('coverage').textContent='—';
     $('drops').textContent='—';
-    $('footerState').textContent=`${state.source==='socket'?'实时遥测':'模拟演示'} · 48 kHz / 480 帧 · 全带`;
+    $('footerState').textContent=t('app.footer.state',{source:state.source==='socket'?t('app.source.liveTelemetry'):t('app.source.demo')});
+    for(const id of channelIds){
+      const node=document.querySelector(`[data-channel="${id}"]`);if(!node)continue;
+      node.querySelector('.meter-fill').style.height='0%';
+      const peakBar=node.querySelector('.meter-peak');if(peakBar)peakBar.hidden=true;
+      node.querySelector('.value').textContent='—';
+      const peakValue=node.querySelector('.peak-value');if(peakValue)peakValue.textContent='Pk —';
+      node.classList.remove('clipped');
+      const clipBadge=node.querySelector('.clip-badge');if(clipBadge)clipBadge.hidden=true;
+      const roleTag=node.querySelector('.channel-role');if(roleTag)roleTag.hidden=false;
+      syncToggleButton(node,state.selected===id,'selected');
+    }
+    if($('clipSummary')){$('clipSummary').hidden=true;$('clipSummary').textContent='';}
+    if($('resetClip'))$('resetClip').disabled=true;
     updateUpmixPanel();
     updateInspector();
     return;
   }
   const simulated=m.dataOrigin==='simulated';
   const liveMeasured=!simulated&&state.source==='socket'&&socket?.readyState===WebSocket.OPEN;
-  $('sourceLabel').textContent=state.source==='replay'?'录制数据回放':simulated?(state.source==='import'?'导入 · 模拟数据':'模拟演示'):(state.source==='import'?'导入 · 测量记录':'实时遥测');
+  $('sourceLabel').textContent=state.source==='replay'?t('app.source.replay'):simulated?(state.source==='import'?t('app.source.importSimulated'):t('app.source.demo')):(state.source==='import'?t('app.source.importMeasured'):t('app.source.liveTelemetry'));
   document.querySelector('.source-tag').classList.toggle('measured',!simulated);
   document.querySelector('.live-dot')?.classList.toggle('measured',liveMeasured);
-  const q=quality(state.mode==='navigation'?'decoded-input':'render-ready');$('quality').textContent=`${simulated?'模拟 · ':'实测 · '}${labels[q]}`;
-  $('inputQuality').textContent=labels[quality('decoded-input')];$('outputQuality').textContent=labels[quality('render-ready')];
+  const q=quality(state.mode==='navigation'?'decoded-input':'render-ready');$('quality').textContent=t(simulated?'app.quality.prefixSimulated':'app.quality.prefixMeasured',{quality:qualityLabel(q)});
+  $('inputQuality').textContent=qualityLabel(quality('decoded-input'));$('outputQuality').textContent=qualityLabel(quality('render-ready'));
   $('objectCount').textContent=m.taps?.['decoded-input'].objects.length??'—';
   const c=state.window&&state.history?state.history.coverage:m.taps[state.mode==='navigation'?'decoded-input':'render-ready'].coverage;
   $('coverage').textContent=`${(c.ratio*100).toFixed(c.ratio===1?0:1)}%`;
   $('drops').textContent=m.droppedBlocks?`${m.droppedBlocks['decoded-input']+m.droppedBlocks['render-ready']} / ${m.eventOverflow}`:'—';
   const sameLayout=state.layout?.layoutRevision===m.layoutRevision&&state.layout?.routeId===m.routeId;
   const layoutName=[...outputLayouts,...deviceLayouts].find(p=>'ideal'+p.id.replaceAll('.','')+'-v1'===state.layout?.layoutRevision)?.id;
-  $('layoutLabel').textContent=sameLayout?(layoutName??'未知布局')+' · 理想方向':'布局未知 · 声道表';
-  $('footerState').textContent=`${m.routeId} · 48 kHz / 480 帧 · 全带`;
-  if(!state.error)notice(state.source==='replay'?(state.window?'整段 60 秒录制统计 · 覆盖率按所选窗口计算':'真实录制源数据回放 · 输出为 ROAR 离线重渲染'):state.source==='socket'?(simulated?'服务提供模拟数据 · 未接通现场音频':'仅订阅遥测 · 页面不控制音频'):state.source==='import'?'离线记录 · 导入后不推进时间':state.window?'模拟历史样例 · 独立固定记录，不是动画累计结果':'模拟数据 · 未接通现场音频');
-  const sig=[...state.objects.keys()].join('|');if(sig!==selectorSignature){selectorSignature=sig;const empty=document.createElement('option');empty.value='';empty.textContent='选择对象（含未定位对象）';$('objectSelect').replaceChildren(empty);for(const [k,{object:o}]of state.objects){const option=document.createElement('option');option.value=k;option.textContent=identityText(o.objectKey)+(o.kind==='static'?' · 静态声床':!o.spatial.positionValid?' · 未定位':'');$('objectSelect').append(option);}}
+  $('layoutLabel').textContent=sameLayout?t('app.aside.layoutIdeal',{layout:layoutName??t('app.aside.layoutUnknownName')}):t('app.aside.layoutUnknown');
+  $('footerState').textContent=t('app.footer.state',{source:m.routeId});
+  if(!state.error)notice(state.source==='replay'?(state.window?t('app.notice.replayHistory'):t('app.notice.replayLive')):state.source==='socket'?(simulated?t('app.notice.socketSimulated'):t('app.notice.socketMeasured')):state.source==='import'?t('app.notice.import'):state.window?t('app.notice.demoHistory'):t('app.notice.demoLive'));
+  const sig=[...state.objects.keys()].join('|');if(sig!==selectorSignature){selectorSignature=sig;const empty=document.createElement('option');empty.value='';empty.textContent=t('app.aside.selectObjectOption');$('objectSelect').replaceChildren(empty);for(const [k,{object:o}]of state.objects){const option=document.createElement('option');option.value=k;option.textContent=identityText(o.objectKey)+(o.kind==='static'?t('app.object.staticSuffix'):!o.spatial.positionValid?t('app.object.unpositionedSuffix'):'');$('objectSelect').append(option);}}
   $('objectSelect').value=state.objects.has(state.selected)?state.selected:'';
   const channels=displayedChannels();
   updateUpmixPanel();
+  const isHistory=Boolean(state.window&&state.history);
+  let clippedCount=0,hasAnyPeakHold=false;
   for(const c of channels){const node=document.querySelector(`[data-channel="${c.channelId}"]`);if(!node)continue;const meter=c.meter;
+    const {peakHoldDbfs,clipped}=channelLatchState(c.channelId,meter);
+    if(clipped)clippedCount++;
+    if(peakHoldDbfs!=null)hasAnyPeakHold=true;
     node.querySelector('.meter-fill').style.height=`${meter.rmsDbfs==null?0:clamp((meter.rmsDbfs+60)/60)*100}%`;
-    node.querySelector('.value').textContent=meter.sampleCount===0?'无数据':meter.silent?'静音':`${dbText(meter.rmsDbfs)} dB`;
+    const peakBar=node.querySelector('.meter-peak');
+    if(peakBar){
+      const showPeak=meter.sampleCount>0&&!meter.silent&&meter.peakDbfs!=null;
+      peakBar.hidden=!showPeak;
+      if(showPeak)peakBar.style.bottom=`${clamp((meter.peakDbfs+60)/60)*100}%`;
+    }
+    node.querySelector('.value').textContent=meter.sampleCount===0?t('common.noData'):meter.silent?t('common.silent'):`${dbText(meter.rmsDbfs)} dB`;
+    const peakValue=node.querySelector('.peak-value');
+    if(peakValue)peakValue.textContent=peakHoldDbfs!=null?`Pk ${signedDbText(peakHoldDbfs)} dB`:'Pk —';
+    node.classList.toggle('clipped',clipped);
+    const clipBadge=node.querySelector('.clip-badge');
+    const roleTag=node.querySelector('.channel-role');
+    if(clipBadge)clipBadge.hidden=!clipped;
+    if(roleTag)roleTag.hidden=clipped;
     syncToggleButton(node,state.selected===c.channelId,'selected');
   }
-  $('historyNote').textContent=state.window?(state.history?`窗口覆盖 ${(state.history.coverage.ratio*100).toFixed(2)}% · 线性累计 / 边界精度 1 秒`:'正在读取历史…'):'RMS · 幅值 1 为满刻度，满幅正弦约 −3.01 dBFS';
+  const clipSummary=$('clipSummary');
+  if(clipSummary){
+    clipSummary.hidden=clippedCount===0;
+    clipSummary.textContent=clippedCount>0?t('app.channel.clipSummary',{count:clippedCount}):'';
+  }
+  const resetClip=$('resetClip');
+  if(resetClip)resetClip.disabled=isHistory||(clippedCount===0&&!hasAnyPeakHold);
+  $('historyNote').textContent=state.window?(state.history?t('app.channel.historyCoverage',{percent:(state.history.coverage.ratio*100).toFixed(2),seconds:1}):t('app.channel.historyLoading')):t('app.channel.historyRmsNote');
   updateInspector();
 }
 function updateInspector(){
   const target=$('inspector');target.classList.toggle('empty',!state.selected);
-  if(!state.selected){target.textContent='选择场景中的光点或下方声道，查看位置与信号详情';return;}
+  if(!state.selected){target.textContent=t('app.aside.inspectorEmpty');return;}
   if(channelIds.includes(state.selected)){
     const c=displayedChannels().find(c=>c.channelId===state.selected);if(!c)return;
-    $('selectionTitle').textContent=`声道 ${c.channelId}`;
-    rows(target,[['RMS',`${dbText(c.meter.rmsDbfs)} dBFS`],['Sample peak',c.meter.samplePeak==null?'未知':`${dbText(c.meter.samplePeak?20*Math.log10(c.meter.samplePeak):null)} dBFS`],['空间定位',c.channelId==='LFE'?'不定向':'理想化方向'],['测量位置','render-ready']]);return;
+    const {peakHoldDbfs,clipped,clipSnapshots}=channelLatchState(c.channelId,c.meter);
+    const samplePeakDbfs=c.meter.peakDbfs??(c.meter.samplePeak!=null&&c.meter.samplePeak>0?20*Math.log10(c.meter.samplePeak):null);
+    const samplePeakClipped=Boolean(c.meter.overFullScale);
+    $('selectionTitle').textContent=t('app.inspector.channelTitle',{channel:c.channelId});
+    rows(target,[
+      ['RMS',`${dbText(c.meter.rmsDbfs)} dBFS`],
+      ['Sample peak',c.meter.samplePeak==null?t('common.unknown'):`${signedDbText(samplePeakDbfs)} dBFS`,samplePeakClipped?'clip':''],
+      [t('app.inspector.peakHold'),`${signedDbText(peakHoldDbfs)} dBFS`,clipped?'clip':''],
+      [t('app.inspector.clippingStatus'),clipped?t('app.inspector.clippingOver'):t('app.inspector.clippingOk'),clipped?'clip':''],
+      [t('app.inspector.clipSnapshots'),clipSnapshots],
+      [t('app.inspector.spatialPosition'),c.channelId==='LFE'?t('app.inspector.nonDirectional'):t('app.inspector.idealDirection')],
+      [t('app.inspector.tap'),'render-ready'],
+    ]);return;
   }
   const o=state.objects.get(state.selected)?.object;
-  if(!o){$('selectionTitle').textContent='对象已结束';target.textContent='此生命周期已离开当前完整快照。';return;}
+  if(!o){$('selectionTitle').textContent=t('app.object.endedTitle');target.textContent=t('app.object.endedBody');return;}
   $('selectionTitle').textContent=identityText(o.objectKey);
-  rows(target,[['类型',o.kind==='static'?'静态声床':'动态对象'],['RMS',`${dbText(o.meter.rmsDbfs)} dBFS`],['原始坐标',o.spatial.position?.map(v=>v.toFixed(2)).join(', ')||'未知'],['声源类别',o.sourceCategory==='speech-candidate'?'人声候选 · 离线音轨':isVoiceCategory(o.sourceCategory)?'人声 · 来源已标注':o.sourceCategory||'未识别'],['应用归属',o.applicationName||'未知'],['gain',state.snapshot.taps['decoded-input'].gainMode],['位置单位','源单位 · 未校准']]);
+  rows(target,[[t('app.inspector.type'),o.kind==='static'?t('app.inspector.staticBed'):t('app.inspector.dynamicObject')],['RMS',`${dbText(o.meter.rmsDbfs)} dBFS`],[t('app.inspector.rawCoords'),o.spatial.position?.map(v=>v.toFixed(2)).join(', ')||t('common.unknown')],[t('app.inspector.sourceCategory'),o.sourceCategory==='speech-candidate'?t('app.inspector.voiceCandidate'):isVoiceCategory(o.sourceCategory)?t('app.inspector.voiceLabeled'):o.sourceCategory||t('app.inspector.unclassified')],[t('app.inspector.appOwner'),o.applicationName||t('common.unknown')],['gain',state.snapshot.taps['decoded-input'].gainMode],[t('app.inspector.positionUnits'),t('app.inspector.sourceUnitsUnverified')]]);
 }
 function buildChannelButtons(ids){
  channelIds=[...ids];$('channels').replaceChildren();
-for(const name of channelIds){const b=document.createElement('button');b.className='channel'+(name==='LFE'?' lfe':'');b.dataset.channel=name;b.title=`选择 ${name} 声道`;syncToggleButton(b,state.selected===name,'selected');
-  const head=document.createElement('div');head.className='channel-name';head.textContent=name;const label=document.createElement('span');label.textContent=name==='LFE'?'LOW':name.startsWith('T')?'TOP':'BED';head.append(label);
-  const track=document.createElement('div');track.className='meter-track';const fill=document.createElement('div');fill.className='meter-fill';track.append(fill);const value=document.createElement('div');value.className='value';value.textContent='—';b.append(head,track,value);b.onclick=()=>{state.selected=name;updateUI();};$('channels').append(b);}
+for(const name of channelIds){const b=document.createElement('button');b.className='channel'+(name==='LFE'?' lfe':'');b.dataset.channel=name;b.title=t('app.channel.tooltip',{channel:name});syncToggleButton(b,state.selected===name,'selected');
+  const head=document.createElement('div');head.className='channel-name';head.textContent=name;
+  const label=document.createElement('span');label.className='channel-role';label.textContent=name==='LFE'?'LOW':name.startsWith('T')?'TOP':'BED';
+  const clipBadge=document.createElement('span');clipBadge.className='clip-badge';clipBadge.textContent='CLIP';clipBadge.hidden=true;
+  head.append(label,clipBadge);
+  const track=document.createElement('div');track.className='meter-track';
+  const zeroLine=document.createElement('div');zeroLine.className='meter-zero-line';zeroLine.title='0 dBFS';
+  const fill=document.createElement('div');fill.className='meter-fill';
+  const peak=document.createElement('div');peak.className='meter-peak';peak.hidden=true;
+  track.append(zeroLine,fill,peak);
+  const value=document.createElement('div');value.className='value';value.textContent='—';
+  const peakValue=document.createElement('div');peakValue.className='peak-value';peakValue.textContent='Pk —';
+  b.append(head,track,value,peakValue);b.onclick=()=>{state.selected=name;updateUI();};$('channels').append(b);}
 
 }
 buildChannelButtons(channelIds);
@@ -464,18 +566,18 @@ function navigationStep(now){
   listenerFollow.step(heading.flow.map(value=>-value),-angular[1],dt,{enabled:motionEnabled});
   lastHeadingYaw=heading.yaw;lastHeadingPitch=heading.pitch;
   for(let i=0;i<3;i++)gridOffset[i]=(gridOffset[i]+heading.flow[i]*dt)% .5;
-  const r=navigation.result,translation=r.translation,turn=Math.abs(r.sceneDelta[0])>.0003?(r.sceneDelta[0]>0?'场景左转':'场景右转'):'旋转稳定';
-  $('headingStatus').textContent=baseline?'性能对照 · 航向与分层关闭':!fresh?'参考暂停 · 回稳':r.stationaryLock?.active?'远处静止参考锁定 · 低参考位姿暂停':prediction?.pose==='holding'?'低置信度姿态保持 · 等待观测':prediction?.pose==='predicted'?'姿态短时前推 · 等待观测':prediction?.pose==='reconciling'?'姿态回归观测':r.valid?`${turn} · 一致度 ${Math.round(r.confidence*100)}%`:r.reason;
-  $('flowStatus').textContent=prediction?.flow==='predicted'?`流向短时前推：${direction(displayNav.result.visualFlow||[0,0,0],.04)}`:prediction?.flow==='reconciling'?`流向回归观测：${direction(displayNav.result.visualFlow||[0,0,0],.04)}`:r.cooperativeFlow?.valid?`多源${direction(r.cooperativeFlow.scene,.04)}移 → ${direction(r.cooperativeFlow.observer,.04)}移候选`:translation?state.source==='replay'?`共同空间流：${direction(translation,.04)} · 源单位`:`模拟场景流：${direction(translation)}移`:'共同流动：参考不足';
+  const r=navigation.result,translation=r.translation,turn=Math.abs(r.sceneDelta[0])>.0003?(r.sceneDelta[0]>0?t('app.nav.turnLeft'):t('app.nav.turnRight')):t('app.nav.turnStable');
+  $('headingStatus').textContent=baseline?t('app.nav.baseline'):!fresh?t('app.nav.paused'):r.stationaryLock?.active?t('app.nav.stationaryLock'):prediction?.pose==='holding'?t('app.nav.holding'):prediction?.pose==='predicted'?t('app.nav.predicted'):prediction?.pose==='reconciling'?t('app.nav.reconciling'):r.valid?t('app.nav.valid',{turn,percent:Math.round(r.confidence*100)}):r.reason;
+  $('flowStatus').textContent=prediction?.flow==='predicted'?t('app.nav.flowPredicted',{direction:direction(displayNav.result.visualFlow||[0,0,0],.04)}):prediction?.flow==='reconciling'?t('app.nav.flowReconciling',{direction:direction(displayNav.result.visualFlow||[0,0,0],.04)}):r.cooperativeFlow?.valid?t('app.nav.flowCooperative',{scene:direction(r.cooperativeFlow.scene,.04),observer:direction(r.cooperativeFlow.observer,.04)}):translation?state.source==='replay'?t('app.nav.flowReplay',{direction:direction(translation,.04)}):t('app.nav.flowDemo',{direction:direction(translation)}):t('app.nav.flowInsufficient');
   $('flowStatus').dataset.flow=JSON.stringify({cooperative:r.cooperativeFlow?.valid||false,scene:r.cooperativeFlow?.scene||translation||null,observer:r.cooperativeFlow?.observer||null,confidence:r.cooperativeFlow?.confidence||0,prediction:prediction?.flow||'none'});
-  $('energyStatus').textContent=`全声场能量方位流：${r.energyAvailable?direction(r.energyFlow):'参考不足'}`;
-  $('energyStatus').title=r.flowAvailable?`其中独立声源残差：${direction(r.dominantFlow)}；已从此项扣除共同运动`:'能量方位流包含所有连续对象，不扣除共同运动；独立声源残差参考不足';
+  $('energyStatus').textContent=t('app.nav.energyFlow',{direction:r.energyAvailable?direction(r.energyFlow):t('app.nav.energyInsufficient')});
+  $('energyStatus').title=r.flowAvailable?t('app.nav.energyTooltipAvailable',{direction:direction(r.dominantFlow)}):t('app.nav.energyTooltipUnavailable');
   const shape=pattern.result,shapeVisible=!baseline&&shape.valid&&(state.source!=='socket'||now-state.received<350);
   $('patternStatus').hidden=!shapeVisible;
-  if(shapeVisible){const db=shape.anchors.map(a=>Math.round(a.db)),gradient=shape.gradientValid?` · 稳定强度梯度（${shape.gradientDirection==='far-to-near-rising'?'近端':'远端'}更强）`:'';$('patternStatus').textContent=`纵深点列 · 远/中/近 ${db.join(' / ')} dBFS${gradient}`;}
+  if(shapeVisible){const db=shape.anchors.map(a=>Math.round(a.db)),gradient=shape.gradientValid?t('app.nav.patternGradient',{end:shape.gradientDirection==='far-to-near-rising'?t('app.nav.patternNear'):t('app.nav.patternFar')}):'';$('patternStatus').textContent=t('app.nav.patternText',{levels:db.join(' / '),gradient});}
   $('patternStatus').dataset.pattern=JSON.stringify({valid:shapeVisible,kind:shape.kind,slots:shape.anchors.map(a=>Number(a.key.split(':').at(-2))),db:shape.anchors.map(a=>a.db),span:shape.span,frames:shape.frames,gradient:shape.gradientValid?shape.gradientDirection:null});
   const idle=state.mode==='navigation'&&!r.valid&&!['predicted','reconciling'].includes(prediction?.pose)&&!state.reduced&&!state.paused;
-  $('headingNote').textContent=heading.phase?'参考网格重定位':now<manualUntil?'手动观察 · 自动参考暂缓':idle?(r.cooperativeFlow?.valid?'流向候选 · 中心微幅浮动':'参考不足 · 中心微幅浮动'):prediction?.pose==='predicted'?'短时前推 · 等待新观测':prediction?.pose==='reconciling'?'前推校正 · 平滑回归':`共同旋转候选 · 视觉偏转 ${(heading.yaw/rad).toFixed(0)}° / ${(heading.pitch/rad).toFixed(0)}°`;
+  $('headingNote').textContent=heading.phase?t('app.nav.noteRelocating'):now<manualUntil?t('app.nav.noteManual'):idle?(r.cooperativeFlow?.valid?t('app.nav.noteIdleFlow'):t('app.nav.noteIdleInsufficient')):prediction?.pose==='predicted'?t('app.nav.notePredicted'):prediction?.pose==='reconciling'?t('app.nav.noteReconciling'):t('app.nav.noteCandidate',{yaw:(heading.yaw/rad).toFixed(0),pitch:(heading.pitch/rad).toFixed(0)});
   $('headingStatus').dataset.relocations=heading.relocations;
   $('headingStatus').dataset.estimate=JSON.stringify({algorithm:'weighted',yaw:navigation.yaw/rad,pitch:navigation.pitch/rad,confidence:r.confidence,valid:r.valid,inlierRatio:r.inlierRatio??null,medianResidual:r.medianResidual??null,degenerate:r.degenerate??null,groups:r.groupMotion?.groups??0,signals:r.navigationCandidate?.signals??[],observerStatus:r.observerMotion?.status??'legacy-unknown',prediction:prediction||null});
 }
@@ -634,8 +736,8 @@ const scenePanel=document.querySelector('.scene-panel');
 const fullscreenButton=$('sceneFullscreen');
 function syncSceneFullscreen(){
   const active=document.fullscreenElement===scenePanel;
-  fullscreenButton.textContent=active?'退出全屏':'⛶ 全屏';
-  fullscreenButton.setAttribute('aria-label',active?'退出三维视图全屏':'三维视图全屏');
+  fullscreenButton.textContent=active?t('app.scene.exitFullscreen'):t('app.scene.fullscreen');
+  fullscreenButton.setAttribute('aria-label',active?t('app.scene.exitFullscreenAria'):t('app.scene.fullscreenAria'));
   syncToggleButton(fullscreenButton,active);
   lastSpectrumSignature=null;
 }
@@ -643,7 +745,7 @@ fullscreenButton.onclick=async()=>{
   try{
     if(document.fullscreenElement===scenePanel)await document.exitFullscreen();
     else await scenePanel.requestFullscreen();
-  }catch{notice('当前浏览器无法将三维视图切换为全屏');}
+  }catch{notice(t('app.scene.fullscreenUnsupported'));}
 };
 document.addEventListener('fullscreenchange',syncSceneFullscreen);
 syncSceneFullscreen();
@@ -684,18 +786,18 @@ canvas.addEventListener('keydown',e=>{
   if(e.key==='0'||e.key.toLowerCase()==='r'){e.preventDefault();$('reset').click();}
 });
 function setMode(mode){state.mode=mode;$('viewSwitch').hidden=mode!=='navigation';syncToggleGroup(document.querySelectorAll('[data-mode]'),b=>b.dataset.mode===mode,'active');
-  $('title').replaceChildren(document.createTextNode(mode==='navigation'?'感受声场的流动':'观察声道的分布'));const tag=document.createElement('span');tag.textContent=mode==='navigation'?'声航':'声谱';$('title').append(tag);
-  $('subtitle').textContent=mode==='navigation'?'开放空间中的声音向量、能量云雾与局部瞬态。':'理想扬声器布局上的声道能量示意，固定色标，支持时间窗口。';
-  $('headingPanel').hidden=mode!=='navigation';$('navigationControls').hidden=mode!=='navigation'||state.source!=='demo';$('sceneContext').textContent=mode==='navigation'?'监听者相对方位':'声道能量示意';$('meaning').textContent=mode==='navigation'?'开放声场 · 原始向量压缩映射；云雾为能量意象，不代表真实距离或声压。':'热区是声道能量示意，不代表真实声压、房间反射或测得声束。';updateUI();}
+  $('title').replaceChildren(document.createTextNode(mode==='navigation'?t('app.title.navigation'):t('app.title.spectrum')));const tag=document.createElement('span');tag.textContent=mode==='navigation'?t('app.mode.navigationName'):t('app.mode.spectrumName');$('title').append(tag);
+  $('subtitle').textContent=mode==='navigation'?t('app.subtitle.navigation'):t('app.subtitle.spectrum');
+  $('headingPanel').hidden=mode!=='navigation';$('navigationControls').hidden=mode!=='navigation'||state.source!=='demo';$('sceneContext').textContent=mode==='navigation'?t('app.scene.contextNavigation'):t('app.scene.contextSpectrum');$('meaning').textContent=mode==='navigation'?t('app.aside.meaningNavigation'):t('app.aside.meaningSpectrum');updateUI();}
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
 $('reset').onclick=()=>setNamedView('oblique');
 $('saveView').onclick=()=>{defaultView={yaw:state.yaw,tilt:state.tilt,zoom:state.zoom,listenerHeight:state.listenerHeight};
   try{localStorage.setItem('nsp.defaultView',JSON.stringify(defaultView));}catch{}
-  markView('oblique');$('saveView').textContent='已保存斜侧';setTimeout(()=>$('saveView').textContent='保存斜侧视角',1800);};
-$('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?'▶ 继续画面':'Ⅱ 暂停画面';syncToggleButton($('pause'),state.paused);announceStatus($('pausedBadge'),state.paused?'画面已暂停 · 数据继续接收':'');if(!state.paused)updateUI();};
+  markView('oblique');$('saveView').textContent=t('app.action.savedView');setTimeout(()=>$('saveView').textContent=t('app.action.saveView'),1800);};
+$('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?t('app.action.resume'):t('app.action.pause');syncToggleButton($('pause'),state.paused);announceStatus($('pausedBadge'),state.paused?t('app.pausedBadge'):'');if(!state.paused)updateUI();};
 $('motion').checked=state.reduced;$('motion').onchange=e=>state.reduced=e.target.checked;
 $('canvasShortcuts').checked=state.canvasShortcuts;$('canvasShortcuts').onchange=e=>{state.canvasShortcuts=e.target.checked;try{localStorage.setItem('nsp.canvasShortcuts',String(state.canvasShortcuts));}catch{}};
-$('clearSelection').onclick=()=>{state.selected=null;$('selectionTitle').textContent='选中对象';updateUI();};
+$('clearSelection').onclick=()=>{state.selected=null;$('selectionTitle').textContent=t('app.aside.selectionTitle');updateUI();};
 $('objectSelect').onchange=e=>{state.selected=e.target.value||null;updateUI();};
 $('settings').onclick=()=>{$('connection').hidden=!$('connection').hidden;$('settings').setAttribute('aria-expanded',!$('connection').hidden);};
 document.addEventListener('keydown',e=>{
@@ -705,7 +807,8 @@ document.addEventListener('keydown',e=>{
 });
 function disconnect(){socketGeneration++;clearInterval(signalPathTimer);$('signalPath').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function syncHistoryWindow(seconds){syncToggleGroup(document.querySelectorAll('[data-window]'),b=>Number(b.dataset.window)===seconds,'active');}
-function resetSource(source){lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.selected=null;state.error='';selectorSignature='reset';syncHistoryWindow(0);updateLiveBar();}
+function resetSource(source){lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.error='';selectorSignature='reset';syncHistoryWindow(0);updateLiveBar();}
+if($('resetClip'))$('resetClip').onclick=()=>{state.channelLatches.clear();updateUI();};
 for(const [value,label]of Object.entries(scenarios)){const option=document.createElement('option');option.value=value;option.textContent=label;$('scenario').append(option);}
 $('scenario').onchange=()=>{scenario=$('scenario').value;$('demo').click();};
 async function enterDemoMode(){resetSource('demo');state.layout=await fetchJSON('fixtures/layout.json');demoStart=performance.now();demoTick=0;lastDemo=0;simulate(demoStart);}
@@ -715,16 +818,16 @@ $('liveReconnect').onclick=()=>{connectLive();};
 $('liveConnectLive').onclick=()=>{connectLive();};
 $('liveDisconnect').onclick=()=>{stopLiveConnection();};
 $('liveEditEndpoint').onclick=()=>{$('connection').hidden=false;$('settings').setAttribute('aria-expanded','true');syncConnectButton();$('endpoint').focus();$('endpoint').select();};
-async function fetchJSON(path){const r=await fetch(fixtureRoot+path);assert(r.ok,`读取失败 ${r.status}`);return r.json();}
+async function fetchJSON(path){const r=await fetch(fixtureRoot+path);assert(r.ok,t('app.error.fetchFailed',{status:r.status}));return r.json();}
 async function getHistory(seconds){const request=++historyGeneration;
   if(!seconds){state.window=0;state.history=null;syncHistoryWindow(0);updateUI();return;}
   try{let data;
     if(state.source==='demo')data=await fetchJSON(seconds===600?'fixtures/history-partial-600.json':'fixtures/history-silent-3600.json');
-    else if(state.source==='replay'){const r=await fetch(`/replay/history-${seconds}.json`);assert(r.ok,'录制历史读取失败');data=await r.json();}
-    else if(state.source==='socket'){const url=new URL($('endpoint').value);url.protocol=url.protocol==='wss:'?'https:':'http:';url.pathname=`/v1/routes/${encodeURIComponent(state.snapshot.routeId)}/history`;url.search=`?window=${seconds}&band=all`;const r=await fetch(url,{signal:AbortSignal.timeout(5000)});assert(r.ok,`历史请求失败 ${r.status}`);data=await r.json();}
-    else throw Error('请先导入对应窗口的 history JSON');
-    validate(data);assert(data.messageType==='history'&&data.requestedWindowSeconds===seconds,'历史窗口不匹配');if(state.source==='socket')assert(['routeId','sessionId','streamEpoch','layoutRevision','meterRevision'].every(k=>data[k]===state.snapshot[k]),'历史与当前配置不同，请重新读取');if(request!==historyGeneration)return;state.window=seconds;state.history=data;
-    syncHistoryWindow(seconds);updateUI();if(state.source==='demo')notice('模拟历史样例 · 独立固定记录，不是演示动画的累计结果');
+    else if(state.source==='replay'){const r=await fetch(`/replay/history-${seconds}.json`);assert(r.ok,t('app.error.replayHistoryFailed'));data=await r.json();}
+    else if(state.source==='socket'){const url=new URL($('endpoint').value);url.protocol=url.protocol==='wss:'?'https:':'http:';url.pathname=`/v1/routes/${encodeURIComponent(state.snapshot.routeId)}/history`;url.search=`?window=${seconds}&band=all`;const r=await fetch(url,{signal:AbortSignal.timeout(5000)});assert(r.ok,t('app.error.historyRequestFailed',{status:r.status}));data=await r.json();}
+    else throw Error(t('app.error.importHistoryFirst'));
+    validate(data);if(request!==historyGeneration)return;assert(data.messageType==='history'&&data.requestedWindowSeconds===seconds,t('app.error.historyWindowMismatch'));if(state.source==='socket')assert(state.snapshot&&historyMatchesSnapshot(data,state.snapshot),t('app.error.historyConfigMismatch'));state.window=seconds;state.history=data;
+    syncHistoryWindow(seconds);updateUI();if(state.source==='demo')notice(t('app.notice.demoHistory'));
   }catch(e){state.error=e.message;notice(e.message);}
 }
 document.querySelectorAll('[data-window]').forEach(b=>b.onclick=()=>getHistory(Number(b.dataset.window)));
@@ -732,8 +835,8 @@ function replayStatus(status,position,error){
   const time=seconds=>`${String(Math.floor(seconds/60)).padStart(2,'0')}:${(seconds%60).toFixed(1).padStart(4,'0')}`;
   $('replayTime').textContent=`${time(position)} / ${time((replayManifest?.durationUs||60000000)/1e6)}`;
   if(!replayScrubbing)$('replaySeek').value=position;
-  $('replayStatus').textContent=({playing:'回放中',paused:'已暂停',ended:'回放结束',buffering:'缓冲中',error:'读取失败'})[status];
-  $('replayPlay').textContent=status==='playing'?'暂停回放':status==='ended'?'重新回放':'播放回放';
+  $('replayStatus').textContent=t(`app.replay.status.${status}`);
+  $('replayPlay').textContent=status==='playing'?t('app.replay.pause'):status==='ended'?t('app.replay.replayAgain'):t('app.replay.play');
   if(error){state.error=error;notice(error);}
 }
 async function probeReplayAvailability(query){
@@ -745,30 +848,30 @@ async function probeReplayAvailability(query){
 }
 async function loadReplay(){
   resetSource('replay');const generation=replayGeneration;
-  state.paused=false;$('pause').textContent='Ⅱ 暂停画面';syncToggleButton($('pause'),false);announceStatus($('pausedBadge'),'');
-  notice('正在加载 Wwise 一分钟录制记录…');
+  state.paused=false;$('pause').textContent=t('app.action.pause');syncToggleButton($('pause'),false);announceStatus($('pausedBadge'),'');
+  notice(t('app.notice.loadingReplay'));
   try{
-    const response=await fetch('/replay/manifest.json');assert(response.ok,'未找到录制回放数据');const manifest=await response.json();if(generation!==replayGeneration)return;
-    assert(manifest.dataOrigin==='measured'&&manifest.playbackKind==='recorded-source-offline-rerender','回放来源不符合预期');
-    const responseLayout=await fetch('/replay/layout.json');assert(responseLayout.ok,'缺少回放布局');const loadedLayout=validate(await responseLayout.json());if(generation!==replayGeneration)return;
+    const response=await fetch('/replay/manifest.json');assert(response.ok,t('app.error.replayNotFound'));const manifest=await response.json();if(generation!==replayGeneration)return;
+    assert(manifest.dataOrigin==='measured'&&manifest.playbackKind==='recorded-source-offline-rerender',t('app.error.replayOriginMismatch'));
+    const responseLayout=await fetch('/replay/layout.json');assert(responseLayout.ok,t('app.error.replayLayoutMissing'));const loadedLayout=validate(await responseLayout.json());if(generation!==replayGeneration)return;
     const voiceProbe=new URLSearchParams(location.search).get('voice')==='probe';
     let overlay=frame=>frame;
     if(voiceProbe){
       const labelsResponse=await fetch('/replay/voice-candidates.json');
-      assert(labelsResponse.ok,'缺少离线人声候选标签');
+      assert(labelsResponse.ok,t('app.error.voiceLabelsMissing'));
       overlay=createVoiceOverlay(await labelsResponse.json(),manifest);
       if(generation!==replayGeneration)return;
-      notice('已加载原始音轨的人声活动候选标签；结果尚未经过人工核验');
+      notice(t('app.notice.voiceCandidatesLoaded'));
     }
     replayManifest=manifest;state.layout=loadedLayout;
-    const player=new Replay(manifest,async file=>{const r=await fetch(`/replay/${file}`);assert(r.ok,'回放分块读取失败');const frames=await r.json();for(const frame of frames)validate(overlay(frame));return frames;},
-      (frame,seek,previousFrames=[])=>{if(generation!==replayGeneration)return;if(seek){state.scope='';state.snapshot=null;state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.events.clear();state.selected=null;}accept(frame,{validated:true});
+    const player=new Replay(manifest,async file=>{const r=await fetch(`/replay/${file}`);assert(r.ok,t('app.error.replayChunkFailed'));const frames=await r.json();for(const frame of frames)validate(overlay(frame));return frames;},
+      (frame,seek,previousFrames=[])=>{if(generation!==replayGeneration)return;if(seek){state.scope='';state.snapshot=null;state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.events.clear();state.channelLatches.clear();state.selected=null;}accept(frame,{validated:true});
         if(seek&&!baseline){pattern.reset();for(const previous of previousFrames)pattern.ingest(previous);pattern.ingest(frame);}
       },
       (status,position,error)=>{if(generation===replayGeneration)replayStatus(status,position,error);});
-    replay=player;$('replayBar').hidden=false;$('replaySeek').max=manifest.durationUs/1e6;$('frameLabel').textContent='录制回放 / 10 Hz / 600 快照';
+    replay=player;$('replayBar').hidden=false;$('replaySeek').max=manifest.durationUs/1e6;$('frameLabel').textContent=t('app.replay.frameLabel');
     await player.seek(0,true);
-  }catch(e){if(generation===replayGeneration){state.error=`回放加载失败：${e.message}`;notice(state.error);}}
+  }catch(e){if(generation===replayGeneration){state.error=t('app.error.replayLoadFailed',{error:e.message});notice(state.error);}}
 }
 $('loadReplay').onclick=loadReplay;
 $('replayPlay').onclick=()=>{if(!replay)return;if(replay.playing)replay.pause();else replay.play();};
@@ -778,8 +881,8 @@ $('replaySeek').onchange=e=>{const resume=replayScrubbing?replayResumeAfterScrub
 document.addEventListener('visibilitychange',()=>{if(!replay)return;if(document.hidden){hiddenReplayPlaying=replay.playing;replay.pause();}else if(hiddenReplayPlaying){hiddenReplayPlaying=false;replay.play();}});
 let reconnectTimer=null,liveWanted=false,activeEndpoint='';
 function canDisconnectCurrentEndpoint(){return Boolean(socket&&state.source==='socket'&&$('endpoint').value.trim()===activeEndpoint);}
-function syncConnectButton(){if($('connect'))$('connect').textContent=canDisconnectCurrentEndpoint()?'断开':'连接';}
-function stopLiveConnection(){liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);disconnect();state.connectionState='disconnected';state.error='连接已断开';notice(state.error);updateUI();}
+function syncConnectButton(){if($('connect'))$('connect').textContent=canDisconnectCurrentEndpoint()?t('app.connection.disconnect'):t('app.connection.connect');}
+function stopLiveConnection(){liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);disconnect();state.connectionState='disconnected';state.error=t('app.notice.userDisconnected');notice(state.error);updateUI();}
 let signalPathTimer;
 function watchSignalPath(http, generation) {
   upmixAvailable=false;upmixActivity='';updateUpmixPanel();
@@ -796,7 +899,7 @@ function watchSignalPath(http, generation) {
       $('signalPath').hidden = !status;
       const output = status?.output?.stats;
       const spatial = input?.spatialBlocks.reduce((total, value) => total + value, 0) ?? 0;
-      const activity = (count, prior) => `${prior === undefined ? '等待采样' : count > prior ? '活动' : '空闲'} · ${count.toLocaleString()} 块`;
+      const activity = (count, prior) => t('app.signal.activity', {state: prior === undefined ? t('common.waitingSample') : count > prior ? t('common.active') : t('common.idle'), count: count.toLocaleString()});
       const meter = input?.limiter;
       const loudness = status?.output?.loudness;
       const gain = meter ? (meter.masterDb + meter.appliedGainDb).toFixed(1) : null;
@@ -807,73 +910,73 @@ function watchSignalPath(http, generation) {
       const outputPathLabel=[status?.rendererLayout,status?.adapter,status?.deviceLayout].filter(Boolean).join(' → ')||'—';
       const peakLabel=meter?`${meter.postPeakDbfs.toFixed(1)} dBFS`:'—';
       rows($('signalPathSummary'), [
-        ['输出链', outputPathLabel],
-        ['空间流', input ? activity(spatial, previous?.spatial) : '等待采样'],
-        ['限幅后峰值', peakLabel],
+        [t('app.signal.outputChain'), outputPathLabel],
+        [t('app.signal.spatialStream'), input ? activity(spatial, previous?.spatial) : t('common.waitingSample')],
+        [t('app.signal.postLimiterPeak'), peakLabel],
       ]);
       $('signalPathDiagMeta').textContent=[status?.rendererLayout||'7.1.4','48 kHz',peakLabel].join(' · ');
       rows($('signalPathRows'), [
-        ...(status?.rendererLayout ? [['输出链', [status.rendererLayout,status.adapter,status.deviceLayout].filter(Boolean).join(' → ')]] : []),
-        ['Media Foundation', mft?.state ?? '未收到状态'],
-        ['PCM 捕获', pcmCapture?.state ?? (pcmCapture ? '已加载' : '未收到状态')],
+        ...(status?.rendererLayout ? [[t('app.signal.outputChain'), [status.rendererLayout,status.adapter,status.deviceLayout].filter(Boolean).join(' → ')]] : []),
+        ['Media Foundation', mft?.state ?? t('common.notReceived')],
+        [t('app.signal.pcmCapture'), pcmCapture?.state ?? (pcmCapture ? t('common.loaded') : t('common.notReceived'))],
         ...(pcmCapture?.activeSources == null ? [] : [
-          ['PCM 活跃流 / 已接入流 / 槽位上限', `${pcmCapture.activeSources} / ${pcmCapture.attachedSources} / ${pcmCapture.slotLimit}`],
-          ['PCM 槽位不足次数', String(pcmCapture.capacityMisses)],
+          [t('app.signal.pcmStreams'), `${pcmCapture.activeSources} / ${pcmCapture.attachedSources} / ${pcmCapture.slotLimit}`],
+          [t('app.signal.pcmCapacityMisses'), String(pcmCapture.capacityMisses)],
         ]),
-        ['浏览器身份绑定', browser?.state ?? (pcmCapture?.browserIdentity ? '等待绑定' : '未启用')],
-        ...(worker ? [['推理设备',worker.inferenceBackend ?? worker.configuredBackend],
-          ['Joint 调度', [worker.cpuFailover ? 'CPU 回退' : '', worker.inferenceMmcssRegistered || worker.mmcssRegistered ? 'MMCSS' : '', worker.inferenceEfficientCorePreferred ? '小核优先' : ''].filter(Boolean).join(' / ') || '默认调度']] : []),
+        [t('app.signal.browserIdentity'), browser?.state ?? (pcmCapture?.browserIdentity ? t('app.signal.waitingBind') : t('common.notEnabled'))],
+        ...(worker ? [[t('app.signal.inferenceDevice'),worker.inferenceBackend ?? worker.configuredBackend],
+          [t('app.signal.jointScheduling'), [worker.cpuFailover ? t('app.signal.cpuFallback') : '', worker.inferenceMmcssRegistered || worker.mmcssRegistered ? 'MMCSS' : '', worker.inferenceEfficientCorePreferred ? t('app.signal.ecorePreferred') : ''].filter(Boolean).join(' / ') || t('app.signal.defaultScheduling')]] : []),
         ...(input ? [
-        ['ROAR 实例', String(status.rendererInstances)],
-        ['空间流', activity(spatial, previous?.spatial)],
-        ['普通 PCM', activity(input.pcmBlocks, previous?.pcm)],
-        ['480／240 上混', input.pcmUpmixLoaded ? `${input.upmixedPcmBlocks.toLocaleString()} 块 · 回退 ${input.pcmUpmixFallbackBlocks}` : '未启用'],
+        [t('app.signal.roarInstances'), String(status.rendererInstances)],
+        [t('app.signal.spatialStream'), activity(spatial, previous?.spatial)],
+        [t('app.signal.regularPcm'), activity(input.pcmBlocks, previous?.pcm)],
+        [t('app.signal.upmix480'), input.pcmUpmixLoaded ? t('app.signal.upmixBlocks', {blocks: input.upmixedPcmBlocks.toLocaleString(), fallback: input.pcmUpmixFallbackBlocks}) : t('common.notEnabled')],
         ...(input.pcmUpmixWorker?.nonfiniteVocalHops == null ? [] : [
-          ['人声分离保护', `${input.pcmUpmixWorker.nonfiniteVocalHops.toLocaleString()} 次`],
+          [t('app.signal.vocalProtection'), t('app.signal.timesCount', {count: input.pcmUpmixWorker.nonfiniteVocalHops.toLocaleString()})],
         ]),
-        ['上混与空间流同帧', `${input.upmixedWithSpatialBlocks.toLocaleString()} 块`],
+        [t('app.signal.upmixWithSpatial'), t('app.signal.blocksCount', {count: input.upmixedWithSpatialBlocks.toLocaleString()})],
         ...(Array.isArray(input.pcmBlocksByLane) ? [
-          ['PCM 各槽累计块数', input.pcmBlocksByLane.map((count, lane) => `${lane + 1}: ${count.toLocaleString()}`).join(' / ')],
+          [t('app.signal.pcmBlocksByLane'), input.pcmBlocksByLane.map((count, lane) => `${lane + 1}: ${count.toLocaleString()}`).join(' / ')],
         ] : []),
         ...(status.unifiedSlotProfile ? [
-          ['槽位策略', status.unifiedSlotProfile === 'dtsxHtCompact' ? 'DTS:X HT 4+4 → 8+8' : '标准'],
+          [t('app.signal.slotPolicy'), status.unifiedSlotProfile === 'dtsxHtCompact' ? 'DTS:X HT 4+4 → 8+8' : t('common.standard')],
         ] : []),
         ...(status.unifiedPrimaryPolicy ? [
-          ['主流策略', status.unifiedPrimaryPolicy === 'objectCount' ? '按对象数选举' : '既有策略'],
+          [t('app.signal.primaryPolicy'), status.unifiedPrimaryPolicy === 'objectCount' ? t('app.signal.policyObjectCount') : t('app.signal.policyLegacy')],
         ] : []),
         ...(input.preparedSpatialSlots == null || input.preparedPcmSlots == null ? [] : [
-          ['已准备槽位（空间 / PCM）', `${input.preparedSpatialSlots} / ${input.preparedPcmSlots}`],
+          [t('app.signal.preparedSlots'), `${input.preparedSpatialSlots} / ${input.preparedPcmSlots}`],
         ]),
         ...(input.expansionDrops == null ? [] : [
-          ['扩槽期间跳包', input.expansionDrops.toLocaleString()],
+          [t('app.signal.expansionDrops'), input.expansionDrops.toLocaleString()],
         ]),
         ...(input.objectBudgetDrops == null ? [] : [
-          ['对象超额丢弃', input.objectBudgetDrops.toLocaleString()],
+          [t('app.signal.objectBudgetDrops'), input.objectBudgetDrops.toLocaleString()],
         ]),
         ...(input.objectTapTruncatedRecords == null ? [] : [
-          ['对象视图省略记录', `${input.objectTapTruncatedRecords.toLocaleString()} / ${input.objectTapTruncatedBlocks.toLocaleString()} 块`],
+          [t('app.signal.truncatedRecords'), t('app.signal.truncatedValue', {records: input.objectTapTruncatedRecords.toLocaleString(), blocks: input.objectTapTruncatedBlocks.toLocaleString()})],
         ]),
         ...(status.receiverRoutes ? [
-          ['捕获路由登记', `${status.receiverRoutes.registeredSlots} / ${status.receiverRoutes.slotLimit}`],
-          ['捕获路由满载拒绝', status.receiverRoutes.capacityDrops.toLocaleString()],
-          ['捕获路由复用', status.receiverRoutes.recycledRoutes.toLocaleString()],
-          ['捕获过期来源包', status.receiverRoutes.staleSourceDrops.toLocaleString()],
+          [t('app.signal.captureRoutes'), `${status.receiverRoutes.registeredSlots} / ${status.receiverRoutes.slotLimit}`],
+          [t('app.signal.captureCapacityDrops'), status.receiverRoutes.capacityDrops.toLocaleString()],
+          [t('app.signal.captureRecycled'), status.receiverRoutes.recycledRoutes.toLocaleString()],
+          [t('app.signal.captureStaleDrops'), status.receiverRoutes.staleSourceDrops.toLocaleString()],
         ] : []),
-        ['入口丢弃／拒绝', `${input.discardedBlocks} / ${input.queueRejected}`],
+        [t('app.signal.ingressDrops'), `${input.discardedBlocks} / ${input.queueRejected}`],
         ] : []),
-        ...(status?.deviceLayout === '2.0' ? [['WASAPI', !output ? '等待设备遥测' : output.hr ? `设备错误 ${output.hr}` : `已写入 ${output.writtenFrames.toLocaleString()} 帧`]] : []),
-        ['总增益／限幅', meter ? `${gain} dB / −${meter.reductionDb.toFixed(1)} dB` : '等待电平'],
+        ...(status?.deviceLayout === '2.0' ? [['WASAPI', !output ? t('app.signal.wasapiWaiting') : output.hr ? t('app.signal.wasapiError', {hr: output.hr}) : t('app.signal.wasapiWritten', {frames: output.writtenFrames.toLocaleString()})]] : []),
+        [t('app.signal.gainLimiter'), meter ? `${gain} dB / −${meter.reductionDb.toFixed(1)} dB` : t('common.waitingLevel')],
         ...(loudness ? [
-          ['扬声器硬件衰减', loudness.hardwareAttenuationDb == null ? '不可用' : `${loudness.hardwareAttenuationDb.toFixed(1)} dB`],
-          ['等响增益 315 Hz／8 kHz', meter?.loudnessGainDb ? meter.loudnessGainDb.map(db=>`+${db.toFixed(1)} dB`).join(' / ') : '等待电平'],
+          [t('app.signal.hardwareAttenuation'), loudness.hardwareAttenuationDb == null ? t('common.unavailable') : `${loudness.hardwareAttenuationDb.toFixed(1)} dB`],
+          [t('app.signal.loudnessGain'), meter?.loudnessGainDb ? meter.loudnessGainDb.map(db=>`+${db.toFixed(1)} dB`).join(' / ') : t('common.waitingLevel')],
         ] : []),
-        ['限幅后峰值', meter ? `${meter.postPeakDbfs.toFixed(1)} dBFS` : '—'],
+        [t('app.signal.postLimiterPeak'), meter ? `${meter.postPeakDbfs.toFixed(1)} dBFS` : '—'],
       ]);
       upmixAvailable=Boolean(input?.pcmUpmixLoaded);
       if (!input) { previous = undefined; upmixActivity=''; updateUpmixPanel(); return; }
       const pcm=input.pcmBlocks, fallback=input.pcmUpmixFallbackBlocks;
-      upmixActivity=previous&&pcm===previous.pcm?'PCM 空闲':
-        previous&&fallback>previous.fallback?'PCM 回退':'';
+      upmixActivity=previous&&pcm===previous.pcm?t('app.aside.upmixPcmIdle'):
+        previous&&fallback>previous.fallback?t('app.aside.upmixPcmFallback'):'';
       previous = {spatial, pcm, fallback};
       updateUpmixPanel();
     } catch {
@@ -898,30 +1001,30 @@ async function connectLive(){
   let generation=null;
   try{
     const endpoint=$('endpoint').value.trim();
-    const url=new URL(endpoint);assert(['ws:','wss:'].includes(url.protocol),'请输入 ws:// 或 wss:// 地址');
+    const url=new URL(endpoint);assert(['ws:','wss:'].includes(url.protocol),t('app.error.invalidWsScheme'));
     activeEndpoint=endpoint;
     resetSource('socket');state.connectionState='connecting';updateUI();generation=socketGeneration;
     const http=new URL(url);http.protocol=url.protocol==='wss:'?'https:':'http:';http.pathname='/v1/capabilities';http.search='';
-    notice('正在读取服务能力…');
+    notice(t('app.notice.fetchingCapabilities'));
     const response=await fetch(http,{signal:AbortSignal.timeout(5000)});
     if(generation!==socketGeneration)return;
-    assert(response.ok,'无法读取 capabilities；请检查服务和跨域配置');
+    assert(response.ok,t('app.error.capabilitiesFailed'));
     const caps=validate(await response.json());
     if(generation!==socketGeneration)return;
-    assert(caps.messageType==='capabilities'&&caps.routes.length,'服务未提供路由');
+    assert(caps.messageType==='capabilities'&&caps.routes.length,t('app.error.noRoutes'));
     const route=caps.routes[0];http.pathname=`/v1/routes/${encodeURIComponent(route.routeId)}/layout`;
     const lr=await fetch(http,{signal:AbortSignal.timeout(5000)});
     if(generation!==socketGeneration)return;
-    assert(lr.ok,'布局读取失败');
+    assert(lr.ok,t('app.error.layoutFetchFailed'));
     const loadedLayout=validate(await lr.json());
     if(generation!==socketGeneration)return;
     state.layout=loadedLayout;
     socket=new WebSocket(url);syncConnectButton();
     watchSignalPath(http, generation);
-    socket.onopen=()=>{if(generation!==socketGeneration)return;state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice('已连接 · 等待协商与快照');updateUI();};
-    socket.onmessage=e=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,'消息格式错误或超过 2 MiB');accept(JSON.parse(e.data));}catch(err){state.error=`数据被拒绝：${err.message}`;notice(state.error);}};
-    socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.connectionState='disconnected';state.error='服务已断开 · 正在等待重连';notice(state.error);updateUI();scheduleReconnect();};
-    socket.onerror=()=>{if(generation!==socketGeneration)return;notice('连接失败，请检查地址与服务状态');};
+    socket.onopen=()=>{if(generation!==socketGeneration)return;state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice(t('app.notice.connectedWaiting'));updateUI();};
+    socket.onmessage=e=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,t('app.error.messageTooLarge'));accept(JSON.parse(e.data));}catch(err){state.error=t('app.error.dataRejected',{error:err.message});notice(state.error);}};
+    socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.connectionState='disconnected';state.error=t('app.notice.disconnectedReconnecting');notice(state.error);updateUI();scheduleReconnect();};
+    socket.onerror=()=>{if(generation!==socketGeneration)return;notice(t('app.notice.connectError'));};
   }catch(e){
     if(generation!==null&&generation!==socketGeneration)return;
     state.connectionState='disconnected';state.error=e.message;notice(e.message);updateUI();
@@ -935,12 +1038,12 @@ $('connect').onclick=()=>{
 $('endpoint').addEventListener('input',syncConnectButton);
 $('endpoint').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();connectLive();}});
 $('file').onchange=async e=>{try{
-  const messages=[];for(const file of e.target.files){assert(file.size<=2*1024*1024,'文件超过 2 MiB');messages.push(validate(JSON.parse(await file.text())));}
-  assert(messages.every(m=>['layout','snapshot','history'].includes(m.messageType)),'仅支持 layout、snapshot 或 history 文件');
+  const messages=[];for(const file of e.target.files){assert(file.size<=2*1024*1024,t('app.error.fileTooLarge'));messages.push(validate(JSON.parse(await file.text())));}
+  assert(messages.every(m=>['layout','snapshot','history'].includes(m.messageType)),t('app.error.unsupportedFileType'));
     if(messages.some(m=>m.messageType!=='layout'))resetSource('import');for(const type of ['layout','snapshot','history'])for(const m of messages.filter(x=>x.messageType===type)){if(type==='history'){state.window=m.requestedWindowSeconds;state.history=m;}else accept(m,{validated:true});}
   syncHistoryWindow(state.window);updateUI();
-}catch(err){notice(`导入失败：${err.message}`);}finally{e.target.value='';}};
-async function init(){try{schema=await fetchJSON('schema.json');validate=createValidator(schema);seed=await fetchJSON('fixtures/silence.json');state.layout=validate(await fetchJSON('fixtures/layout.json'));}catch(e){notice(`启动失败：${e.message}`);return;}
+}catch(err){notice(t('app.error.importFailed',{error:err.message}));}finally{e.target.value='';}};
+async function init(){try{schema=await fetchJSON('schema.json');validate=createValidator(schema);seed=await fetchJSON('fixtures/silence.json');state.layout=validate(await fetchJSON('fixtures/layout.json'));}catch(e){notice(t('app.error.initFailed',{error:e.message}));return;}
   const query = new URLSearchParams(location.search);
   try{const saved=JSON.parse(localStorage.getItem('nsp.liveConnection'));if(typeof saved?.endpoint==='string'&&saved.endpoint.trim())$('endpoint').value=saved.endpoint.trim();}catch{}
   probeReplayAvailability(query);
