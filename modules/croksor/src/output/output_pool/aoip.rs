@@ -366,12 +366,7 @@ impl Output {
         {
             return Err("AoIP PCM source already attached".into());
         }
-        runtime
-            .publisher
-            .metrics
-            .drained
-            .store(false, Ordering::Release);
-        if runtime.publisher.tx.try_send(Message::Reset).is_err() {
+        if runtime.publisher.send_reset().is_err() {
             runtime.active.store(false, Ordering::Release);
             return Err("AoIP source reset handoff failed".into());
         }
@@ -476,7 +471,7 @@ pub unsafe extern "C" fn nsp_aoip_route_create(
         {
             return std::ptr::null_mut();
         }
-        if runtime.publisher.tx.try_send(Message::Reset).is_err() {
+        if runtime.publisher.send_reset().is_err() {
             runtime.active.store(false, Ordering::Release);
             return std::ptr::null_mut();
         }
