@@ -5219,7 +5219,7 @@
       "path": "modules/zig-scheduler/asio_control.zig",
       "sourcePath": "modules/zig-scheduler/asio_control.zig",
       "sourceSha256": "e9a82b53d1c379e663725f0d30c0f103b8213afad2e9d9b209515d9f7a4640cd",
-      "sha256": "5c22f832667e505255998cd9075c070977a33a2e4abdbdb5a443c4cc63b9b3d6"
+      "sha256": "1567df9216228f24cd3b6c77bb0e7a2b936f1b2a35a544b83ce599ca9dede4a4"
     },
     {
       "path": "modules/zig-scheduler/backend.zig",
@@ -5345,7 +5345,7 @@
       "path": "modules/zig-scheduler/output_control_tests.zig",
       "sourcePath": "modules/zig-scheduler/output_control_tests.zig",
       "sourceSha256": "c0feba96a9a40c2497a2731b891c0cdcef0d1fd923d68922951fdb65231681fa",
-      "sha256": "bf7933acae5271553d338f16fa0eabc76dd6848aa6ab487a052d5d7e3bbe352b"
+      "sha256": "5c690cd022f6f11d4d8bb48d11ad22d2190619e77c4827e08656dac1ace9de9e"
     },
     {
       "path": "modules/zig-scheduler/output_layout.zig",
