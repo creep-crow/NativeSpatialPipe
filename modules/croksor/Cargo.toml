@@ -19,3 +19,8 @@ aoip-output = ["experimental-aoip-pool", "dep:inferno_aoip", "dep:tokio"]
 
 [patch.crates-io]
 netdev = { path = "../inferno-windows/vendor/netdev" }
+
+[profile.test]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
