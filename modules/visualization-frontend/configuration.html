@@ -13,6 +13,31 @@
 </section>
 <div class="config-tabs" role="group" aria-label="配置类型"><button id="playbackTab" type="button" aria-pressed="true">播放与公共 DSP</button><button id="backendTab" type="button" aria-pressed="false">后端默认配置</button></div>
 <section class="config-editor"><div class="editor-header"><h2 id="configTitle">播放与公共 DSP</h2><p id="applyInfo">公共 DSP 与声道校准修改可实时生效，不中断音频。输出方式与 AoIP 参数修改后需重启会话。</p></div><p id="fileInfo" class="config-path"></p><p id="revisionInfo" class="config-path"></p>
+<section id="presetBar" class="preset-bar" aria-label="DSP 预设切换">
+<div class="preset-bar-main">
+<label class="preset-label" for="presetSelect">当前预设</label>
+<select id="presetSelect" aria-label="选择 DSP 预设"></select>
+<button type="button" id="applyPreset" class="btn-primary" disabled>应用预设</button>
+<button type="button" id="abTogglePreset" disabled>A/B 切换</button>
+</div>
+<div id="savePresetInline" class="preset-save-inline" hidden>
+<label class="preset-label" for="presetNameInput">预设名称</label>
+<input id="presetNameInput" type="text" maxlength="64" placeholder="输入预设名称" autocomplete="off">
+<button type="button" id="confirmSavePreset" class="btn-primary">保存预设</button>
+<button type="button" id="cancelSavePreset">取消</button>
+</div>
+<div class="preset-bar-meta">
+<p id="presetHint" class="preset-hint" role="status" aria-live="polite"></p>
+<div class="preset-bar-actions">
+<button type="button" id="savePresetAs" class="preset-action">另存为</button>
+<button type="button" id="overwritePreset" class="preset-action" disabled>覆盖保存</button>
+<button type="button" id="importPreset" class="preset-action">导入</button>
+<button type="button" id="exportPreset" class="preset-action">导出</button>
+<button type="button" id="deletePreset" class="preset-action btn-danger" disabled>删除</button>
+<input type="file" id="importPresetFile" accept=".json,application/json" hidden>
+</div>
+</div>
+</section>
 <form id="configForm"><div id="fields"></div><div class="config-actions"><div class="config-actions-buttons"><button type="button" id="saveApply" class="btn-primary" disabled>保存并实时应用</button><button type="submit" id="save" disabled>仅保存</button><button type="button" id="reload">重新读取文件</button></div><span id="dirtyState" role="status" aria-live="polite"></span></div></form>
 <p id="result" role="status" aria-live="polite"></p>
 <details id="fullJsonDetails" class="config-disclosure"><summary>高级：完整 JSON</summary><div class="disclosure-body"><p>保留已暴露字段；未知字段由后端拒绝。应用到表单后，再点“保存并实时应用”或“仅保存”。</p><textarea id="rawConfig" spellcheck="false" aria-label="完整 JSON 配置"></textarea><div class="config-actions"><button type="button" id="toJson">将表单同步到 JSON</button><button type="button" id="fromJson">将 JSON 应用到表单</button></div></div></details>

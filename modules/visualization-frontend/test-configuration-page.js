@@ -4,6 +4,7 @@ import {execFileSync} from 'node:child_process';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
+import {hasStructuralChanges} from './configuration-model.js';
 function normalizeWindowsPath(value){
  return String(value??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 }
@@ -68,8 +69,10 @@ globalThis.document={getElementById:element,createElement:tag=>new Element(tag),
 element('configForm').append(element('fields'));
 let nextPoll=null;
 globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;globalThis.setTimeout=fn=>{nextPoll=fn;return 0;};
-let saves=0,liveApplies=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',currentRevision='fixture-revision';
+let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',currentRevision='fixture-revision';
 let nextPutError=null,nextGetValidationDetail=null;
+const presetStore=new Map();
+let presetSeq=0;
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
 const formDefaults={pcmCapture:{captureDll:'D:/capture.dll',ingressDll:'D:/ingress.dll',inputEndpointId:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}'},
  wasapiUpmix:{dllPath:'D:/joint.dll',modelPath:'D:/vocals.onnx',freeSurroundDll:'D:/fs.dll',cpuFallbackDll:'D:/cpu.dll'}};
@@ -100,6 +103,60 @@ globalThis.fetch=async(url,options={})=>{
   body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,validationError:detail?.code??null,validationErrorDetail:detail??null};
  }
  else if(url.endsWith('/config/backend'))body={id:'backend',exists:true,path:'D:/backend.json',revision:'fixture-revision',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}};
+ else if(url.endsWith('/presets')){
+  const running=sessionState==='running';
+  const list=[...presetStore.entries()].sort((a,b)=>a[0].localeCompare(b[0])).map(([name,entry])=>({
+   name,
+   revision:entry.revision,
+   modifiedMs:entry.modifiedMs,
+   active:(running?activeConfigurationRevision:currentRevision)===entry.revision,
+   liveCompatible:running?!hasStructuralChanges(playback,entry.config):null,
+   valid:true
+  }));
+  body={presets:list,sessionRunning:running,activeRevision:running?activeConfigurationRevision:currentRevision};
+ }
+ else if(url.includes('/presets/')){
+  const after=url.slice(url.indexOf('/presets/')+'/presets/'.length);
+  const isActivate=after.endsWith('/activate');
+  const rawName=isActivate?after.slice(0,-'/activate'.length):after;
+  const name=decodeURIComponent(rawName);
+  if(name.includes('..')||name.includes('/')||name.includes('\\')||/^con$/i.test(name)){
+   return {ok:false,status:400,json:async()=>({error:'InvalidPresetName',field:'name',expected:'Safe preset name'})};
+  }
+  if(isActivate&&options.method==='POST'){
+   const entry=presetStore.get(name);
+   if(!entry)return {ok:false,status:404,json:async()=>({error:'PresetNotFound',field:'name',expected:'Existing preset name'})};
+   presetActivations++;
+   const running=sessionState==='running';
+   const liveCompatible=running?!hasStructuralChanges(playback,entry.config):null;
+   playback=structuredClone(entry.config);
+   currentRevision=entry.revision;
+   if(running&&liveCompatible){
+    activeConfigurationRevision=currentRevision;
+    pendingConfigurationRevision=null;
+    dspReloadError=null;
+    body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'live-applied',appliedLive:true,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
+   }else if(running){
+    body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'restart-required',appliedLive:false,pendingLive:false,requiresRestart:true,liveCompatible:false,activeConfigurationRevision,pendingConfigurationRevision:null,dspReloadError:null};
+   }else{
+    body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'next-session',appliedLive:false,pendingLive:false,requiresRestart:false,liveCompatible:null,activeConfigurationRevision:null,pendingConfigurationRevision:null,dspReloadError:null};
+   }
+  }else if(options.method==='PUT'){
+   const request=JSON.parse(options.body);
+   presetSeq++;
+   const rev='preset-rev-'+presetSeq;
+   presetStore.set(name,{config:structuredClone(request.config),revision:rev,modifiedMs:1700000000000+presetSeq});
+   body={name,path:`D:/presets/${name}.json`,revision:rev,modifiedMs:1700000000000+presetSeq,config:structuredClone(request.config)};
+  }else if(options.method==='DELETE'){
+   if(!presetStore.has(name))return {ok:false,status:404,json:async()=>({error:'PresetNotFound',field:'name',expected:'Existing preset name'})};
+   presetStore.delete(name);
+   body={deleted:true,name};
+  }else{
+   const entry=presetStore.get(name);
+   if(!entry)return {ok:false,status:404,json:async()=>({error:'PresetNotFound',field:'name',expected:'Existing preset name'})};
+   body={name,path:`D:/presets/${name}.json`,revision:entry.revision,modifiedMs:entry.modifiedMs,config:structuredClone(entry.config),validationError:null,validationErrorDetail:null};
+  }
+ }
  else throw Error('Unexpected API '+url);
  return {ok:true,json:async()=>body};
 };
@@ -546,5 +603,72 @@ try{
   assertValidatePlaybackError({...playback,asioDll:'D:/asio.dll'},'UntrustedModulePath');
   assertValidatePlaybackError({...playback,wasapi:{...playback.wasapi,dllPath:'D:/NSP.WasapiOutput.dll'}},'UntrustedModulePath');
  }
- console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, and backend tab');
+ // Preset Switcher Bar contract: Save As, Overwrite, live-compatible apply, A/B toggle, structural restart-required apply, Import, Export, Delete, and backend tab hiding.
+ playback={renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',channelOrder:'olr',sampleRate:48000,master:1,positionMapping:{mode:'scaled',reference:1},outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:0}},routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}};
+ sessionState='running';currentRevision='fixture-preset-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await element('reload').onclick();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(element('presetBar').hidden,false);
+ assert.equal(element('applyPreset').disabled,true);
+ assert.equal(element('abTogglePreset').disabled,true);
+ // Save As "Daytime 7.1.4"
+ element('savePresetAs').onclick();
+ assert.equal(element('savePresetInline').hidden,false);
+ element('presetNameInput').value='Daytime 7.1.4';
+ await element('confirmSavePreset').onclick();
+ assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(presetStore.has('Daytime 7.1.4'),true);
+ assert.equal(element('presetSelect').value,'Daytime 7.1.4');
+ assert.equal(element('applyPreset').disabled,false);
+ // Edit live DSP master + limiter and Save As "Late-Night Limiter"
+ input('master').value='0.65';input('master').listeners.input();
+ input('outputProcessing.limiter.ceiling').value='0.85';input('outputProcessing.limiter.ceiling').listeners.input();
+ element('savePresetAs').onclick();
+ element('presetNameInput').value='Late-Night Limiter';
+ await element('confirmSavePreset').onclick();
+ assert.equal(presetStore.has('Late-Night Limiter'),true);
+ // Activate "Daytime 7.1.4" then "Late-Night Limiter" -> live-applied with 0 dropouts, enables A/B Toggle.
+ element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
+ assert.equal(element('applyPreset').dataset.restartRequired,'false');
+ await element('applyPreset').onclick();
+ assert.equal(playback.master,1);
+ assert.equal(element('dirtyState').dataset.tone,'live');
+ element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(playback.master,0.65);
+ assert.equal(element('abTogglePreset').disabled,false);
+ assert.ok(element('abTogglePreset').textContent.includes('Daytime 7.1.4'));
+ // A/B Toggle swaps back to "Daytime 7.1.4" and then back to "Late-Night Limiter" in one click each.
+ await element('abTogglePreset').onclick();
+ assert.equal(playback.master,1);
+ assert.ok(element('abTogglePreset').textContent.includes('Late-Night Limiter'));
+ await element('abTogglePreset').onclick();
+ assert.equal(playback.master,0.65);
+ // Overwrite selected preset updates stored config.
+ input('master').value='0.6';input('master').listeners.input();
+ await element('overwritePreset').onclick();
+ assert.equal(presetStore.get('Late-Night Limiter').config.master,0.6);
+ // Import a structurally different preset (different driver) -> marked as requiring session restart.
+ const structuralJson=JSON.stringify({...playback,driver:'asio:{other-driver}',master:0.8});
+ element('importPresetFile').files=[{name:'Studio Headphone.json',text:async()=>structuralJson}];
+ await element('importPresetFile').listeners.change({target:element('importPresetFile')});
+ assert.equal(presetStore.has('Studio Headphone'),true);
+ assert.equal(element('presetSelect').value,'Studio Headphone');
+ assert.equal(element('applyPreset').dataset.restartRequired,'true');
+ assert.equal(element('applyPreset').textContent,'Save for Next Session');
+ assert.equal(element('presetHint').dataset.tone,'warn');
+ // Activating structural preset writes playback.json and informs user to restart via FSA.
+ await element('applyPreset').onclick();
+ assert.equal(playback.driver,'asio:{other-driver}');
+ assert.equal(element('dirtyState').dataset.tone,'warn');
+ assert.ok(element('result').textContent.includes('FSA'));
+ // Export & Delete preset.
+ await element('exportPreset').onclick();
+ assert.equal(element('result').dataset.error,'false');
+ await element('deletePreset').onclick();
+ assert.equal(presetStore.has('Studio Headphone'),false);
+ // Backend tab hides Preset Switcher Bar.
+ await element('backendTab').onclick();
+ assert.equal(element('presetBar').hidden,true);
+ console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, preset switcher bar, and backend tab');
 }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}

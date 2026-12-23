@@ -6,6 +6,7 @@ const $=id=>document.getElementById(id);
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null;
 let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null;
 let registeredDrivers=[],lastStatus=null;
+let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false;
 const openDisclosures=new Set();
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
 const errorGuidance={
@@ -64,7 +65,9 @@ const errorGuidance={
  UpmixRequiresUnifiedPcm714:{field:'wasapiUpmix.enabled',message:'启用 Joint 上混前，请先选择统一输入、7.1.4 布局并启用普通 PCM 捕获。'},
  UpmixPathRequired:{field:'wasapiUpmix.dllPath',message:'启用 Joint 上混时，必须填写 Joint DLL、模型文件与 FreeSurround DLL 的绝对路径。'},
  InvalidConfig:{field:'version',message:'后端默认配置无效，请检查配置版本与默认空间格式。'},
- InvalidConfigPath:{field:null,message:'配置文件路径无效，请检查安装配置中的路径设置。'}
+ InvalidConfigPath:{field:null,message:'配置文件路径无效，请检查安装配置中的路径设置。'},
+ InvalidPresetName:{field:null,message:'预设名称无效，请使用 1–64 个字符，且不得包含路径分隔符、..、控制字符或 Windows 保留文件名。'},
+ PresetNotFound:{field:null,message:'未找到指定的预设文件，请刷新预设列表后重试。'}
 };
 function shortRev(rev){return rev?String(rev).slice(0,8):'';}
 function message(text,error=false){$('result').textContent=text.split(/(?<=。)/u).filter(Boolean).map(part=>translate(part)).join(' ');$('result').dataset.error=String(error);}
@@ -223,20 +226,255 @@ function updateSyncStatus(){
 }
 function updateActionButtons(){
  const saveApply=$('saveApply');
- if(!saveApply)return;
- if(id!=='playback'){saveApply.hidden=true;saveApply.disabled=true;return;}
- saveApply.hidden=false;
- let structural=false;
- if(loaded?.config&&working){
-  try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
+ if(saveApply){
+  if(id!=='playback'){saveApply.hidden=true;saveApply.disabled=true;}
+  else{
+   saveApply.hidden=false;
+   let structural=false;
+   if(loaded?.config&&working){
+    try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
+   }
+   saveApply.dataset.structural=String(structural);
+   saveApply.disabled=loading||!loaded||(sessionRunning&&structural);
+   if(sessionRunning&&structural){
+    saveApply.setAttribute('title',translate('检测到结构性变更，需仅保存并重启会话'));
+    if(dirty){$('dirtyState').dataset.tone='warn';announceStatus($('dirtyState'),'检测到结构性变更，请仅保存并重启会话');}
+   }else{
+    saveApply.setAttribute('title','');
+   }
+  }
  }
- saveApply.dataset.structural=String(structural);
- saveApply.disabled=loading||!loaded||(sessionRunning&&structural);
- if(sessionRunning&&structural){
-  saveApply.setAttribute('title',translate('检测到结构性变更，需仅保存并重启会话'));
-  if(dirty){$('dirtyState').dataset.tone='warn';announceStatus($('dirtyState'),'检测到结构性变更，请仅保存并重启会话');}
- }else{
-  saveApply.setAttribute('title','');
+ renderPresetBar();
+}
+function presetUrl(name){return 'presets/'+encodeURIComponent(name);}
+function recordActivatedPreset(name){
+ if(!name)return;
+ if(activePresetName&&activePresetName!==name)previousPresetName=activePresetName;
+ activePresetName=name;
+}
+function selectedPreset(){return presets.find(item=>item.name===selectedPresetName)??null;}
+function closeSavePresetInline(){
+ const inline=$('savePresetInline');
+ if(inline)inline.hidden=true;
+ const input=$('presetNameInput');
+ if(input)input.value='';
+}
+function renderPresetBar(){
+ const bar=$('presetBar');
+ if(!bar)return;
+ if(id!=='playback'){bar.hidden=true;return;}
+ bar.hidden=false;
+ const select=$('presetSelect');
+ if(select){
+  select.replaceChildren();
+  if(presets.length===0){
+   const empty=document.createElement('option');
+   empty.value='';
+   empty.disabled=true;
+   empty.textContent=translate('暂无已保存预设');
+   select.append(empty);
+   select.value='';
+  }else{
+   for(const item of presets){
+    const option=document.createElement('option');
+    option.value=item.name;
+    option.dataset.i18nPreserve='';
+    let suffix='';
+    if(sessionRunning&&item.liveCompatible===true)suffix=` (${translate('实时 DSP · 0 丢帧')})`;
+    else if(sessionRunning&&item.liveCompatible===false)suffix=` (${translate('需重启会话')})`;
+    option.textContent=item.name+suffix;
+    select.append(option);
+   }
+   if(!presets.some(item=>item.name===selectedPresetName)){
+    selectedPresetName=presets.find(item=>item.active)?.name??presets[0]?.name??'';
+   }
+   select.value=selectedPresetName;
+  }
+  select.disabled=loading||presetBusy||presets.length===0;
+ }
+ const sel=selectedPreset();
+ const restartRequired=Boolean(sessionRunning&&sel&&sel.liveCompatible===false);
+ const applyBtn=$('applyPreset');
+ if(applyBtn){
+  applyBtn.dataset.restartRequired=String(restartRequired);
+  applyBtn.textContent=translate(restartRequired?'保存供下次会话':'应用预设');
+  applyBtn.disabled=loading||presetBusy||!sel||sel.valid===false;
+ }
+ const abTarget=previousPresetName&&previousPresetName!==activePresetName&&presets.some(item=>item.name===previousPresetName)?previousPresetName:null;
+ const abBtn=$('abTogglePreset');
+ if(abBtn){
+  abBtn.disabled=loading||presetBusy||!abTarget;
+  abBtn.textContent=abTarget?`${translate('A/B 切换')} (${abTarget})`:translate('A/B 切换');
+ }
+ if($('savePresetAs'))$('savePresetAs').disabled=loading||presetBusy||!working;
+ if($('overwritePreset'))$('overwritePreset').disabled=loading||presetBusy||!sel||!working;
+ if($('importPreset'))$('importPreset').disabled=loading||presetBusy||!loaded;
+ if($('exportPreset'))$('exportPreset').disabled=loading||presetBusy||(!sel&&!working);
+ if($('deletePreset'))$('deletePreset').disabled=loading||presetBusy||!sel;
+ const hint=$('presetHint');
+ if(hint){
+  if(restartRequired){
+   hint.dataset.tone='warn';
+   hint.textContent=translate('所选预设包含结构性变更，将保存至 playback.json 供下次会话通过 FSA 重启生效。');
+  }else if(sel&&sel.valid===false){
+   hint.dataset.tone='error';
+   hint.textContent=translate('所选预设文件未通过校验，无法直接应用。');
+  }else if(sessionRunning&&sel&&sel.liveCompatible===true){
+   hint.dataset.tone='live';
+   hint.textContent=translate('所选预设与当前运行会话兼容，可实时切换且不中断音频。');
+  }else{
+   hint.dataset.tone='';
+   hint.textContent='';
+  }
+ }
+}
+async function loadPresets(preferredName=null){
+ if(id!=='playback')return;
+ try{
+  const data=await api('presets');
+  presets=Array.isArray(data.presets)?data.presets:[];
+  if(activePresetName&&!presets.some(item=>item.name===activePresetName))activePresetName=null;
+  if(previousPresetName&&!presets.some(item=>item.name===previousPresetName))previousPresetName=null;
+  if(!activePresetName){
+   const activeItem=presets.find(item=>item.active);
+   if(activeItem)activePresetName=activeItem.name;
+  }
+  if(preferredName&&presets.some(item=>item.name===preferredName))selectedPresetName=preferredName;
+  else if(!presets.some(item=>item.name===selectedPresetName))selectedPresetName=presets.find(item=>item.active)?.name??presets[0]?.name??'';
+  renderPresetBar();
+ }catch(error){
+  const hint=$('presetHint');
+  if(hint){hint.dataset.tone='error';hint.textContent=translate('预设列表读取失败：')+' '+error.message;}
+ }
+}
+async function savePreset(name,configOverride=null,successText='预设已保存。'){
+ const trimmed=String(name??'').trim();
+ if(!trimmed){message('请输入预设名称。',true);return false;}
+ clearFieldErrors();
+ presetBusy=true;renderPresetBar();
+ try{
+  if(rawDirty&&!configOverride)throw Error('请先将修改的 JSON 应用到表单，再保存。');
+  const config=configOverride??collect();
+  const saved=await api(presetUrl(trimmed),{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({config})});
+  closeSavePresetInline();
+  await loadPresets(saved.name??trimmed);
+  message(successText,false);
+  return true;
+ }catch(error){
+  applyValidationError(error);
+  return false;
+ }finally{presetBusy=false;renderPresetBar();}
+}
+async function activatePreset(name){
+ if(id!=='playback'||!name)return;
+ clearFieldErrors();
+ presetBusy=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
+ try{
+  const activated=await api(presetUrl(name)+'/activate',{method:'POST',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:'{}'});
+  loaded=activated;working=prepare(activated.config,'playback');dirty=false;rawDirty=false;
+  $('fileInfo').textContent=translate('文件：')+' '+activated.path;
+  $('rawConfig').value=JSON.stringify(activated.config,null,2);
+  render();
+  recordActivatedPreset(name);
+  selectedPresetName=name;
+  if(activated.appliedLive){
+   sessionRunning=true;
+   activeSessionRevision=activated.activeConfigurationRevision??activated.revision;
+   pendingSessionRevision=null;
+   dspReloadError=null;
+   activePlaybackBaseline=structuredClone(activated.config);
+   $('dirtyState').dataset.tone='live';
+   announceStatus($('dirtyState'),'已实时应用到当前会话（0 丢帧）');
+   message('预设已实时应用到当前会话（0 丢帧）。');
+  }else if(activated.pendingLive){
+   sessionRunning=true;
+   activeSessionRevision=activated.activeConfigurationRevision??activeSessionRevision;
+   pendingSessionRevision=activated.pendingConfigurationRevision??activated.revision;
+   dspReloadError=null;
+   $('dirtyState').dataset.tone='pending';
+   announceStatus($('dirtyState'),'已提交实时 DSP 更新，等待会话管线确认');
+   message('预设已保存并提交实时 DSP 更新，等待运行中的会话管线确认生效。');
+   setTimeout(poll,250);
+  }else if(activated.requiresRestart||activated.apply==='restart-required'){
+   pendingSessionRevision=null;
+   dspReloadError=null;
+   $('dirtyState').dataset.tone='warn';
+   announceStatus($('dirtyState'),'预设已保存，需通过 FSA 重启会话生效');
+   message('所选预设包含结构性变更，已保存至 playback.json，请通过 FSA 重启会话后生效。');
+  }else if(activated.dspReloadError){
+   sessionRunning=true;
+   activeSessionRevision=activated.activeConfigurationRevision??activeSessionRevision;
+   pendingSessionRevision=null;
+   dspReloadError=activated.dspReloadError;
+   $('dirtyState').dataset.tone='warn';
+   announceStatus($('dirtyState'),'已保存到文件，但实时 DSP 应用失败');
+   message('预设已保存至 playback.json，但实时 DSP 应用失败：'+activated.dspReloadError+'。',true);
+  }else{
+   pendingSessionRevision=null;
+   dspReloadError=null;
+   $('dirtyState').dataset.tone='saved';
+   announceStatus($('dirtyState'),'已保存，将在下次会话启动时生效');
+   message('预设已保存至 playback.json，将在下次会话启动时生效。');
+  }
+  updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
+  await loadPresets(name);
+ }catch(error){
+  applyValidationError(error);
+ }finally{presetBusy=false;$('save').disabled=!loaded;updateActionButtons();}
+}
+async function deleteSelectedPreset(){
+ const sel=selectedPreset();
+ if(!sel)return;
+ if(!confirm(translate('确认删除所选预设？')))return;
+ presetBusy=true;renderPresetBar();
+ try{
+  await api(presetUrl(sel.name),{method:'DELETE',headers:{'Content-Type':'application/json','X-NSP-Token':token}});
+  if(activePresetName===sel.name)activePresetName=null;
+  if(previousPresetName===sel.name)previousPresetName=null;
+  if(selectedPresetName===sel.name)selectedPresetName='';
+  await loadPresets();
+  message('预设已删除。',false);
+ }catch(error){
+  applyValidationError(error);
+ }finally{presetBusy=false;renderPresetBar();}
+}
+async function exportSelectedPreset(){
+ try{
+  const sel=selectedPreset();
+  let payload;
+  let filename='playback-preset.json';
+  if(sel){
+   const fetched=await api(presetUrl(sel.name));
+   payload=fetched.config??collect();
+   filename=`${sel.name}.json`;
+  }else{
+   payload=collect();
+  }
+  const text=JSON.stringify(payload,null,2);
+  if(typeof Blob!=='undefined'&&typeof URL!=='undefined'&&typeof URL.createObjectURL==='function'){
+   const blob=new Blob([text],{type:'application/json'});
+   const url=URL.createObjectURL(blob);
+   const link=document.createElement('a');
+   link.href=url;
+   link.download=filename;
+   link.click?.();
+   URL.revokeObjectURL?.(url);
+  }
+  message('预设已导出为 JSON 文件。',false);
+ }catch(error){
+  applyValidationError(error);
+ }
+}
+async function importPresetFile(file){
+ if(!file)return;
+ try{
+  const text=typeof file.text==='function'?await file.text():String(file.content??'');
+  const parsed=JSON.parse(text);
+  if(!parsed||Array.isArray(parsed)||typeof parsed!=='object')throw Error('配置必须是 JSON 对象');
+  const baseName=String(file.name??'imported-preset').replace(/\.json$/i,'').trim()||'imported-preset';
+  await savePreset(baseName,parsed,'预设已导入并保存。');
+ }catch(error){
+  applyValidationError(error);
  }
 }
 function field(container,path,label,type='number',options=null,note='',offset=0){
@@ -547,6 +785,7 @@ async function load(next=id){
    clearFieldErrors();
    message('已读取配置。',false);
   }
+  if(id==='playback')await loadPresets();
  }catch(error){applyValidationError(error);}finally{loading=false;$('save').disabled=!loaded;updateActionButtons();}
 }
 async function applyLive(){
@@ -594,18 +833,37 @@ async function applyLive(){
    message('当前无运行中的会话，已保存至 playback.json，将在下次会话启动时生效。');
   }
   updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
+  await loadPresets();
  }catch(error){
   applyValidationError(error);
  }finally{$('save').disabled=!loaded;updateActionButtons();}
 }
 if($('saveApply'))$('saveApply').onclick=applyLive;
+if($('presetSelect'))$('presetSelect').addEventListener('change',()=>{selectedPresetName=$('presetSelect').value;renderPresetBar();});
+if($('applyPreset'))$('applyPreset').onclick=()=>activatePreset(selectedPresetName);
+if($('abTogglePreset'))$('abTogglePreset').onclick=()=>{if(previousPresetName&&previousPresetName!==activePresetName)return activatePreset(previousPresetName);};
+if($('savePresetAs'))$('savePresetAs').onclick=()=>{
+ const inline=$('savePresetInline');
+ if(!inline)return;
+ inline.hidden=false;
+ const input=$('presetNameInput');
+ if(input){input.value=selectedPresetName||'';input.focus?.();}
+};
+if($('cancelSavePreset'))$('cancelSavePreset').onclick=closeSavePresetInline;
+if($('confirmSavePreset'))$('confirmSavePreset').onclick=()=>savePreset($('presetNameInput')?.value??'');
+if($('presetNameInput'))$('presetNameInput').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();savePreset($('presetNameInput').value);}else if(event.key==='Escape'){closeSavePresetInline();}});
+if($('overwritePreset'))$('overwritePreset').onclick=()=>{if(selectedPresetName)return savePreset(selectedPresetName,null,'预设已覆盖保存。');};
+if($('deletePreset'))$('deletePreset').onclick=deleteSelectedPreset;
+if($('exportPreset'))$('exportPreset').onclick=exportSelectedPreset;
+if($('importPreset'))$('importPreset').onclick=()=>{const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
+if($('importPresetFile'))$('importPresetFile').addEventListener('change',event=>{const file=event?.target?.files?.[0]??$('importPresetFile')?.files?.[0];if(file)return importPresetFile(file);});
 $('configForm').addEventListener('submit',async event=>{
  event.preventDefault();clearFieldErrors();$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
  try{
   if(rawDirty)throw Error('请先将修改的 JSON 应用到表单，再保存。');
   const config=collect();
   const saved=await api('config/'+id,{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});
-  loaded=saved;working=prepare(saved.config,id);dirty=false;$('dirtyState').dataset.tone='saved';announceStatus($('dirtyState'),'已保存，未自动应用');$('fileInfo').textContent=translate('文件：')+' '+saved.path;$('rawConfig').value=JSON.stringify(saved.config,null,2);updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);message('校验通过，已保存。'+(id==='playback'?'输出方式或 AoIP 参数修改后重启 FSA；其他配置下次会话读取。':'重启后端服务后加载。'));
+  loaded=saved;working=prepare(saved.config,id);dirty=false;$('dirtyState').dataset.tone='saved';announceStatus($('dirtyState'),'已保存，未自动应用');$('fileInfo').textContent=translate('文件：')+' '+saved.path;$('rawConfig').value=JSON.stringify(saved.config,null,2);updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);if(id==='playback')await loadPresets();message('校验通过，已保存。'+(id==='playback'?'输出方式或 AoIP 参数修改后重启 FSA；其他配置下次会话读取。':'重启后端服务后加载。'));
  }catch(error){applyValidationError(error);}finally{$('save').disabled=false;updateActionButtons();}
 });
 $('playbackTab').onclick=()=>load('playback');$('backendTab').onclick=()=>load('backend');$('reload').onclick=()=>load();
@@ -613,5 +871,5 @@ $('toJson').onclick=()=>{try{$('rawConfig').value=JSON.stringify(collect(),null,
 $('rawConfig').addEventListener('input',()=>{rawDirty=true;markDirty();});
 $('fromJson').onclick=()=>{try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error('配置必须是 JSON 对象');working=prepare(value,id);render();rawDirty=false;markDirty();message('JSON 已应用到表单，尚未保存。');}catch(error){message(error.message,true);}};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
-async function poll(){try{const state=await api('status');lastStatus=state;const fsa=state.fsa;const code=state.backend?.sessionState??'后端离线 / 未启动';sessionRunning=state.backend?.sessionState==='running';activeSessionRevision=state.activeConfigurationRevision??null;pendingSessionRevision=state.pendingConfigurationRevision??null;dspReloadError=state.dspReloadError??null;if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;}const dot=$('statusDot');if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}$('runtime').textContent=translate(fsa.known?(fsa.stale?'FSA 状态已过期':'FSA 在线'):'FSA 状态未知')+' · '+translate(code)+(fsa.message?' · '+fsa.message:'');$('endpointInfo').textContent=fsa.endpoint?translate('活动端点：')+' '+fsa.endpoint:'';renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();}catch(error){$('runtime').textContent='状态读取失败：'+error.message;}finally{setTimeout(()=>{if(document.hidden)setTimeout(poll,2000);else poll();},2000);}}
+async function poll(){try{const prevRunning=sessionRunning,prevActiveRev=activeSessionRevision;const state=await api('status');lastStatus=state;const fsa=state.fsa;const code=state.backend?.sessionState??'后端离线 / 未启动';sessionRunning=state.backend?.sessionState==='running';activeSessionRevision=state.activeConfigurationRevision??null;pendingSessionRevision=state.pendingConfigurationRevision??null;dspReloadError=state.dspReloadError??null;if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;}const dot=$('statusDot');if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}$('runtime').textContent=translate(fsa.known?(fsa.stale?'FSA 状态已过期':'FSA 在线'):'FSA 状态未知')+' · '+translate(code)+(fsa.message?' · '+fsa.message:'');$('endpointInfo').textContent=fsa.endpoint?translate('活动端点：')+' '+fsa.endpoint:'';renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();if(id==='playback'&&(prevRunning!==sessionRunning||prevActiveRev!==activeSessionRevision))await loadPresets();}catch(error){$('runtime').textContent='状态读取失败：'+error.message;}finally{setTimeout(()=>{if(document.hidden)setTimeout(poll,2000);else poll();},2000);}}
 try{const bootstrap=await api('bootstrap');token=bootstrap.token;const listing=await api('drivers');registeredDrivers=Array.isArray(listing.drivers)?listing.drivers:[];for(const driver of registeredDrivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}await load();poll();}catch(error){message('无法连接 Web API Host：'+error.message+'。请通过 FSA 的 Web 地址打开此页。',true);}

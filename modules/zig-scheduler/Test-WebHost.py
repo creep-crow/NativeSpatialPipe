@@ -90,6 +90,9 @@ def main():
                 }
                 status = get("/api/web/status")
                 assert status["backend"] is None and status["control"] is False
+                empty_presets = get("/api/web/presets")
+                assert empty_presets["presets"] == []
+                assert empty_presets["sessionRunning"] is False
                 assert not home.exists(), "State reads must not start/create backend"
                 checks.append("status-read-does-not-start-backend")
                 page_code, page, _ = request("GET", "/")
@@ -1225,6 +1228,212 @@ def main():
                     checks.append(
                         "minimal-config-start-revision-parity-and-live-dsp-confinement"
                     )
+
+                    # Named DSP presets: auth, path traversal/reserved name/untrusted DLL rejection,
+                    # CRUD, live-compatible activation via reload-dsp, and structural restart-required activation.
+                    daytime_cfg = {
+                        "outputBackend": "asio",
+                        "driver": "asio:test",
+                        "master": 0.9,
+                        "outputProcessing": {
+                            "bypass": False,
+                            "limiter": {
+                                "enabled": True,
+                                "ceiling": 0.99,
+                                "releaseMs": 50,
+                                "lookaheadFrames": 0,
+                            },
+                        },
+                    }
+                    late_night_cfg = {
+                        "outputBackend": "asio",
+                        "driver": "asio:test",
+                        "master": 0.55,
+                        "outputProcessing": {
+                            "bypass": False,
+                            "limiter": {
+                                "enabled": True,
+                                "ceiling": 0.85,
+                                "releaseMs": 120,
+                                "lookaheadFrames": 48,
+                            },
+                        },
+                    }
+                    structural_preset_cfg = {
+                        "outputBackend": "asio",
+                        "driver": "asio:{22222222-2222-2222-2222-222222222222}",
+                        "master": 0.7,
+                    }
+                    # Auth & Origin enforcement on PUT / POST / DELETE preset routes.
+                    assert (
+                        request(
+                            "PUT",
+                            "/api/web/presets/Daytime",
+                            json.dumps({"config": daytime_cfg}),
+                            {"Content-Type": "application/json"},
+                        )[0]
+                        == 403
+                    )
+                    assert (
+                        request(
+                            "PUT",
+                            "/api/web/presets/Daytime",
+                            json.dumps({"config": daytime_cfg}),
+                            {**headers, "Origin": "https://evil.example"},
+                        )[0]
+                        == 403
+                    )
+                    assert (
+                        request(
+                            "DELETE",
+                            "/api/web/presets/Daytime",
+                            "",
+                            {"Content-Type": "application/json"},
+                        )[0]
+                        == 403
+                    )
+                    assert (
+                        request(
+                            "POST",
+                            "/api/web/presets/Daytime/activate",
+                            "{}",
+                            {"Content-Type": "application/json"},
+                        )[0]
+                        == 403
+                    )
+                    # Reject path traversal, control chars, reserved Windows names, and untrusted DLL paths.
+                    for bad_name in (
+                        "..",
+                        "../escape",
+                        "%2e%2e",
+                        "foo%2fbar",
+                        "foo%5cbar",
+                        "bad%0aname",
+                        "CON",
+                        "nul.json",
+                        "COM1",
+                    ):
+                        code, body, _ = request(
+                            "PUT",
+                            f"/api/web/presets/{bad_name}",
+                            json.dumps({"config": daytime_cfg}),
+                            headers,
+                        )
+                        assert code == 400, (bad_name, code, body)
+                        assert json.loads(body)["error"] == "InvalidPresetName", (
+                            bad_name,
+                            body,
+                        )
+                    code, body, _ = request(
+                        "PUT",
+                        "/api/web/presets/Untrusted",
+                        json.dumps(
+                            {
+                                "config": {
+                                    **daytime_cfg,
+                                    "bridgeDll": "C:/fixture/evil.dll",
+                                }
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 400, (code, body)
+                    assert json.loads(body)["error"] == "UntrustedModulePath", body
+                    assert not (home / "presets" / "Untrusted.json").exists()
+
+                    # Save three presets: Daytime, Late-Night Limiter, and Structural.
+                    for pname, pcfg in (
+                        ("Daytime", daytime_cfg),
+                        ("Late-Night%20Limiter", late_night_cfg),
+                        ("Structural", structural_preset_cfg),
+                    ):
+                        code, body, _ = request(
+                            "PUT",
+                            f"/api/web/presets/{pname}",
+                            json.dumps({"config": pcfg}),
+                            headers,
+                        )
+                        assert code == 200, (pname, code, body)
+
+                    fetched = get("/api/web/presets/Late-Night%20Limiter")
+                    assert fetched["name"] == "Late-Night Limiter"
+                    assert fetched["config"]["master"] == 0.55
+                    assert fetched["validationError"] is None
+
+                    listed = get("/api/web/presets")
+                    assert listed["sessionRunning"] is True
+                    by_name = {item["name"]: item for item in listed["presets"]}
+                    assert set(by_name.keys()) == {
+                        "Daytime",
+                        "Late-Night Limiter",
+                        "Structural",
+                    }
+                    assert by_name["Daytime"]["liveCompatible"] is True
+                    assert by_name["Late-Night Limiter"]["liveCompatible"] is True
+                    assert by_name["Structural"]["liveCompatible"] is False
+
+                    # Activate live-compatible preset -> backs up playback.json, writes preset, calls reload-dsp.
+                    reloads_before = len(mock_state["reloads"])
+                    before_activate_bytes = saved_path.read_bytes()
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/presets/Late-Night%20Limiter/activate",
+                        "{}",
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    activated = json.loads(body)
+                    assert activated["apply"] == "live-applied"
+                    assert activated["appliedLive"] is True
+                    assert activated["requiresRestart"] is False
+                    assert activated["preset"] == "Late-Night Limiter"
+                    assert (
+                        activated["activeConfigurationRevision"]
+                        == activated["revision"]
+                    )
+                    assert len(mock_state["reloads"]) == reloads_before + 1
+                    assert backup_path.read_bytes() == before_activate_bytes
+                    assert json.loads(saved_path.read_text())["master"] == 0.55
+
+                    # Active flag reflects the newly active preset.
+                    listed_after = get("/api/web/presets")
+                    by_name_after = {
+                        item["name"]: item for item in listed_after["presets"]
+                    }
+                    assert by_name_after["Late-Night Limiter"]["active"] is True
+                    assert by_name_after["Daytime"]["active"] is False
+
+                    # Activate structurally different preset -> writes playback.json, does NOT call reload-dsp.
+                    reloads_before_struct = len(mock_state["reloads"])
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/presets/Structural/activate",
+                        "{}",
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    struct_res = json.loads(body)
+                    assert struct_res["apply"] == "restart-required"
+                    assert struct_res["appliedLive"] is False
+                    assert struct_res["requiresRestart"] is True
+                    assert struct_res["liveCompatible"] is False
+                    assert len(mock_state["reloads"]) == reloads_before_struct
+                    assert (
+                        json.loads(saved_path.read_text())["driver"]
+                        == "asio:{22222222-2222-2222-2222-222222222222}"
+                    )
+
+                    # Delete preset and verify 404 thereafter.
+                    code, body, _ = request(
+                        "DELETE", "/api/web/presets/Structural", "", headers
+                    )
+                    assert code == 200 and json.loads(body)["deleted"] is True
+                    assert request("GET", "/api/web/presets/Structural")[0] == 404
+                    assert (
+                        request("DELETE", "/api/web/presets/Structural", "", headers)[0]
+                        == 404
+                    )
+                    checks.append("named-dsp-presets-crud-live-reload-and-guardrails")
                 finally:
                     mock_server.shutdown()
                     mock_server.server_close()
