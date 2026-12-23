@@ -1,5 +1,7 @@
 import {apply,rotation} from './navigation.js';
-export const scenarios={turn:'小角度转向',large:'180° 转向 / 重定位',forward:'前进 · 可观测模拟',back:'后退 · 可观测模拟',left:'左移 · 可观测模拟',right:'右移 · 可观测模拟',diagonal:'斜向 · 可观测模拟',mixed:'共同转向 + 独立声源',still:'静止参考',sparse:'对象不足',reuse:'身份复用',gap:'参考中断'};
+import {t} from './i18n.js';
+const scenarioKeys={turn:'nav.scenario.turn',large:'nav.scenario.large',forward:'nav.scenario.forward',back:'nav.scenario.back',left:'nav.scenario.left',right:'nav.scenario.right',diagonal:'nav.scenario.diagonal',mixed:'nav.scenario.mixed',still:'nav.scenario.still',sparse:'nav.scenario.sparse',reuse:'nav.scenario.reuse',gap:'nav.scenario.gap'};
+export const scenarios=Object.defineProperties({},Object.fromEntries(Object.entries(scenarioKeys).map(([id,key])=>[id,{enumerable:true,get:()=>t(key)}])));
 export const metricScenario=name=>['forward','back','left','right','diagonal'].includes(name);
 export function scenarioObjects(name,time){
   const angle=name==='large'?-Math.min(Math.PI,time*Math.PI/12):['turn','mixed'].includes(name)?-.35*Math.sin(time*.55):0;

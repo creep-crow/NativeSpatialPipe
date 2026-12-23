@@ -1,10 +1,11 @@
 // Offline VAD is an activity hypothesis, not a verified semantic classification.
+import {t} from './i18n.js';
 export function createVoiceOverlay(payload,manifest){
   if(payload?.version!==1||payload.label!=='speech-candidate'||
       payload.frameRateHz!==manifest.frameRateHz||payload.frameCount!==manifest.frameCount||
       !Number.isInteger(payload.analyzedTracks)||payload.analyzedTracks<1||payload.analyzedTracks>128||
       !payload.intervalsBySlot||typeof payload.intervalsBySlot!=='object')
-    throw Error('人声候选标签与当前回放不匹配');
+    throw Error(t('voice.error.mismatch'));
   const bySlot=new Map();
   for(const [key,spans] of Object.entries(payload.intervalsBySlot)){
     const slot=Number(key);
@@ -12,7 +13,7 @@ export function createVoiceOverlay(payload,manifest){
         !spans.every(pair=>Array.isArray(pair)&&pair.length===2&&
           Number.isInteger(pair[0])&&Number.isInteger(pair[1])&&
           pair[0]>=0&&pair[0]<pair[1]&&pair[1]<=manifest.frameCount))
-      throw Error('人声候选区间无效');
+      throw Error(t('voice.error.invalidInterval'));
     bySlot.set(slot,spans);
   }
   return frame=>{

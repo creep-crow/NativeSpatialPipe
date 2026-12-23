@@ -127,7 +127,7 @@ try{
  assert.equal(element('dirtyState').attrs.role,'status');
  assert.equal(element('dirtyState').attrs['aria-live'],'polite');
  assert.equal(element('dirtyState').textContent,'');
- assert.ok(preview().textContent.startsWith('声道排列：L → R → C → LFE'));
+ assert.ok(preview().textContent.startsWith('Channel order: L → R → C → LFE'));
  input('master').value='0.75';input('master').listeners.input();
  assert.equal(element('dirtyState').textContent,'Unsaved changes');
  await element('configForm').listeners.submit({preventDefault(){}});
@@ -151,10 +151,10 @@ try{
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:0});
  input('channelOrder').value='dvs-speakers';input('channelOrder').listeners.change();
- assert.ok(preview().textContent.startsWith('声道排列：L → C → R → Rs → Ls → Rrs → Lrs → LFE → Ltr → Ltf → Rtf → Rtr'));
- assert.ok(preview().textContent.includes('C → 第 2 路'));
+ assert.ok(preview().textContent.startsWith('Channel order: L → C → R → Rs → Ls → Rrs → Lrs → LFE → Ltr → Ltf → Rtf → Rtr'));
+ assert.ok(preview().textContent.includes('C → Channel 2'));
  input('routing.physicalChannels.1').value='5';input('routing.physicalChannels.1').listeners.input();
- assert.ok(preview().textContent.includes('C → 第 5 路'));
+ assert.ok(preview().textContent.includes('C → Channel 5'));
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.channelOrder,'dvs-speakers');assert.equal(playback.routing.physicalChannels[1],4);
  assert.equal(playback.outputProcessing.trim[2],1);
@@ -165,7 +165,7 @@ try{
  input('channelOrder').value='custom';input('channelOrder').listeners.change();
  assert.ok(input('routing.sourceChannelIndices.11'));
  input('routing.sourceChannelIndices.0').value='2';input('routing.sourceChannelIndices.0').listeners.change();
- assert.ok(preview().textContent.startsWith('声道排列：C →'));
+ assert.ok(preview().textContent.startsWith('Channel order: C →'));
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.routing.sourceChannelIndices.length,12);
  assert.equal(playback.routing.sourceChannelIndices[0],2);
