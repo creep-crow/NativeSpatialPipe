@@ -922,7 +922,7 @@
       "path": "modules/croksor/Cargo.toml",
       "sourcePath": "modules/croksor/Cargo.toml",
       "sourceSha256": "93e86670c4878c34cdcd702f90a2fef99d5e528c0a40f5af70f830afc6ca0753",
-      "sha256": "8c71c11b4ddafa0c24dd2c383dd63c27904a1c31cb2f861e807c6f46edc353b2"
+      "sha256": "33bc7612bf949b9120b89a3e9c0466036cfb6509a70e476926b4d32da4769a41"
     },
     {
       "path": "modules/croksor/Check-AbiExports.py",
