@@ -1258,6 +1258,441 @@ void testUnityBypassToSincTransitionMinimalPrefill(double skewPpm) {
   expect(excessStep <= 0.05, "Waveform discontinuity detected across unity bypass to sinc transition");
 }
 
+// Deterministic 30 s mock test (48 kHz, 0 ppm clock, single 50 ms stall at t = 1.00 s):
+// verify ClockRateServo re-anchors via clockGapEpoch, clockPpm stays 0.00 +- 0.01 ppm,
+// post-stall cascade silence is 0 frames, and 48 kHz unity bypass stays active (sincResampledFrames == 0).
+void testFullUnderrun50msUnityBypass() {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 960;
+  cfg.skewPpm = 0.0;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = false;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+  expect(ctx != nullptr, "open_v2 failed for 50 ms full underrun unity bypass test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t srcFrame = 0;
+  constexpr uint32_t kPeriod = 480;
+  constexpr uint64_t kCushionBlocks = 4;
+
+  auto waitResamplerIdle = [&](uint64_t minIdle) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < minIdle &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= minIdle,
+           "Timed out waiting for resampler idle in 50 ms full underrun test");
+  };
+
+  auto stepOnePeriod = [&](uint64_t targetPeriod) {
+    cfg.grantSimPeriods(1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < targetPeriod &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= targetPeriod,
+           "Timed out waiting for simulated period in 50 ms full underrun test");
+  };
+
+  for (uint64_t i = 0; i < kCushionBlocks; ++i) {
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "preroll publish failed in 50 ms full underrun test");
+    srcFrame += kPeriod;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire), "Device did not start in 50 ms full underrun test");
+  waitResamplerIdle(cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1);
+
+  uint64_t completed = 0;
+
+  // Run 1.00 s (100 periods of 10 ms) of steady 48 kHz unity playback.
+  for (uint64_t p = 0; p < 100; ++p) {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    stepOnePeriod(++completed);
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "pre-stall publish failed in 50 ms full underrun test");
+    srcFrame += kPeriod;
+    waitResamplerIdle((std::max)(prevIdle + 1, cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1));
+  }
+
+  const std::string statsBeforeStall = getStatsJson(ctx);
+  expect(parseJsonUint64(statsBeforeStall, "silenceFrames") == 0, "Unexpected pre-stall silence");
+  expect(parseJsonUint64(statsBeforeStall, "sincResampledFrames") == 0, "Unexpected pre-stall sinc frames");
+
+  // Stall the producer until the buffer drains and renders at least 50 ms (2400 frames) of real underrun silence.
+  while (parseJsonUint64(getStatsJson(ctx), "silenceFrames") < 2400) {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    stepOnePeriod(++completed);
+    waitResamplerIdle(prevIdle + 1);
+  }
+  const uint64_t stallSilence = parseJsonUint64(getStatsJson(ctx), "silenceFrames");
+  const uint64_t bypassAtStall = parseJsonUint64(getStatsJson(ctx), "unityBypassFrames");
+
+  // Restore producer cushion and resume steady playback for the remainder of the 30 s run (3000 total periods).
+  {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    for (uint64_t i = 0; i < kCushionBlocks; ++i) {
+      fillSineBlock(block, srcFrame, kPeriod);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+             "resume cushion publish failed in 50 ms full underrun test");
+      srcFrame += kPeriod;
+    }
+    waitResamplerIdle((std::max)(prevIdle + 1, cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1));
+  }
+
+  constexpr uint64_t kTotalPeriods = 3000;
+  while (completed < kTotalPeriods) {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    stepOnePeriod(++completed);
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "post-stall publish failed in 50 ms full underrun test");
+    srcFrame += kPeriod;
+    waitResamplerIdle((std::max)(prevIdle + 1, cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1));
+  }
+
+  const std::string finalStats = getStatsJson(ctx);
+  const uint64_t finalSilence = parseJsonUint64(finalStats, "silenceFrames");
+  const uint64_t postStallSilence = finalSilence - stallSilence;
+  const uint64_t bypassFrames = parseJsonUint64(finalStats, "unityBypassFrames");
+  const uint64_t sincFrames = parseJsonUint64(finalStats, "sincResampledFrames");
+  const uint64_t clockResets = parseJsonUint64(finalStats, "clockResets");
+  const uint64_t overflow = parseJsonUint64(finalStats, "overflow");
+  const double finalPpm = parseJsonDouble(finalStats, "clockPpm");
+  const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+  nsp_wasapi_close(ctx);
+
+  std::cout << "[WASAPI 30s 50ms Full Underrun] stallSilence=" << stallSilence
+            << " postStallSilence=" << postStallSilence << " clockPpm=" << finalPpm
+            << " clockResets=" << clockResets << " unityBypassFrames=" << bypassFrames
+            << " sincResampledFrames=" << sincFrames << " overflow=" << overflow
+            << " rtAllocs=" << rtAllocs << "\n";
+
+  expect(stallSilence >= 2400, "Expected at least 50 ms (2400 frames) of injected stall silence");
+  expect(postStallSilence == 0, "Expected zero post-stall cascade silence frames");
+  expect(std::fabs(finalPpm) <= 0.01, "Expected clockPpm to remain within 0.00 +- 0.01 ppm after 50 ms stall");
+  expect(sincFrames == 0, "Expected sincResampledFrames == 0 across 50 ms stall on 0 ppm 48 kHz endpoint");
+  expect(bypassFrames > bypassAtStall + 1300000ULL,
+         "Expected unityBypassFrames to continue advancing after 50 ms stall");
+  expect(clockResets >= 1, "Expected clockServo.Resets() to increment on 50 ms underrun");
+  expect(overflow == 0, "Expected zero overflow in 50 ms full underrun test");
+  expect(rtAllocs == 0, "Expected zero RT allocations in 50 ms full underrun test");
+}
+
+// Deterministic partial-underrun mock test (0 < at < frames):
+// verify clockServo.Resets() increments and clockPpm stays anchored at 0.00 +- 0.01 ppm.
+void testPartialUnderrunServoReanchor() {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 960;
+  cfg.skewPpm = 0.0;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = false;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+  expect(ctx != nullptr, "open_v2 failed for partial underrun test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t srcFrame = 0;
+  constexpr uint32_t kPeriod = 480;
+  constexpr uint32_t kPartialFrames = 200;
+
+  auto waitResamplerIdle = [&](uint64_t minIdle) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < minIdle &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= minIdle,
+           "Timed out waiting for resampler idle in partial underrun test");
+  };
+
+  auto stepOnePeriod = [&](uint64_t targetPeriod) {
+    cfg.grantSimPeriods(1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < targetPeriod &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= targetPeriod,
+           "Timed out waiting for simulated period in partial underrun test");
+  };
+
+  for (int i = 0; i < 4; ++i) {
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "preroll publish failed in partial underrun test");
+    srcFrame += kPeriod;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire), "Device did not start in partial underrun test");
+  waitResamplerIdle(cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1);
+
+  uint64_t completed = 0;
+
+  // Run 20 steady periods so ClockRateServo is anchored before the partial underrun.
+  for (int p = 0; p < 20; ++p) {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    stepOnePeriod(++completed);
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "steady publish failed in partial underrun test");
+    srcFrame += kPeriod;
+    waitResamplerIdle((std::max)(prevIdle + 1, cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1));
+  }
+
+  const uint64_t resetsBefore = parseJsonUint64(getStatsJson(ctx), "clockResets");
+
+  // Publish one partial block (200 frames < 480) so the queued frame count is non-aligned with kPeriod,
+  // then drain period-by-period until the first underrun period occurs with 0 < at < frames.
+  {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    fillSineBlock(block, srcFrame, kPartialFrames);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPartialFrames, 2, 0, &tokens, releaseCallback) == 0,
+           "partial block publish failed in partial underrun test");
+    srcFrame += kPartialFrames;
+    waitResamplerIdle((std::max)(prevIdle + 1, cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1));
+  }
+
+  bool sawPartialPeriod = false;
+  for (int guard = 0; guard < 16; ++guard) {
+    const std::string before = getStatsJson(ctx);
+    const uint64_t writtenBefore = parseJsonUint64(before, "writtenFrames");
+    const uint64_t silenceBefore = parseJsonUint64(before, "silenceFrames");
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    stepOnePeriod(++completed);
+    waitResamplerIdle(prevIdle + 1);
+    const std::string after = getStatsJson(ctx);
+    const uint64_t writtenDelta = parseJsonUint64(after, "writtenFrames") - writtenBefore;
+    const uint64_t silenceDelta = parseJsonUint64(after, "silenceFrames") - silenceBefore;
+    if (silenceDelta > 0) {
+      expect(writtenDelta > 0 && writtenDelta < kPeriod,
+             "Expected partial underrun period with 0 < at < frames, got writtenDelta=" +
+                 std::to_string(writtenDelta) + " silenceDelta=" + std::to_string(silenceDelta));
+      expect(silenceDelta > 0 && silenceDelta < kPeriod,
+             "Expected partial underrun silenceDelta in (0, period), got " + std::to_string(silenceDelta));
+      sawPartialPeriod = true;
+      break;
+    }
+  }
+  expect(sawPartialPeriod, "Did not observe a partial underrun period (0 < at < frames)");
+
+  const uint64_t silenceAtPartial = parseJsonUint64(getStatsJson(ctx), "silenceFrames");
+
+  // Restore cushion and run 500 periods (5.0 s) of steady playback to verify no +2000 ppm slew.
+  {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    for (int i = 0; i < 4; ++i) {
+      fillSineBlock(block, srcFrame, kPeriod);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+             "resume cushion publish failed in partial underrun test");
+      srcFrame += kPeriod;
+    }
+    waitResamplerIdle((std::max)(prevIdle + 1, cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1));
+  }
+
+  for (int p = 0; p < 500; ++p) {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    stepOnePeriod(++completed);
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "post-partial publish failed in partial underrun test");
+    srcFrame += kPeriod;
+    waitResamplerIdle((std::max)(prevIdle + 1, cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1));
+  }
+
+  const std::string finalStats = getStatsJson(ctx);
+  const uint64_t resetsAfter = parseJsonUint64(finalStats, "clockResets");
+  const uint64_t postPartialSilence = parseJsonUint64(finalStats, "silenceFrames") - silenceAtPartial;
+  const uint64_t sincFrames = parseJsonUint64(finalStats, "sincResampledFrames");
+  const double finalPpm = parseJsonDouble(finalStats, "clockPpm");
+  const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+  nsp_wasapi_close(ctx);
+
+  std::cout << "[WASAPI Partial Underrun] silenceAtPartial=" << silenceAtPartial
+            << " postPartialSilence=" << postPartialSilence << " resets=" << resetsBefore << "->" << resetsAfter
+            << " clockPpm=" << finalPpm << " sincFrames=" << sincFrames << " rtAllocs=" << rtAllocs << "\n";
+
+  expect(resetsAfter > resetsBefore, "Expected clockServo.Resets() to increment on partial underrun");
+  expect(std::fabs(finalPpm) <= 0.01, "Expected clockPpm to remain within 0.00 +- 0.01 ppm after partial underrun");
+  expect(postPartialSilence == 0, "Expected zero post-partial cascade silence frames");
+  expect(sincFrames == 0, "Expected sincResampledFrames == 0 across partial underrun on 0 ppm 48 kHz endpoint");
+  expect(rtAllocs == 0, "Expected zero RT allocations in partial underrun test");
+}
+
+// Deterministic skewed-clock underrun recovery test (+50 ppm / -50 ppm with a 50 ms stall):
+// verify learned clockPpm is preserved and converges back to true skew within 5 s with zero post-stall silence.
+void testSkewedClockUnderrunRecovery(double skewPpm) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 960;
+  cfg.skewPpm = skewPpm;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = false;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+  expect(ctx != nullptr, "open_v2 failed for skewed-clock underrun recovery test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t srcFrame = 0;
+  constexpr uint32_t kPeriod = 480;
+  constexpr uint64_t kCushionFrames = kPeriod * 8ULL;
+  const double expectedClockPpm = -skewPpm;
+
+  auto waitResamplerIdle = [&](uint64_t minIdle) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < minIdle &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= minIdle,
+           "Timed out waiting for resampler idle in skewed-clock underrun test");
+  };
+
+  auto stepOnePeriod = [&](uint64_t targetPeriod) {
+    cfg.grantSimPeriods(1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < targetPeriod &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= targetPeriod,
+           "Timed out waiting for simulated period in skewed-clock underrun test");
+  };
+
+  for (uint64_t i = 0; i < 8; ++i) {
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "preroll publish failed in skewed-clock underrun test");
+    srcFrame += kPeriod;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire), "Device did not start in skewed-clock underrun test");
+  waitResamplerIdle(cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1);
+
+  const uint64_t simStartNs = cfg.simQpcNs.load(std::memory_order_acquire);
+  uint64_t completed = 0;
+
+  // Phase 1: Converge to true clock skew over 10 simulated seconds (1000 periods).
+  for (uint64_t p = 0; p < 1000; ++p) {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    stepOnePeriod(++completed);
+    const uint64_t elapsedSimNs = cfg.simQpcNs.load(std::memory_order_acquire) - simStartNs;
+    const uint64_t targetSrcFrames =
+        static_cast<uint64_t>(static_cast<double>(elapsedSimNs) * kSourceRate / 1e9) + kCushionFrames;
+    bool published = false;
+    while (srcFrame < targetSrcFrames) {
+      fillSineBlock(block, srcFrame, kPeriod);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+             "phase 1 publish failed in skewed-clock underrun test");
+      srcFrame += kPeriod;
+      published = true;
+    }
+    if (published) {
+      waitResamplerIdle((std::max)(prevIdle + 1, cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1));
+    }
+  }
+
+  const std::string statsBeforeStall = getStatsJson(ctx);
+  const double ppmBeforeStall = parseJsonDouble(statsBeforeStall, "clockPpm");
+  expect(parseJsonUint64(statsBeforeStall, "silenceFrames") == 0,
+         "Unexpected pre-stall silence in skewed-clock underrun test");
+  expect(std::fabs(ppmBeforeStall - expectedClockPpm) <= 2.0,
+         "Expected servo to converge before stall in skewed-clock test, got ppm=" + std::to_string(ppmBeforeStall));
+
+  // Phase 2: Stall producer until at least 50 ms (2400 frames) of underrun silence have been rendered.
+  while (parseJsonUint64(getStatsJson(ctx), "silenceFrames") < 2400) {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    stepOnePeriod(++completed);
+    waitResamplerIdle(prevIdle + 1);
+  }
+  const uint64_t stallSilence = parseJsonUint64(getStatsJson(ctx), "silenceFrames");
+
+  // Phase 3: Restore cushion (re-anchoring producer pacing to current simulated QPC) and run 5.0 s (500 periods).
+  const uint64_t resumeSimNs = cfg.simQpcNs.load(std::memory_order_acquire);
+  const uint64_t resumeSrcBase = srcFrame;
+  {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    for (uint64_t i = 0; i < 8; ++i) {
+      fillSineBlock(block, srcFrame, kPeriod);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+             "resume cushion publish failed in skewed-clock underrun test");
+      srcFrame += kPeriod;
+    }
+    waitResamplerIdle((std::max)(prevIdle + 1, cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1));
+  }
+
+  for (uint64_t p = 0; p < 500; ++p) {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    stepOnePeriod(++completed);
+    const uint64_t elapsedResumeNs = cfg.simQpcNs.load(std::memory_order_acquire) - resumeSimNs;
+    const uint64_t targetSrcFrames =
+        resumeSrcBase + static_cast<uint64_t>(static_cast<double>(elapsedResumeNs) * kSourceRate / 1e9) +
+        kCushionFrames;
+    bool published = false;
+    while (srcFrame < targetSrcFrames) {
+      fillSineBlock(block, srcFrame, kPeriod);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+             "phase 3 publish failed in skewed-clock underrun test");
+      srcFrame += kPeriod;
+      published = true;
+    }
+    if (published) {
+      waitResamplerIdle((std::max)(prevIdle + 1, cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 1));
+    }
+  }
+
+  const std::string finalStats = getStatsJson(ctx);
+  const uint64_t postStallSilence = parseJsonUint64(finalStats, "silenceFrames") - stallSilence;
+  const uint64_t clockResets = parseJsonUint64(finalStats, "clockResets");
+  const uint64_t overflow = parseJsonUint64(finalStats, "overflow");
+  const double finalPpm = parseJsonDouble(finalStats, "clockPpm");
+  const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+  nsp_wasapi_close(ctx);
+
+  std::cout << "[WASAPI Skewed Underrun skew=" << skewPpm << "ppm] ppmBefore=" << ppmBeforeStall
+            << " finalPpm=" << finalPpm << " expectedPpm=" << expectedClockPpm
+            << " stallSilence=" << stallSilence << " postStallSilence=" << postStallSilence
+            << " clockResets=" << clockResets << " overflow=" << overflow << " rtAllocs=" << rtAllocs << "\n";
+
+  expect(clockResets >= 1, "Expected clockServo.Resets() >= 1 after 50 ms stall on skewed clock");
+  expect(std::fabs(finalPpm - expectedClockPpm) <= 3.0,
+         "Expected clockPpm to converge back to true skew within 5 s, got " + std::to_string(finalPpm));
+  expect(postStallSilence == 0, "Expected zero post-stall cascade silence on skewed clock");
+  expect(overflow == 0, "Expected zero overflow in skewed-clock underrun recovery test");
+  expect(rtAllocs == 0, "Expected zero RT allocations in skewed-clock underrun recovery test");
+}
+
 }  // namespace
 
 int main() {
@@ -1266,6 +1701,10 @@ int main() {
   testUnityBypass48kHz();
   testUnityBypassToSincTransitionMinimalPrefill(100.0);
   testUnityBypassToSincTransitionMinimalPrefill(-100.0);
+  testFullUnderrun50msUnityBypass();
+  testPartialUnderrunServoReanchor();
+  testSkewedClockUnderrunRecovery(50.0);
+  testSkewedClockUnderrunRecovery(-50.0);
   testSingleBlockDrain(128);
   testSingleBlockDrain(480);
   testUnderrunSmoothing(48000);

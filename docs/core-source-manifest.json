@@ -700,7 +700,7 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "71d2e4b2405aeb6e99ac2857b40d000c1208536e504ea4ae8b3b180b24879649",
+      "sha256": "fc4d36f3700cf3580f8435677b2dd3707172c9d3261ed883678e9ee2258510ee",
       "size": 47591
     },
     {
@@ -778,7 +778,7 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "a615e26e55b96dace3f0cd7be18c1e30af79f488915bb4dd22c1a27bfa7e1232",
+      "sha256": "5160c476824270efe754bb7c3c3b44a9f66f66464d266bfb6874d6e53defcf91",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 62050

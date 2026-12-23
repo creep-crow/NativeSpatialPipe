@@ -275,6 +275,7 @@ struct WasapiPool {
   uint64_t expectedFirst = 0;
   bool hasFirstAnchor = false;
   uint64_t seenClockSeq = 0;
+  uint64_t seenClockGapEpoch = 0;
   uint64_t resampledInputFramesCount = 0;
   std::atomic<uint64_t> resampledUpToInputFrames{0};
   std::atomic<uint64_t> committedRenderReadPos{0};
@@ -284,11 +285,13 @@ struct WasapiPool {
   alignas(64) std::atomic<uint64_t> clockSeq{0};
   std::atomic<uint64_t> clockNs{0};
   std::atomic<double> clockConsumed{0.0};
+  std::atomic<uint64_t> clockGapEpoch{0};
   std::atomic<double> activeStep{1.0};
 
   // Cached servo stats for JSON reporting.
   std::atomic<double> reportedClockPpm{0.0};
   std::atomic<double> reportedClockPhaseMs{0.0};
+  std::atomic<uint64_t> reportedClockResets{0};
   std::atomic<uint64_t> unityBypassFrames{0};
   std::atomic<uint64_t> sincResampledFrames{0};
 
@@ -507,8 +510,10 @@ struct WasapiPool {
       if (req != resetAck.load(std::memory_order_relaxed)) {
         clockServo.Reset();
         seenClockSeq = clockSeq.load(std::memory_order_acquire);
+        seenClockGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
         reportedClockPpm.store(0.0, std::memory_order_relaxed);
         reportedClockPhaseMs.store(0.0, std::memory_order_relaxed);
+        reportedClockResets.store(clockServo.Resets(), std::memory_order_relaxed);
         srcHistory.reset();
         srcCursor = 0.0;
         resetAck.store(req, std::memory_order_release);
@@ -569,19 +574,40 @@ struct WasapiPool {
       }
 
       // 2. Read latest lock-free clock observation from render thread and update ClockRateServo.
-      for (unsigned attempt = 0; attempt < 3; ++attempt) {
-        const uint64_t seq = clockSeq.load(std::memory_order_acquire);
-        if (seq & 1ULL) continue;
-        const uint64_t ns = clockNs.load(std::memory_order_relaxed);
-        const double consumed = clockConsumed.load(std::memory_order_relaxed);
-        if (seq != clockSeq.load(std::memory_order_acquire)) continue;
-        if (seq != seenClockSeq && ns > 0) {
-          clockServo.Observe(ns, consumed);
-          seenClockSeq = seq;
-          reportedClockPpm.store(clockServo.Ppm(), std::memory_order_relaxed);
-          reportedClockPhaseMs.store(clockServo.PhaseMs(), std::memory_order_relaxed);
+      const uint64_t gapEpoch = clockGapEpoch.load(std::memory_order_acquire);
+      if (gapEpoch != seenClockGapEpoch) {
+        clockServo.MarkDiscontinuity();
+        seenClockGapEpoch = gapEpoch;
+        seenClockSeq = clockSeq.load(std::memory_order_acquire);
+        reportedClockPpm.store(clockServo.Ppm(), std::memory_order_relaxed);
+        reportedClockPhaseMs.store(clockServo.PhaseMs(), std::memory_order_relaxed);
+        reportedClockResets.store(clockServo.Resets(), std::memory_order_relaxed);
+      } else {
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+          const uint64_t seq = clockSeq.load(std::memory_order_acquire);
+          if (seq & 1ULL) continue;
+          const uint64_t ns = clockNs.load(std::memory_order_relaxed);
+          const double consumed = clockConsumed.load(std::memory_order_relaxed);
+          if (seq != clockSeq.load(std::memory_order_acquire)) continue;
+          const uint64_t latestGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
+          if (latestGapEpoch != gapEpoch) {
+            clockServo.MarkDiscontinuity();
+            seenClockGapEpoch = latestGapEpoch;
+            seenClockSeq = clockSeq.load(std::memory_order_acquire);
+            reportedClockPpm.store(clockServo.Ppm(), std::memory_order_relaxed);
+            reportedClockPhaseMs.store(clockServo.PhaseMs(), std::memory_order_relaxed);
+            reportedClockResets.store(clockServo.Resets(), std::memory_order_relaxed);
+            break;
+          }
+          if (seq != seenClockSeq && ns > 0) {
+            clockServo.Observe(ns, consumed);
+            seenClockSeq = seq;
+            reportedClockPpm.store(clockServo.Ppm(), std::memory_order_relaxed);
+            reportedClockPhaseMs.store(clockServo.PhaseMs(), std::memory_order_relaxed);
+            reportedClockResets.store(clockServo.Resets(), std::memory_order_relaxed);
+          }
+          break;
         }
-        break;
       }
 
       const UINT32 curState = state.load(std::memory_order_acquire);
@@ -743,6 +769,7 @@ struct WasapiPool {
       bool clockAnchored = false;
       UINT64 devPosOrigin = 0;
       uint64_t totalDeviceFramesWritten = 0;
+      uint64_t writtenFramesAtAnchor = 0;
       double lastConsumedSrc = 0.0;
       const UINT32 capacity = ep.capacity;
       const UINT32 prerollFrames = (std::min)(capacity, requestedPeriodFrames * 2U);
@@ -839,8 +866,11 @@ struct WasapiPool {
           }
         }
 
-        if (at < frames && !isDrainingNow) {
+        const bool realUnderrun = (at < frames) && !isDrainingNow;
+        if (realUnderrun) {
           silence.fetch_add(frames - at, std::memory_order_relaxed);
+          clockGapEpoch.fetch_add(1, std::memory_order_release);
+          clockAnchored = false;
         }
 
         phase.store(6, std::memory_order_relaxed);
@@ -862,7 +892,7 @@ struct WasapiPool {
         }
 
         // Sample IAudioClock::GetPosition + QPC and publish to resampler worker via lock-free seqlock.
-        if (started && at > 0) {
+        if (started && at == frames && !isDrainingNow) {
           UINT64 devPos = 0, qpcPos = 0;
           uint64_t sampleNs = 0;
           double dacSource = lastConsumedSrc;
@@ -872,13 +902,20 @@ struct WasapiPool {
             sampleNs = qpcPos > 0 ? qpcPos * 100ULL : queryQpcNs();
             if (!clockAnchored) {
               devPosOrigin = devPos;
+              const uint64_t currentBuffered =
+                  exclusive ? static_cast<uint64_t>(frames) : static_cast<uint64_t>(padding) + frames;
+              writtenFramesAtAnchor =
+                  totalDeviceFramesWritten >= currentBuffered ? (totalDeviceFramesWritten - currentBuffered) : 0;
               clockAnchored = true;
             }
             const uint64_t deltaDev = devPos >= devPosOrigin ? (devPos - devPosOrigin) : 0;
             const double devPlayedFrames =
                 static_cast<double>(deltaDev) * static_cast<double>(ep.sampleRate) / static_cast<double>(ep.clockFreq);
+            const uint64_t deltaWritten =
+                totalDeviceFramesWritten >= writtenFramesAtAnchor ? (totalDeviceFramesWritten - writtenFramesAtAnchor)
+                                                                  : 0;
             const double inFlight = std::clamp(
-                static_cast<double>(totalDeviceFramesWritten) - devPlayedFrames,
+                static_cast<double>(deltaWritten) - devPlayedFrames,
                 0.0,
                 static_cast<double>(capacity) * 2.0);
             dacSource = lastConsumedSrc - inFlight * curStep;
@@ -1093,7 +1130,7 @@ extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UIN
       "\"deviceFloat\":%s,\"deviceBufferFrames\":%u,\"devicePeriodMs\":%.6f,\"reportedStreamLatencyMs\":%.6f,"
       "\"receivedFrames\":%llu,\"writtenFrames\":%llu,\"releasedBlocks\":%llu,\"blocks\":%llu,"
       "\"silenceFrames\":%llu,\"overflow\":%llu,\"queueHighWater\":%llu,\"nativeCopiesBeforeWasapi\":1,"
-      "\"recoveries\":%llu,\"clockPpm\":%.3f,\"clockPhaseMs\":%.4f,\"unityBypassFrames\":%llu,\"sincResampledFrames\":%llu,\"phase\":%u,\"stallPhase\":%u,\"hr\":%ld}",
+      "\"recoveries\":%llu,\"clockPpm\":%.3f,\"clockPhaseMs\":%.4f,\"clockResets\":%llu,\"unityBypassFrames\":%llu,\"sincResampledFrames\":%llu,\"phase\":%u,\"stallPhase\":%u,\"hr\":%ld}",
       p->exclusive ? "exclusive" : "shared",
       stateName(p->state.load(std::memory_order_acquire)),
       p->endpointSampleRate.load(std::memory_order_acquire),
@@ -1113,6 +1150,7 @@ extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UIN
       (unsigned long long)p->recoveries.load(std::memory_order_relaxed),
       p->reportedClockPpm.load(std::memory_order_relaxed),
       p->reportedClockPhaseMs.load(std::memory_order_relaxed),
+      (unsigned long long)p->reportedClockResets.load(std::memory_order_relaxed),
       (unsigned long long)p->unityBypassFrames.load(std::memory_order_relaxed),
       (unsigned long long)p->sincResampledFrames.load(std::memory_order_relaxed),
       p->phase.load(std::memory_order_relaxed),
