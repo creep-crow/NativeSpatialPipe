@@ -552,6 +552,9 @@ struct WasapiPool {
             if (overlap >= blk->frames) {
               resampledInputFramesCount += blk->frames;
               inputRing.consume();
+#ifdef NSP_WASAPI_MOCK_TEST
+              wasapi_mock::notifyInputConsumed();
+#endif
               SetEvent(inputSpaceEvent);
               ingested = true;
               continue;
@@ -562,6 +565,9 @@ struct WasapiPool {
             expectedFirst = blk->first + blk->frames;
             resampledInputFramesCount += blk->frames;
             inputRing.consume();
+#ifdef NSP_WASAPI_MOCK_TEST
+            wasapi_mock::notifyInputConsumed();
+#endif
             SetEvent(inputSpaceEvent);
             ingested = true;
             continue;
@@ -572,6 +578,9 @@ struct WasapiPool {
         expectedFirst = blk->first + blk->frames;
         resampledInputFramesCount += blk->frames;
         inputRing.consume();
+#ifdef NSP_WASAPI_MOCK_TEST
+        wasapi_mock::notifyInputConsumed();
+#endif
         SetEvent(inputSpaceEvent);
         ingested = true;
       }
@@ -1070,6 +1079,9 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_publish(void* context, UINT64 first,
   }
   p->received.fetch_add(frames, std::memory_order_release);
   p->blocks.fetch_add(1, std::memory_order_relaxed);
+#ifdef NSP_WASAPI_MOCK_TEST
+  wasapi_mock::notifyInputPublished();
+#endif
 #ifdef NSP_WASAPI_TRACE
   p->trace.mark(wasapi_trace::sink_publish, first, frames,
                 p->received.load(std::memory_order_relaxed) - p->written.load(std::memory_order_relaxed));

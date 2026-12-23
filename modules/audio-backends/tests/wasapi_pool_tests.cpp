@@ -1130,46 +1130,47 @@ void testUnityBypassToSincTransitionMinimalPrefill(double skewPpm) {
   std::vector<float> block;
   uint64_t srcFrame = 0;
 
-  auto waitResamplerIdle = [&](uint64_t prevIdle) {
+  auto waitResamplerCaughtUp = [&](const char* label) {
+    const uint64_t publishedTarget = cfg.resamplerPublishedBlocks.load(std::memory_order_acquire);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) <= prevIdle &&
+    while (cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) < publishedTarget &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::yield();
     }
-    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) > prevIdle,
-           "Timed out waiting for resampler idle in bypass-to-sinc test");
+    expect(cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) >= publishedTarget, label);
   };
 
   // Prefill only two 480-frame blocks (960 frames == bufferFrames == prerollFrames).
   // With lookahead preserved for subsequent sinc switching, the resampler must NOT exhaust
   // all 960 frames or prematurely start playback with zero lookahead.
-  const uint64_t idleBeforePrefill = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
   for (int i = 0; i < 2; ++i) {
     fillSineBlock(block, srcFrame, 480);
     expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
            "minimal prefill publish failed");
     srcFrame += 480;
   }
-  waitResamplerIdle(idleBeforePrefill);
+  waitResamplerCaughtUp("Timed out waiting for resampler to consume initial 2-block prefill");
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
   expect(!cfg.deviceStarted.load(std::memory_order_acquire),
          "Device started after 960 frames without retaining sinc lookahead margin");
 
   // Publish the minimal 3rd 480-frame block (1440 frames total >= 960 preroll + 144 lookahead)
   // so preroll completes while preserving sinc lookahead.
-  const uint64_t idleBeforeThird = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
   fillSineBlock(block, srcFrame, 480);
   expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
          "3rd prefill block publish failed");
   srcFrame += 480;
 
+  waitResamplerCaughtUp("Timed out waiting for resampler to consume 3rd prefill block");
   const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+          cfg.releaseBufferCalls.load(std::memory_order_acquire) < 1) &&
+         std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::yield();
   }
-  expect(cfg.deviceStarted.load(std::memory_order_acquire),
+  expect(cfg.deviceStarted.load(std::memory_order_acquire) &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1,
          "Device did not start after minimal 3-block prefill");
-  waitResamplerIdle(idleBeforeThird);
 
   const std::string statsAtStart = getStatsJson(ctx);
   expect(parseJsonUint64(statsAtStart, "unityBypassFrames") > 0,
@@ -1190,7 +1191,6 @@ void testUnityBypassToSincTransitionMinimalPrefill(double skewPpm) {
         static_cast<uint64_t>(std::llround(480.0 * 1e9 / kSourceRate));
     const uint64_t targetSrcFrames =
         static_cast<uint64_t>(static_cast<double>(nextElapsedSimNs) * kSourceRate / 1e9) + kMinimalPrefillFrames;
-    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
     bool published = false;
     while (srcFrame < targetSrcFrames) {
       fillSineBlock(block, srcFrame, 480);
@@ -1200,25 +1200,20 @@ void testUnityBypassToSincTransitionMinimalPrefill(double skewPpm) {
       published = true;
     }
     if (published) {
-      const uint64_t idleAfterPub = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
-      const uint64_t waitTarget = (std::max)(prevIdle + 1, idleAfterPub + 1);
-      const auto idleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-      while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < waitTarget &&
-             std::chrono::steady_clock::now() < idleDeadline) {
-        std::this_thread::yield();
-      }
-      expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= waitTarget,
-             "Timed out waiting for resampler idle after publish in bypass-to-sinc test");
+      waitResamplerCaughtUp("Timed out waiting for resampler to consume published block in bypass-to-sinc test");
     }
 
+    const uint64_t prevReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
     cfg.grantSimPeriods(1);
     const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1 &&
+    while ((cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1 ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1) &&
            std::chrono::steady_clock::now() < periodDeadline) {
       std::this_thread::yield();
     }
-    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= p + 1,
-           "Timed out waiting for simulated period in bypass-to-sinc test");
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= p + 1 &&
+               cfg.releaseBufferCalls.load(std::memory_order_acquire) >= prevReleases + 1,
+           "Timed out waiting for simulated period release in bypass-to-sinc test");
   }
 
   const std::string stats = getStatsJson(ctx);
