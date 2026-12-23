@@ -195,6 +195,7 @@ mod tests {
             first: 0,
             frames: 32,
             tail: false,
+            drops: 0,
             block: block(-1.),
         })
         .ok()
@@ -238,6 +239,7 @@ mod tests {
             first: 96,
             frames: 32,
             tail: false,
+            drops: 0,
             block: block(-0.5),
         })
         .unwrap();
@@ -251,6 +253,7 @@ mod tests {
             first: 128,
             frames: 32,
             tail: false,
+            drops: 0,
             block: block(-1.0),
         })
         .unwrap();
@@ -320,5 +323,61 @@ mod tests {
         a.commit(0);
         assert!(returned.try_recv().is_ok());
         assert_eq!(m.fault.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn initial_routed_losses_absorbed_by_rebasing_do_not_leave_stale_credit() {
+        let (tx, rx) = sync_channel(1);
+        let m = Arc::new(Metrics::default());
+        let r = Router::new(Publisher {
+            tx,
+            metrics: m.clone(),
+        });
+        let mut a = Adapter::new(2, 8, 32, rx, m.clone()).unwrap();
+        let (free, returned) = sync_channel(8);
+        let block = |v| {
+            Box::new(Block {
+                channels: 2,
+                data: vec![v; 64],
+                recycle: free.clone(),
+            })
+        };
+        let mut pcm = [0u8; 192];
+        a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
+            .unwrap();
+        a.commit(0);
+
+        // Select fills the 1-slot channel with SelectEpoch { epoch: 1 }.
+        r.select(Some(0)).unwrap();
+
+        // Initial routed blocks drop on full channel without latching s.base[0].
+        r.publish(0, 10000, 32, false, block(0.25)).unwrap();
+        r.publish(0, 10032, 32, false, block(0.25)).unwrap();
+        assert_eq!(
+            m.channel_drops.load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+        assert!(returned.try_recv().is_ok());
+        assert!(returned.try_recv().is_ok());
+
+        // Drain SelectEpoch, then publish the first accepted block (rebased to relative frame 0).
+        a.poll();
+        r.publish(0, 10064, 32, false, block(0.5)).unwrap();
+        a.prepare(0, 32, 32, &[Some(0), Some(1)], 3, &mut pcm)
+            .unwrap();
+        assert_eq!(&pcm[..3], &[0x40, 0, 0]);
+        a.commit(0);
+        assert!(returned.try_recv().is_ok());
+        assert_eq!(m.fault.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // Unrelated 160-frame gap without further drops must report Fault 2, not reuse the rebased drop credits.
+        r.publish(0, 10064 + 192, 32, false, block(0.25)).unwrap();
+        a.poll();
+        assert_eq!(m.fault.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(
+            m.channel_drops.load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+        assert!(returned.try_recv().is_ok());
     }
 }

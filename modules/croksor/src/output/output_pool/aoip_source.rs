@@ -25,6 +25,7 @@ pub enum Message {
         first: u64,
         frames: usize,
         tail: bool,
+        drops: u64,
         block: Box<Block>,
     },
     Finish,
@@ -37,6 +38,7 @@ pub enum Message {
         first: u64,
         frames: usize,
         tail: bool,
+        drops: u64,
         block: Box<Block>,
     },
 }
@@ -173,11 +175,13 @@ impl Publisher {
             recycle(block);
             return Ok(false);
         }
+        let drops = self.metrics.channel_drops.load(Ordering::Acquire);
         match self.tx.try_send(Message::RoutedBlock {
             epoch,
             first,
             frames,
             tail,
+            drops,
             block,
         }) {
             Ok(()) => Ok(true),
@@ -219,10 +223,12 @@ impl Publisher {
             recycle(block);
             return Ok(());
         }
+        let drops = self.metrics.channel_drops.load(Ordering::Acquire);
         match self.tx.try_send(Message::Block {
             first,
             frames,
             tail,
+            drops,
             block,
         }) {
             Ok(()) => Ok(()),
@@ -392,17 +398,16 @@ impl Adapter {
             .clamp(-ASRC_MAX_PPM, ASRC_MAX_PPM);
         self.asrc_ratio = 1.0 + next;
     }
-    fn push_block(&mut self, first: u64, frames: usize, tail: bool, block: Box<Block>) {
-        let channel_drops = self.metrics.channel_drops.load(Ordering::Acquire);
+    fn push_block(&mut self, first: u64, frames: usize, tail: bool, drops: u64, block: Box<Block>) {
         let mut adjusted = first.wrapping_sub(self.input_frame_offset);
         if first >= self.input_frame_offset
             && adjusted > self.source.next_frame()
-            && channel_drops > self.seen_channel_drops
+            && drops > self.seen_channel_drops
         {
             self.input_frame_offset = first - self.source.next_frame();
             adjusted = self.source.next_frame();
-            self.seen_channel_drops += 1;
         }
+        self.seen_channel_drops = self.seen_channel_drops.max(drops);
         match self.source.push(adjusted, frames, tail, block) {
             Ok(()) => {}
             Err(rejected) if rejected.error == Error::QueueFull => {
@@ -452,6 +457,7 @@ impl Adapter {
                     first,
                     frames,
                     tail,
+                    drops,
                     block,
                 }) => {
                     if self.faulted || self.metrics.fault.load(Ordering::Acquire) != 0 {
@@ -459,13 +465,14 @@ impl Adapter {
                         recycle(block);
                         continue;
                     }
-                    self.push_block(first, frames, tail, block);
+                    self.push_block(first, frames, tail, drops, block);
                 }
                 Ok(Message::RoutedBlock {
                     epoch,
                     first,
                     frames,
                     tail,
+                    drops,
                     block,
                 }) => {
                     if self.metrics.fault.load(Ordering::Acquire) != 0 {
@@ -475,7 +482,7 @@ impl Adapter {
                         recycle(block);
                         continue;
                     }
-                    self.push_block(first, frames, tail, block);
+                    self.push_block(first, frames, tail, drops, block);
                 }
                 Ok(Message::Finish) => self.source.finish(),
                 Ok(Message::SelectEpoch { epoch }) => {
@@ -1515,6 +1522,7 @@ mod tests {
                 first: 128,
                 frames: 32,
                 tail: false,
+                drops: 0,
                 block: free_rx.try_recv().unwrap(),
             })
             .unwrap();
@@ -1676,5 +1684,64 @@ mod tests {
         adapter.remove(0);
         adapter.remove(1);
         assert!(free_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn burst_channel_drops_do_not_leave_stale_credit_for_unrelated_gap() {
+        const POOL_SIZE: usize = 8;
+        let (tx, rx) = sync_channel(2);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        for _ in 0..POOL_SIZE {
+            free_tx
+                .send(Box::new(Block {
+                    channels: 2,
+                    data: vec![0.25; 32 * 2],
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+        let mut pcm = [0u8; 32 * 2 * 3];
+        adapter
+            .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
+            .unwrap();
+        adapter.commit(0);
+
+        // Publish 0, 32 (queued) and 64, 96 (dropped as a 2-block burst).
+        for first in [0u64, 32, 64, 96] {
+            publisher
+                .publish(first, 32, false, free_rx.try_recv().unwrap())
+                .unwrap();
+        }
+        assert_eq!(metrics.channel_drops.load(Ordering::Acquire), 2);
+
+        // Drain 0 and 32, then absorb the [64..128) burst gap on block 128.
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+        publisher
+            .publish(128, 32, false, free_rx.try_recv().unwrap())
+            .unwrap();
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+        // Unrelated 160-frame gap at 320 without further channel drops must report Fault 2.
+        publisher
+            .publish(320, 32, false, free_rx.try_recv().unwrap())
+            .unwrap();
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 2);
+        assert_eq!(metrics.channel_drops.load(Ordering::Acquire), 2);
+
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, POOL_SIZE);
     }
 }
