@@ -69,7 +69,53 @@ const errorGuidance={
 function shortRev(rev){return rev?String(rev).slice(0,8):'';}
 function message(text,error=false){$('result').textContent=text;$('result').dataset.error=String(error);}
 function markDirty(){dirty=true;$('dirtyState').dataset.tone='dirty';announceStatus($('dirtyState'),'config.dirty.unsaved');updateActionButtons();}
-async function api(path,options={}){const response=await fetch('/api/web/'+path,{cache:'no-store',...options});const data=await response.json();if(!response.ok){const error=Error(data.error??`HTTP ${response.status}`);error.status=response.status;error.code=data.error;error.field=data.field??null;error.expected=data.expected??null;throw error;}return data;}
+async function api(path,options={}){
+ let response;
+ try{
+  response=await fetch('/api/web/'+path,{cache:'no-store',...options});
+ }catch(cause){
+  const error=Error(t('config.error.hostOffline'));
+  error.code='WebApiHostOffline';
+  error.offline=true;
+  error.cause=cause;
+  throw error;
+ }
+ const contentType=response.headers?.get?.('content-type')??null;
+ const isJson=contentType===null?true:/\bjson\b/i.test(contentType);
+ if(!response.ok){
+  let data=null;
+  if(isJson){
+   try{data=await response.json();}catch{data=null;}
+  }
+  if(data&&typeof data==='object'&&data.error){
+   const error=Error(data.error);
+   error.status=response.status;error.code=data.error;error.field=data.field??null;error.expected=data.expected??null;
+   throw error;
+  }
+  const error=Error(isJson?`HTTP ${response.status}`:t('config.error.hostApiUnavailable'));
+  error.status=response.status;
+  error.code=isJson?'HttpError':'WebApiHostOffline';
+  error.offline=!isJson||response.status===502||response.status===503||response.status===504;
+  throw error;
+ }
+ if(!isJson){
+  const error=Error(t('config.error.hostApiUnavailable'));
+  error.status=response.status;
+  error.code='WebApiHostOffline';
+  error.offline=true;
+  throw error;
+ }
+ try{
+  return await response.json();
+ }catch(cause){
+  const error=Error(t('config.error.invalidResponse'));
+  error.status=response.status;
+  error.code='InvalidResponse';
+  error.offline=true;
+  error.cause=cause;
+  throw error;
+ }
+}
 function findInput(path){if(!path)return null;return Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===path)??null;}
 function clearFieldError(input){
  if(!input)return;
@@ -632,10 +678,87 @@ $('configForm').addEventListener('submit',async event=>{
   loaded=saved;working=prepare(saved.config,id);dirty=false;$('dirtyState').dataset.tone='saved';announceStatus($('dirtyState'),'config.dirty.savedManual');$('fileInfo').textContent=t('config.file.existing',{path:saved.path});$('rawConfig').value=JSON.stringify(saved.config,null,2);updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);message(t(id==='playback'?'config.result.savedPlayback':'config.result.savedBackend'));
  }catch(error){applyValidationError(error);}finally{$('save').disabled=false;updateActionButtons();}
 });
-$('playbackTab').onclick=()=>load('playback');$('backendTab').onclick=()=>load('backend');$('reload').onclick=()=>load();
+$('playbackTab').onclick=()=>load('playback');$('backendTab').onclick=()=>load('backend');$('reload').onclick=()=>!loaded?bootstrap():load();
 $('toJson').onclick=()=>{try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){message(error.message,true);}};
 $('rawConfig').addEventListener('input',()=>{rawDirty=true;markDirty();});
 $('fromJson').onclick=()=>{try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error(t('config.error.jsonMustBeObject'));working=prepare(value,id);render();rawDirty=false;markDirty();message(t('config.result.appliedFromJson'));}catch(error){message(error.message,true);}};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
-async function poll(){try{const state=await api('status');lastStatus=state;const fsa=state.fsa;const code=formatSessionState(state.backend?.sessionState);sessionRunning=state.backend?.sessionState==='running';activeSessionRevision=state.activeConfigurationRevision??null;pendingSessionRevision=state.pendingConfigurationRevision??null;dspReloadError=state.dspReloadError??null;if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;}const dot=$('statusDot');if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}$('runtime').textContent=t(fsa.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown')+' · '+code+(fsa.message?' · '+fsa.message:'');$('endpointInfo').textContent=fsa.endpoint?t('config.runtime.activeEndpointLine',{endpoint:fsa.endpoint}):'';renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();}catch(error){$('runtime').textContent=t('config.error.statusFetchFailed',{error:error.message});}finally{setTimeout(()=>{if(document.hidden)setTimeout(poll,2000);else poll();},2000);}}
-try{const bootstrap=await api('bootstrap');token=bootstrap.token;const listing=await api('drivers');registeredDrivers=Array.isArray(listing.drivers)?listing.drivers:[];for(const driver of registeredDrivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}await load();poll();}catch(error){message(t('config.error.bootstrapHost',{error:error.message}),true);}
+let pollStarted=false;
+function setHostOfflineStatus(){
+ const dot=$('statusDot');
+ if(dot)dot.dataset.state='offline';
+ const runtime=$('runtime');
+ if(runtime){
+  runtime.dataset.tone='offline';
+  runtime.textContent=t('config.runtime.hostOffline');
+ }
+}
+function renderOfflineRecovery(){
+ const fields=$('fields');
+ if(!fields)return;
+ const card=document.createElement('div');
+ card.className='config-offline';
+ const heading=document.createElement('h3');
+ heading.textContent=t('config.runtime.hostOffline');
+ const note=document.createElement('p');
+ note.textContent=t('config.offline.description');
+ const retry=document.createElement('button');
+ retry.type='button';
+ retry.id='retryBootstrap';
+ retry.textContent=t('config.offline.retryConnection');
+ retry.onclick=async()=>{
+  retry.disabled=true;
+  const runtime=$('runtime');
+  if(runtime){
+   delete runtime.dataset.tone;
+   runtime.textContent=t('config.status.reading');
+  }
+  await bootstrap();
+ };
+ card.append(heading,note,retry);
+ fields.replaceChildren(card);
+}
+async function poll(){
+ pollStarted=true;
+ try{
+  const state=await api('status');
+  lastStatus=state;
+  const fsa=state.fsa;
+  const code=formatSessionState(state.backend?.sessionState);
+  sessionRunning=state.backend?.sessionState==='running';
+  activeSessionRevision=state.activeConfigurationRevision??null;
+  pendingSessionRevision=state.pendingConfigurationRevision??null;
+  dspReloadError=state.dspReloadError??null;
+  if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}
+  if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;}
+  const dot=$('statusDot');
+  if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}
+  const runtime=$('runtime');
+  if(runtime){
+   delete runtime.dataset.tone;
+   runtime.textContent=t(fsa.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown')+' · '+code+(fsa.message?' · '+fsa.message:'');
+  }
+  $('endpointInfo').textContent=fsa.endpoint?t('config.runtime.activeEndpointLine',{endpoint:fsa.endpoint}):'';
+  renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();
+ }catch(error){
+  if(error?.offline){setHostOfflineStatus();}
+  else{$('runtime').textContent=t('config.error.statusFetchFailed',{error:error?.message||''});}
+ }finally{setTimeout(()=>{if(document.hidden)setTimeout(poll,2000);else poll();},2000);}
+}
+async function bootstrap(){
+ try{
+  const bootstrapData=await api('bootstrap');
+  token=bootstrapData.token;
+  const listing=await api('drivers');
+  registeredDrivers=Array.isArray(listing.drivers)?listing.drivers:[];
+  $('asioDrivers').replaceChildren();
+  for(const driver of registeredDrivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}
+  await load();
+  if(!pollStarted)await poll();
+ }catch(error){
+  setHostOfflineStatus();
+  renderOfflineRecovery();
+  message(t('config.error.bootstrapOffline'),true);
+ }
+}
+await bootstrap();

@@ -223,11 +223,14 @@ function updateUpmixPanel(){
 $('pcmUpmixedBed').addEventListener('toggle',()=>{if($('pcmUpmixedBed').open)updateUpmixPanel();});
 function updateLiveBar(){
   const bar=$('liveBar');
-  if(!bar)return;
-  const endpoint=$('endpoint').value.trim();
+  const overlay=$('offlineOverlay');
   const isSocket=state.source==='socket';
   const connected=isSocket&&socket?.readyState===WebSocket.OPEN;
-  const connecting=isSocket&&state.connectionState==='connecting'&&!connected;
+  if(overlay)overlay.hidden=!(isSocket&&!state.snapshot&&!connected);
+  if(!bar)return;
+  const endpoint=$('endpoint').value.trim();
+  const retrying=isSocket&&!connected&&liveWanted&&(reconnectTimer!==null||retryingInFlight);
+  const connecting=isSocket&&state.connectionState==='connecting'&&!connected&&!retrying;
   bar.classList.toggle('connected',connected);
   bar.classList.toggle('offline',isSocket&&!connected&&!connecting);
   $('liveEndpoint').textContent=endpoint;
@@ -235,11 +238,22 @@ function updateLiveBar(){
   $('liveBarSep').hidden=!isSocket;
   if(isSocket){
     $('liveStatus').textContent=connected?t('app.liveBar.connected'):connecting?t('app.liveBar.connecting'):t('app.liveBar.disconnected');
-    const detailText=connected?'':connecting?t('app.liveBar.connectingDetail'):state.error||t('app.liveBar.offlineFallback');
+    const baseError=state.error||t('app.error.backendNotRunning');
+    let detailText='';
+    if(connecting)detailText=t('app.liveBar.connectingDetail');
+    else if(!connected){
+      if(retryingInFlight)detailText=t('app.liveBar.retryingDetail',{error:baseError,attempt:Math.min(reconnectAttempts,MAX_RECONNECT_ATTEMPTS),max:MAX_RECONNECT_ATTEMPTS});
+      else if(retrying&&reconnectCountdownSec>0)detailText=t('app.liveBar.countdownDetail',{error:baseError,seconds:reconnectCountdownSec,attempt:Math.min(reconnectAttempts+1,MAX_RECONNECT_ATTEMPTS),max:MAX_RECONNECT_ATTEMPTS});
+      else if(reconnectPaused)detailText=t('app.liveBar.pausedDetail',{error:baseError,max:MAX_RECONNECT_ATTEMPTS});
+      else detailText=state.error||t('app.liveBar.offlineFallback');
+    }
     $('liveDetail').textContent=detailText;
     $('liveDetail').hidden=!detailText;
     $('liveReconnect').hidden=connected;
-    $('liveDisconnect').hidden=!connected;
+    $('liveReconnect').textContent=t('app.liveBar.retryNow');
+    const canStop=connected||(liveWanted&&!reconnectPaused);
+    $('liveDisconnect').hidden=!canStop;
+    $('liveDisconnect').textContent=connected?t('app.liveBar.disconnect'):t('app.liveBar.stopRetrying');
     $('liveEditEndpoint').hidden=connected;
     $('liveSwitchDemo').hidden=false;
     $('liveConnectLive').hidden=true;
@@ -818,6 +832,8 @@ $('liveReconnect').onclick=()=>{connectLive();};
 $('liveConnectLive').onclick=()=>{connectLive();};
 $('liveDisconnect').onclick=()=>{stopLiveConnection();};
 $('liveEditEndpoint').onclick=()=>{$('connection').hidden=false;$('settings').setAttribute('aria-expanded','true');syncConnectButton();$('endpoint').focus();$('endpoint').select();};
+if($('offlineSwitchDemo'))$('offlineSwitchDemo').onclick=()=>{$('demo').click();};
+if($('offlineRetryNow'))$('offlineRetryNow').onclick=()=>{connectLive();};
 async function fetchJSON(path){const r=await fetch(fixtureRoot+path);assert(r.ok,t('app.error.fetchFailed',{status:r.status}));return r.json();}
 async function getHistory(seconds){const request=++historyGeneration;
   if(!seconds){state.window=0;state.history=null;syncHistoryWindow(0);updateUI();return;}
@@ -879,10 +895,23 @@ $('replayRestart').onclick=()=>replay?.seek(0,true).catch(e=>notice(e.message));
 $('replaySeek').oninput=()=>{if(!replayScrubbing){replayResumeAfterScrub=replay?.playing||false;replayScrubbing=true;replay?.pause();}};
 $('replaySeek').onchange=e=>{const resume=replayScrubbing?replayResumeAfterScrub:replay?.playing;replayScrubbing=false;replay?.seek(Number(e.target.value),resume).catch(e=>notice(e.message));};
 document.addEventListener('visibilitychange',()=>{if(!replay)return;if(document.hidden){hiddenReplayPlaying=replay.playing;replay.pause();}else if(hiddenReplayPlaying){hiddenReplayPlaying=false;replay.play();}});
-let reconnectTimer=null,liveWanted=false,activeEndpoint='';
-function canDisconnectCurrentEndpoint(){return Boolean(socket&&state.source==='socket'&&$('endpoint').value.trim()===activeEndpoint);}
-function syncConnectButton(){if($('connect'))$('connect').textContent=canDisconnectCurrentEndpoint()?t('app.connection.disconnect'):t('app.connection.connect');}
-function stopLiveConnection(){liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);disconnect();state.connectionState='disconnected';state.error=t('app.notice.userDisconnected');notice(state.error);updateUI();}
+const RECONNECT_DELAYS_MS=[2000,4000,8000,16000,30000],MAX_RECONNECT_ATTEMPTS=5;
+let reconnectTimer=null,reconnectCountdownTimer=null,reconnectAttempts=0,reconnectRetryCount=0,reconnectCountdownSec=0,reconnectPaused=false,retryingInFlight=false,hasAnnouncedDisconnect=false,liveWanted=false,activeEndpoint='';
+function clearReconnectTimers(){clearTimeout(reconnectTimer);reconnectTimer=null;clearInterval(reconnectCountdownTimer);reconnectCountdownTimer=null;reconnectCountdownSec=0;}
+function resetReconnectState(){clearReconnectTimers();reconnectAttempts=0;reconnectRetryCount=0;reconnectPaused=false;retryingInFlight=false;hasAnnouncedDisconnect=false;}
+function formatLiveError(error){
+  if(error?.kind==='invalid-url')return t('app.error.invalidWsScheme');
+  const msg=typeof error?.message==='string'?error.message:'';
+  if(error?.name==='TimeoutError'||error?.name==='AbortError'||/timeout|timed out|aborted/i.test(msg))return t('app.error.connectionTimeout');
+  if(error?.name==='SyntaxError'||error?.kind==='invalid-json')return t('app.error.invalidServiceResponse');
+  if(error?.kind==='http')return t('app.error.backendUnavailable');
+  if(error?.name==='TypeError'||/failed to fetch|networkerror|load failed|fetch|econnrefused|network/i.test(msg))return t('app.error.backendNotRunning');
+  if(error?.localized&&msg)return msg;
+  return t('app.liveBar.offlineFallback');
+}
+function canDisconnectCurrentEndpoint(){return Boolean((socket||(liveWanted&&(reconnectTimer!==null||retryingInFlight)))&&state.source==='socket'&&$('endpoint').value.trim()===activeEndpoint);}
+function syncConnectButton(){if($('connect'))$('connect').textContent=canDisconnectCurrentEndpoint()?(socket?t('app.connection.disconnect'):t('app.liveBar.stopRetrying')):t('app.connection.connect');}
+function stopLiveConnection(){const wasConnected=socket?.readyState===WebSocket.OPEN;liveWanted=false;activeEndpoint='';rememberConnection();resetReconnectState();disconnect();state.connectionState='disconnected';state.error=wasConnected?t('app.notice.userDisconnected'):t('app.notice.stoppedRetrying');notice(state.error);updateUI();}
 let signalPathTimer;
 function watchSignalPath(http, generation) {
   upmixAvailable=false;upmixActivity='';updateUpmixPanel();
@@ -992,43 +1021,87 @@ function watchSignalPath(http, generation) {
   signalPathTimer = setInterval(update, 1000);
 }
 function rememberConnection(){try{localStorage.setItem('nsp.liveConnection',JSON.stringify({enabled:liveWanted,endpoint:$('endpoint').value}));}catch{}}
-$('demo').addEventListener('click',()=>{liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);});
-$('loadReplay').addEventListener('click',()=>{liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);});
-$('file').addEventListener('change',()=>{liveWanted=false;activeEndpoint='';rememberConnection();clearTimeout(reconnectTimer);});
-function scheduleReconnect(){clearTimeout(reconnectTimer);if(liveWanted&&state.source==='socket')reconnectTimer=setTimeout(()=>{if(!socket&&liveWanted)connectLive();},2000);}
-async function connectLive(){
-  liveWanted=true;rememberConnection();clearTimeout(reconnectTimer);
+$('demo').addEventListener('click',()=>{liveWanted=false;activeEndpoint='';rememberConnection();resetReconnectState();});
+$('loadReplay').addEventListener('click',()=>{liveWanted=false;activeEndpoint='';rememberConnection();resetReconnectState();});
+$('file').addEventListener('change',()=>{liveWanted=false;activeEndpoint='';rememberConnection();resetReconnectState();});
+function scheduleReconnect(){
+  clearReconnectTimers();
+  if(!liveWanted||state.source!=='socket')return false;
+  if(reconnectAttempts>=MAX_RECONNECT_ATTEMPTS){
+    reconnectPaused=true;
+    retryingInFlight=false;
+    return 'paused';
+  }
+  const delayMs=RECONNECT_DELAYS_MS[Math.min(reconnectRetryCount,RECONNECT_DELAYS_MS.length-1)];
+  reconnectRetryCount++;
+  reconnectCountdownSec=Math.ceil(delayMs/1000);
+  reconnectCountdownTimer=setInterval(()=>{
+    if(reconnectCountdownSec>1){
+      reconnectCountdownSec--;
+      updateLiveBar();
+    }
+  },1000);
+  reconnectTimer=setTimeout(()=>{
+    reconnectTimer=null;
+    clearInterval(reconnectCountdownTimer);
+    reconnectCountdownTimer=null;
+    reconnectCountdownSec=0;
+    if(!socket&&liveWanted&&state.source==='socket')connectLive({fromReconnect:true});
+  },delayMs);
+  return 'scheduled';
+}
+async function connectLive({fromReconnect=false}={}){
+  liveWanted=true;rememberConnection();clearReconnectTimers();
+  if(!fromReconnect){reconnectAttempts=0;reconnectRetryCount=0;reconnectPaused=false;retryingInFlight=false;hasAnnouncedDisconnect=false;}
   let generation=null;
   try{
     const endpoint=$('endpoint').value.trim();
-    const url=new URL(endpoint);assert(['ws:','wss:'].includes(url.protocol),t('app.error.invalidWsScheme'));
+    let url;
+    try{url=new URL(endpoint);}catch{const err=Error(t('app.error.invalidWsScheme'));err.kind='invalid-url';throw err;}
+    if(!['ws:','wss:'].includes(url.protocol)){const err=Error(t('app.error.invalidWsScheme'));err.kind='invalid-url';throw err;}
     activeEndpoint=endpoint;
-    resetSource('socket');state.connectionState='connecting';updateUI();generation=socketGeneration;
+    if(!fromReconnect){
+      resetSource('socket');state.connectionState='connecting';updateUI();generation=socketGeneration;
+      notice(t('app.notice.fetchingCapabilities'));
+    }else{
+      disconnect();retryingInFlight=true;generation=socketGeneration;
+      updateLiveBar();
+    }
+    reconnectAttempts++;
     const http=new URL(url);http.protocol=url.protocol==='wss:'?'https:':'http:';http.pathname='/v1/capabilities';http.search='';
-    notice(t('app.notice.fetchingCapabilities'));
     const response=await fetch(http,{signal:AbortSignal.timeout(5000)});
     if(generation!==socketGeneration)return;
-    assert(response.ok,t('app.error.capabilitiesFailed'));
+    if(!response.ok){const err=Error(`HTTP ${response.status}`);err.kind='http';err.status=response.status;throw err;}
     const caps=validate(await response.json());
     if(generation!==socketGeneration)return;
     assert(caps.messageType==='capabilities'&&caps.routes.length,t('app.error.noRoutes'));
     const route=caps.routes[0];http.pathname=`/v1/routes/${encodeURIComponent(route.routeId)}/layout`;
     const lr=await fetch(http,{signal:AbortSignal.timeout(5000)});
     if(generation!==socketGeneration)return;
-    assert(lr.ok,t('app.error.layoutFetchFailed'));
+    if(!lr.ok){const err=Error(`HTTP ${lr.status}`);err.kind='http';err.status=lr.status;throw err;}
     const loadedLayout=validate(await lr.json());
     if(generation!==socketGeneration)return;
     state.layout=loadedLayout;
     socket=new WebSocket(url);syncConnectButton();
     watchSignalPath(http, generation);
-    socket.onopen=()=>{if(generation!==socketGeneration)return;state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice(t('app.notice.connectedWaiting'));updateUI();};
+    socket.onopen=()=>{if(generation!==socketGeneration)return;resetReconnectState();state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice(t('app.notice.connectedWaiting'));updateUI();};
     socket.onmessage=e=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,t('app.error.messageTooLarge'));accept(JSON.parse(e.data));}catch(err){state.error=t('app.error.dataRejected',{error:err.message});notice(state.error);}};
-    socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.connectionState='disconnected';state.error=t('app.notice.disconnectedReconnecting');notice(state.error);updateUI();scheduleReconnect();};
-    socket.onerror=()=>{if(generation!==socketGeneration)return;notice(t('app.notice.connectError'));};
+    socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.connectionState='disconnected';retryingInFlight=false;state.error=t('app.notice.serviceDisconnected');const outcome=scheduleReconnect();updateUI();if(outcome==='paused'){hasAnnouncedDisconnect=true;notice(t('app.liveBar.pausedDetail',{error:state.error,max:MAX_RECONNECT_ATTEMPTS}));}else if(!hasAnnouncedDisconnect){hasAnnouncedDisconnect=true;notice(outcome==='scheduled'?t('app.notice.disconnectedReconnecting'):t('app.notice.serviceDisconnected'));}};
+    socket.onerror=()=>{if(generation!==socketGeneration)return;if(!hasAnnouncedDisconnect){hasAnnouncedDisconnect=true;notice(t('app.notice.connectError'));}};
   }catch(e){
     if(generation!==null&&generation!==socketGeneration)return;
-    state.connectionState='disconnected';state.error=e.message;notice(e.message);updateUI();
-    if(generation!==null)scheduleReconnect();
+    retryingInFlight=false;
+    state.connectionState='disconnected';
+    state.error=formatLiveError(e);
+    const outcome=generation!==null&&e?.kind!=='invalid-url'?scheduleReconnect():false;
+    updateUI();
+    if(outcome==='paused'){
+      hasAnnouncedDisconnect=true;
+      notice(t('app.liveBar.pausedDetail',{error:state.error,max:MAX_RECONNECT_ATTEMPTS}));
+    }else if(!hasAnnouncedDisconnect){
+      hasAnnouncedDisconnect=true;
+      notice(state.error);
+    }
   }
 }
 $('connect').onclick=()=>{
