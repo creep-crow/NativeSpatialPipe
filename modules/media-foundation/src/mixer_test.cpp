@@ -914,11 +914,102 @@ static void bedLabelTest() {
   puts("{\"case\":\"bed-label-positions-and-rejection\","
        "\"kernelHeapAllocations\":0,\"passed\":true}");
 }
+static void objectToBedShrinkAndResumeTest() {
+  auto mix = std::make_unique<SpatialMixer>();
+  Buffers buffers;
+  constexpr uint32_t samples = 40;
+  auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+    s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+    memset(s.buffer, 0, samples * 4);
+  };
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+  auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+    auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+    if (s && !s->buffer)
+      prepareBuffer(*s);
+    return s;
+  };
+
+  std::vector<int32_t> pcm4(size_t(4) * samples, 4194304);
+  std::vector<int32_t> pcm3(size_t(3) * samples, 4194304);
+  uint8_t labels4[4]{0, 1, 2, 24};
+  uint8_t labels3[3]{0, 1, 2};
+  NspObject obj{10, 3};
+
+  NspFrame frame0{pcm4.data(), labels4, &obj, nullptr, 0, 48000,
+                  samples,     4,       1,    0,       0};
+  NspFrame frame1Bed{pcm3.data(), labels3, nullptr, nullptr, 0, 48000,
+                     samples,     3,       0,       0,       0};
+  NspFrame frame2Resume{pcm4.data(), labels4, &obj, nullptr, 0, 48000,
+                        samples,     4,       1,    0,       0};
+
+  uint64_t nonzero = 0;
+  uint64_t before = allocations.load();
+
+  // Frame 0: 4-channel Atmos (L, R, C, Object id=10 at ch=3).
+  mix->beginCycle();
+  bool frame0PrepareOk = mix->prepare(frame0, 0, noFuture, resolve, fixed);
+  assert(frame0PrepareOk);
+  assert(mix->channels == 4);
+  uint32_t ev0 = 0;
+  assert(mix->render(frame0, 0, ev0, 0, samples, 0, nonzero));
+  mix->finishCycle();
+  assert(mix->retireInactive() == 0);
+  assert(mix->activeSlotCount() == 4);
+
+  // Frame 1: shrink to 3-channel bed-only PCM (L, R, C) with zero objects.
+  mix->beginCycle();
+  for (uint32_t i = 0; i < mix->slotCount; i++)
+    if (mix->slots[i].inUse)
+      prepareBuffer(mix->slots[i]);
+  bool frame1PrepareOk =
+      mix->prepare(frame1Bed, samples, noFuture, resolve, fixed);
+  assert(frame1PrepareOk);
+  assert(mix->channels == 3);
+  uint32_t ev1 = 0;
+  assert(mix->render(frame1Bed, samples, ev1, 0, samples, 0, nonzero));
+  mix->finishCycle();
+  assert(mix->retireInactive() == 1);
+  assert(mix->activeSlotCount() == 3);
+
+  // Negative check: stale out-of-range object channel on 3-channel bed frame
+  // is rejected without mutating routes.
+  NspFrame staleBed{pcm3.data(), labels3, &obj, nullptr, 0, 48000,
+                    samples,     3,       1,    0,       0};
+  assert(!mix->prepare(staleBed, samples * 2, noFuture, resolve, fixed));
+  assert(mix->channels == 3);
+
+  // Negative check: 4-channel object frame missing an object ID for label 24
+  // is rejected without mutating routes.
+  NspFrame missingObjId{pcm4.data(), labels4, nullptr, nullptr, 0, 48000,
+                        samples,     4,       0,       0,       0};
+  assert(!mix->prepare(missingObjId, samples * 2, noFuture, resolve, fixed));
+  assert(mix->channels == 3);
+
+  // Frame 2: resume 4-channel Atmos object layout.
+  mix->beginCycle();
+  for (uint32_t i = 0; i < mix->slotCount; i++)
+    if (mix->slots[i].inUse)
+      prepareBuffer(mix->slots[i]);
+  bool frame2PrepareOk =
+      mix->prepare(frame2Resume, samples * 2, noFuture, resolve, fixed);
+  assert(frame2PrepareOk);
+  assert(mix->channels == 4);
+  uint32_t ev2 = 0;
+  assert(mix->render(frame2Resume, samples * 2, ev2, 0, samples, 0, nonzero));
+  mix->finishCycle();
+  assert(mix->activeSlotCount() == 4);
+  assert(allocations.load() == before);
+  printf("{\"case\":\"object-to-bed-shrink-and-resume\",\"frame1_prepare_ok\":%"
+         "d,\"kernelHeapAllocations\":0,\"passed\":true}\n",
+         int(frame1PrepareOk));
+}
 static void runAllTests() {
   ringTest();
   churnTest();
   prepareAtomicityTest();
   bedLabelTest();
+  objectToBedShrinkAndResumeTest();
   primaryBedFallbackCoordinatesTest();
   bedGainAndMuteSentinelTest();
   dualLfeHeadroomTest();

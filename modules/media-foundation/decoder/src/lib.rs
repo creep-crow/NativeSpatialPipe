@@ -130,16 +130,26 @@ impl Decoder {
                 return -3;
             }
             self.rate = f.sampling_frequency;
+            if f.is_new_segment {
+                self.mapping.clear();
+            }
             let mut events = Vec::new();
             for m in f.metadata.iter() {
                 if !m.object_channels.is_empty() {
-                    self.mapping.clear();
                     for o in m.object_channels.iter() {
                         if o.channel >= f.channel_count {
                             self.error = "object channel outside PCM".into();
                             self.queue.clear();
                             return -3;
                         }
+                        if f.channel_labels[o.channel as usize] != RChannelLabel::Object {
+                            self.error = "object channel targets non-object label".into();
+                            self.queue.clear();
+                            return -3;
+                        }
+                    }
+                    self.mapping.clear();
+                    for o in m.object_channels.iter() {
                         self.mapping.insert(o.id, o.channel);
                     }
                 }
@@ -180,6 +190,10 @@ impl Decoder {
             let objects = self
                 .mapping
                 .iter()
+                .filter(|&(_, &channel)| {
+                    (channel as usize) < channels
+                        && f.channel_labels[channel as usize] == RChannelLabel::Object
+                })
                 .map(|(&id, &channel)| Object { id, channel })
                 .collect();
             let start = self.cursor;
@@ -594,6 +608,229 @@ mod tests {
         assert!(len > 0);
         let msg = std::str::from_utf8(&buf[..len]).unwrap();
         assert!(msg.contains("bed gain channel"), "unexpected error: {msg}");
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    fn labeled_frame(
+        labels: &[RChannelLabel],
+        samples: u32,
+        metadata: RVec<RMetadataFrame>,
+        is_new_segment: bool,
+    ) -> RDecodedFrame {
+        let channels = labels.len() as u32;
+        RDecodedFrame {
+            sampling_frequency: 48_000,
+            sample_count: samples,
+            channel_count: channels,
+            pcm: vec![0i32; (channels * samples) as usize].into(),
+            channel_labels: labels.iter().copied().collect(),
+            metadata,
+            drc_gain: 1.0,
+            drc_ramp_duration: 0,
+            dialogue_level: ROption::RNone,
+            is_new_segment,
+        }
+    }
+
+    #[test]
+    fn new_segment_shrink_to_bed_clears_stale_object_mapping() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        let mut object_channels = RVec::new();
+        object_channels.push(RObjectChannel { id: 10, channel: 3 });
+        let mut metadata = RVec::new();
+        metadata.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+
+        let obj_frame = labeled_frame(
+            &[
+                RChannelLabel::L,
+                RChannelLabel::R,
+                RChannelLabel::C,
+                RChannelLabel::Object,
+            ],
+            40,
+            metadata,
+            false,
+        );
+        assert_eq!(d.ingest_frames([obj_frame]), 0);
+
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 4);
+        assert_eq!(view.object_count, 1);
+        let objs = unsafe { std::slice::from_raw_parts(view.objects, view.object_count as usize) };
+        assert_eq!(objs[0].id, 10);
+        assert_eq!(objs[0].channel, 3);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        let bed_frame = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::C],
+            40,
+            RVec::new(),
+            true,
+        );
+        assert_eq!(d.ingest_frames([bed_frame]), 0);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 3);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // Verify self.mapping was cleared on the new segment boundary.
+        let unannounced_obj_frame = labeled_frame(
+            &[
+                RChannelLabel::L,
+                RChannelLabel::R,
+                RChannelLabel::C,
+                RChannelLabel::Object,
+            ],
+            40,
+            RVec::new(),
+            false,
+        );
+        assert_eq!(d.ingest_frames([unannounced_obj_frame]), 0);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.object_count, 0);
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    #[test]
+    fn transient_bed_fallback_omits_objects_and_preserves_mapping_for_resume() {
+        let p = nsp_decoder_create(1);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        let mut object_channels = RVec::new();
+        object_channels.push(RObjectChannel { id: 10, channel: 3 });
+        let mut metadata = RVec::new();
+        metadata.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+
+        let initial_obj = labeled_frame(
+            &[
+                RChannelLabel::L,
+                RChannelLabel::R,
+                RChannelLabel::C,
+                RChannelLabel::Object,
+            ],
+            40,
+            metadata,
+            false,
+        );
+        assert_eq!(d.ingest_frames([initial_obj]), 0);
+
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.object_count, 1);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        let bed_fallback = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::C],
+            40,
+            RVec::new(),
+            false,
+        );
+        assert_eq!(d.ingest_frames([bed_fallback]), 0);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 3);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // Resumed JOC frame with sparse empty object_channels restores cached mapping.
+        let resumed_obj = labeled_frame(
+            &[
+                RChannelLabel::L,
+                RChannelLabel::R,
+                RChannelLabel::C,
+                RChannelLabel::Object,
+            ],
+            40,
+            RVec::new(),
+            false,
+        );
+        assert_eq!(d.ingest_frames([resumed_obj]), 0);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 4);
+        assert_eq!(view.object_count, 1);
+        let objs = unsafe { std::slice::from_raw_parts(view.objects, view.object_count as usize) };
+        assert_eq!(objs[0].id, 10);
+        assert_eq!(objs[0].channel, 3);
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    #[test]
+    fn rejects_explicit_object_channel_out_of_bounds_or_non_object_label() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        // Out-of-bounds object channel index.
+        let mut oob_objs = RVec::new();
+        oob_objs.push(RObjectChannel { id: 10, channel: 3 });
+        let mut oob_meta = RVec::new();
+        oob_meta.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels: oob_objs,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+        let oob_frame = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::Object],
+            40,
+            oob_meta,
+            false,
+        );
+        assert_eq!(d.ingest_frames([oob_frame]), -3);
+        assert!(d.queue.is_empty());
+
+        // In-bounds object channel targeting a bed label instead of Object.
+        let mut bad_label_objs = RVec::new();
+        bad_label_objs.push(RObjectChannel { id: 10, channel: 1 });
+        let mut bad_label_meta = RVec::new();
+        bad_label_meta.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels: bad_label_objs,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+        let bad_label_frame = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::Object],
+            40,
+            bad_label_meta,
+            false,
+        );
+        assert_eq!(d.ingest_frames([bad_label_frame]), -3);
+        assert!(d.queue.is_empty());
+
+        let mut buf = [0u8; 64];
+        let len = unsafe { nsp_decoder_error(p, buf.as_mut_ptr(), buf.len()) };
+        assert!(len > 0);
+        let msg = std::str::from_utf8(&buf[..len]).unwrap();
+        assert!(msg.contains("non-object"), "unexpected error: {msg}");
 
         unsafe { nsp_decoder_destroy(p) };
     }
