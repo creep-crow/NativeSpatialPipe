@@ -3618,18 +3618,31 @@ mod source_lease_tests {
 
         // Fatal invalid arguments return -1 (not -2).
         assert_eq!(
-            unsafe { submit_packet(std::ptr::null_mut(), 0, 0, 1, pkt.as_ptr(), pkt.len(), 0, 0) },
+            unsafe {
+                submit_packet(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    1,
+                    pkt.as_ptr(),
+                    pkt.len(),
+                    0,
+                    0,
+                    false,
+                )
+            },
             -1
         );
         assert_eq!(
-            unsafe { submit_packet(ptr, 0, 0, 1, pkt.as_ptr(), pkt.len() - 4, 0, 0) },
+            unsafe { submit_packet(ptr, 0, 0, 1, pkt.as_ptr(), pkt.len() - 4, 0, 0, false) },
             -1
         );
 
         // Drive 48 kHz / 480-frame stream with a single dropped sequence (skip seq = 10).
         for seq in (0u64..10).chain(11u64..=30) {
             loop {
-                let rc = unsafe { submit_packet(ptr, 0, seq, 1, pkt.as_ptr(), pkt.len(), 0, 0) };
+                let rc =
+                    unsafe { submit_packet(ptr, 0, seq, 1, pkt.as_ptr(), pkt.len(), 0, 0, false) };
                 if rc == 0 {
                     break;
                 }
@@ -3644,14 +3657,14 @@ mod source_lease_tests {
         while let Ok(buf) = pipeline.free.lock().unwrap().try_recv() {
             drained.push(buf);
         }
-        let rc_full = unsafe { submit_packet(ptr, 0, 31, 1, pkt.as_ptr(), pkt.len(), 0, 0) };
+        let rc_full = unsafe { submit_packet(ptr, 0, 31, 1, pkt.as_ptr(), pkt.len(), 0, 0, false) };
         assert_eq!(rc_full, -2);
         assert!(pipeline.backpressure_drops.load(Ordering::Relaxed) >= 1);
         for buf in drained {
             let _ = pipeline.free_tx.try_send(buf);
         }
         // Submitting resumes cleanly once pool space returns.
-        let rc_ok = unsafe { submit_packet(ptr, 0, 32, 1, pkt.as_ptr(), pkt.len(), 0, 0) };
+        let rc_ok = unsafe { submit_packet(ptr, 0, 32, 1, pkt.as_ptr(), pkt.len(), 0, 0, false) };
         assert_eq!(rc_ok, 0);
 
         pipeline.finish();
@@ -3679,7 +3692,7 @@ mod source_lease_tests {
         let bad = make_bed_packet(f32::NAN);
 
         assert_eq!(
-            unsafe { submit_packet(ptr, 0, 0, 1, bad.as_ptr(), bad.len(), 0, 0) },
+            unsafe { submit_packet(ptr, 0, 0, 1, bad.as_ptr(), bad.len(), 0, 0, false) },
             0
         );
         // Wait for render worker to observe non-finite PCM and fail closed.
@@ -3692,7 +3705,7 @@ mod source_lease_tests {
         // Subsequent submits must return fatal -1, not transient -2.
         let good = make_bed_packet(0.25);
         assert_eq!(
-            unsafe { submit_packet(ptr, 0, 1, 1, good.as_ptr(), good.len(), 0, 0) },
+            unsafe { submit_packet(ptr, 0, 1, 1, good.as_ptr(), good.len(), 0, 0, false) },
             -1
         );
 
