@@ -50,6 +50,8 @@ pub struct Metrics {
     pub silence_packets: AtomicU64,
     pub underflows: AtomicU64,
     pub overflows: AtomicU64,
+    pub channel_drops: AtomicU64,
+    pub reset_channel_drops: AtomicU64,
     pub clock_jumps: AtomicU64,
     pub mmcss_registered: AtomicBool,
     pub mmcss_reverted: AtomicBool,
@@ -67,6 +69,15 @@ impl Metrics {
         let _ = self
             .fault
             .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub fn on_reset_enqueued(&self) {
+        self.reset_channel_drops.store(
+            self.channel_drops.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.drained.store(false, Ordering::Release);
+        self.fault.store(0, Ordering::Release);
     }
 
     pub fn standby_status_v1(&self, active: bool) -> [u64; STANDBY_STATUS_V1_LEN] {
@@ -145,17 +156,22 @@ pub(super) fn recycle(block: Box<Block>) {
     let _ = tx.try_send(block);
 }
 impl Publisher {
-    pub fn publish_routed(
+    pub fn send_reset(&self) -> Result<(), TrySendError<Message>> {
+        self.tx.try_send(Message::Reset)?;
+        self.metrics.on_reset_enqueued();
+        Ok(())
+    }
+    pub(super) fn try_publish_routed(
         &self,
         epoch: u64,
         first: u64,
         frames: usize,
         tail: bool,
         block: Box<Block>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if self.metrics.fault.load(Ordering::Acquire) != 0 {
             recycle(block);
-            return Ok(());
+            return Ok(false);
         }
         match self.tx.try_send(Message::RoutedBlock {
             epoch,
@@ -164,19 +180,31 @@ impl Publisher {
             tail,
             block,
         }) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(true),
             Err(TrySendError::Full(Message::RoutedBlock { block, .. })) => {
                 recycle(block);
+                self.metrics.channel_drops.fetch_add(1, Ordering::Release);
                 self.metrics.overflows.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                Ok(false)
             }
             Err(TrySendError::Disconnected(Message::RoutedBlock { block, .. })) => {
                 recycle(block);
                 self.metrics.fail(1);
-                Ok(())
+                Ok(false)
             }
             _ => unreachable!(),
         }
+    }
+    pub fn publish_routed(
+        &self,
+        epoch: u64,
+        first: u64,
+        frames: usize,
+        tail: bool,
+        block: Box<Block>,
+    ) -> Result<(), String> {
+        self.try_publish_routed(epoch, first, frames, tail, block)
+            .map(|_| ())
     }
     pub fn publish(
         &self,
@@ -200,6 +228,7 @@ impl Publisher {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(Message::Block { block, .. })) => {
                 recycle(block);
+                self.metrics.channel_drops.fetch_add(1, Ordering::Release);
                 self.metrics.overflows.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
@@ -242,7 +271,8 @@ pub struct Adapter {
     pi_integral: f64,
     pi_packets: u64,
     input_frame_offset: u64,
-    seen_overflows: u64,
+    seen_channel_drops: u64,
+    faulted: bool,
     epoch: u64,
 }
 impl Adapter {
@@ -274,7 +304,8 @@ impl Adapter {
             pi_integral: 0.0,
             pi_packets: 0,
             input_frame_offset: 0,
-            seen_overflows: 0,
+            seen_channel_drops: 0,
+            faulted: false,
             epoch: 0,
         })
     }
@@ -362,38 +393,40 @@ impl Adapter {
         self.asrc_ratio = 1.0 + next;
     }
     fn push_block(&mut self, first: u64, frames: usize, tail: bool, block: Box<Block>) {
-        let current_overflows = self.metrics.overflows.load(Ordering::Acquire);
+        let channel_drops = self.metrics.channel_drops.load(Ordering::Acquire);
         let mut adjusted = first.wrapping_sub(self.input_frame_offset);
         if first >= self.input_frame_offset
             && adjusted > self.source.next_frame()
-            && current_overflows > self.seen_overflows
+            && channel_drops > self.seen_channel_drops
         {
             self.input_frame_offset = first - self.source.next_frame();
             adjusted = self.source.next_frame();
-            self.seen_overflows = current_overflows;
+            self.seen_channel_drops += 1;
         }
         match self.source.push(adjusted, frames, tail, block) {
             Ok(()) => {}
             Err(rejected) if rejected.error == Error::QueueFull => {
                 self.metrics.overflows.fetch_add(1, Ordering::Relaxed);
-                self.seen_overflows = self.metrics.overflows.load(Ordering::Acquire);
                 if let Some(oldest) = self.source.evict_oldest() {
                     self.sync_timeline_to_oldest(oldest);
                     if let Err(retry) = self.source.push(adjusted, frames, tail, rejected.block) {
                         recycle(retry.block);
                         self.metrics.fail(2);
                         self.source.abort();
+                        self.faulted = true;
                     }
                 } else {
                     recycle(rejected.block);
                     self.metrics.fail(2);
                     self.source.abort();
+                    self.faulted = true;
                 }
             }
             Err(rejected) => {
                 recycle(rejected.block);
                 self.metrics.fail(2);
                 self.source.abort();
+                self.faulted = true;
             }
         }
     }
@@ -408,6 +441,7 @@ impl Adapter {
     fn fail<T>(&mut self, code: u32, message: &str) -> Result<T, String> {
         self.metrics.fail(code);
         self.source.abort();
+        self.faulted = true;
         self.update();
         Err(message.into())
     }
@@ -420,7 +454,8 @@ impl Adapter {
                     tail,
                     block,
                 }) => {
-                    if self.metrics.fault.load(Ordering::Acquire) != 0 {
+                    if self.faulted || self.metrics.fault.load(Ordering::Acquire) != 0 {
+                        self.faulted = true;
                         recycle(block);
                         continue;
                     }
@@ -433,7 +468,10 @@ impl Adapter {
                     tail,
                     block,
                 }) => {
-                    if epoch != self.epoch || self.metrics.fault.load(Ordering::Acquire) != 0 {
+                    if self.metrics.fault.load(Ordering::Acquire) != 0 {
+                        self.faulted = true;
+                    }
+                    if epoch != self.epoch || self.faulted {
                         recycle(block);
                         continue;
                     }
@@ -452,6 +490,7 @@ impl Adapter {
             }
         }
         if self.metrics.fault.load(Ordering::Acquire) != 0 {
+            self.faulted = true;
             self.source.abort();
         }
         self.update();
@@ -462,7 +501,10 @@ impl Adapter {
         self.anchor = None;
         self.reset_asrc_state();
         self.input_frame_offset = 0;
-        self.seen_overflows = self.metrics.overflows.load(Ordering::Acquire);
+        self.seen_channel_drops = self
+            .seen_channel_drops
+            .max(self.metrics.reset_channel_drops.load(Ordering::Acquire));
+        self.faulted = false;
         for flow in self.flows.iter_mut().flatten() {
             flow.index = self.source.add_flow(0).unwrap();
             flow.started = false;
@@ -479,7 +521,7 @@ impl Adapter {
         payload: &mut [u8],
     ) -> Result<bool, String> {
         self.poll();
-        if self.metrics.fault.load(Ordering::Acquire) != 0 {
+        if self.faulted || self.metrics.fault.load(Ordering::Acquire) != 0 {
             return Err("AoIP source fault".into());
         }
         if flow >= MAX_FLOWS
@@ -526,7 +568,7 @@ impl Adapter {
             }
             if let Some((network, source)) = self.anchor {
                 if timestamp < network {
-                    return self.fail(4, "AoIP timestamp before anchor");
+                    return self.silence(flow, timestamp, frames, payload);
                 }
                 let target = if let Some(pos) = self.lookup_or_extrapolate_src_pos(timestamp) {
                     pos.floor() as u64
@@ -622,6 +664,7 @@ impl Adapter {
             if packet.is_some_and(|packet| self.source.commit(packet).is_err()) {
                 self.metrics.fail(2);
                 self.source.abort();
+                self.faulted = true;
             } else {
                 if packet.is_none() {
                     self.metrics.silence_packets.fetch_add(1, Ordering::Relaxed);
@@ -1252,5 +1295,386 @@ mod tests {
             },
             -1
         );
+    }
+
+    #[test]
+    fn queue_full_plus_queued_channel_drop_recovers_without_fault_or_leak() {
+        const POOL_SIZE: usize = 8;
+        let (tx, rx) = sync_channel(2);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(2, 2, 32, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        for _ in 0..POOL_SIZE {
+            free_tx
+                .send(Box::new(Block {
+                    channels: 2,
+                    data: vec![0.5; 32 * 2],
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+        let mut pcm = [0u8; 32 * 2 * 3];
+        adapter
+            .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
+            .unwrap();
+        adapter.commit(0);
+
+        // Fill Source (cap 2) with blocks 0 and 1.
+        for i in 0..2u64 {
+            let blk = free_rx.try_recv().unwrap();
+            publisher.publish(i * 32, 32, false, blk).unwrap();
+        }
+        adapter.poll();
+
+        // Fill channel (cap 2) with blocks 2 and 3, then drop block 4 on channel full.
+        for i in 2..5u64 {
+            let blk = free_rx.try_recv().unwrap();
+            publisher.publish(i * 32, 32, false, blk).unwrap();
+        }
+        assert_eq!(metrics.channel_drops.load(Ordering::Acquire), 1);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 1);
+
+        // Poll triggers QueueFull evictions for blocks 2 and 3; channel_drops credit must survive.
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 3);
+
+        // Block 5 arrives after the dropped block 4 gap.
+        let blk = free_rx.try_recv().unwrap();
+        publisher.publish(5 * 32, 32, false, blk).unwrap();
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 4);
+
+        pcm.fill(0);
+        assert!(
+            adapter
+                .prepare(0, 32, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap()
+        );
+        assert!(pcm.iter().any(|&b| b != 0));
+        adapter.commit(0);
+
+        publisher.tx.send(Message::Finish).unwrap();
+        let mut net_ts = 64u64;
+        for _ in 0..16 {
+            if metrics.drained.load(Ordering::Acquire) {
+                break;
+            }
+            adapter
+                .prepare(0, net_ts, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap();
+            adapter.commit(0);
+            net_ts += 32;
+        }
+        assert!(metrics.drained.load(Ordering::Acquire));
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, POOL_SIZE);
+    }
+
+    #[test]
+    fn two_channel_drops_before_single_poll_recover_without_fault_or_leak() {
+        const POOL_SIZE: usize = 12;
+        let (tx, rx) = sync_channel(2);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        for _ in 0..POOL_SIZE {
+            free_tx
+                .send(Box::new(Block {
+                    channels: 2,
+                    data: vec![0.5; 32 * 2],
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+        let mut pcm = [0u8; 32 * 2 * 3];
+        adapter
+            .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
+            .unwrap();
+        adapter.commit(0);
+
+        // Push block 0 and drain it.
+        publisher
+            .publish(0, 32, false, free_rx.try_recv().unwrap())
+            .unwrap();
+        adapter.poll();
+
+        // Fill channel with blocks 1 and 2; drop block 3 (drop #1).
+        for i in 1..4u64 {
+            publisher
+                .publish(i * 32, 32, false, free_rx.try_recv().unwrap())
+                .unwrap();
+        }
+        assert_eq!(metrics.channel_drops.load(Ordering::Acquire), 1);
+
+        // Poll drains blocks 1 and 2; gap after block 2 has not arrived yet.
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+        // Fill channel with blocks 4 (gap #1) and 5; drop block 6 (drop #2) before poll().
+        for i in 4..7u64 {
+            publisher
+                .publish(i * 32, 32, false, free_rx.try_recv().unwrap())
+                .unwrap();
+        }
+        assert_eq!(metrics.channel_drops.load(Ordering::Acquire), 2);
+
+        // Single poll absorbs gap #1 (must consume only 1 credit, leaving 1 credit for gap #2).
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+        // Block 7 (gap #2) must be absorbed without Fault 2.
+        publisher
+            .publish(7 * 32, 32, false, free_rx.try_recv().unwrap())
+            .unwrap();
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 2);
+
+        pcm.fill(0);
+        assert!(
+            adapter
+                .prepare(0, 32, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap()
+        );
+        assert!(pcm.iter().any(|&b| b != 0));
+        adapter.commit(0);
+
+        publisher.tx.send(Message::Finish).unwrap();
+        let mut net_ts = 64u64;
+        for _ in 0..32 {
+            if metrics.drained.load(Ordering::Acquire) {
+                break;
+            }
+            adapter
+                .prepare(0, net_ts, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap();
+            adapter.commit(0);
+            net_ts += 32;
+        }
+        assert!(metrics.drained.load(Ordering::Acquire));
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, POOL_SIZE);
+    }
+
+    #[test]
+    fn post_fault_direct_reset_recovers_block_zero_and_block_one() {
+        const POOL_SIZE: usize = 8;
+        let (tx, rx) = sync_channel(8);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        for _ in 0..POOL_SIZE {
+            free_tx
+                .send(Box::new(Block {
+                    channels: 2,
+                    data: vec![0.25; 32 * 2],
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+        let mut pcm = [0u8; 32 * 2 * 3];
+        adapter
+            .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
+            .unwrap();
+        adapter.commit(0);
+
+        // Trigger a latched Fault 2 via discontinuous block.
+        publisher
+            .publish(96, 32, false, free_rx.try_recv().unwrap())
+            .unwrap();
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 2);
+        metrics.drained.store(true, Ordering::Release);
+
+        // Queue a stale pre-reset block directly into the channel before Reset.
+        publisher
+            .tx
+            .send(Message::Block {
+                first: 128,
+                frames: 32,
+                tail: false,
+                block: free_rx.try_recv().unwrap(),
+            })
+            .unwrap();
+
+        // Output::start reset path: enqueues Reset and clears fault & drained immediately.
+        publisher.send_reset().unwrap();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert!(!metrics.drained.load(Ordering::Acquire));
+
+        // Publish block 0 and block 1 before adapter.poll() runs.
+        let mut b0 = free_rx.try_recv().unwrap();
+        b0.data.fill(0.25);
+        publisher.publish(0, 32, false, b0).unwrap();
+        let mut b1 = free_rx.try_recv().unwrap();
+        b1.data.fill(0.5);
+        publisher.publish(32, 32, false, b1).unwrap();
+
+        // Adapter processes stale block safely, resets, and plays block 0 and block 1.
+        adapter
+            .prepare(0, 32, 32, &[Some(0), Some(1)], 3, &mut pcm)
+            .unwrap();
+        assert_eq!(&pcm[..3], &[0x20, 0, 0]);
+        adapter.commit(0);
+
+        adapter
+            .prepare(0, 64, 32, &[Some(0), Some(1)], 3, &mut pcm)
+            .unwrap();
+        assert_eq!(&pcm[..3], &[0x40, 0, 0]);
+        adapter.commit(0);
+
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert!(!metrics.drained.load(Ordering::Acquire));
+
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, POOL_SIZE);
+    }
+
+    #[test]
+    fn staggered_multiflow_startup_emits_silence_before_anchor_and_aligns_at_anchor() {
+        const CHANNELS: usize = 12;
+        const BLOCK_FRAMES: usize = 480;
+        const FPP: usize = 48;
+        const PREBUFFER: usize = 96;
+
+        let (tx, rx) = sync_channel(8);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(CHANNELS, 8, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(4);
+
+        let mut data = vec![0.0f32; BLOCK_FRAMES * CHANNELS];
+        for f in 0..BLOCK_FRAMES {
+            let sine =
+                (2.0 * std::f64::consts::PI * 1000.0 * (f as f64) / 48_000.0).sin() as f32 * 0.5;
+            for c in 0..CHANNELS {
+                data[f * CHANNELS + c] = sine;
+            }
+        }
+        let blk = Box::new(Block {
+            channels: CHANNELS,
+            data,
+            recycle: free_tx.clone(),
+        });
+
+        let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+        let mut payload_a0 = vec![0u8; FPP * 8 * 3];
+        let mut payload_b_early = vec![0xffu8; FPP * 4 * 3];
+        let mut payload_b0 = vec![0u8; FPP * 4 * 3];
+
+        // Register both flows before audio starts.
+        assert!(
+            adapter
+                .prepare(0, 4752, FPP, &map_a, 3, &mut payload_a0)
+                .unwrap()
+        );
+        adapter.commit(0);
+        assert!(
+            adapter
+                .prepare(1, 4704, FPP, &map_b, 3, &mut payload_b_early)
+                .unwrap()
+        );
+        adapter.commit(1);
+
+        // Publish prebuffered audio.
+        publisher.publish(0, BLOCK_FRAMES, false, blk).unwrap();
+
+        // Flow 0 anchors at ts = 4800.
+        assert!(
+            adapter
+                .prepare(0, 4800, FPP, &map_a, 3, &mut payload_a0)
+                .unwrap()
+        );
+        assert!(payload_a0.iter().any(|&b| b != 0));
+        adapter.commit(0);
+        assert_eq!(adapter.anchor, Some((4800, 0)));
+        assert!(adapter.flows[0].as_ref().unwrap().started);
+
+        // Unstarted Flow 1 arrives with ts = 4752 < anchor (4800): must emit silence, not Fault 4.
+        payload_b_early.fill(0xff);
+        assert!(
+            adapter
+                .prepare(1, 4752, FPP, &map_b, 3, &mut payload_b_early)
+                .unwrap()
+        );
+        assert!(payload_b_early.iter().all(|&b| b == 0));
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert!(!adapter.flows[1].as_ref().unwrap().started);
+        assert!(adapter.flows[0].as_ref().unwrap().started);
+        adapter.commit(1);
+
+        // Flow 1 reaches ts = 4800: locks onto shared timeline in 0-frame phase alignment.
+        assert!(
+            adapter
+                .prepare(1, 4800, FPP, &map_b, 3, &mut payload_b0)
+                .unwrap()
+        );
+        assert!(adapter.flows[1].as_ref().unwrap().started);
+        assert!(payload_b0.iter().any(|&b| b != 0));
+        for frame_idx in 0..FPP {
+            let s0 = decode_s24(&payload_a0[frame_idx * 8 * 3..]);
+            let s1 = decode_s24(&payload_b0[frame_idx * 4 * 3..]);
+            assert_eq!(s0, s1, "inter-flow phase mismatch at frame {frame_idx}");
+        }
+        adapter.commit(1);
+
+        // Both flows continue in phase at ts = 4848 without faults or clock jumps.
+        let mut payload_a1 = vec![0u8; FPP * 8 * 3];
+        let mut payload_b1 = vec![0u8; FPP * 4 * 3];
+        assert!(
+            adapter
+                .prepare(0, 4848, FPP, &map_a, 3, &mut payload_a1)
+                .unwrap()
+        );
+        assert!(
+            adapter
+                .prepare(1, 4848, FPP, &map_b, 3, &mut payload_b1)
+                .unwrap()
+        );
+        for frame_idx in 0..FPP {
+            let s0 = decode_s24(&payload_a1[frame_idx * 8 * 3..]);
+            let s1 = decode_s24(&payload_b1[frame_idx * 4 * 3..]);
+            assert_eq!(
+                s0, s1,
+                "inter-flow phase mismatch at ts=4848 frame {frame_idx}"
+            );
+        }
+        adapter.commit(0);
+        adapter.commit(1);
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
+
+        adapter.remove(0);
+        adapter.remove(1);
+        assert!(free_rx.try_recv().is_ok());
     }
 }
