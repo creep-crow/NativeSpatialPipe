@@ -27,11 +27,39 @@ test "default output config enables peak limiter below 0 dBFS and allows explici
     try std.testing.expect(default_cfg.limiter);
     try std.testing.expect(default_cfg.ceiling > 0 and default_cfg.ceiling < 1);
     try std.testing.expectEqual(@as(f64, 0.99), default_cfg.ceiling);
-    try std.testing.expectEqual(@as(u32, 0), default_cfg.lookahead_frames);
+    try std.testing.expectEqual(@as(u32, 48), default_cfg.lookahead_frames);
+    try std.testing.expectEqual(@as(u32, 48), default_cfg.timing().lookahead_frames);
+    try std.testing.expectEqualStrings("linked-true-peak-4x", default_cfg.limiterDetector());
     try std.testing.expect(!default_cfg.neutral());
+
+    var zero_lookahead = default_cfg;
+    zero_lookahead.lookahead_frames = 0;
+    try zero_lookahead.validate();
+    try std.testing.expectEqual(@as(u32, 0), zero_lookahead.timing().lookahead_frames);
+    try std.testing.expectEqualStrings("linked-sample-peak", zero_lookahead.limiterDetector());
+
+    var five_lookahead = default_cfg;
+    five_lookahead.lookahead_frames = 5;
+    try five_lookahead.validate();
+    try std.testing.expectEqual(@as(u32, 5), five_lookahead.timing().lookahead_frames);
+    try std.testing.expectEqualStrings("linked-sample-peak", five_lookahead.limiterDetector());
+
+    var six_lookahead = default_cfg;
+    six_lookahead.lookahead_frames = 6;
+    try six_lookahead.validate();
+    try std.testing.expectEqual(@as(u32, 6), six_lookahead.timing().lookahead_frames);
+    try std.testing.expectEqualStrings("linked-true-peak-4x", six_lookahead.limiterDetector());
 
     var opt_out = default_cfg;
     opt_out.limiter = false;
     try opt_out.validate();
     try std.testing.expect(opt_out.neutral());
+    try std.testing.expectEqual(@as(u32, 0), opt_out.timing().lookahead_frames);
+    try std.testing.expectEqualStrings("bypassed", opt_out.limiterDetector());
+
+    var bypassed = default_cfg;
+    bypassed.bypass = true;
+    try bypassed.validate();
+    try std.testing.expectEqual(@as(u32, 0), bypassed.timing().lookahead_frames);
+    try std.testing.expectEqualStrings("bypassed", bypassed.limiterDetector());
 }

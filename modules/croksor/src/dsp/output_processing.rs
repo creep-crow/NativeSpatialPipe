@@ -508,18 +508,28 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.limiter, 1);
         assert!(cfg.ceiling > 0.0 && cfg.ceiling < 1.0);
-        assert_eq!(cfg.lookahead_frames, 0);
+        assert_eq!(cfg.lookahead_frames, 48);
         assert!(!cfg.neutral());
 
         let mut p = Processor::new(cfg).unwrap();
-        // Single-lane nominal audio below ceiling passes at exact unity gain.
-        let mut nominal = vec![0.5_f32; 480 * 12];
-        let expected_nominal = nominal.clone();
+        // Single-lane nominal audio below ceiling passes at exact unity gain after lookahead delay.
+        let lookahead = cfg.lookahead_frames as usize;
+        let channels = cfg.channels as usize;
+        let mut nominal = vec![0.5_f32; 480 * channels];
         p.process(&mut nominal).unwrap();
-        assert_eq!(nominal, expected_nominal);
+        assert!(
+            nominal[..lookahead * channels].iter().all(|&s| s == 0.0),
+            "expected zero-padded lookahead lead-in"
+        );
+        assert!(
+            nominal[lookahead * channels..]
+                .iter()
+                .all(|&s| s == 0.5_f32),
+            "expected unity gain below ceiling after lookahead delay"
+        );
 
         // Multi-lane linearly summed peaks exceeding 0 dBFS stay within ceiling / [-1.0, 1.0].
-        let mut multilane = vec![0.0_f32; 480 * 12];
+        let mut multilane = vec![0.0_f32; 480 * channels];
         for lane in 0..4 {
             for sample in &mut multilane {
                 *sample += 0.6_f32 + lane as f32 * 0.01;
@@ -569,6 +579,128 @@ mod tests {
         assert!(boosted.iter().all(|&s| s.is_finite()
             && s.abs() <= (stereo_cfg.ceiling as f32) + 1e-6
             && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn default_lookahead_controls_12khz_intersample_peaks_and_smooths_step_transients() {
+        let _guard = GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::limiter_control::set_gain(0.);
+
+        let cfg = Config {
+            channels: 2,
+            ..Config::default()
+        };
+        assert_eq!(cfg.lookahead_frames, 48);
+        let meter = crate::limiter_control::register(cfg.master, cfg.ceiling, cfg.lookahead_frames);
+        let mut p = Processor::new(cfg).unwrap();
+        p.meter = Some(meter);
+        assert!(p.use_true_peak);
+        assert_eq!(p.smooth_len, 43);
+        assert!(crate::limiter_control::status().contains("\"detector\":\"linked-true-peak-4x\""));
+
+        // 12 kHz 0.99 sample-peak cosine at 45 deg phase (intersample true peak = 0.99 * sqrt(2) = +2.92 dBTP).
+        let frames = 2048usize;
+        let mut cos12k = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let s = (0.99
+                * std::f64::consts::SQRT_2
+                * (std::f64::consts::FRAC_PI_2 * n as f64 + std::f64::consts::FRAC_PI_4).cos())
+                as f32;
+            cos12k.push(s);
+            cos12k.push(s);
+        }
+        p.process(&mut cos12k).unwrap();
+        let mut hist = [0.0_f64; TRUE_PEAK_TAPS_PER_PHASE];
+        let mut onset_tp = 0.0_f64;
+        let mut steady_tp = 0.0_f64;
+        for f in 0..frames {
+            let tp = true_peak_4x_sample(&mut hist, cos12k[f * 2] as f64);
+            onset_tp = onset_tp.max(tp);
+            if f >= 512 {
+                steady_tp = steady_tp.max(tp);
+            }
+        }
+        let onset_dbtp = 20.0 * onset_tp.log10();
+        let steady_dbtp = 20.0 * steady_tp.log10();
+        assert!(
+            onset_dbtp <= -0.075,
+            "default 12 kHz onset true peak exceeded -0.075 dBTP: {onset_dbtp:.4} dBTP"
+        );
+        assert!(
+            steady_dbtp <= -0.085,
+            "default 12 kHz steady-state true peak exceeded -0.085 dBTP: {steady_dbtp:.4} dBTP"
+        );
+
+        // 1 kHz step transient (0.5 -> 2.0): smooth gain steps <= 0.24 dB/sample and <= -0.09 dBTP peak.
+        let mut step_proc = Processor::new(cfg).unwrap();
+        let step_frame = 480usize;
+        let total = 1440usize;
+        let mut raw = Vec::with_capacity(total);
+        let mut step_pcm = Vec::with_capacity(total * 2);
+        for n in 0..total {
+            let amp = if n < step_frame { 0.5 } else { 2.0 };
+            let s = (amp * (std::f64::consts::TAU * 1000.0 * n as f64 / 48000.0).sin()) as f32;
+            raw.push(s);
+            step_pcm.push(s);
+            step_pcm.push(s);
+        }
+        step_proc.process(&mut step_pcm).unwrap();
+        let mut hist_step = [0.0_f64; TRUE_PEAK_TAPS_PER_PHASE];
+        let mut step_tp = 0.0_f64;
+        let mut prev_gain: Option<f64> = None;
+        let mut max_step_db = 0.0_f64;
+        let lookahead = cfg.lookahead_frames as usize;
+        for f in 0..total {
+            let out = step_pcm[f * 2] as f64;
+            step_tp = step_tp.max(true_peak_4x_sample(&mut hist_step, out));
+            if f >= lookahead {
+                let inp = raw[f - lookahead] as f64;
+                if inp.abs() > 0.05 {
+                    let gain = (out / inp).abs();
+                    if let Some(prev) = prev_gain
+                        && gain > 0.0
+                        && prev > 0.0
+                    {
+                        max_step_db = max_step_db.max((20.0 * (gain / prev).log10()).abs());
+                    }
+                    prev_gain = Some(gain);
+                } else {
+                    prev_gain = None;
+                }
+            }
+        }
+        let step_dbtp = 20.0 * step_tp.log10();
+        assert!(
+            step_dbtp <= -0.085,
+            "1 kHz step transient true peak exceeded ceiling: {step_dbtp:.4} dBTP"
+        );
+        assert!(
+            max_step_db <= 0.24,
+            "1 kHz step transient gain step exceeded 0.24 dB/sample: {max_step_db:.4} dB"
+        );
+
+        // Explicit lookahead_frames: 0 preserves 0-frame delay and linked-sample-peak telemetry.
+        let zero_cfg = Config {
+            channels: 2,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        let zero_meter = crate::limiter_control::register(
+            zero_cfg.master,
+            zero_cfg.ceiling,
+            zero_cfg.lookahead_frames,
+        );
+        let mut zero_proc = Processor::new(zero_cfg).unwrap();
+        zero_proc.meter = Some(zero_meter);
+        assert!(!zero_proc.use_true_peak);
+        assert_eq!(zero_proc.lookahead, 0);
+        assert!(crate::limiter_control::status().contains("\"detector\":\"linked-sample-peak\""));
+        let mut unity = vec![0.5_f32; 64 * 2];
+        let expected_unity = unity.clone();
+        zero_proc.process(&mut unity).unwrap();
+        assert_eq!(unity, expected_unity);
+        zero_proc.finish();
+        assert_eq!(zero_proc.drain(&mut [0.0_f32; 16]).unwrap(), 0);
     }
 
     #[test]
@@ -1133,7 +1265,7 @@ impl Default for Config {
             sample_rate: 48000,
             bypass: 0,
             limiter: 1,
-            lookahead_frames: 0,
+            lookahead_frames: 48,
             reserved: 0,
             master: 1.,
             ceiling: 0.99,
