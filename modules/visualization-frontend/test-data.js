@@ -56,24 +56,24 @@ function rejectWith(mutator,message){
   assert.throws(()=>validate(m),{message});
   negatives++;
 }
-rejectWith(m=>{m.messageType='unknown-type';},/^\$: 数据不符合契约$/);
-rejectWith(m=>{delete m.sessionId;},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.unexpectedField=1;},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.toString=1;},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.constructor=1;},/^\$: 数据不符合契约$/);
-rejectWith(m=>{Object.defineProperty(m,'__proto__',{value:1,enumerable:true,configurable:true,writable:true});},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.taps['decoded-input'].objects[0].applicationName=123;},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.taps['render-ready'].channels[0].meter.meanSquare='bad';},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.taps['decoded-input'].objects[0].spatial.position=[1,2];},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.taps['decoded-input'].objects[0].spatial.position=[1,2,3,4];},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.sessionId='';},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.sessionId='x'.repeat(129);},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.streamEpoch=-1;},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.coverage['render-ready'].ratio=1.1;},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.coverage['render-ready'].ratio=Number.NaN;},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.coverage['render-ready'].ratio=Infinity;},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.telemetrySeq=1.5;},/^\$: 数据不符合契约$/);
-rejectWith(m=>{m.telemetrySeq=Number.MAX_SAFE_INTEGER+1;},/^\$: 数据不符合契约$/);
+rejectWith(m=>{m.messageType='unknown-type';},/^\$: Data does not match contract$/);
+rejectWith(m=>{delete m.sessionId;},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.unexpectedField=1;},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.toString=1;},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.constructor=1;},/^\$: Data does not match contract$/);
+rejectWith(m=>{Object.defineProperty(m,'__proto__',{value:1,enumerable:true,configurable:true,writable:true});},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.taps['decoded-input'].objects[0].applicationName=123;},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.taps['render-ready'].channels[0].meter.meanSquare='bad';},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.taps['decoded-input'].objects[0].spatial.position=[1,2];},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.taps['decoded-input'].objects[0].spatial.position=[1,2,3,4];},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.sessionId='';},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.sessionId='x'.repeat(129);},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.streamEpoch=-1;},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.coverage['render-ready'].ratio=1.1;},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.coverage['render-ready'].ratio=Number.NaN;},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.coverage['render-ready'].ratio=Infinity;},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.telemetrySeq=1.5;},/^\$: Data does not match contract$/);
+rejectWith(m=>{m.telemetrySeq=Number.MAX_SAFE_INTEGER+1;},/^\$: Data does not match contract$/);
 
 // Direct sub-schema tests verifying exact ${path} diagnostics and non-disjoint oneOf handling.
 const directValidate=createValidator({
@@ -91,23 +91,23 @@ const directValidate=createValidator({
 const baseDirect=()=>({req:true,num:5,int:2,str:'ab',arr:[1],nullable:null});
 assert.equal(countErrors(()=>directValidate(baseDirect())),0);
 assert.equal(countErrors(()=>directValidate({...baseDirect(),nullable:'ok'})),0);
-assert.throws(()=>directValidate({num:5,int:2,str:'ab',arr:[1],nullable:null}),{message:/^\$: 缺少字段$/});
-assert.throws(()=>directValidate({...baseDirect(),extra:1}),{message:/^\$: 未知字段$/});
-assert.throws(()=>directValidate({...baseDirect(),toString:1}),{message:/^\$: 未知字段$/});
-assert.throws(()=>directValidate({...baseDirect(),constructor:1}),{message:/^\$: 未知字段$/});
-assert.throws(()=>directValidate(JSON.parse('{"req":true,"num":5,"int":2,"str":"ab","arr":[1],"nullable":null,"__proto__":1}')),{message:/^\$: 未知字段$/});
-assert.throws(()=>directValidate({...baseDirect(),nullable:42}),{message:/^\$\.nullable: 数据不符合契约$/});
-assert.throws(()=>directValidate({...baseDirect(),num:-1}),{message:/^\$\.num: 小于最小值$/});
-assert.throws(()=>directValidate({...baseDirect(),num:11}),{message:/^\$\.num: 超出上限$/});
-assert.throws(()=>directValidate({...baseDirect(),num:Number.NaN}),{message:/^\$\.num: 类型错误$/});
-assert.throws(()=>directValidate({...baseDirect(),num:Infinity}),{message:/^\$\.num: 类型错误$/});
-assert.throws(()=>directValidate({...baseDirect(),int:2**53}),{message:/^\$\.int: 类型错误$/});
-assert.throws(()=>directValidate({...baseDirect(),int:1.5}),{message:/^\$\.int: 类型错误$/});
-assert.throws(()=>directValidate({...baseDirect(),str:'a'}),{message:/^\$\.str: 长度错误$/});
-assert.throws(()=>directValidate({...baseDirect(),str:'abcde'}),{message:/^\$\.str: 长度错误$/});
-assert.throws(()=>directValidate({...baseDirect(),arr:[]}),{message:/^\$\.arr: 长度错误$/});
-assert.throws(()=>directValidate({...baseDirect(),arr:[1,2,3]}),{message:/^\$\.arr: 长度错误$/});
-assert.throws(()=>directValidate({...baseDirect(),arr:[1,'x']}),{message:/^\$\.arr\[1\]: 类型错误$/});
+assert.throws(()=>directValidate({num:5,int:2,str:'ab',arr:[1],nullable:null}),{message:/^\$: Missing required field$/});
+assert.throws(()=>directValidate({...baseDirect(),extra:1}),{message:/^\$: Unknown field$/});
+assert.throws(()=>directValidate({...baseDirect(),toString:1}),{message:/^\$: Unknown field$/});
+assert.throws(()=>directValidate({...baseDirect(),constructor:1}),{message:/^\$: Unknown field$/});
+assert.throws(()=>directValidate(JSON.parse('{"req":true,"num":5,"int":2,"str":"ab","arr":[1],"nullable":null,"__proto__":1}')),{message:/^\$: Unknown field$/});
+assert.throws(()=>directValidate({...baseDirect(),nullable:42}),{message:/^\$\.nullable: Data does not match contract$/});
+assert.throws(()=>directValidate({...baseDirect(),num:-1}),{message:/^\$\.num: Below minimum$/});
+assert.throws(()=>directValidate({...baseDirect(),num:11}),{message:/^\$\.num: Above maximum$/});
+assert.throws(()=>directValidate({...baseDirect(),num:Number.NaN}),{message:/^\$\.num: Type error$/});
+assert.throws(()=>directValidate({...baseDirect(),num:Infinity}),{message:/^\$\.num: Type error$/});
+assert.throws(()=>directValidate({...baseDirect(),int:2**53}),{message:/^\$\.int: Type error$/});
+assert.throws(()=>directValidate({...baseDirect(),int:1.5}),{message:/^\$\.int: Type error$/});
+assert.throws(()=>directValidate({...baseDirect(),str:'a'}),{message:/^\$\.str: Length error$/});
+assert.throws(()=>directValidate({...baseDirect(),str:'abcde'}),{message:/^\$\.str: Length error$/});
+assert.throws(()=>directValidate({...baseDirect(),arr:[]}),{message:/^\$\.arr: Length error$/});
+assert.throws(()=>directValidate({...baseDirect(),arr:[1,2,3]}),{message:/^\$\.arr: Length error$/});
+assert.throws(()=>directValidate({...baseDirect(),arr:[1,'x']}),{message:/^\$\.arr\[1\]: Type error$/});
 
 const nonDisjointOneOf=createValidator({
   oneOf:[
@@ -117,7 +117,7 @@ const nonDisjointOneOf=createValidator({
 });
 assert.equal(countErrors(()=>nonDisjointOneOf({kind:'shared',a:1})),0);
 assert.equal(countErrors(()=>nonDisjointOneOf({kind:'shared',b:2})),0);
-assert.throws(()=>nonDisjointOneOf({kind:'shared'}),{message:/^\$: 数据不符合契约$/});
-assert.throws(()=>nonDisjointOneOf({kind:'other'}),{message:/^\$: 数据不符合契约$/});
+assert.throws(()=>nonDisjointOneOf({kind:'shared'}),{message:/^\$: Data does not match contract$/});
+assert.throws(()=>nonDisjointOneOf({kind:'other'}),{message:/^\$: Data does not match contract$/});
 
 console.log(`PASS ${positives} contract fixtures; ${negatives} invalid messages rejected; field-order independence; 0 Error allocations on valid payloads`);

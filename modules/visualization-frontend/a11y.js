@@ -1,4 +1,4 @@
-import {translate} from './i18n.js';
+import {hasMessage,t} from './i18n.js';
 
 function addClass(element, token){
   if(!element||!token)return;
@@ -57,10 +57,10 @@ export function ensureStatusRegion(element){
   return element;
 }
 
-export function announceStatus(element, text=''){
+export function announceStatus(element, text='', params={}){
   if(!element)return '';
   ensureStatusRegion(element);
-  const resolved=text?translate(text):'';
+  const resolved=text?(hasMessage(text)?t(text,params):String(text)):'';
   element.textContent=resolved;
   return resolved;
 }

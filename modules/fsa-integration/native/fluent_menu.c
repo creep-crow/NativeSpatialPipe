@@ -6,21 +6,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 static const UINT main_commands[]={100,101,102,105,107,108,103,109,110,104,106,200,FSA_CMD_WEB_UI,FSA_CMD_WEB_CONFIG,300,205};
-static const wchar_t *spatial_labels[]={L"Windows Sonic",L"Dolby Atmos (Headphones)",L"Dolby Atmos (Speakers)",L"Dolby Atmos (Home Theater)",L"DTS Headphone:X",L"DTS:X Ultra",L"DTS:X (Home Theater)"};
+static const FSA_Text spatial_text_ids[]={TXT_SONIC,TXT_ATMOS_HEADPHONES,TXT_ATMOS_SPEAKERS,TXT_ATMOS_HT,TXT_DTS_HEADPHONES,TXT_DTS_ULTRA,TXT_DTS_HT};
 static const UINT spatial_commands[]={105,107,108,103,109,110,104};
-static const wchar_t *extreme_labels[]={L"HT Support"};
+static const FSA_Text extreme_text_ids[]={TXT_HT_SUPPORT};
 /* Preserve command/config semantics: 411=headphones, 412=speakers. */
 static const UINT extreme_commands[]={414};
 enum { MAIN_NSP_ROW=10, MAIN_WEB_ROW=12, MAIN_ADVANCED_ROW=14, ADVANCED_EXTREME_ROW=7 };
 static const FSA_Text advanced_labels[]={TXT_CAPTURE,TXT_EDIT,TXT_RELOAD,TXT_LOG,TXT_STARTUP,TXT_NSP_EMERGENCY};
 static const UINT advanced_commands[]={206,202,203,204,207,209,311,310,FSA_CMD_CAPTURE_LAYOUT,FSA_CMD_CAPTURE_IMPORT};
-static const wchar_t *advanced_label(FSA_Language language,int i){return i==ADVANCED_EXTREME_ROW?L"NS Extreme":i==6?L"NSp Lock":i==8?fsa_text(language,TXT_CAPTURE_LAYOUT):i==9?fsa_text(language,TXT_CAPTURE_LAYOUT_IMPORT):fsa_text(language,advanced_labels[i]);}
+static const wchar_t *advanced_label(FSA_Language language,int i){return i==ADVANCED_EXTREME_ROW?fsa_text(language,TXT_NS_EXTREME):i==6?fsa_text(language,TXT_NSP_LOCK):i==8?fsa_text(language,TXT_CAPTURE_LAYOUT):i==9?fsa_text(language,TXT_CAPTURE_LAYOUT_IMPORT):fsa_text(language,advanced_labels[i]);}
 static const wchar_t *main_label(const FSA_MenuState *state,int i){
     FSA_Language language=state->language;
-    UINT c=main_commands[i];for(int j=0;j<7;j++)if(c==spatial_commands[j])return spatial_labels[j];
+    UINT c=main_commands[i];for(int j=0;j<7;j++)if(c==spatial_commands[j])return fsa_text(language,spatial_text_ids[j]);
     if(c==106 && state->nsp_locked && state->selected!=6)return fsa_text(language,TXT_NSP_STOP);
     if(c==106 && (state->extreme&FSA_MENU_ROUTE_LOCK))return fsa_locked_nsp_label(state->frontend);
-    return c==310?L"NS Extreme":fsa_text(language,c==100?TXT_STEREO:c==101?TXT_51:c==102?TXT_71:c==106?TXT_NSP:c==200?TXT_AUTO:c==FSA_CMD_WEB_UI?TXT_WEB_UI:c==FSA_CMD_WEB_CONFIG?TXT_WEB_CONFIG:c==300?TXT_ADVANCED:TXT_EXIT);
+    return fsa_text(language,c==310?TXT_NS_EXTREME:c==100?TXT_STEREO:c==101?TXT_51:c==102?TXT_71:c==106?TXT_NSP:c==200?TXT_AUTO:c==FSA_CMD_WEB_UI?TXT_WEB_UI:c==FSA_CMD_WEB_CONFIG?TXT_WEB_CONFIG:c==300?TXT_ADVANCED:TXT_EXIT);
 }
 typedef struct {HMONITOR monitor;RECT rect;HWND hwnd;} Taskbar;
 static BOOL CALLBACK find_taskbar(HWND hwnd,LPARAM context) {
@@ -66,7 +66,7 @@ static int top(Popup *p,int i) {
     return (int)(y+.5)+sep;
 }
 static UINT command_at(Popup *p,int i) { return p->advanced==2?extreme_commands[i]:p->advanced?advanced_commands[i]:main_commands[i]; }
-static const wchar_t *label_at(Popup *p,int i){return p->advanced==2?extreme_labels[i]:p->advanced?advanced_label(p->state.language,i):main_label(&p->state,i);}
+static const wchar_t *label_at(Popup *p,int i){return p->advanced==2?fsa_text(p->state.language,extreme_text_ids[i]):p->advanced?advanced_label(p->state.language,i):main_label(&p->state,i);}
 static int submenu_row(Popup *p,int i){return i>=0 && i<count(p) && ((!p->advanced && i==MAIN_ADVANCED_ROW) || (p->advanced==1 && i==ADVANCED_EXTREME_ROW));}
 static int enabled(Popup *p,int i) {
     if(i<0 || i>=count(p) || ((p->hidden|p->removing)&(1u<<i)))return 0;
@@ -147,7 +147,7 @@ static void open_submenu(Popup *p,int row) {
     child->anchor_bottom=p->final.top+px(p,top(p,row)+p->stride-2);
     /* Only flip to the other side when there is insufficient space on the left. */
     HINSTANCE instance=(HINSTANCE)GetWindowLongPtrW(p->hwnd,GWLP_HINSTANCE);
-    HWND hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,L"FSAFluentPopup",child->advanced==2?L"NS Extreme":L"Final Spatial Audio Advanced",WS_POPUP,0,0,0,0,p->hwnd,NULL,instance,child);
+    HWND hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,L"FSAFluentPopup",fsa_text(p->state.language,child->advanced==2?TXT_NS_EXTREME:TXT_SUBMENU_ADVANCED),WS_POPUP,0,0,0,0,p->hwnd,NULL,instance,child);
     if(!hwnd){free(child);return;}
     GetCursorPos(&p->aim_origin);
     measure(child);
@@ -370,10 +370,10 @@ UINT fsa_popup(HWND owner,const FSA_MenuState *state) {
         HMENU menu=CreatePopupMenu(),advanced=CreatePopupMenu(),extreme=CreatePopupMenu();
         Popup access={0};access.state=*state;
         Popup extreme_access={0};extreme_access.state=*state;extreme_access.advanced=2;
-        for(int i=0;i<count(&extreme_access);i++)AppendMenuW(extreme,MF_STRING|(fsa_menu_checked(state,extreme_commands[i])?MF_CHECKED:0)|(!enabled(&extreme_access,i)?MF_GRAYED:0),extreme_commands[i],extreme_labels[i]);
+        for(int i=0;i<count(&extreme_access);i++)AppendMenuW(extreme,MF_STRING|(fsa_menu_checked(state,extreme_commands[i])?MF_CHECKED:0)|(!enabled(&extreme_access,i)?MF_GRAYED:0),extreme_commands[i],fsa_text(state->language,extreme_text_ids[i]));
         Popup advanced_access={0};advanced_access.state=*state;advanced_access.advanced=1;
         for(int i=0;i<count(&advanced_access);i++){
-            if(i==ADVANCED_EXTREME_ROW)AppendMenuW(advanced,MF_POPUP,(UINT_PTR)extreme,L"NS Extreme");
+            if(i==ADVANCED_EXTREME_ROW)AppendMenuW(advanced,MF_POPUP,(UINT_PTR)extreme,fsa_text(state->language,TXT_NS_EXTREME));
             else AppendMenuW(advanced,MF_STRING|(fsa_menu_checked(state,advanced_commands[i])?MF_CHECKED:0)|(!enabled(&advanced_access,i)?MF_GRAYED:0),advanced_commands[i],advanced_label(state->language,i));
         }
         for(unsigned i=0;i<sizeof(main_commands)/sizeof(*main_commands);i++) {
