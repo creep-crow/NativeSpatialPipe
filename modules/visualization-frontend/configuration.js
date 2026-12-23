@@ -429,7 +429,7 @@ function render(){
  field(body,limiterPath+'.enabled','启用 limiter','checkbox');
  field(body,limiterPath+'.ceiling','峰值上限（0–1）');
  field(body,limiterPath+'.releaseMs','释放时间（ms）');
- field(body,limiterPath+'.lookaheadFrames','前视（0–4800 源帧）','integer','','开启 limiter 时增加相应延迟；源采样率为 48 kHz。');
+ field(body,limiterPath+'.lookaheadFrames','前视（0–4800 源帧）','integer','','默认 48 帧（1 ms，48 kHz）；小于 6 帧关闭真峰值检测，小于 7 帧关闭起音平滑。');
 
  // 4. Collapsed Disclosure: Channel Calibration (Live Apply)
  const calibrationPanel=disclosure('calibration',`声道校准（${channelLabels.length} 声道 · 实时生效）`,true);
