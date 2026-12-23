@@ -4013,7 +4013,7 @@
       "path": "modules/media-foundation/src/mixer_test.cpp",
       "sourcePath": "modules/media-foundation/src/mixer_test.cpp",
       "sourceSha256": "40f4a6a7ff4bc76cd71eb4944342ecb134ddf40272c106637f023d91666a67e6",
-      "sha256": "3759c6ffe26435d84d760ec1b6f51f86f1113291eefad8e651c32269fd122695"
+      "sha256": "e4c87efe6c9ef92dc2c94f09bd44c9eb8f7a803e8b38f982f1df6592c9da9c8e"
     },
     {
       "path": "modules/media-foundation/src/progress_signal.h",
@@ -4061,7 +4061,7 @@
       "path": "modules/media-foundation/src/spatial_mixer.h",
       "sourcePath": "modules/media-foundation/src/spatial_mixer.h",
       "sourceSha256": "c061fdaa42fb9c931b266ddc020f619ac87e49e97c2abfab41542d10ce6dba0c",
-      "sha256": "f742901eb905a12c6937245848c99afac7d2af26fbe0fa6b57dacf1d25da7b09"
+      "sha256": "96b7a3c69000022124be14cab872b5cde1535be66082ea73a49a8eb40b00b813"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit.h",
