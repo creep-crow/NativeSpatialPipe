@@ -1391,18 +1391,21 @@ mod tests {
 
     #[test]
     fn exact_rate_480_to_32_empty_queue_has_zero_underflows() {
-        for &prebuffer in &[32usize, 64, 128, 480, 960] {
+        // Primary regression case: 480-frame blocks with prebuffer exactly 480 at 0 ppm for 40,000 packets.
+        run_empty_queue_cadence_case(480, 480, 32, 0.0, 40_000);
+        for &prebuffer in &[32usize, 64, 128, 960] {
             run_empty_queue_cadence_case(prebuffer, 480, 32, 0.0, 3_000);
         }
     }
 
     #[test]
     fn small_prebuffer_active_asrc_does_not_trigger_spurious_underflow() {
-        // Cover small prebuffers with both 32-frame and 480-frame producer blocks
-        // across negative and positive clock skews (12 s = 18,000 packets covers the PI peak dip).
+        // Primary regression case: 32-frame blocks, 32 fpp, prebuffer 64, -100 ppm for 40,000 packets.
+        run_empty_queue_cadence_case(64, 32, 32, -100.0, 40_000);
+        // Additional small-prebuffer coverage across 32-frame and 480-frame producer blocks
+        // and negative/positive clock skews (12 s = 18,000 packets covers the PI peak dip).
         for &(prebuffer, block_frames, ppm) in &[
-            (64usize, 32usize, -100.0),
-            (64, 32, 50.0),
+            (64usize, 32usize, 50.0),
             (64, 480, -100.0),
             (128, 480, -100.0),
             (480, 480, -100.0),
