@@ -98,6 +98,24 @@ assert.equal(zhPreview, '声道排列：L → R\n设备输出：L → 第 1 路 
 assert.equal(t('config.sync.runningUnknown', {}, 'zh'), '会话运行中 · 当前会话修订未知');
 assert.ok(!t('config.sync.runningUnknown', {}, 'zh').includes('· ·'));
 
+// Per-channel peak/clip latch labels (#58)
+assert.equal(t('app.channel.clipSummary', {count: 1}, 'en'), '1 clipped');
+assert.equal(t('app.channel.clipSummary', {count: 1}, 'zh'), '1 路削波');
+assert.equal(t('app.channel.resetClip', {}, 'en'), 'Reset clip');
+assert.equal(t('app.channel.resetClip', {}, 'zh'), '清除削波');
+assert.equal(t('app.inspector.peakHold', {}, 'en'), 'Peak hold');
+assert.equal(t('app.inspector.peakHold', {}, 'zh'), '峰值保持');
+assert.equal(t('app.inspector.clippingStatus', {}, 'en'), 'Clipping');
+assert.equal(t('app.inspector.clippingStatus', {}, 'zh'), '削波状态');
+assert.equal(t('app.inspector.clippingOver', {}, 'en'), 'Over 0 dBFS');
+assert.equal(t('app.inspector.clippingOver', {}, 'zh'), '超过 0 dBFS');
+assert.equal(t('app.inspector.clippingOk', {}, 'en'), 'OK');
+assert.equal(t('app.inspector.clippingOk', {}, 'zh'), '正常');
+assert.equal(t('app.inspector.clipSnapshots', {}, 'en'), 'Clipped snapshots');
+assert.equal(t('app.inspector.clipSnapshots', {}, 'zh'), '削波快照');
+assert.equal(t('common.unavailable', {}, 'en'), 'Unavailable');
+assert.equal(t('common.unavailable', {}, 'zh'), '不可用');
+
 // 5. Active language switching via setLanguage/getLanguage
 const previousLanguage = getLanguage();
 setLanguage('zh');
