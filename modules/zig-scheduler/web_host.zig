@@ -3,6 +3,7 @@ const std = @import("std");
 const u = @import("common.zig");
 const backend = @import("backend.zig");
 const playback = @import("desktop_playback.zig");
+const presets = @import("presets.zig");
 const module_guard = @import("module_guard.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const c = @cImport({
@@ -396,6 +397,9 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         return .{ .code = code, .field = "master", .expected = "Valid DSP processing parameters" };
     }
     if (err == error.UntrustedModulePath) return .{ .code = code, .field = null, .expected = "Allowlisted module path inside installation root" };
+    if (err == error.InvalidPresetName) return .{ .code = code, .field = "name", .expected = "1..64 safe filename characters without path separators, '..', control characters, or reserved Windows names" };
+    if (err == error.PresetNotFound) return .{ .code = code, .field = "name", .expected = "Existing preset name" };
+    if (err == error.PresetAlreadyExists) return .{ .code = code, .field = "name", .expected = "Unique preset name or explicit overwrite=true" };
     return .{ .code = code, .field = null, .expected = "Valid JSON matching playback configuration schema" };
 }
 fn describeValidationError(allocator: std.mem.Allocator, id: []const u8, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
@@ -583,6 +587,434 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         .dspReloadError = @as(?[]const u8, null),
     });
 }
+fn presetsDir(ctx: Context) ![]u8 {
+    return u.join(&.{ ctx.home, "presets" });
+}
+fn presetPath(ctx: Context, name: []const u8) ![]u8 {
+    const dir = try presetsDir(ctx);
+    defer a.free(dir);
+    const filename = try u.fmt("{s}.json", .{name});
+    defer a.free(filename);
+    return u.join(&.{ dir, filename });
+}
+fn fileModifiedMs(path: []const u8) i64 {
+    const file = std.fs.cwd().openFile(path, .{}) catch return 0;
+    defer file.close();
+    const stat = file.stat() catch return 0;
+    const ms = @divFloor(stat.mtime, std.time.ns_per_ms);
+    return if (ms < 0) 0 else @intCast(ms);
+}
+const PresetSummary = struct {
+    name: []const u8,
+    revision: []const u8,
+    modifiedMs: i64,
+    active: bool,
+    liveCompatible: ?bool,
+    valid: bool,
+};
+fn presetSummaryLessThan(_: void, lhs: PresetSummary, rhs: PresetSummary) bool {
+    return std.mem.lessThan(u8, lhs.name, rhs.name);
+}
+fn listPresets(ctx: Context, stream: std.net.Stream) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const status_reply = backend.request(ctx.home, "status", .{}) catch null;
+    defer if (status_reply) |reply| a.free(reply);
+    var observed: ?std.json.Parsed(u.Value) = if (status_reply) |reply| u.parse(reply) catch null else null;
+    defer if (observed) |*value| value.deinit();
+    const running = if (observed) |value| std.mem.eql(u8, u.string(u.field(value.value, "sessionState")) catch "", "running") else false;
+    const session_val = if (running) u.field(observed.?.value, "session") else @as(u.Value, .null);
+    const active_session_rev: ?[]const u8 = if (running) u.string(u.field(session_val, "activeConfigurationRevision")) catch null else null;
+    var active_playback: ?std.json.Parsed(playback.Config) = if (running) blk: {
+        const active_val = u.field(session_val, "playback");
+        if (active_val == .null) break :blk null;
+        break :blk std.json.parseFromValue(playback.Config, a, active_val, .{ .allocate = .alloc_always }) catch null;
+    } else null;
+    defer if (active_playback) |*parsed| parsed.deinit();
+
+    const playback_path = try configPath(ctx, "playback");
+    defer a.free(playback_path);
+    const playback_bytes = u.read(playback_path) catch null;
+    defer if (playback_bytes) |bytes| a.free(bytes);
+    const playback_rev = if (playback_bytes != null) revision(playback_bytes) else undefined;
+    const effective_active_rev: ?[]const u8 = if (running)
+        active_session_rev
+    else if (playback_bytes != null)
+        &playback_rev
+    else
+        null;
+
+    const dir_path = try presetsDir(ctx);
+    defer a.free(dir_path);
+    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return send(stream, 200, .{
+            .presets = &[_]PresetSummary{},
+            .sessionRunning = running,
+            .activeRevision = effective_active_rev,
+        }),
+        else => return err,
+    };
+    defer dir.close();
+
+    var items = std.ArrayList(PresetSummary).init(alloc);
+    var iter = dir.iterate();
+    while (try iter.next()) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+        const name = entry.name[0 .. entry.name.len - ".json".len];
+        if (!presets.isValidName(name)) continue;
+        const file_path = try std.fs.path.join(alloc, &.{ dir_path, entry.name });
+        const bytes = u.read(file_path) catch continue;
+        defer a.free(bytes);
+        const rev_buf = revision(bytes);
+        const rev_copy = try alloc.dupe(u8, &rev_buf);
+        const name_copy = try alloc.dupe(u8, name);
+        const modified_ms = fileModifiedMs(file_path);
+        var valid = false;
+        var live_compatible: ?bool = if (running) false else null;
+        if (playback.parseConfined(a, bytes, ctx.root)) |parsed| {
+            defer parsed.deinit();
+            valid = true;
+            if (running) {
+                live_compatible = if (active_playback) |ap| (backend.onlyLiveDspChanged(ap.value, parsed.value) catch false) else false;
+            }
+        } else |_| {}
+        const active = if (effective_active_rev) |ar| std.mem.eql(u8, rev_copy, ar) else false;
+        try items.append(.{
+            .name = name_copy,
+            .revision = rev_copy,
+            .modifiedMs = modified_ms,
+            .active = active,
+            .liveCompatible = live_compatible,
+            .valid = valid,
+        });
+    }
+    std.mem.sort(PresetSummary, items.items, {}, presetSummaryLessThan);
+    try send(stream, 200, .{
+        .presets = items.items,
+        .sessionRunning = running,
+        .activeRevision = effective_active_rev,
+    });
+}
+fn getPreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const name = presets.decodeAndValidateName(a, raw_name) catch |err| {
+        return sendValidationError(stream, describePlaybackError(arena.allocator(), err, null));
+    };
+    defer a.free(name);
+    const path = try presetPath(ctx, name);
+    defer a.free(path);
+    const bytes = u.read(path) catch |err| switch (err) {
+        error.FileNotFound => return send(stream, 404, .{ .@"error" = "PresetNotFound", .field = "name", .expected = "Existing preset name" }),
+        else => return err,
+    };
+    defer a.free(bytes);
+    const rev = revision(bytes);
+    const modified_ms = fileModifiedMs(path);
+    var parsed = u.parse(bytes) catch {
+        const detail = ValidationErrorDetail{ .code = "InvalidJson", .field = null, .expected = "Valid JSON object" };
+        return send(stream, 200, .{
+            .name = name,
+            .path = path,
+            .revision = &rev,
+            .modifiedMs = modified_ms,
+            .config = @as(?u.Value, null),
+            .raw = bytes,
+            .validationError = "InvalidJson",
+            .validationErrorDetail = detail,
+        });
+    };
+    defer parsed.deinit();
+    var validation_error: ?[]const u8 = null;
+    var validation_detail: ?ValidationErrorDetail = null;
+    if (playback.parseConfined(a, bytes, ctx.root)) |validated| {
+        validated.deinit();
+    } else |err| {
+        validation_error = @errorName(err);
+        validation_detail = describePlaybackError(arena.allocator(), err, bytes);
+    }
+    try send(stream, 200, .{
+        .name = name,
+        .path = path,
+        .revision = &rev,
+        .modifiedMs = modified_ms,
+        .config = parsed.value,
+        .validationError = validation_error,
+        .validationErrorDetail = validation_detail,
+    });
+}
+fn findCollidingPreset(dir_path: []const u8, name: []const u8) !bool {
+    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer dir.close();
+    var iter = dir.iterate();
+    while (try iter.next()) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.ascii.endsWithIgnoreCase(entry.name, ".json")) continue;
+        const stem = entry.name[0 .. entry.name.len - ".json".len];
+        if (presets.namesCollide(stem, name)) return true;
+    }
+    return false;
+}
+fn writeCreateOnly(path: []const u8, bytes: []const u8) !bool {
+    if (std.fs.path.dirname(path)) |parent| try std.fs.cwd().makePath(parent);
+    var nonce: [8]u8 = undefined;
+    std.crypto.random.bytes(&nonce);
+    const tmp = try u.fmt("{s}.{s}.tmp", .{ path, std.fmt.fmtSliceHexLower(&nonce) });
+    defer a.free(tmp);
+    const file = try std.fs.cwd().createFile(tmp, .{});
+    {
+        errdefer file.close();
+        try file.writeAll(bytes);
+        try file.sync();
+    }
+    file.close();
+    defer u.remove(tmp);
+    const from = try u.wide(tmp);
+    defer a.free(from);
+    const to = try u.wide(path);
+    defer a.free(to);
+    if (c.MoveFileExW(from.ptr, to.ptr, c.MOVEFILE_WRITE_THROUGH) == 0) {
+        const code = c.GetLastError();
+        if (code == c.ERROR_FILE_EXISTS or code == c.ERROR_ALREADY_EXISTS) return false;
+        return error.AtomicReplaceFailed;
+    }
+    return true;
+}
+fn putPreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
+    const Request = struct { config: u.Value, overwrite: bool = false };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const name = presets.decodeAndValidateName(a, raw_name) catch |err| {
+        return sendValidationError(stream, describePlaybackError(arena.allocator(), err, null));
+    };
+    defer a.free(name);
+    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch |err| {
+        return sendValidationError(stream, describePlaybackError(arena.allocator(), err, null));
+    };
+    defer parsed.deinit();
+    const encoded = try u.json(parsed.value.config);
+    defer a.free(encoded);
+    var validated = playback.parseConfined(a, encoded, ctx.root) catch |err| {
+        return sendValidationError(stream, describePlaybackError(arena.allocator(), err, encoded));
+    };
+    validated.deinit();
+    const dir_path = try presetsDir(ctx);
+    defer a.free(dir_path);
+    try std.fs.cwd().makePath(dir_path);
+    const lockpath = try u.join(&.{ dir_path, ".presets.web.lock" });
+    defer a.free(lockpath);
+    const lockw = try u.wide(lockpath);
+    defer a.free(lockw);
+    const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+    if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
+    defer _ = c.CloseHandle(lock);
+    const path = try presetPath(ctx, name);
+    defer a.free(path);
+    if (!parsed.value.overwrite) {
+        if (try findCollidingPreset(dir_path, name)) {
+            return send(stream, 409, .{ .@"error" = "PresetAlreadyExists", .field = "name", .expected = "Unique preset name or explicit overwrite=true" });
+        }
+        if (!try writeCreateOnly(path, encoded)) {
+            return send(stream, 409, .{ .@"error" = "PresetAlreadyExists", .field = "name", .expected = "Unique preset name or explicit overwrite=true" });
+        }
+    } else {
+        try u.write(path, encoded);
+    }
+    const rev = revision(encoded);
+    const modified_ms = fileModifiedMs(path);
+    try send(stream, 200, .{
+        .name = name,
+        .path = path,
+        .revision = &rev,
+        .modifiedMs = modified_ms,
+        .config = parsed.value.config,
+    });
+}
+fn deletePreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const name = presets.decodeAndValidateName(a, raw_name) catch |err| {
+        return sendValidationError(stream, describePlaybackError(arena.allocator(), err, null));
+    };
+    defer a.free(name);
+    const path = try presetPath(ctx, name);
+    defer a.free(path);
+    std.fs.cwd().deleteFile(path) catch |err| switch (err) {
+        error.FileNotFound => return send(stream, 404, .{ .@"error" = "PresetNotFound", .field = "name", .expected = "Existing preset name" }),
+        else => return err,
+    };
+    try send(stream, 200, .{ .deleted = true, .name = name });
+}
+fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
+    const Request = struct { revision: []const u8 };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const name = presets.decodeAndValidateName(a, raw_name) catch |err| {
+        return sendValidationError(stream, describePlaybackError(arena.allocator(), err, null));
+    };
+    defer a.free(name);
+    var parsed_req = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch |err| {
+        return sendValidationError(stream, describeValidationError(arena.allocator(), "playback", err, null));
+    };
+    defer parsed_req.deinit();
+    const preset_path = try presetPath(ctx, name);
+    defer a.free(preset_path);
+    const preset_bytes = u.read(preset_path) catch |err| switch (err) {
+        error.FileNotFound => return send(stream, 404, .{ .@"error" = "PresetNotFound", .field = "name", .expected = "Existing preset name" }),
+        else => return err,
+    };
+    defer a.free(preset_bytes);
+    var next_playback = playback.parseConfined(a, preset_bytes, ctx.root) catch |err| {
+        return sendValidationError(stream, describePlaybackError(arena.allocator(), err, preset_bytes));
+    };
+    defer next_playback.deinit();
+    var preset_json = u.parse(preset_bytes) catch |err| {
+        return sendValidationError(stream, describePlaybackError(arena.allocator(), err, preset_bytes));
+    };
+    defer preset_json.deinit();
+
+    const path = try configPath(ctx, "playback");
+    defer a.free(path);
+    try std.fs.cwd().makePath(std.fs.path.dirname(path) orelse return error.InvalidConfigPath);
+    const lockpath = try u.fmt("{s}.web.lock", .{path});
+    defer a.free(lockpath);
+    const lockw = try u.wide(lockpath);
+    defer a.free(lockw);
+    const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+    if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
+    defer _ = c.CloseHandle(lock);
+
+    const prior = u.read(path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (prior) |value| a.free(value);
+    if (!std.mem.eql(u8, parsed_req.value.revision, &revision(prior))) {
+        return send(stream, 409, .{ .@"error" = "RevisionConflict" });
+    }
+    if (prior) |value| {
+        const backup = try u.fmt("{s}.bak", .{path});
+        defer a.free(backup);
+        try u.write(backup, value);
+    }
+    try u.write(path, preset_bytes);
+    const new_rev = revision(preset_bytes);
+    const suggestions = try formDefaults(ctx, arena.allocator());
+
+    const status_reply = backend.request(ctx.home, "status", .{}) catch null;
+    defer if (status_reply) |reply| a.free(reply);
+    var observed: ?std.json.Parsed(u.Value) = if (status_reply) |reply| u.parse(reply) catch null else null;
+    defer if (observed) |*value| value.deinit();
+    const running = if (observed) |value| std.mem.eql(u8, u.string(u.field(value.value, "sessionState")) catch "", "running") else false;
+    if (running) {
+        const session_val = u.field(observed.?.value, "session");
+        const current_active_rev: ?[]const u8 = u.string(u.field(session_val, "activeConfigurationRevision")) catch null;
+        const active_val = u.field(session_val, "playback");
+        var live_compatible = false;
+        if (active_val != .null) {
+            if (std.json.parseFromValue(playback.Config, a, active_val, .{ .allocate = .alloc_always })) |active_parsed| {
+                defer active_parsed.deinit();
+                live_compatible = try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value);
+            } else |_| {}
+        }
+        if (live_compatible) {
+            const reloaded = backend.request(ctx.home, "reload-dsp", .{ .playback = next_playback.value, .revision = &new_rev }) catch {
+                return send(stream, 200, .{
+                    .id = "playback",
+                    .preset = name,
+                    .path = path,
+                    .exists = true,
+                    .revision = &new_rev,
+                    .config = preset_json.value,
+                    .validationError = @as(?[]const u8, null),
+                    .validationErrorDetail = @as(?ValidationErrorDetail, null),
+                    .formDefaults = suggestions,
+                    .apply = "live-failed",
+                    .appliedLive = false,
+                    .pendingLive = false,
+                    .requiresRestart = false,
+                    .liveCompatible = @as(?bool, true),
+                    .activeConfigurationRevision = current_active_rev,
+                    .pendingConfigurationRevision = @as(?[]const u8, null),
+                    .dspReloadError = @as(?[]const u8, "DspReloadFailed"),
+                });
+            };
+            defer a.free(reloaded);
+            var reloaded_parsed = u.parse(reloaded) catch null;
+            defer if (reloaded_parsed) |*value| value.deinit();
+            const reloaded_session = if (reloaded_parsed) |value| u.field(value.value, "session") else @as(u.Value, .null);
+            const active_rev: ?[]const u8 = u.string(u.field(reloaded_session, "activeConfigurationRevision")) catch null;
+            const pending_rev: ?[]const u8 = u.string(u.field(reloaded_session, "pendingConfigurationRevision")) catch null;
+            const dsp_err: ?[]const u8 = u.string(u.field(reloaded_session, "dspReloadError")) catch null;
+            const applied_live = if (active_rev) |rev| std.mem.eql(u8, rev, &new_rev) else false;
+            const pending_live = if (pending_rev) |rev| (!applied_live and std.mem.eql(u8, rev, &new_rev)) else false;
+            const apply_state: []const u8 = if (applied_live) "live-applied" else if (pending_live) "live-pending" else if (dsp_err != null) "live-failed" else "next-session";
+            return send(stream, 200, .{
+                .id = "playback",
+                .preset = name,
+                .path = path,
+                .exists = true,
+                .revision = &new_rev,
+                .config = preset_json.value,
+                .validationError = @as(?[]const u8, null),
+                .validationErrorDetail = @as(?ValidationErrorDetail, null),
+                .formDefaults = suggestions,
+                .apply = apply_state,
+                .appliedLive = applied_live,
+                .pendingLive = pending_live,
+                .requiresRestart = false,
+                .liveCompatible = @as(?bool, true),
+                .activeConfigurationRevision = active_rev,
+                .pendingConfigurationRevision = pending_rev,
+                .dspReloadError = dsp_err,
+            });
+        }
+        return send(stream, 200, .{
+            .id = "playback",
+            .preset = name,
+            .path = path,
+            .exists = true,
+            .revision = &new_rev,
+            .config = preset_json.value,
+            .validationError = @as(?[]const u8, null),
+            .validationErrorDetail = @as(?ValidationErrorDetail, null),
+            .formDefaults = suggestions,
+            .apply = "restart-required",
+            .appliedLive = false,
+            .pendingLive = false,
+            .requiresRestart = true,
+            .liveCompatible = @as(?bool, false),
+            .activeConfigurationRevision = current_active_rev,
+            .pendingConfigurationRevision = @as(?[]const u8, null),
+            .dspReloadError = @as(?[]const u8, null),
+        });
+    }
+    try send(stream, 200, .{
+        .id = "playback",
+        .preset = name,
+        .path = path,
+        .exists = true,
+        .revision = &new_rev,
+        .config = preset_json.value,
+        .validationError = @as(?[]const u8, null),
+        .validationErrorDetail = @as(?ValidationErrorDetail, null),
+        .formDefaults = suggestions,
+        .apply = "next-session",
+        .appliedLive = false,
+        .pendingLive = false,
+        .requiresRestart = false,
+        .liveCompatible = @as(?bool, null),
+        .activeConfigurationRevision = @as(?[]const u8, null),
+        .pendingConfigurationRevision = @as(?[]const u8, null),
+        .dspReloadError = @as(?[]const u8, null),
+    });
+}
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     if (ctx.isolated_preview) return null;
     const mapping = c.OpenFileMappingW(c.FILE_MAP_READ, 0, std.unicode.utf8ToUtf16LeStringLiteral("Local\\NSP-FSA-Web-v1"));
@@ -732,6 +1164,13 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
             if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
             if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
             if (std.mem.startsWith(u8, path, "/api/web/config/")) return getConfig(ctx, path[16..], stream);
+            if (presets.parseRoute(path)) |preset_route| {
+                switch (preset_route) {
+                    .list => return listPresets(ctx, stream),
+                    .item => |raw_name| return getPreset(ctx, raw_name, stream),
+                    .activate => return send(stream, 404, .{ .@"error" = "NotFound" }),
+                }
+            }
         }
         if (std.mem.startsWith(u8, path, "/api/")) {
             if (is_head) return backend.sendHead(stream, 405, "application/json; charset=utf-8", 0);
@@ -745,11 +1184,16 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         if (is_head) return backend.sendHead(stream, 200, file.mime, file.body.len);
         return backend.sendResponse(stream, 200, file.mime, file.body);
     }
+    const preset_route = presets.parseRoute(path);
     const is_put_config = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/api/web/config/");
     const is_apply_dsp = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/dsp/apply");
-    if (!is_put_config and !is_apply_dsp) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
+    const is_put_preset = std.mem.eql(u8, method, "PUT") and preset_route != null and preset_route.? == .item;
+    const is_delete_preset = std.mem.eql(u8, method, "DELETE") and preset_route != null and preset_route.? == .item;
+    const is_activate_preset = std.mem.eql(u8, method, "POST") and preset_route != null and preset_route.? == .activate;
+    if (!is_put_config and !is_apply_dsp and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
-    if (size == 0 or size > 65536) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
+    const allow_empty_body = is_delete_preset;
+    if ((!allow_empty_body and size == 0) or size > 65536) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
     while (used < end + size) {
         const count = try io.read(buffer[used .. end + size]);
         if (count == 0) return error.TruncatedRequest;
@@ -757,6 +1201,12 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     }
     if (is_apply_dsp) {
         try applyDsp(ctx, buffer[end .. end + size], stream);
+    } else if (is_put_preset) {
+        try putPreset(ctx, preset_route.?.item, buffer[end .. end + size], stream);
+    } else if (is_delete_preset) {
+        try deletePreset(ctx, preset_route.?.item, stream);
+    } else if (is_activate_preset) {
+        try activatePreset(ctx, preset_route.?.activate, buffer[end .. end + size], stream);
     } else {
         try putConfig(ctx, path[16..], buffer[end .. end + size], stream);
     }
