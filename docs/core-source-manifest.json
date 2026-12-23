@@ -1388,7 +1388,7 @@
       "path": "modules/fsa-integration/Build-Integration.ps1",
       "sourcePath": "modules/fsa-integration/Build-Integration.ps1",
       "sourceSha256": "30bf81e24dcea3eabcf8fb9f80e91ea809f2f5073342aef285afdb44b8fbeebe",
-      "sha256": "ff71f72c9baf2065bad879b0d79df7137d4935e9cc1f0a07a868cfb84b2f3173",
+      "sha256": "c7d94aabe01be08aa9eae66892e033bac9fd92674b55f7f9dd50244d76f08a5e",
       "adaptations": [
         "Omit private enumeration builder and local installation default"
       ]
@@ -1610,7 +1610,7 @@
       "path": "modules/fsa-integration/native/material_test.c",
       "sourcePath": "modules/fsa-integration/native/material_test.c",
       "sourceSha256": "da3880838aaed262757cc5ca45ebd214b86f1151daadb70f3b43af3db080e6af",
-      "sha256": "da3880838aaed262757cc5ca45ebd214b86f1151daadb70f3b43af3db080e6af"
+      "sha256": "b1fda297e3d0f184520326efa524abc76a9bcc254dcc49f76ef94478c809023a"
     },
     {
       "path": "modules/fsa-integration/native/menu_visibility_test.c",
@@ -1697,7 +1697,7 @@
       "path": "modules/fsa-integration/native/popup_test.c",
       "sourcePath": "modules/fsa-integration/native/popup_test.c",
       "sourceSha256": "0f6b0b6cff06a40ebbd2534875ee256ee561219a193a7ec8cb37aa8820505bdd",
-      "sha256": "c250cb09a62e8e117e10a62ebe955d1b4c2976b44b41e4af9171b6697e2247d5"
+      "sha256": "a98bee55f75d86714ad6b74eb64bd6e5356d0b4ea207563212d2cf9ca8b50f9c"
     },
     {
       "path": "modules/fsa-integration/native/profile_store.h",
