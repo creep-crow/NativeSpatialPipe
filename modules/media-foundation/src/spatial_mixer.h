@@ -389,6 +389,8 @@ struct SpatialMixer {
         }
         slotCount = prevSlotCount;
       };
+      // Pass 1: validate channels, resolve slots, and reserve all existing
+      // poses needed by the incoming layout before allocating any missing ones.
       for (uint32_t ch = 0; ch < nextChannels; ch++) {
         uint8_t label = nextLabels[ch];
         uint32_t id = nextIds[ch];
@@ -404,13 +406,22 @@ struct SpatialMixer {
         bool isObject = label == 24;
         uint32_t poseId = isObject ? id : (NSP_BED_EVENT_ID_FLAG | ch);
         PoseEntry *p = findPose(poseId);
-        if (p) {
-          if (p->lastActiveCycle < cycleIndex) {
-            uint32_t idx = uint32_t(p - poses.data());
-            savedPoses[savedPoseCount++] = {idx, *p};
-            p->lastActiveCycle = cycleIndex;
-          }
-        } else {
+        if (p && p->lastActiveCycle < cycleIndex) {
+          uint32_t idx = uint32_t(p - poses.data());
+          savedPoses[savedPoseCount++] = {idx, *p};
+          p->lastActiveCycle = cycleIndex;
+        }
+        nextRoutes[ch] = {s, p, windowsPosition(fixed(label)), isObject, 1.f};
+      }
+      // Pass 2: allocate missing poses now that all existing incoming poses
+      // have lastActiveCycle == cycleIndex and cannot be evicted.
+      for (uint32_t ch = 0; ch < nextChannels; ch++) {
+        if (nextRoutes[ch].pose)
+          continue;
+        bool isObject = nextRoutes[ch].dynamicPosition;
+        uint32_t poseId = isObject ? nextIds[ch] : (NSP_BED_EVENT_ID_FLAG | ch);
+        PoseEntry *p = findPose(poseId);
+        if (!p) {
           int idx = pickPoseIndex();
           if (idx < 0) {
             rollback();
@@ -425,7 +436,7 @@ struct SpatialMixer {
           poses[idx].lastActiveCycle = cycleIndex;
           p = &poses[idx];
         }
-        nextRoutes[ch] = {s, p, windowsPosition(fixed(label)), isObject, 1.f};
+        nextRoutes[ch].pose = p;
       }
       Slot *lfeSlot = nullptr;
       bool hasLfe = false, hasLfe2 = false;
