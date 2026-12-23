@@ -60,6 +60,3 @@ export const listenerLines=glyph.lines;
 export const listenerFaces=glyph.faces;
 export const listenerConeFaces=glyph.coneFaces;
 export const listenerCore=glyph.core;
-// Compatibility aliases for existing offline tests.
-export const toiletLines=listenerLines;
-export const toiletFaces=listenerFaces;
