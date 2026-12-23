@@ -9,12 +9,17 @@ pub const Config = struct {
     limiter: bool = true,
     ceiling: f64 = 0.99,
     release_ms: f64 = 50,
-    lookahead_frames: u32 = 0,
+    lookahead_frames: u32 = 48,
     bypass: bool = false,
+    pub const true_peak_min_lookahead_frames: u32 = 6;
     pub fn neutral(config: Config) bool {
         if (config.master != 1 or config.limiter) return false;
         for (0..config.channels) |ch| if (config.trim[ch] != 1 or config.delay_frames[ch] != 0) return false;
         return true;
+    }
+    pub fn limiterDetector(config: Config) []const u8 {
+        if (!config.limiter or config.bypass) return "bypassed";
+        return if (config.lookahead_frames >= true_peak_min_lookahead_frames) "linked-true-peak-4x" else "linked-sample-peak";
     }
     pub fn validate(config: Config) !void {
         if (config.channels == 0 or config.channels > 32 or config.sample_rate != 48000 or
