@@ -2,7 +2,7 @@
 //! bounded channel; only the network thread touches Source or flow cursors.
 use super::{
     Block,
-    network::{Error, MAX_FLOWS, Prepared, Source},
+    network::{Error, MAX_FLOWS, Prepared, SINC_HALF_WIDTH, Source},
 };
 use std::sync::{
     Arc,
@@ -343,9 +343,16 @@ impl Adapter {
         }
         let dt = (frames as f64) / SAMPLE_RATE_HZ;
         let fill = (self.source.next_frame() as f64) - self.timeline_next_src;
-        let error = fill - (self.prebuffer as f64);
+        let target_fill = (self.prebuffer as f64).max((frames + SINC_HALF_WIDTH) as f64);
+        let error = fill - target_fill;
         let alpha = dt / (PI_LPF_TAU_SEC + dt);
         self.pi_error_lpf += alpha * (error - self.pi_error_lpf);
+        if (self.asrc_ratio - 1.0).abs() == 0.0
+            && self.timeline_next_src.fract() == 0.0
+            && fill < (SINC_HALF_WIDTH + 1) as f64
+        {
+            return;
+        }
         let prop = PI_KP * self.pi_error_lpf;
         let unclamped = prop + self.pi_integral;
         let saturated_high = unclamped >= ASRC_MAX_PPM && self.pi_error_lpf > 0.0;
@@ -518,7 +525,17 @@ impl Adapter {
         }
         if !f.started {
             let available = self.source.available(index).map_err(|e| format!("{e:?}"))?;
-            if available < self.prebuffer as u64 && !self.source.is_finished() {
+            let asrc_active = (self.asrc_ratio - 1.0).abs() != 0.0
+                || self.anchor.is_some()
+                    && self
+                        .lookup_or_extrapolate_src_pos(timestamp)
+                        .is_some_and(|p| p.fract() != 0.0);
+            let min_start = if asrc_active {
+                (self.prebuffer as u64).max((frames + SINC_HALF_WIDTH) as u64)
+            } else {
+                self.prebuffer as u64
+            };
+            if available < min_start && !self.source.is_finished() {
                 return self.silence(flow, timestamp, frames, payload);
             }
             if available == 0 {
@@ -1252,5 +1269,62 @@ mod tests {
             },
             -1
         );
+    }
+
+    #[test]
+    fn small_prebuffer_active_asrc_does_not_trigger_spurious_underflow() {
+        const FPP: usize = 32;
+        const PREBUFFER: usize = 64;
+        let (tx, rx) = sync_channel(32);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(2, 16, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(32);
+        for _ in 0..32 {
+            free_tx
+                .send(Box::new(Block {
+                    channels: 2,
+                    data: vec![0.25; FPP * 2],
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+        let mut payload = [0u8; FPP * 2 * 3];
+        // Register flow before publishing.
+        adapter
+            .prepare(0, 0, FPP, &[Some(0), Some(1)], 3, &mut payload)
+            .unwrap();
+
+        let mut next_in = 0u64;
+        // Pre-fill 3 blocks (96 frames > PREBUFFER = 64 and >= FPP + SINC_HALF_WIDTH = 80).
+        for _ in 0..3 {
+            let blk = free_rx.try_recv().unwrap();
+            publisher.publish(next_in, FPP, false, blk).unwrap();
+            next_in += FPP as u64;
+        }
+
+        // Stream 1000 packets with +50 ppm drift on the host clock.
+        let mut accum = 0.0f64;
+        let mut net_ts = 0u64;
+        for _ in 0..1000 {
+            accum += (FPP as f64) * (1.0 + 50e-6);
+            while accum >= FPP as f64 {
+                accum -= FPP as f64;
+                let blk = free_rx.try_recv().unwrap();
+                publisher.publish(next_in, FPP, false, blk).unwrap();
+                next_in += FPP as u64;
+            }
+            adapter
+                .prepare(0, net_ts, FPP, &[Some(0), Some(1)], 3, &mut payload)
+                .unwrap();
+            adapter.commit(0);
+            net_ts += FPP as u64;
+        }
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.silence_packets.load(Ordering::Acquire), 0);
     }
 }
