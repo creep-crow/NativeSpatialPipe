@@ -84,16 +84,34 @@ function simulate(now){
 function visibleOnsets(sourceNow){
   return selectVisibleOnsets(state.events.values(),sourceNow,spaceScale);
 }
+function historyMatchesSnapshot(history,snapshot){
+  return Boolean(history&&snapshot&&['routeId','sessionId','streamEpoch','layoutRevision','meterRevision'].every(k=>history[k]===snapshot[k]));
+}
+function historyMatchesScope(history,snapshot){
+  return Boolean(history&&snapshot&&['routeId','sessionId','streamEpoch'].every(k=>history[k]===snapshot[k]));
+}
+function invalidateHistory(){
+  historyGeneration++;
+  state.history=null;
+  state.window=0;
+  syncHistoryWindow(0);
+}
 function accept(m,{validated=false}={}){
   if(!validated)validate(m);
   if(m.messageType==='layout'){state.layout=m;updateUI();return;}
-  if(m.messageType==='history'){state.history=m;updateUI();return;}
+  if(m.messageType==='history'){if(state.source==='socket'&&state.snapshot&&!historyMatchesSnapshot(m,state.snapshot))return;state.history=m;updateUI();return;}
   if(m.messageType==='negotiated'){negotiated=true;$('frameLabel').textContent=`${m.publishRateHz} Hz 数据 / 30 fps 画面`;return;}
   if(m.messageType!=='snapshot')return;
   if(state.source==='socket')assert(negotiated,'服务需先返回 negotiated 再发送快照');
   const scope=JSON.stringify([m.routeId,m.sessionId,m.streamEpoch]);
   if(state.scope===scope&&state.snapshot){assert(m.telemetrySeq>state.snapshot.telemetrySeq&&m.sourceSequenceRange.start>=state.snapshot.sourceSequenceRange.endExclusive,'已忽略重复或倒序快照');}
-  if(state.scope!==scope){lastSpectrumSignature=null;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
+  if(state.scope!==scope){
+    const historyIncompatible=state.history&&!(state.source==='socket'?historyMatchesSnapshot(state.history,m):historyMatchesScope(state.history,m));
+    if(state.scope!==''||historyIncompatible||(state.window&&!state.history))invalidateHistory();
+    lastSpectrumSignature=null;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];
+  }else if(state.source==='socket'&&(state.window||state.history)&&((state.snapshot&&(state.snapshot.meterRevision!==m.meterRevision||state.snapshot.layoutRevision!==m.layoutRevision))||(state.history&&!historyMatchesSnapshot(state.history,m)))){
+    invalidateHistory();
+  }
   for(const ch of m.taps['render-ready'].channels)observeChannelMeter(ch.channelId,ch.meter);
   if(state.snapshot&&state.snapshot.meterRevision!==m.meterRevision){heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];}
   if(state.snapshot&&(m.sourceTimeUs<=state.snapshot.sourceTimeUs||m.sourceTimeUs-state.snapshot.sourceTimeUs>550000))forecast.reset();
@@ -158,14 +176,14 @@ function accept(m,{validated=false}={}){
   if(!state.paused)updateUI();
 }
 function observeChannelMeter(channelId,meter){
-  const prev=state.channelLatches.get(channelId)||{peakHoldDbfs:null,clipped:false,clipFrames:0};
+  const prev=state.channelLatches.get(channelId)||{peakHoldDbfs:null,clipped:false,clipSnapshots:0};
   const next={...prev};
   if(meter.sampleCount>0&&!meter.silent&&meter.peakDbfs!=null){
     next.peakHoldDbfs=next.peakHoldDbfs==null?meter.peakDbfs:Math.max(next.peakHoldDbfs,meter.peakDbfs);
   }
   if(meter.overFullScale){
     next.clipped=true;
-    next.clipFrames+=1;
+    next.clipSnapshots+=1;
   }
   state.channelLatches.set(channelId,next);
 }
@@ -176,10 +194,11 @@ function channelLatchState(channelId,meter){
   if(isHistory){
     const peakHoldDbfs=meter.sampleCount>0&&!meter.silent&&meter.peakDbfs!=null?meter.peakDbfs:null;
     const clipped=Boolean(meter.overFullScale);
-    return {peakHoldDbfs,clipped,clipFrames:clipped?1:0,isHistory:true};
+    const clipSnapshots=clipped?'≥1':(meter.sampleCount>0&&meter.samplePeak!=null?'0':'不可用');
+    return {peakHoldDbfs,clipped,clipSnapshots,isHistory:true};
   }
   const latch=state.channelLatches.get(channelId);
-  return {peakHoldDbfs:latch?.peakHoldDbfs??null,clipped:Boolean(latch?.clipped),clipFrames:latch?.clipFrames??0,isHistory:false};
+  return {peakHoldDbfs:latch?.peakHoldDbfs??null,clipped:Boolean(latch?.clipped),clipSnapshots:String(latch?.clipSnapshots??0),isHistory:false};
 }
 function displayedUpmix(){
   if(state.mode!=='navigation'||state.source==='socket'&&!hasLiveSnapshot())return [];
@@ -262,6 +281,17 @@ function updateUI(){
     $('coverage').textContent='—';
     $('drops').textContent='—';
     $('footerState').textContent=`${state.source==='socket'?'实时遥测':'模拟演示'} · 48 kHz / 480 帧 · 全带`;
+    for(const id of channelIds){
+      const node=document.querySelector(`[data-channel="${id}"]`);if(!node)continue;
+      node.querySelector('.meter-fill').style.height='0%';
+      const peakBar=node.querySelector('.meter-peak');if(peakBar)peakBar.hidden=true;
+      node.querySelector('.value').textContent='—';
+      const peakValue=node.querySelector('.peak-value');if(peakValue)peakValue.textContent='Pk —';
+      node.classList.remove('clipped');
+      const clipBadge=node.querySelector('.clip-badge');if(clipBadge)clipBadge.hidden=true;
+      const roleTag=node.querySelector('.channel-role');if(roleTag)roleTag.hidden=false;
+      syncToggleButton(node,state.selected===id,'selected');
+    }
     if($('clipSummary')){$('clipSummary').hidden=true;$('clipSummary').textContent='';}
     if($('resetClip'))$('resetClip').disabled=true;
     updateUpmixPanel();
@@ -326,7 +356,7 @@ function updateInspector(){
   if(!state.selected){target.textContent='选择场景中的光点或下方声道，查看位置与信号详情';return;}
   if(channelIds.includes(state.selected)){
     const c=displayedChannels().find(c=>c.channelId===state.selected);if(!c)return;
-    const {peakHoldDbfs,clipped,clipFrames}=channelLatchState(c.channelId,c.meter);
+    const {peakHoldDbfs,clipped,clipSnapshots}=channelLatchState(c.channelId,c.meter);
     const samplePeakDbfs=c.meter.peakDbfs??(c.meter.samplePeak!=null&&c.meter.samplePeak>0?20*Math.log10(c.meter.samplePeak):null);
     const samplePeakClipped=Boolean(c.meter.overFullScale);
     $('selectionTitle').textContent=`声道 ${c.channelId}`;
@@ -335,7 +365,7 @@ function updateInspector(){
       ['Sample peak',c.meter.samplePeak==null?'未知':`${signedDbText(samplePeakDbfs)} dBFS`,samplePeakClipped?'clip':''],
       ['峰值保持',`${signedDbText(peakHoldDbfs)} dBFS`,clipped?'clip':''],
       ['削波状态',clipped?'超过 0 dBFS':'正常',clipped?'clip':''],
-      ['削波事件',String(clipFrames)],
+      ['削波快照',clipSnapshots],
       ['空间定位',c.channelId==='LFE'?'不定向':'理想化方向'],
       ['测量位置','render-ready'],
     ]);return;
@@ -796,7 +826,7 @@ async function getHistory(seconds){const request=++historyGeneration;
     else if(state.source==='replay'){const r=await fetch(`/replay/history-${seconds}.json`);assert(r.ok,'录制历史读取失败');data=await r.json();}
     else if(state.source==='socket'){const url=new URL($('endpoint').value);url.protocol=url.protocol==='wss:'?'https:':'http:';url.pathname=`/v1/routes/${encodeURIComponent(state.snapshot.routeId)}/history`;url.search=`?window=${seconds}&band=all`;const r=await fetch(url,{signal:AbortSignal.timeout(5000)});assert(r.ok,`历史请求失败 ${r.status}`);data=await r.json();}
     else throw Error('请先导入对应窗口的 history JSON');
-    validate(data);assert(data.messageType==='history'&&data.requestedWindowSeconds===seconds,'历史窗口不匹配');if(state.source==='socket')assert(['routeId','sessionId','streamEpoch','layoutRevision','meterRevision'].every(k=>data[k]===state.snapshot[k]),'历史与当前配置不同，请重新读取');if(request!==historyGeneration)return;state.window=seconds;state.history=data;
+    validate(data);if(request!==historyGeneration)return;assert(data.messageType==='history'&&data.requestedWindowSeconds===seconds,'历史窗口不匹配');if(state.source==='socket')assert(state.snapshot&&historyMatchesSnapshot(data,state.snapshot),'历史与当前配置不同，请重新读取');state.window=seconds;state.history=data;
     syncHistoryWindow(seconds);updateUI();if(state.source==='demo')notice('模拟历史样例 · 独立固定记录，不是演示动画的累计结果');
   }catch(e){state.error=e.message;notice(e.message);}
 }

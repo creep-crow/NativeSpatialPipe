@@ -479,6 +479,19 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     streamEpoch:1,
     channels:historyPartial600Json.channels.map(ch=>ch.channelId==='FL'?{...ch,samplePeak:2}:ch),
   };
+  const historyNoData={
+    ...structuredClone(historyPartial600Json),
+    routeId:'fixture-route',
+    sessionId:'fixture-session',
+    streamEpoch:1,
+    requestedWindowSeconds:3600,
+    requestedRangeUs:{start:0,endExclusive:3600000000},
+    actualRangeUs:null,
+    coverage:{expectedSamples:172800000,validSamples:0,ratio:0},
+    channels:historyPartial600Json.channels.map(ch=>({...ch,sumSquares:0,validSamples:0,samplePeak:null,meanSquare:null,energyIntegral:0,contribution:0})),
+  };
+  let historyFetchCount=0;
+  let pendingHistoryFetch=null;
 
   const session=await runAppSession({
     search:'',
@@ -487,7 +500,13 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
       if(url==='/replay/manifest.json')return {ok:false,status:404,json:async()=>({})};
       if(url.endsWith('/v1/capabilities'))return {ok:true,status:200,json:async()=>makeCaps('fixture-route')};
       if(url.endsWith('/layout'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
-      if(url.includes('/history?window=600'))return {ok:true,status:200,json:async()=>structuredClone(historyOverFullScale)};
+      if(url.includes('/history?window=600')){
+        historyFetchCount++;
+        if(historyFetchCount===1)return {ok:true,status:200,json:async()=>structuredClone(historyOverFullScale)};
+        pendingHistoryFetch=deferred();
+        return pendingHistoryFetch.promise;
+      }
+      if(url.includes('/history?window=3600'))return {ok:true,status:200,json:async()=>structuredClone(historyNoData)};
       if(url.endsWith('/signal-path'))return {ok:false,status:404,json:async()=>null};
       throw new Error(`Unexpected fetch ${url}`);
     },
@@ -535,29 +554,42 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     assert.equal(rows['Sample peak'],'+6.0 dBFS','inspector shows signed positive Sample peak');
     assert.equal(rows['峰值保持'],'+6.0 dBFS','inspector shows Peak hold');
     assert.equal(rows['削波状态'],'超过 0 dBFS','inspector shows Over 0 dBFS clipping status');
-    assert.equal(rows['削波事件'],'1','inspector shows Clip events count');
+    assert.equal(rows['削波快照'],'1','inspector shows live Clipped snapshots count');
+
+    // Second clipped snapshot in same scope increments live Clipped snapshots count.
+    const secondClip=structuredClone(overFullScaleJson);
+    secondClip.telemetrySeq=1;
+    secondClip.sourceSequenceRange={start:5,endExclusive:10};
+    secondClip.audioSampleRange={start:2400,endExclusive:4800};
+    secondClip.sourceTimeUs=100000;
+    secondClip.publishedTimeUs=101000;
+    sendMsg(secondClip);
+    rows=inspectorRows();
+    assert.equal(rows['削波快照'],'2','multiple clipped snapshots increment live Clipped snapshots count');
 
     // Subsequent silent snapshot in same scope preserves prior clip latch while hiding transient peak marker.
     const quietNext=structuredClone(silenceJson);
-    quietNext.telemetrySeq=1;
-    quietNext.sourceSequenceRange={start:5,endExclusive:10};
-    quietNext.audioSampleRange={start:2400,endExclusive:4800};
-    quietNext.sourceTimeUs=100000;
-    quietNext.publishedTimeUs=101000;
+    quietNext.telemetrySeq=2;
+    quietNext.sourceSequenceRange={start:10,endExclusive:15};
+    quietNext.audioSampleRange={start:4800,endExclusive:7200};
+    quietNext.sourceTimeUs=150000;
+    quietNext.publishedTimeUs=151000;
     sendMsg(quietNext);
 
     assert.equal(fl.querySelector('.meter-peak').hidden,true,'quiet snapshot hides live peak bar on FL');
     assert.equal(fl.classList.contains('clipped'),true,'FL preserves .clipped latch across silent snapshot');
     assert.equal(fl.querySelector('.peak-value').textContent,'Pk +6.0 dB','FL preserves peak-hold readout');
     assert.equal(session.getEl('clipSummary').textContent,'1 路削波','panel clip count stays latched');
+    rows=inspectorRows();
+    assert.equal(rows['削波快照'],'2','silent snapshot does not alter latched Clipped snapshots count');
 
     // Snapshot with sampleCount === 0 hides peak marker while preserving prior clip latch.
     const noDataNext=structuredClone(quietNext);
-    noDataNext.telemetrySeq=2;
-    noDataNext.sourceSequenceRange={start:10,endExclusive:15};
-    noDataNext.audioSampleRange={start:4800,endExclusive:7200};
-    noDataNext.sourceTimeUs=150000;
-    noDataNext.publishedTimeUs=151000;
+    noDataNext.telemetrySeq=3;
+    noDataNext.sourceSequenceRange={start:15,endExclusive:20};
+    noDataNext.audioSampleRange={start:7200,endExclusive:9600};
+    noDataNext.sourceTimeUs=200000;
+    noDataNext.publishedTimeUs=201000;
     noDataNext.coverage['render-ready']={expectedSamples:2400,validSamples:0,ratio:0};
     noDataNext.droppedBlocks['render-ready']=5;
     noDataNext.taps['render-ready'].quality='gap';
@@ -585,15 +617,15 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     rows=inspectorRows();
     assert.equal(rows['峰值保持'],'— dBFS','inspector clears Peak hold after reset');
     assert.equal(rows['削波状态'],'正常','inspector shows OK after reset');
-    assert.equal(rows['削波事件'],'0','inspector resets Clip events to 0');
+    assert.equal(rows['削波快照'],'0','inspector resets Clipped snapshots to 0');
 
     // Re-latch clip then verify scope change (streamEpoch change) clears it.
     const clipAgain=structuredClone(overFullScaleJson);
-    clipAgain.telemetrySeq=3;
-    clipAgain.sourceSequenceRange={start:15,endExclusive:20};
-    clipAgain.audioSampleRange={start:7200,endExclusive:9600};
-    clipAgain.sourceTimeUs=200000;
-    clipAgain.publishedTimeUs=201000;
+    clipAgain.telemetrySeq=4;
+    clipAgain.sourceSequenceRange={start:20,endExclusive:25};
+    clipAgain.audioSampleRange={start:9600,endExclusive:12000};
+    clipAgain.sourceTimeUs=250000;
+    clipAgain.publishedTimeUs=251000;
     sendMsg(clipAgain);
     assert.equal(fl.classList.contains('clipped'),true,'FL re-latches on new clipping snapshot');
 
@@ -604,7 +636,7 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     assert.equal(fl.classList.contains('clipped'),false,'scope change clears prior clip latch');
     assert.equal(session.getEl('clipSummary').hidden,true,'scope change hides clip summary');
 
-    // History window derives peakDbfs and overFullScale from samplePeak.
+    // History window derives peakDbfs and overFullScale from samplePeak, reporting >=1 for clipped channels and 0/unavailable otherwise.
     session.windowButtons[1].click();
     await flushMicrotasks();
     fl.click();
@@ -616,6 +648,56 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     rows=inspectorRows();
     assert.equal(rows['削波状态'],'超过 0 dBFS','inspector shows Over 0 dBFS for clipped history channel');
     assert.equal(rows['峰值保持'],'+6.0 dBFS','inspector shows derived history Peak hold');
+    assert.equal(rows['削波快照'],'≥1','clipped history channel reports ≥1 instead of exact count 1');
+
+    fr.click();
+    rows=inspectorRows();
+    assert.equal(rows['削波快照'],'0','unclipped history channel with valid samples reports 0');
+
+    // History window with no valid samples reports unavailable clip count.
+    session.windowButtons[2].click();
+    await flushMicrotasks();
+    fl.click();
+    rows=inspectorRows();
+    assert.equal(rows['削波快照'],'不可用','history channel with no peak data reports unavailable');
+
+    // Re-select clipped 600s history window, then switch streamEpoch: incompatible history must be invalidated.
+    historyFetchCount=0;
+    session.windowButtons[1].click();
+    await flushMicrotasks();
+    assert.equal(session.windowButtons[1].getAttribute('aria-pressed'),'true','600s history window button is active before epoch switch');
+    assert.equal(fl.classList.contains('clipped'),true,'FL shows clipped state from epoch 1 history before switch');
+
+    const epochTwo=structuredClone(silenceJson);
+    epochTwo.streamEpoch=2;
+    epochTwo.telemetrySeq=0;
+    sendMsg(epochTwo);
+    assert.equal(session.windowButtons[0].getAttribute('aria-pressed'),'true','epoch switch while history is selected resets window back to live');
+    assert.equal(session.windowButtons[1].getAttribute('aria-pressed'),'false','epoch switch deactivates prior history window button');
+    assert.equal(fl.classList.contains('clipped'),false,'epoch switch clears clipped state from old epoch history');
+    assert.equal(fl.querySelector('.peak-value').textContent,'Pk —','epoch switch clears peak-hold readout from old epoch history');
+    assert.equal(session.getEl('clipSummary').hidden,true,'epoch switch hides clip summary from old epoch history');
+    fl.click();
+    rows=inspectorRows();
+    assert.equal(rows['削波状态'],'正常','inspector shows clean status for new epoch');
+    assert.equal(rows['削波快照'],'0','inspector shows 0 clipped snapshots for new epoch');
+
+    // In-flight history fetch from epoch 2 is discarded when epoch 3 arrives before response resolves.
+    session.windowButtons[1].click();
+    await flushMicrotasks();
+    assert.ok(pendingHistoryFetch,'in-flight history fetch started for epoch 2');
+    const epochThree=structuredClone(silenceJson);
+    epochThree.streamEpoch=3;
+    epochThree.telemetrySeq=0;
+    sendMsg(epochThree);
+    pendingHistoryFetch.resolve({
+      ok:true,
+      status:200,
+      json:async()=>({...structuredClone(historyOverFullScale),streamEpoch:2}),
+    });
+    await flushMicrotasks();
+    assert.equal(session.windowButtons[0].getAttribute('aria-pressed'),'true','stale in-flight history response does not reactivate history window');
+    assert.equal(fl.classList.contains('clipped'),false,'stale in-flight clipped history does not bleed into epoch 3');
   }finally{session.cleanup();}
 }
 

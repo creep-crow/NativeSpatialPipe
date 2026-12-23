@@ -1068,5 +1068,5 @@ PCM 输入端点不能与 WASAPI 输出端点相同。=PCM input endpoint cannot
 超过=Over
 超过 0 dBFS=Over 0 dBFS
 正常=OK
-削波事件=Clip events
+削波快照=Clipped snapshots
 `.trim().split('\n').map(line=>{const at=line.indexOf('=');return [line.slice(0,at).trim(),line.slice(at+1).trim()];})));
