@@ -1358,6 +1358,81 @@ static void bedLabelTest() {
   puts("{\"case\":\"bed-label-positions-and-rejection\","
        "\"kernelHeapAllocations\":0,\"passed\":true}");
 }
+static void truehdCrossFrameEvoOffsetRenderTest() {
+  // Two 40-sample 48 kHz TrueHD AUs: [0, 40) and [40, 80).
+  // With EVO offset = 8 and OAMD sample_offset = 40, the bed mute and paired
+  // dynamic object gain event land at sample 48 (carried onto frame 1).
+  constexpr uint32_t samples = 40, chCount = 2;
+  std::vector<int32_t> pcm0(size_t(chCount) * samples, 4194304); // 0.5f
+  std::vector<int32_t> pcm1(size_t(chCount) * samples, 4194304); // 0.5f
+  uint8_t labels[chCount] = {0, 24};                             // L bed, object
+  NspObject obj{10, 1};
+
+  NspEvent bedMute{};
+  bedMute.id = NSP_BED_EVENT_ID_FLAG | 0;
+  bedMute.flags = 0;
+  bedMute.sample_pos = 48;
+  bedMute.gain_db = -128.f;
+  bedMute.ramp = 0;
+
+  NspEvent objGain{};
+  objGain.id = 10;
+  objGain.flags = 1;
+  objGain.sample_pos = 48;
+  objGain.pos[0] = 0.0;
+  objGain.pos[1] = 1.0;
+  objGain.pos[2] = 0.0;
+  objGain.gain_db = -6.f;
+  objGain.ramp = 0;
+
+  NspEvent evs1[2] = {bedMute, objGain};
+
+  Frame f0{};
+  f0.start = 0;
+  f0.view = {pcm0.data(), labels, &obj, nullptr, 0, 48000, samples, chCount,
+             1,           0,      0};
+
+  Frame f1{};
+  f1.start = 40;
+  f1.view = {pcm1.data(), labels, &obj, evs1, 0, 48000, samples, chCount,
+             1,           2,      0};
+
+  std::vector<Frame> frames{f0, f1};
+  differential(frames, 40, "truehd-cross-frame-evo-offset-40");
+  differential(frames, 80, "truehd-cross-frame-evo-offset-80");
+
+  auto mix = std::make_unique<SpatialMixer>();
+  Buffers buffers;
+  size_t index = 0;
+  std::vector<uint32_t> evCursors(2, 0);
+  uint64_t nonzero = 0;
+  uint64_t before = allocations.load();
+  optimizedCycle(*mix, buffers, frames, index, evCursors, 0, 80, nonzero);
+  assert(allocations.load() == before);
+  assert(mix->slotCount == 2);
+
+  const float *bedBuf = nullptr;
+  const float *objBuf = nullptr;
+  for (uint32_t i = 0; i < mix->slotCount; i++) {
+    if (mix->slots[i].key == key(0, UINT32_MAX))
+      bedBuf = mix->slots[i].buffer;
+    else if (mix->slots[i].key == key(24, 10))
+      objBuf = mix->slots[i].buffer;
+  }
+  assert(bedBuf && objBuf);
+
+  const float expectedAtten = float(0.5 * pow(10., -6. / 20.));
+  for (uint32_t i = 0; i < 80; i++) {
+    if (i < 48) {
+      assert(fabsf(bedBuf[i] - 0.5f) < 1e-6f);
+      assert(fabsf(objBuf[i] - 0.5f) < 1e-6f);
+    } else {
+      assert(bedBuf[i] == 0.f);
+      assert(fabsf(objBuf[i] - expectedAtten) < 1e-5f);
+    }
+  }
+  puts("{\"truehdCrossFrameEvoOffsetRenderPassed\":true}");
+}
 static void objectToBedShrinkAndResumeTest() {
   auto mix = std::make_unique<SpatialMixer>();
   Buffers buffers;
@@ -1952,6 +2027,7 @@ static void runAllTests() {
   droppedNewSegmentBoundaryTest();
   primaryBedFallbackCoordinatesTest();
   bedGainAndMuteSentinelTest();
+  truehdCrossFrameEvoOffsetRenderTest();
   dualLfeHeadroomTest();
   drcGainRampingTest();
   drcConfigResolutionTest();

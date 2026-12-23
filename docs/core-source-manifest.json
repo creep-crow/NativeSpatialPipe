@@ -3491,13 +3491,13 @@
       "path": "modules/media-foundation/decoder/src/lib.rs",
       "sourcePath": "modules/media-foundation/decoder/src/lib.rs",
       "sourceSha256": "859583640cf709dfbf69a814968998dac90cbb02b279c2db30861cc8a42440da",
-      "sha256": "4ae0947ba8a6f0f82ce2b75abffbc95bef84d5c910a659b44ea0f21896ee0de5"
+      "sha256": "74a64fbc6bde15146b9ea3c2e1e6ce3231e5d7c03d12b70e4bc00a491d0076e5"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/ORIGINS.json",
       "sourcePath": "modules/media-foundation/decoder/vendor/ORIGINS.json",
       "sourceSha256": "870bcf43a42047b0ba9edc9d8ef9296d362104d7bb95815d4b2486a018490977",
-      "sha256": "870bcf43a42047b0ba9edc9d8ef9296d362104d7bb95815d4b2486a018490977"
+      "sha256": "4ca515c6b3e65a15be0c0baf776803f7ca148be6b36f34a8fb703be571ca8c1e"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-common/Cargo.toml",
@@ -3563,7 +3563,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/Cargo.toml",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/Cargo.toml",
       "sourceSha256": "9f8f1a3be2515e78ddb3548220795c4b8769310b46dd35b307ce6dab492f7328",
-      "sha256": "9f8f1a3be2515e78ddb3548220795c4b8769310b46dd35b307ce6dab492f7328"
+      "sha256": "88550e2f56485e9541e7b53320fa0c65722dda0d3e457664048fb96cb0113453"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/LICENSE",
@@ -3587,7 +3587,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourceSha256": "773e6834e20360f2be031b3d5ee61ccb5612214b9fa3eec7950284344e19136c",
-      "sha256": "773e6834e20360f2be031b3d5ee61ccb5612214b9fa3eec7950284344e19136c"
+      "sha256": "35986af4a8e436742eb5533dd26ea7e0d6e2deb24bac384d660e7e1929b6d6d9"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_spdif.rs",
@@ -3617,7 +3617,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/metadata.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/metadata.rs",
       "sourceSha256": "3b861040f7f962613a523bb1403d4c46a21c53db692de7183c555b3cb58bed5e",
-      "sha256": "3b861040f7f962613a523bb1403d4c46a21c53db692de7183c555b3cb58bed5e"
+      "sha256": "c2ab0ec587eed791eb53a49ebce4d0a33a83eca2470cddaba74ebfe56d11fc7f"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/perf.rs",
@@ -3629,13 +3629,13 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/probe.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/probe.rs",
       "sourceSha256": "8ec0c558517059dae2fb079521b7ec05d1376b0935ddc9c7cbfac5267d0af0db",
-      "sha256": "8ec0c558517059dae2fb079521b7ec05d1376b0935ddc9c7cbfac5267d0af0db"
+      "sha256": "4fafd768b9d8fa3751a76d03a0ad92053ea3a147be319dbcb924cb5c01a366e3"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/truehd_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/truehd_pipeline.rs",
       "sourceSha256": "df2e73197caae3319b73f1c95cdea3c7b624ef357aa925a4d273857e82f162a2",
-      "sha256": "df2e73197caae3319b73f1c95cdea3c7b624ef357aa925a4d273857e82f162a2"
+      "sha256": "65276788db441d388b105fb25a14369bd1d17a8a0b2f46bcaf67d57ce3fc6a44"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge_api/Cargo.toml",
@@ -4013,7 +4013,7 @@
       "path": "modules/media-foundation/src/mixer_test.cpp",
       "sourcePath": "modules/media-foundation/src/mixer_test.cpp",
       "sourceSha256": "40f4a6a7ff4bc76cd71eb4944342ecb134ddf40272c106637f023d91666a67e6",
-      "sha256": "c5369bf1cc06feb97bf98f6891940c62395401f276300fe2560b26cb7742436f"
+      "sha256": "45088569166777f1615ffe49cfa7b8e8f675c960bb9558f5a2d3e88baca32b32"
     },
     {
       "path": "modules/media-foundation/src/progress_signal.h",

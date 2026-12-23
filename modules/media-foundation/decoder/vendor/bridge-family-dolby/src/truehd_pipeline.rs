@@ -458,7 +458,6 @@ fn build_thd_frame(
         let meta = build_metadata_frame_from_oamd(
             oamd,
             evo_base,
-            base_sample_pos,
             ctx.declared_object_channels,
             ctx.oamd_warnings,
             #[cfg(feature = "bridge-perf")]
