@@ -1759,6 +1759,230 @@ static void droppedFrameStateContinuityTest() {
     assert(allocations.load() == before);
   }
 
+  // 3. Full 512-pose pressure across resetForDeviceRecovery() + skipFrame() +
+  //    reversed-order prepare(): preserved bed and dynamic object poses from
+  //    knownLabels/knownIds must survive eviction when routesValid == false
+  //    and slot == -1, and Pass 1 must reserve them before Pass 2 allocates.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+      memset(s.buffer, 0, auSamples * 4);
+    };
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24 || fallbackBeds, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+
+    const uint32_t bed1Id = NSP_BED_EVENT_ID_FLAG | 1u;
+    std::vector<int32_t> pcm2(size_t(auSamples) * 2, 8388608);
+    std::vector<int32_t> pcm3(size_t(auSamples) * 3, 8388608);
+    uint8_t labels1[2]{24, 1};
+    NspObject obj101[1]{{101u, 0}};
+    NspEvent initEvents[2]{};
+    initEvents[0].id = 101u;
+    initEvents[0].flags = 1;
+    initEvents[0].sample_pos = 0;
+    initEvents[0].pos[0] = 1.0;
+    initEvents[0].pos[1] = 1.0;
+    initEvents[0].pos[2] = 0.5;
+    initEvents[0].gain_db = -6.f;
+    initEvents[1].id = bed1Id;
+    initEvents[1].sample_pos = 0;
+    initEvents[1].gain_db = -128.f;
+    NspFrame frame1{pcm2.data(), labels1, obj101, initEvents, 0, 48000,
+                    auSamples,   2,       1,      2,          0};
+
+    std::vector<NspEvent> fillEvents(SpatialMixer::maxPoses - 2);
+    for (uint32_t i = 0; i < SpatialMixer::maxPoses - 2; i++) {
+      fillEvents[i] = NspEvent{};
+      fillEvents[i].id = 5000u + i;
+      fillEvents[i].sample_pos = auSamples;
+      fillEvents[i].gain_db = 0.f;
+    }
+    NspFrame fillFrame{pcm2.data(),
+                       labels1,
+                       obj101,
+                       fillEvents.data(),
+                       0,
+                       48000,
+                       auSamples,
+                       2,
+                       1,
+                       uint32_t(fillEvents.size()),
+                       0};
+
+    uint8_t unknown2[2]{255, 255};
+    NspEvent skipEv{};
+    skipEv.id = 0x5555u;
+    skipEv.sample_pos = auSamples * 2;
+    skipEv.gain_db = 0.f;
+    NspFrame droppedFrame{pcm2.data(), unknown2, nullptr, &skipEv, 0, 48000,
+                          auSamples,   2,        0,       1,       0};
+
+    uint8_t labels3[3]{24, 1, 24};
+    NspObject objs3[2]{{0x6666u, 0}, {101u, 2}};
+    NspFrame resumeFrame{pcm3.data(), labels3, objs3, nullptr, 0, 48000,
+                         auSamples,   3,       2,     0,       0};
+
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    // Cycle 1: establish obj 101 (-6 dB) and muted bed 1 (-128 dB).
+    mix->beginCycle();
+    assert(mix->prepare(frame1, 0, noFuture, resolve, fixed));
+    assert(mix->render(frame1, 0, ev, 0, auSamples, 0, nonzero));
+    mix->finishCycle();
+    // Cycle 2: fill the remaining 510 pose entries without rendering frame1 so
+    // obj 101 and bed 1 remain the oldest poses (lastActiveCycle == 1).
+    mix->beginCycle();
+    ev = 0;
+    assert(mix->apply(fillFrame, ev, auSamples));
+    mix->finishCycle();
+    assert(mix->activePoseCount() == SpatialMixer::maxPoses);
+
+    uint64_t before = allocations.load();
+    // Device recovery clears routes and resets all pose->slot to -1.
+    mix->resetForDeviceRecovery();
+    assert(!mix->routesValid);
+    mix->beginCycle();
+    ev = 0;
+    assert(mix->skipFrame(droppedFrame, auSamples * 2, ev));
+    assert(mix->findPose(0x5555u) != nullptr);
+    assert(mix->findPose(101u) != nullptr);
+    assert(mix->findPose(bed1Id) != nullptr);
+    assert(mix->findPose(bed1Id)->value.gain == 0.0);
+
+    // Prepare reversed/expanded layout: new object 0x6666 on ch0 before
+    // existing muted bed 1 on ch1 and existing obj 101 on ch2.
+    assert(mix->prepare(resumeFrame, auSamples * 3, noFuture, resolve, fixed));
+    assert(mix->routes[0].pose != nullptr &&
+           mix->routes[0].pose->id == 0x6666u);
+    assert(mix->routes[1].pose != nullptr && mix->routes[1].pose->id == bed1Id);
+    assert(mix->routes[1].pose->value.gain == 0.0);
+    assert(mix->routes[2].pose != nullptr && mix->routes[2].pose->id == 101u);
+    ev = 0;
+    nonzero = 0;
+    assert(mix->render(resumeFrame, auSamples * 3, ev, 0, auSamples, 0,
+                       nonzero));
+    mix->finishCycle();
+    assert(allocations.load() == before);
+
+    const double expectedObjGain = std::pow(10.0, -6.0 / 20.0);
+    const std::array<float, 3> expectedWinPos{1.0f, 0.5f, -1.0f};
+    assert(mix->routes[2].slot->positioned);
+    assert(mix->routes[2].slot->position == expectedWinPos);
+    for (uint32_t i = 0; i < auSamples; i++) {
+      assert(std::fabs(mix->routes[0].slot->buffer[i] - 1.0f) < 1e-6f);
+      assert(mix->routes[1].slot->buffer[i] == 0.f);
+      assert(std::fabs(mix->routes[2].slot->buffer[i] -
+                       float(expectedObjGain)) < 1e-6f);
+    }
+  }
+
+  // 4. Full 512-pose pressure when skipFrame() invalidates routes on a layout
+  //    change (without device recovery): retained bed 0 must stay protected
+  //    from eviction during skipFrame()'s apply() and subsequent Unknown
+  //    prepare(), while dropped bed 1 becomes reclaimable.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+      memset(s.buffer, 0, auSamples * 4);
+    };
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24 || fallbackBeds, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+
+    const uint32_t bed0Id = NSP_BED_EVENT_ID_FLAG | 0u;
+    const uint32_t bed1Id = NSP_BED_EVENT_ID_FLAG | 1u;
+    std::vector<int32_t> pcm2(size_t(auSamples) * 2, 8388608);
+    uint8_t twoBeds[2]{0, 1};
+    NspEvent muteBed0{};
+    muteBed0.id = bed0Id;
+    muteBed0.sample_pos = 0;
+    muteBed0.gain_db = -128.f;
+    NspFrame frame1{pcm2.data(), twoBeds, nullptr, &muteBed0, 0, 48000,
+                    auSamples,   2,       0,       1,         0};
+
+    std::vector<NspEvent> fillEvents(SpatialMixer::maxPoses - 2);
+    for (uint32_t i = 0; i < SpatialMixer::maxPoses - 2; i++) {
+      fillEvents[i] = NspEvent{};
+      fillEvents[i].id = 6000u + i;
+      fillEvents[i].sample_pos = auSamples;
+      fillEvents[i].gain_db = 0.f;
+    }
+    NspFrame fillFrame{pcm2.data(),
+                       twoBeds,
+                       nullptr,
+                       fillEvents.data(),
+                       0,
+                       48000,
+                       auSamples,
+                       2,
+                       0,
+                       uint32_t(fillEvents.size()),
+                       0};
+
+    uint8_t changedLabels[2]{0, 24};
+    NspObject obj202[1]{{202u, 1}};
+    NspEvent newEv{};
+    newEv.id = 0x7777u;
+    newEv.sample_pos = auSamples * 2;
+    newEv.gain_db = 0.f;
+    NspFrame droppedChanged{pcm2.data(), changedLabels, obj202, &newEv, 0,
+                            48000,       auSamples,     2,      1,      1,
+                            0};
+    uint8_t unknown2[2]{255, 255};
+    NspFrame unknownC{pcm2.data(), unknown2, nullptr, nullptr, 0, 48000,
+                      auSamples,   2,        0,       0,       0};
+
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    mix->beginCycle();
+    assert(mix->prepare(frame1, 0, noFuture, resolve, fixed));
+    assert(mix->render(frame1, 0, ev, 0, auSamples, 0, nonzero));
+    mix->finishCycle();
+    mix->beginCycle();
+    ev = 0;
+    assert(mix->apply(fillFrame, ev, auSamples));
+    mix->finishCycle();
+    assert(mix->activePoseCount() == SpatialMixer::maxPoses);
+
+    uint64_t before = allocations.load();
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    ev = 0;
+    assert(mix->skipFrame(droppedChanged, auSamples * 2, ev));
+    assert(!mix->routesValid);
+    assert(mix->findPose(0x7777u) != nullptr);
+    assert(mix->findPose(bed0Id) != nullptr);
+    assert(mix->findPose(bed0Id)->value.gain == 0.0);
+    assert(mix->findPose(bed1Id) == nullptr);
+
+    assert(mix->prepare(unknownC, auSamples * 3, noFuture, resolve, fixed));
+    assert(mix->routes[0].pose != nullptr && mix->routes[0].pose->id == bed0Id);
+    assert(mix->routes[0].pose->value.gain == 0.0);
+    assert(mix->routes[1].pose != nullptr && mix->routes[1].pose->id == 202u);
+    ev = 0;
+    nonzero = 0;
+    assert(mix->render(unknownC, auSamples * 3, ev, 0, auSamples, 0, nonzero));
+    mix->finishCycle();
+    assert(allocations.load() == before);
+    for (uint32_t i = 0; i < auSamples; i++) {
+      assert(mix->routes[0].slot->buffer[i] == 0.f);
+      assert(std::fabs(mix->routes[1].slot->buffer[i] - 1.0f) < 1e-6f);
+    }
+  }
+
   puts("{\"case\":\"dropped-frame-state-continuity\",\"kernelHeapAllocations\":0,"
        "\"passed\":true}");
 }

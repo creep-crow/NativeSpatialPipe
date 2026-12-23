@@ -234,9 +234,18 @@ struct SpatialMixer {
     return false;
   }
   bool isPoseReferenced(const PoseEntry *p) const {
-    for (uint32_t ch = 0; ch < channels; ch++)
-      if (routes[ch].pose == p)
+    if (routesValid) {
+      for (uint32_t ch = 0; ch < channels; ch++)
+        if (routes[ch].pose == p)
+          return true;
+      return false;
+    }
+    for (uint32_t ch = 0; ch < channels; ch++) {
+      uint32_t poseId =
+          knownLabels[ch] == 24 ? knownIds[ch] : (NSP_BED_EVENT_ID_FLAG | ch);
+      if (p->id == poseId)
         return true;
+    }
     return false;
   }
   template <class Cleanup>
