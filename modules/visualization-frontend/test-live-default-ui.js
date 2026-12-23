@@ -10,6 +10,8 @@ const backendZig=readFileSync(new URL('../zig-scheduler/backend.zig',import.meta
 
 const schemaJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/schema.json',import.meta.url),'utf8'));
 const silenceJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/silence.json',import.meta.url),'utf8'));
+const overFullScaleJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/over-full-scale.json',import.meta.url),'utf8'));
+const historyPartial600Json=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/history-partial-600.json',import.meta.url),'utf8'));
 const layout714Json=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/layout.json',import.meta.url),'utf8'));
 const capabilitiesTemplate=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/capabilities.json',import.meta.url),'utf8'));
 const layout51Json={
@@ -101,6 +103,22 @@ class MockElement {
   select(){this.selected=true;}
   getContext(){return null;}
   querySelector(selector){
+    if(selector.startsWith('.')){
+      const cls=selector.slice(1);
+      const find=node=>{
+        for(const child of node.children??[]){
+          if(typeof child==='object'&&child){
+            const classes=(child.className||'').split(/\s+/).filter(Boolean);
+            if(classes.includes(cls)||child.classList?.contains(cls))return child;
+            const nested=find(child);
+            if(nested)return nested;
+          }
+        }
+        return null;
+      };
+      const found=find(this);
+      if(found)return found;
+    }
     if(selector==='.meter-fill')return this._meterFill??(this._meterFill=new MockElement('div'));
     if(selector==='.value')return this._valueNode??(this._valueNode=new MockElement('div'));
     return null;
@@ -206,7 +224,7 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
       if(selector==='.live-dot')return liveDot;
       if(selector==='.scene-panel')return scenePanel;
       const m=selector.match(/^\[data-channel="([^"]+)"\]$/);
-      if(m)return getEl(`channel:${m[1]}`);
+      if(m)return getEl('channels').children.find(ch=>ch?.dataset?.channel===m[1])??getEl(`channel:${m[1]}`);
       return null;
     },
     querySelectorAll(selector){
@@ -236,7 +254,7 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
 
   await import(new URL('./app.js',import.meta.url).href+`?test=${++sessionCounter}-${Date.now()}`);
   await flushMicrotasks();
-  return {getEl,sockets,cleanup};
+  return {getEl,sockets,windowButtons,cleanup};
 }
 
 function makeCaps(routeId){
@@ -449,4 +467,156 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
   }finally{session.cleanup();}
 }
 
-console.log('PASS live-default telemetry, unified / routing, replay GET probe, Zig static HEAD/query contract, consistent #connect, and generation race guards');
+// Scenario F: Per-channel peak bars, 0 dBFS clamping, clip latching, history overFullScale derivation, inspector rows, and reset.
+{
+  assert.ok(indexHtml.includes('id="clipSummary"'),'index.html includes #clipSummary badge');
+  assert.ok(indexHtml.includes('id="resetClip"'),'index.html includes #resetClip button');
+
+  const historyOverFullScale={
+    ...structuredClone(historyPartial600Json),
+    routeId:'fixture-route',
+    sessionId:'fixture-session',
+    streamEpoch:1,
+    channels:historyPartial600Json.channels.map(ch=>ch.channelId==='FL'?{...ch,samplePeak:2}:ch),
+  };
+
+  const session=await runAppSession({
+    search:'',
+    hash:'',
+    fetchHandler:async(url)=>{
+      if(url==='/replay/manifest.json')return {ok:false,status:404,json:async()=>({})};
+      if(url.endsWith('/v1/capabilities'))return {ok:true,status:200,json:async()=>makeCaps('fixture-route')};
+      if(url.endsWith('/layout'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
+      if(url.includes('/history?window=600'))return {ok:true,status:200,json:async()=>structuredClone(historyOverFullScale)};
+      if(url.endsWith('/signal-path'))return {ok:false,status:404,json:async()=>null};
+      throw new Error(`Unexpected fetch ${url}`);
+    },
+  });
+  try{
+    const ws=session.sockets[0];
+    assert.ok(ws,'live WebSocket opened');
+    const sendMsg=payload=>ws.onmessage({data:JSON.stringify(payload)});
+    const inspectorRows=()=>Object.fromEntries(
+      session.getEl('inspector').children.map(row=>[row.children[0].textContent,row.children[1].textContent]),
+    );
+    const channelNode=id=>session.getEl('channels').children.find(ch=>ch.dataset.channel===id);
+
+    sendMsg({
+      schemaVersion:'0.1.0',
+      messageType:'negotiated',
+      routeId:'fixture-route',
+      mode:'both',
+      publishRateHz:10,
+      bands:['all'],
+    });
+    sendMsg(structuredClone(overFullScaleJson));
+
+    const fl=channelNode('FL');
+    const fr=channelNode('FR');
+    assert.ok(fl.querySelector('.meter-zero-line'),'channel meter renders 0 dBFS reference line');
+    assert.equal(fl.querySelector('.meter-fill').style.height,'100%','RMS fill clamps to 100% when > 0 dBFS');
+    assert.equal(fl.querySelector('.meter-peak').hidden,false,'FL peak bar is visible');
+    assert.equal(fl.querySelector('.meter-peak').style.bottom,'100%','FL peak bar clamps to 100% at 0 dBFS');
+    assert.equal(fl.querySelector('.peak-value').textContent,'Pk +6.0 dB','FL prints exact positive peak dBFS');
+    assert.equal(fl.classList.contains('clipped'),true,'FL latches .clipped class');
+    assert.equal(fl.querySelector('.clip-badge').hidden,false,'FL reveals CLIP badge');
+    assert.equal(fl.querySelector('.channel-role').hidden,true,'FL hides role tag while CLIP badge is shown');
+    assert.equal(session.getEl('clipSummary').hidden,false,'panel clip summary badge is visible');
+    assert.equal(session.getEl('clipSummary').textContent,'1 路削波','panel clip summary counts clipped channels');
+    assert.equal(session.getEl('resetClip').disabled,false,'Reset clip button is enabled');
+
+    assert.equal(fr.querySelector('.meter-peak').hidden,true,'silent channel FR hides peak marker');
+    assert.equal(fr.classList.contains('clipped'),false,'silent channel FR is not clipped');
+    assert.equal(fr.querySelector('.peak-value').textContent,'Pk —','silent channel FR has no latched peak');
+
+    // Select FL and inspect clipping rows.
+    fl.click();
+    let rows=inspectorRows();
+    assert.equal(rows['Sample peak'],'+6.0 dBFS','inspector shows signed positive Sample peak');
+    assert.equal(rows['峰值保持'],'+6.0 dBFS','inspector shows Peak hold');
+    assert.equal(rows['削波状态'],'超过 0 dBFS','inspector shows Over 0 dBFS clipping status');
+    assert.equal(rows['削波事件'],'1','inspector shows Clip events count');
+
+    // Subsequent silent snapshot in same scope preserves prior clip latch while hiding transient peak marker.
+    const quietNext=structuredClone(silenceJson);
+    quietNext.telemetrySeq=1;
+    quietNext.sourceSequenceRange={start:5,endExclusive:10};
+    quietNext.audioSampleRange={start:2400,endExclusive:4800};
+    quietNext.sourceTimeUs=100000;
+    quietNext.publishedTimeUs=101000;
+    sendMsg(quietNext);
+
+    assert.equal(fl.querySelector('.meter-peak').hidden,true,'quiet snapshot hides live peak bar on FL');
+    assert.equal(fl.classList.contains('clipped'),true,'FL preserves .clipped latch across silent snapshot');
+    assert.equal(fl.querySelector('.peak-value').textContent,'Pk +6.0 dB','FL preserves peak-hold readout');
+    assert.equal(session.getEl('clipSummary').textContent,'1 路削波','panel clip count stays latched');
+
+    // Snapshot with sampleCount === 0 hides peak marker while preserving prior clip latch.
+    const noDataNext=structuredClone(quietNext);
+    noDataNext.telemetrySeq=2;
+    noDataNext.sourceSequenceRange={start:10,endExclusive:15};
+    noDataNext.audioSampleRange={start:4800,endExclusive:7200};
+    noDataNext.sourceTimeUs=150000;
+    noDataNext.publishedTimeUs=151000;
+    noDataNext.coverage['render-ready']={expectedSamples:2400,validSamples:0,ratio:0};
+    noDataNext.droppedBlocks['render-ready']=5;
+    noDataNext.taps['render-ready'].quality='gap';
+    noDataNext.taps['render-ready'].coverage={expectedSamples:2400,validSamples:0,ratio:0};
+    noDataNext.taps['render-ready'].droppedBlocks=5;
+    noDataNext.taps['render-ready'].snapshotComplete=false;
+    for(const ch of noDataNext.taps['render-ready'].channels){
+      ch.validDurationUs=0;
+      ch.meter={sampleCount:0,sumSquares:0,meanSquare:null,samplePeak:null,rmsDbfs:null,peakDbfs:null,silent:false,overFullScale:false};
+    }
+    sendMsg(noDataNext);
+    const center=channelNode('C');
+    assert.equal(center.querySelector('.meter-peak').hidden,true,'sampleCount === 0 hides peak marker');
+    assert.equal(center.querySelector('.value').textContent,'无数据','sampleCount === 0 shows no data');
+    assert.equal(fl.classList.contains('clipped'),true,'sampleCount === 0 preserves prior clip latch on FL');
+
+    // Click Reset clip to clear latches.
+    session.getEl('resetClip').click();
+    assert.equal(fl.classList.contains('clipped'),false,'Reset clip clears .clipped on FL');
+    assert.equal(fl.querySelector('.clip-badge').hidden,true,'Reset clip hides CLIP badge');
+    assert.equal(fl.querySelector('.channel-role').hidden,false,'Reset clip restores role tag');
+    assert.equal(fl.querySelector('.peak-value').textContent,'Pk —','Reset clip clears peak-hold readout');
+    assert.equal(session.getEl('clipSummary').hidden,true,'Reset clip hides panel clip summary');
+    assert.equal(session.getEl('resetClip').disabled,true,'Reset clip disables itself after reset');
+    rows=inspectorRows();
+    assert.equal(rows['峰值保持'],'— dBFS','inspector clears Peak hold after reset');
+    assert.equal(rows['削波状态'],'正常','inspector shows OK after reset');
+    assert.equal(rows['削波事件'],'0','inspector resets Clip events to 0');
+
+    // Re-latch clip then verify scope change (streamEpoch change) clears it.
+    const clipAgain=structuredClone(overFullScaleJson);
+    clipAgain.telemetrySeq=3;
+    clipAgain.sourceSequenceRange={start:15,endExclusive:20};
+    clipAgain.audioSampleRange={start:7200,endExclusive:9600};
+    clipAgain.sourceTimeUs=200000;
+    clipAgain.publishedTimeUs=201000;
+    sendMsg(clipAgain);
+    assert.equal(fl.classList.contains('clipped'),true,'FL re-latches on new clipping snapshot');
+
+    const newScope=structuredClone(silenceJson);
+    newScope.streamEpoch=1;
+    newScope.telemetrySeq=0;
+    sendMsg(newScope);
+    assert.equal(fl.classList.contains('clipped'),false,'scope change clears prior clip latch');
+    assert.equal(session.getEl('clipSummary').hidden,true,'scope change hides clip summary');
+
+    // History window derives peakDbfs and overFullScale from samplePeak.
+    session.windowButtons[1].click();
+    await flushMicrotasks();
+    fl.click();
+    assert.equal(fl.classList.contains('clipped'),true,'history window derives overFullScale from samplePeak > 1');
+    assert.equal(fl.querySelector('.meter-peak').hidden,false,'history window displays peak marker');
+    assert.equal(fl.querySelector('.meter-peak').style.bottom,'100%','history peak marker clamps at 100%');
+    assert.equal(fl.querySelector('.peak-value').textContent,'Pk +6.0 dB','history peak readout shows signed positive dBFS');
+    assert.equal(session.getEl('clipSummary').textContent,'1 路削波','history clip summary reflects overFullScale channels');
+    rows=inspectorRows();
+    assert.equal(rows['削波状态'],'超过 0 dBFS','inspector shows Over 0 dBFS for clipped history channel');
+    assert.equal(rows['峰值保持'],'+6.0 dBFS','inspector shows derived history Peak hold');
+  }finally{session.cleanup();}
+}
+
+console.log('PASS live-default telemetry, unified / routing, replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, and channel meter peak/clip latches');

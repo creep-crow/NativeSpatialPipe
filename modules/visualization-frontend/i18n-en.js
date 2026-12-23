@@ -1061,4 +1061,12 @@ PCM 输入端点不能与 WASAPI 输出端点相同。=PCM input endpoint cannot
 配置文件路径无效，请检查安装配置中的路径设置。=Configuration file path is invalid. Check the installation configuration path.
 配置文件路径无效=Configuration file path is invalid
 请检查安装配置中的路径设置=check the path in installation configuration
+路削波=clipped
+清除削波=Reset clip
+峰值保持=Peak hold
+削波状态=Clipping
+超过=Over
+超过 0 dBFS=Over 0 dBFS
+正常=OK
+削波事件=Clip events
 `.trim().split('\n').map(line=>{const at=line.indexOf('=');return [line.slice(0,at).trim(),line.slice(at+1).trim()];})));
