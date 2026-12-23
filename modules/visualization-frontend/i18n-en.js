@@ -1103,4 +1103,12 @@ Web API Host 返回了无效响应=Web API Host returned an invalid response
 无法连接 Web API Host。=Unable to reach Web API Host.
 请通过 FSA 的 Web 地址打开此页。=Open this page from the FSA Web address.
 无法连接 Web API Host。请通过 FSA 的 Web 地址打开此页。=Unable to reach Web API Host. Open this page from the FSA Web address.
+路削波=clipped
+清除削波=Reset clip
+峰值保持=Peak hold
+削波状态=Clipping
+超过=Over
+超过 0 dBFS=Over 0 dBFS
+正常=OK
+削波快照=Clipped snapshots
 `.trim().split('\n').map(line=>{const at=line.indexOf('=');return [line.slice(0,at).trim(),line.slice(at+1).trim()];})));
