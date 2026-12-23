@@ -1,42 +1,221 @@
 import assert from 'node:assert/strict';
-import {readFileSync,readdirSync} from 'node:fs';
+import {existsSync, readFileSync, readdirSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
-import {english} from './i18n-en.js';
-import {translate,normalizeLanguage} from './i18n.js';
+import {messages} from './i18n-messages.js';
+import {t, hasMessage, localize, normalizeLanguage, setLanguage, getLanguage} from './i18n.js';
 
-assert.equal(normalizeLanguage('zh'),'zh');
-for(const value of ['en','fr','',null,undefined])assert.equal(normalizeLanguage(value),'en');
-assert.equal(translate('配置与状态','en'),'Configuration and status');
-assert.equal(translate('配置与状态','zh'),'配置与状态');
-assert.equal(translate('输出槽 3 的设备输出通道','en'),'Output slot 3 device output channel');
-assert.equal(translate('asio:{1234} 48000 7.1.4','en'),'asio:{1234} 48000 7.1.4');
-assert.equal(translate('C → 第 2 路','en'),'C → channel 2');
-assert.equal(translate('范围 128–1920 帧，默认 480。','en'),'Range: 128–1920 frames. Default: 480.');
-assert.equal(translate('WASAPI 独占周期必须在 128 至 1920 帧之间。','en'),'WASAPI exclusive period must be between 128 and 1920 frames.');
-for(const name of ['index.html','configuration.html']){
-  const html=readFileSync(new URL(name,import.meta.url),'utf8');
-  assert.ok(html.indexOf('/ui-language.js')<html.indexOf('<body'));
-  assert.ok(html.includes('data-ui-language="pending"'));
+// 1. Language normalization
+assert.equal(normalizeLanguage('zh'), 'zh');
+assert.equal(normalizeLanguage('zh-CN'), 'zh');
+for (const value of ['en', 'en-US', 'fr', '', null, undefined]) {
+  assert.equal(normalizeLanguage(value), 'en');
 }
-const bootstrap=readFileSync(new URL('./i18n.js',import.meta.url),'utf8');
-assert.ok(!bootstrap.includes("fetch('/api/web/bootstrap'"),'Language is supplied before the body, not fetched after rendering');
 
-// Ensure every built-in UI phrase, including interpolated/error text, has an
-// English entry. A new label is added to the same page and translated here.
-const directory=fileURLToPath(new URL('.',import.meta.url));
-const literals=/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
-const missing=new Set();let count=0;
-for(const name of readdirSync(directory)){
-  if(name.startsWith('test-')||name.startsWith('i18n'))continue;
-  if(!name.endsWith('.js')&&!name.endsWith('.html'))continue;
-  const source=readFileSync(join(directory,name),{encoding:'utf8',flag:'r'});
-  let text='';
-  if(name.endsWith('.js'))text=Array.from(source.matchAll(literals),match=>match[1]??'').join('\n');
-  else if(name.endsWith('.html'))text=source.replace(/&#(x[0-9a-f]+|\d+);/gi,(_,n)=>String.fromCodePoint(n[0].toLowerCase()==='x'?parseInt(n.slice(1),16):Number(n)));
-  else continue;
-  for(const match of text.matchAll(/[\u3400-\u9fff]+/gu)){count++;if(english[match[0]]===undefined)missing.add(match[0]);}
+// 2. Catalog parity (keys and placeholders) between en and zh
+const enKeys = Object.keys(messages.en).sort();
+const zhKeys = Object.keys(messages.zh).sort();
+assert.deepEqual(enKeys, zhKeys, 'en and zh catalogs must have identical keys');
+assert.ok(enKeys.length >= 200, `Expected comprehensive message catalog, got ${enKeys.length}`);
+
+function extractPlaceholders(template) {
+  const names = new Set();
+  for (const match of template.matchAll(/\{([a-zA-Z0-9_]+)(?:,\s*plural,[^}]+(?:\{[^}]*\}[^}]*)+)?\}/g)) {
+    names.add(match[1]);
+  }
+  return [...names].sort();
 }
-assert.deepEqual([...missing],[],'Missing English phrases');
-assert.ok(count>=709,`Scanned ${count} phrase occurrences`);
-console.log(`PASS inherited language, English fallback, interpolation, and ${Object.keys(english).length} UI phrases`);
+
+for (const key of enKeys) {
+  const enVal = messages.en[key];
+  const zhVal = messages.zh[key];
+  assert.equal(typeof enVal, 'string', `${key} (en) must be string`);
+  assert.equal(typeof zhVal, 'string', `${key} (zh) must be string`);
+  assert.ok(enVal.length > 0, `${key} (en) must be non-empty`);
+  assert.ok(zhVal.length > 0, `${key} (zh) must be non-empty`);
+  assert.deepEqual(
+    extractPlaceholders(enVal),
+    extractPlaceholders(zhVal),
+    `Placeholder mismatch for key ${key}`,
+  );
+  assert.equal(hasMessage(key), true);
+}
+assert.equal(hasMessage('nonexistent.key'), false);
+
+// 3. Plural formatting and parameterized templates
+assert.equal(t('app.channel.caption', {count: 1}, 'en'), '1 channel · Fixed color scale');
+assert.equal(t('app.channel.caption', {count: 12}, 'en'), '12 channels · Fixed color scale');
+assert.equal(t('app.channel.caption', {count: 12}, 'zh'), '12 声道 · 固定色标');
+assert.ok(t('app.channel.historyCoverage', {percent: '100.00', seconds: 1}, 'en').includes('1 second'));
+assert.ok(t('app.channel.historyCoverage', {percent: '100.00', seconds: 2}, 'en').includes('2 seconds'));
+assert.equal(t('config.runtime.layoutValue', {layout: '7.1.4', count: 1}, 'en'), '7.1.4 · 1 channel');
+assert.equal(t('config.runtime.layoutValue', {layout: '7.1.4', count: 12}, 'en'), '7.1.4 · 12 channels');
+
+// 4. Keyed template rendering across EN and ZH
+assert.equal(t('config.brandTitle', {}, 'en'), 'Configuration and status');
+assert.equal(t('config.brandTitle', {}, 'zh'), '配置与状态');
+assert.equal(t('config.field.slotDeviceChannel', {slot: 3}, 'en'), 'Output slot 3 device output channel');
+assert.equal(t('config.route.outputItem', {channel: 'C', number: 2}, 'en'), 'C → Channel 2');
+assert.equal(t('config.route.outputItem', {channel: 'C', number: 2}, 'zh'), 'C → 第 2 路');
+assert.equal(t('config.note.wasapiPeriod', {}, 'en'), 'Range: 128–1920 frames. Default: 480.');
+assert.equal(t('app.object.identity', {slot: 3, generation: 7}, 'en'), 'Slot 3 / Generation 7');
+assert.equal(t('app.object.identity', {slot: 3, generation: 7}, 'zh'), '槽位 3 / 代次 7');
+assert.equal(t('app.channel.tooltip', {channel: 'FL'}, 'en'), 'Select FL channel');
+assert.equal(t('app.channel.tooltip', {channel: 'FL'}, 'zh'), '选择 FL 声道');
+assert.equal(
+  t('app.error.capabilitiesFailed', {}, 'en'),
+  'Unable to read capabilities; check the service and CORS configuration',
+);
+assert.equal(
+  t('config.error.bootstrapHost', {error: 'Failed to fetch'}, 'en'),
+  'Unable to connect to Web API Host: Failed to fetch. Open this page using the Web address from FSA.',
+);
+assert.equal(
+  t('config.result.liveApplied', {}, 'en'),
+  'Applied live to the active session (0 dropped frames).',
+);
+
+// Route preview separator and whitespace check
+const enPreview = t('config.route.preview', {
+  order: 'L → R',
+  output: [
+    t('config.route.outputItem', {channel: 'L', number: 1}, 'en'),
+    t('config.route.outputItem', {channel: 'R', number: 2}, 'en'),
+  ].join(t('config.route.separator', {}, 'en')),
+}, 'en');
+assert.equal(enPreview, 'Channel order: L → R\nDevice output: L → Channel 1 | R → Channel 2');
+
+const zhPreview = t('config.route.preview', {
+  order: 'L → R',
+  output: [
+    t('config.route.outputItem', {channel: 'L', number: 1}, 'zh'),
+    t('config.route.outputItem', {channel: 'R', number: 2}, 'zh'),
+  ].join(t('config.route.separator', {}, 'zh')),
+}, 'zh');
+assert.equal(zhPreview, '声道排列：L → R\n设备输出：L → 第 1 路 ｜ R → 第 2 路');
+
+// Chinese unknown-session revision status must not have duplicate middle dot
+assert.equal(t('config.sync.runningUnknown', {}, 'zh'), '会话运行中 · 当前会话修订未知');
+assert.ok(!t('config.sync.runningUnknown', {}, 'zh').includes('· ·'));
+
+// Per-channel peak/clip latch labels (#58)
+assert.equal(t('app.channel.clipSummary', {count: 1}, 'en'), '1 clipped');
+assert.equal(t('app.channel.clipSummary', {count: 1}, 'zh'), '1 路削波');
+assert.equal(t('app.channel.resetClip', {}, 'en'), 'Reset clip');
+assert.equal(t('app.channel.resetClip', {}, 'zh'), '清除削波');
+assert.equal(t('app.inspector.peakHold', {}, 'en'), 'Peak hold');
+assert.equal(t('app.inspector.peakHold', {}, 'zh'), '峰值保持');
+assert.equal(t('app.inspector.clippingStatus', {}, 'en'), 'Clipping');
+assert.equal(t('app.inspector.clippingStatus', {}, 'zh'), '削波状态');
+assert.equal(t('app.inspector.clippingOver', {}, 'en'), 'Over 0 dBFS');
+assert.equal(t('app.inspector.clippingOver', {}, 'zh'), '超过 0 dBFS');
+assert.equal(t('app.inspector.clippingOk', {}, 'en'), 'OK');
+assert.equal(t('app.inspector.clippingOk', {}, 'zh'), '正常');
+assert.equal(t('app.inspector.clipSnapshots', {}, 'en'), 'Clipped snapshots');
+assert.equal(t('app.inspector.clipSnapshots', {}, 'zh'), '削波快照');
+assert.equal(t('common.unavailable', {}, 'en'), 'Unavailable');
+assert.equal(t('common.unavailable', {}, 'zh'), '不可用');
+
+// 5. Active language switching via setLanguage/getLanguage
+const previousLanguage = getLanguage();
+setLanguage('zh');
+assert.equal(getLanguage(), 'zh');
+assert.equal(t('config.brandTitle'), '配置与状态');
+setLanguage('en');
+assert.equal(getLanguage(), 'en');
+assert.equal(t('config.brandTitle'), 'Configuration and status');
+setLanguage(previousLanguage);
+
+// 6. DOM localize() binding check
+const makeNode = (attrs = {}) => ({
+  attrs: {...attrs},
+  textContent: '',
+  getAttribute(name) { return this.attrs[name] ?? null; },
+  setAttribute(name, value) { this.attrs[name] = String(value); },
+  hasAttribute(name) { return Object.hasOwn(this.attrs, name); },
+  closest(selector) {
+    if (selector.includes('[data-i18n-preserve]') && this.hasAttribute('data-i18n-preserve')) return this;
+    return null;
+  },
+  querySelectorAll() { return []; },
+});
+
+const textNode = makeNode({'data-i18n': 'app.channel.caption', 'data-i18n-params': '{"count":12}'});
+const attrNode = makeNode({'data-i18n-attr': 'title:app.action.resetTitle;aria-label:app.navModesAria'});
+const preservedNode = makeNode({'data-i18n': 'config.brandTitle', 'data-i18n-preserve': ''});
+preservedNode.textContent = 'asio:{1234} 48000 7.1.4';
+const root = {
+  querySelectorAll(selector) {
+    if (selector === '[data-i18n]') return [textNode, preservedNode];
+    if (selector === '[data-i18n-attr]') return [attrNode];
+    return [];
+  },
+};
+localize(root, 'en');
+assert.equal(textNode.textContent, '12 channels · Fixed color scale');
+assert.equal(attrNode.attrs.title, 'Press R or 0 while the canvas is focused to reset the view');
+assert.equal(attrNode.attrs['aria-label'], 'Visualization mode');
+assert.equal(preservedNode.textContent, 'asio:{1234} 48000 7.1.4');
+
+// 7. Single language authority and removal of MutationObserver / regex fallback
+for (const name of ['index.html', 'configuration.html']) {
+  const html = readFileSync(new URL(name, import.meta.url), 'utf8');
+  assert.ok(html.indexOf('/ui-language.js') < html.indexOf('<body'), `${name} must load /ui-language.js before <body>`);
+  assert.ok(html.includes('data-ui-language="pending"'), `${name} must declare data-ui-language="pending"`);
+}
+
+const i18nSource = readFileSync(new URL('./i18n.js', import.meta.url), 'utf8');
+assert.ok(!i18nSource.includes("fetch('/api/web/bootstrap'"), 'Language is supplied before the body, not fetched after rendering');
+assert.ok(!i18nSource.includes('MutationObserver'), 'i18n.js must not use MutationObserver DOM rewriting');
+assert.ok(!i18nSource.includes('\\u3400-\\u9fff'), 'i18n.js must not use CJK regex chunk replacement');
+assert.equal(existsSync(new URL('./i18n-en.js', import.meta.url)), false, 'Legacy i18n-en.js must be removed');
+
+// 8. Static audit: every t('key'), data-i18n, and data-i18n-attr key exists in both catalogs,
+//    and no hardcoded CJK remains in runtime JS modules outside i18n-messages.js.
+const directory = fileURLToPath(new URL('.', import.meta.url));
+const missingKeys = new Set();
+const strayCjk = [];
+let keyRefs = 0;
+
+for (const name of readdirSync(directory)) {
+  if (name.startsWith('test-') || name === 'i18n-messages.js') continue;
+  if (!name.endsWith('.js') && !name.endsWith('.html')) continue;
+  const source = readFileSync(join(directory, name), 'utf8');
+  if (name.endsWith('.js')) {
+    for (const match of source.matchAll(/\bt\(\s*['"]([a-zA-Z0-9._-]+)['"]/g)) {
+      keyRefs++;
+      const key = match[1];
+      if (!Object.hasOwn(messages.en, key) || !Object.hasOwn(messages.zh, key)) {
+        missingKeys.add(`${name}:${key}`);
+      }
+    }
+    if (/[\u3400-\u9fff]/.test(source)) {
+      strayCjk.push(name);
+    }
+  } else if (name.endsWith('.html')) {
+    for (const match of source.matchAll(/data-i18n="([^"]+)"/g)) {
+      keyRefs++;
+      const key = match[1];
+      if (!Object.hasOwn(messages.en, key) || !Object.hasOwn(messages.zh, key)) {
+        missingKeys.add(`${name}:${key}`);
+      }
+    }
+    for (const match of source.matchAll(/data-i18n-attr="([^"]+)"/g)) {
+      for (const pair of match[1].split(';')) {
+        const idx = pair.indexOf(':');
+        if (idx <= 0) continue;
+        keyRefs++;
+        const key = pair.slice(idx + 1).trim();
+        if (!Object.hasOwn(messages.en, key) || !Object.hasOwn(messages.zh, key)) {
+          missingKeys.add(`${name}:${key}`);
+        }
+      }
+    }
+  }
+}
+
+assert.deepEqual([...missingKeys], [], 'Found undefined i18n keys in frontend sources');
+assert.deepEqual(strayCjk, [], 'Found hardcoded CJK characters in runtime JS files');
+assert.ok(keyRefs >= 200, `Expected >=200 keyed references, scanned ${keyRefs}`);
+
+console.log(`PASS keyed i18n: ${enKeys.length} paired keys, ${keyRefs} references, plural & placeholder parity verified`);

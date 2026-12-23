@@ -14,6 +14,14 @@ typedef enum {
     TXT_CAPTURE_LAYOUT, TXT_CAPTURE_LAYOUT_IMPORT, TXT_CAPTURE_LAYOUT_UPDATED,
     TXT_CAPTURE_LAYOUT_FAILED,
     TXT_WEB_UI, TXT_WEB_CONFIG, TXT_WEB_START_FAILED, TXT_WEB_TIMEOUT, TXT_TRAY_WEB_HINT,
+    TXT_ATMOS_HEADPHONES, TXT_ATMOS_SPEAKERS, TXT_ATMOS_HT,
+    TXT_DTS_HEADPHONES, TXT_DTS_ULTRA, TXT_DTS_HT,
+    TXT_HT_SUPPORT, TXT_NS_EXTREME, TXT_NSP_LOCK, TXT_SUBMENU_ADVANCED,
+    TXT_EXIT_STOPPING_NSP, TXT_EXIT_WAITING_EDID, TXT_EXIT_AWAITING_STOP,
+    TXT_EDID_WRITING, TXT_NSP_LOCK_SELECT_FIRST, TXT_NSP_FRONTEND_VERIFIED,
+    TXT_NSP_STARTING_STOPPING, TXT_NSP_UNKNOWN_FAULT, TXT_NSP_STOPPING_SWITCH,
+    TXT_NSP_EMERGENCY_FAILED,
+    TXT_EDID_VERIFIED_NOTICE, TXT_EDID_FAILED_NOTICE,
     TXT_COUNT
 } FSA_Text;
 
@@ -58,6 +66,28 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Unable to start the local Web UI host. Audio mode switching remains available. See the FSA log for details.",L"\u65e0\u6cd5\u542f\u52a8\u672c\u5730\u7f51\u9875\u754c\u9762\u5bbf\u4e3b\u3002\u97f3\u9891\u6a21\u5f0f\u5207\u6362\u4ecd\u53ef\u6b63\u5e38\u4f7f\u7528\uff0c\u8bf7\u67e5\u770b FSA \u65e5\u5fd7\u4e86\u89e3\u8be6\u60c5\u3002"}
         ,{L"The local Web UI host did not respond on 127.0.0.1:8767 in time. Audio mode switching remains available. See the FSA log for details.",L"\u672c\u5730\u7f51\u9875\u754c\u9762\u5bbf\u4e3b\u672a\u5728\u89c4\u5b9a\u65f6\u95f4\u5185\u54cd\u5e94 127.0.0.1:8767\u3002\u97f3\u9891\u6a21\u5f0f\u5207\u6362\u4ecd\u53ef\u6b63\u5e38\u4f7f\u7528\uff0c\u8bf7\u67e5\u770b FSA \u65e5\u5fd7\u4e86\u89e3\u8be6\u60c5\u3002"}
         ,{L"Web UI: 127.0.0.1:8767",L"\u7f51\u9875\u754c\u9762: 127.0.0.1:8767"}
+        ,{L"Dolby Atmos (Headphones)",L"Dolby Atmos\uff08\u8033\u673a\uff09"}
+        ,{L"Dolby Atmos (Speakers)",L"Dolby Atmos\uff08\u626c\u58f0\u5668\uff09"}
+        ,{L"Dolby Atmos (Home Theater)",L"Dolby Atmos\uff08\u5bb6\u5ead\u5f71\u9662\uff09"}
+        ,{L"DTS Headphone:X",L"DTS Headphone:X"}
+        ,{L"DTS:X Ultra",L"DTS:X Ultra"}
+        ,{L"DTS:X (Home Theater)",L"DTS:X\uff08\u5bb6\u5ead\u5f71\u9662\uff09"}
+        ,{L"HT Support",L"HT \u652f\u6301"}
+        ,{L"NS Extreme",L"NS \u6269\u5c55"}
+        ,{L"NSp Lock",L"NSp \u9501\u5b9a"}
+        ,{L"Final Spatial Audio Advanced",L"Final Spatial Audio \u9ad8\u7ea7"}
+        ,{L"Stopping NSp and verifying exit...",L"\u6b63\u5728\u505c\u6b62 NSp \u5e76\u9a8c\u8bc1\u9000\u51fa\u2026"}
+        ,{L"Waiting for EDID operation before exit",L"\u7b49\u5f85 EDID \u64cd\u4f5c\u5b8c\u6210\u540e\u9000\u51fa"}
+        ,{L"Exit awaiting stop verification; emergency stop remains available",L"\u9000\u51fa\u7b49\u5f85\u505c\u6b62\u9a8c\u8bc1\uff1b\u53ef\u91cd\u8bd5\u6025\u505c\uff0c\u6258\u76d8\u4ecd\u53ef\u64cd\u4f5c"}
+        ,{L"Writing EDID and reloading the display driver",L"\u6b63\u5728\u5199\u5165 EDID \u5e76\u91cd\u8f7d\u663e\u793a\u9a71\u52a8"}
+        ,{L"NSp Lock: select an active spatial format first",L"NSp \u9501\u5b9a\uff1a\u8bf7\u5148\u9009\u62e9\u6d3b\u52a8\u7684\u7a7a\u95f4\u97f3\u9891\u683c\u5f0f"}
+        ,{L"NSp frontend: verified",L"NSp \u524d\u7aef\uff1a\u5df2\u9a8c\u8bc1"}
+        ,{L"NSp: starting / stopping",L"NSp\uff1a\u6b63\u5728\u542f\u52a8 / \u505c\u6b62"}
+        ,{L"NSp: unknown / fault locked",L"NSp\uff1a\u672a\u77e5 / \u6545\u969c\u9501\u5b9a"}
+        ,{L"NSp: stopping before audio mode switch",L"NSp\uff1a\u5207\u6362\u97f3\u9891\u6a21\u5f0f\u524d\u6b63\u5728\u505c\u6b62"}
+        ,{L"Sonic NSp: emergency dispatch failed",L"Sonic NSp\uff1a\u6025\u505c\u6d3e\u53d1\u5931\u8d25"}
+        ,{L"HT capability verified. The menu has been refreshed.",L"HT \u80fd\u529b\u56de\u9a8c\u901a\u8fc7\uff0c\u83dc\u5355\u5df2\u5237\u65b0\u3002"}
+        ,{L"EDID initialization did not verify. See result.json at the path in the FSA log; any applied transaction is retained.",L"EDID \u521d\u59cb\u5316\u672a\u901a\u8fc7\u3002\u8bf7\u67e5\u770b FSA \u65e5\u5fd7\u6307\u5411\u7684 result.json\uff1b\u82e5\u5df2\u5199\u5165\uff0c\u4e8b\u52a1\u4e0e\u6062\u590d\u8bb0\u5f55\u4f1a\u4fdd\u7559\u3002"}
     };
     if((unsigned)id>=TXT_COUNT) return L"";
     return strings[id][language==FSA_ZH?FSA_ZH:FSA_EN];

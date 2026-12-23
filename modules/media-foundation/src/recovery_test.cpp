@@ -1658,6 +1658,362 @@ static void testDeviceRecoveryClockJumpDroppedFrameDrcAndLayout() {
          (unsigned long long)submit->deviceRecoveries.load());
 }
 
+// --- Test 10: Fully skipped & partially rendered NEW_SEGMENT openers across
+// device recovery ---
+static void testDeviceRecoveryNewSegmentOpenerSkippedAndPartiallyRendered() {
+  constexpr UINT32 kAuSamples = 40;
+  auto samplesTo100ns = [](UINT64 samples) -> LONGLONG {
+    return LONGLONG((samples * 10000000ULL + kRate - 1) / kRate);
+  };
+  auto makeStereoPcm = [](UINT32 n) {
+    std::vector<int32_t> pcm(size_t(n) * 2);
+    for (UINT32 i = 0; i < n; i++) {
+      pcm[size_t(i) * 2 + 0] = 2097152; // 0.25f
+      pcm[size_t(i) * 2 + 1] = 4194304; // 0.50f
+    }
+    return pcm;
+  };
+
+  // Part A: Fully skipped NEW_SEGMENT [255, 255] opener across device recovery
+  // + clock jump must arm pendingSegmentBoundary, preserve DRC ramp, and
+  // resolve [FL, FR] via queued declaration lookahead on the next [255, 255].
+  {
+    Decoder decoder;
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(decoder, decCtx);
+
+    MockAudioHarness harness;
+    harness.periodFrames.store(kAuSamples);
+    harness.staticMask.store(AudioObjectType_FrontLeft |
+                             AudioObjectType_FrontRight);
+    auto submit = std::make_unique<SpatialSubmitter>(
+        decoder, std::shared_ptr<ProgressSignal>{}, true);
+    submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+      *out = new MockDeviceEnumerator(&harness);
+      return S_OK;
+    };
+
+    auto *clock = new MockClock();
+    assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+    assert(harness.activations.load() == 1);
+
+    // Frame 0 (0..39): [FL, muted Object #10], DRC 1.0.
+    auto f0 = std::make_unique<SyntheticFrameData>();
+    f0->start = 0;
+    f0->pts = 0;
+    f0->pcm = makeStereoPcm(kAuSamples);
+    f0->labels = {0, 24};
+    f0->objects = {{10u, 1u}};
+    NspEvent muteObj{};
+    muteObj.id = 10u;
+    muteObj.flags = 1u;
+    muteObj.sample_pos = 0;
+    muteObj.pos[0] = 0.5;
+    muteObj.pos[1] = 1.0;
+    muteObj.pos[2] = 0.0;
+    muteObj.gain_db = -128.f;
+    muteObj.ramp = 0;
+    f0->events = {muteObj};
+    f0->loudness = {1.0f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
+    f0->view = {f0->pcm.data(),
+                f0->labels.data(),
+                f0->objects.data(),
+                f0->events.data(),
+                f0->pts,
+                kRate,
+                kAuSamples,
+                2u,
+                UINT32(f0->objects.size()),
+                UINT32(f0->events.size()),
+                0u};
+    NspFrame v0 = f0->view;
+    decCtx->frames.push_back(std::move(f0));
+    assert(submit->enqueue(v0) == S_OK);
+
+    // Frame 1 (40..79): NEW_SEGMENT [255, 255] opener with DRC ramp to 0.5,
+    // fully skipped during device recovery backoff.
+    auto f1 = std::make_unique<SyntheticFrameData>();
+    f1->start = kAuSamples;
+    f1->pts = samplesTo100ns(kAuSamples);
+    f1->pcm = makeStereoPcm(kAuSamples);
+    f1->labels = {255, 255};
+    f1->loudness = {0.5f, kAuSamples, NSP_DIALOGUE_LEVEL_NONE, 0};
+    f1->view = {f1->pcm.data(),
+                f1->labels.data(),
+                nullptr,
+                nullptr,
+                f1->pts,
+                kRate,
+                kAuSamples,
+                2u,
+                0u,
+                0u,
+                NSP_FRAME_FLAG_NEW_SEGMENT};
+    NspFrame v1 = f1->view;
+    decCtx->frames.push_back(std::move(f1));
+    assert(submit->enqueue(v1) == S_OK);
+
+    // Frame 2 (80..119): playable [255, 255] with DRC ramp back to 1.0.
+    auto f2 = std::make_unique<SyntheticFrameData>();
+    f2->start = kAuSamples * 2;
+    f2->pts = samplesTo100ns(kAuSamples * 2);
+    f2->pcm = makeStereoPcm(kAuSamples);
+    f2->labels = {255, 255};
+    f2->loudness = {1.0f, kAuSamples, NSP_DIALOGUE_LEVEL_NONE, 0};
+    f2->view = {f2->pcm.data(), f2->labels.data(), nullptr, nullptr, f2->pts,
+                kRate,          kAuSamples,        2u,      0u,      0u,
+                0u};
+    NspFrame v2 = f2->view;
+    decCtx->frames.push_back(std::move(f2));
+    assert(submit->enqueue(v2) == S_OK);
+
+    // Frame 3 (120..159): queued complete [FL, FR] declaration for lookahead.
+    auto f3 = std::make_unique<SyntheticFrameData>();
+    f3->start = kAuSamples * 3;
+    f3->pts = samplesTo100ns(kAuSamples * 3);
+    f3->pcm = makeStereoPcm(kAuSamples);
+    f3->labels = {0, 1};
+    f3->loudness = {1.0f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
+    f3->view = {f3->pcm.data(), f3->labels.data(), nullptr, nullptr, f3->pts,
+                kRate,          kAuSamples,        2u,      0u,      0u,
+                0u};
+    NspFrame v3 = f3->view;
+    decCtx->frames.push_back(std::move(f3));
+    assert(submit->enqueue(v3) == S_OK);
+
+    // Cycle 0: render Frame 0 ([FL, muted Object #10]).
+    clock->time100ns.store(0);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    assert(harness.liveObjects.load() == 2);
+
+    // Invalidate before Frame 1 and wait for recovery.
+    harness.injectInvalidateOnBegin.store(true);
+    auto t0 = std::chrono::steady_clock::now();
+    clock->time100ns.store(samplesTo100ns(kAuSamples));
+    harness.triggerCycle();
+    while (harness.activations.load() < 2) {
+      assert(std::chrono::steady_clock::now() - t0 <
+             std::chrono::milliseconds(500));
+      Sleep(5);
+    }
+    assert(submit->error.load() == S_OK);
+    assert(submit->deviceRecoveries.load() == 1);
+
+    // Clock jumps past Frame 1 (sample 80): Frame 1 is skipped as late,
+    // Frame 2 resolves [FL, FR] via Frame 3 lookahead with DRC starting at 0.5.
+    clock->time100ns.store(samplesTo100ns(kAuSamples * 2));
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    assert(submit->error.load() == S_OK);
+    assert(submit->lateFramesDropped.load() == 1);
+
+    std::vector<MockAudioHarness::CapturedObject> snap;
+    {
+      std::lock_guard g(harness.objectLock);
+      snap = harness.lastCycleObjects;
+    }
+    assert(snap.size() == 2);
+    bool sawFl = false, sawFr = false;
+    for (const auto &obj : snap) {
+      assert(obj.samples.size() == kAuSamples);
+      if (obj.type == AudioObjectType_FrontLeft) {
+        sawFl = true;
+        for (UINT32 i = 0; i < kAuSamples; i++) {
+          double drc = 0.5 + (1.0 - 0.5) * (double(i) / double(kAuSamples));
+          assert(std::fabs(obj.samples[i] - float(0.25 * drc)) < 1e-5f);
+        }
+      } else if (obj.type == AudioObjectType_FrontRight) {
+        sawFr = true;
+        for (UINT32 i = 0; i < kAuSamples; i++) {
+          double drc = 0.5 + (1.0 - 0.5) * (double(i) / double(kAuSamples));
+          assert(std::fabs(obj.samples[i] - float(0.50 * drc)) < 1e-5f);
+        }
+      }
+    }
+    assert(sawFl && sawFr);
+
+    submit->stop();
+    clock->Release();
+    decoder.close();
+    assert(harness.liveObjects.load() == 0);
+    assert(harness.objectsCreated.load() == harness.objectsReleased.load());
+  }
+
+  // Part B: Partially rendered NEW_SEGMENT [255, 255] opener across device
+  // recovery + clock jump past its remainder must NOT re-arm
+  // pendingSegmentBoundary or increment lateFramesDropped, so the next
+  // [255, 255] frame with empty lookahead rebuilds [FL, FR] cleanly.
+  {
+    Decoder decoder;
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(decoder, decCtx);
+
+    MockAudioHarness harness;
+    harness.periodFrames.store(kAuSamples / 2); // 20 samples per cycle
+    harness.staticMask.store(AudioObjectType_FrontLeft |
+                             AudioObjectType_FrontRight);
+    auto submit = std::make_unique<SpatialSubmitter>(
+        decoder, std::shared_ptr<ProgressSignal>{}, false);
+    submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+      *out = new MockDeviceEnumerator(&harness);
+      return S_OK;
+    };
+
+    auto *clock = new MockClock();
+    assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+    assert(harness.activations.load() == 1);
+
+    // Frame 0 (0..39): [FL, muted Object #10].
+    auto f0 = std::make_unique<SyntheticFrameData>();
+    f0->start = 0;
+    f0->pts = 0;
+    f0->pcm = makeStereoPcm(kAuSamples);
+    f0->labels = {0, 24};
+    f0->objects = {{10u, 1u}};
+    NspEvent muteObj{};
+    muteObj.id = 10u;
+    muteObj.flags = 1u;
+    muteObj.sample_pos = 0;
+    muteObj.pos[0] = 0.5;
+    muteObj.pos[1] = 1.0;
+    muteObj.pos[2] = 0.0;
+    muteObj.gain_db = -128.f;
+    muteObj.ramp = 0;
+    f0->events = {muteObj};
+    f0->view = {f0->pcm.data(),
+                f0->labels.data(),
+                f0->objects.data(),
+                f0->events.data(),
+                f0->pts,
+                kRate,
+                kAuSamples,
+                2u,
+                UINT32(f0->objects.size()),
+                UINT32(f0->events.size()),
+                0u};
+    NspFrame v0 = f0->view;
+    decCtx->frames.push_back(std::move(f0));
+    assert(submit->enqueue(v0) == S_OK);
+
+    // Frame 1 (40..79): NEW_SEGMENT [255, 255] opener.
+    auto f1 = std::make_unique<SyntheticFrameData>();
+    f1->start = kAuSamples;
+    f1->pts = samplesTo100ns(kAuSamples);
+    f1->pcm = makeStereoPcm(kAuSamples);
+    f1->labels = {255, 255};
+    f1->view = {f1->pcm.data(),
+                f1->labels.data(),
+                nullptr,
+                nullptr,
+                f1->pts,
+                kRate,
+                kAuSamples,
+                2u,
+                0u,
+                0u,
+                NSP_FRAME_FLAG_NEW_SEGMENT};
+    NspFrame v1 = f1->view;
+    decCtx->frames.push_back(std::move(f1));
+    assert(submit->enqueue(v1) == S_OK);
+
+    // Frame 2 (80..119): [255, 255] continuation rendered immediately after
+    // Frame 1's remainder is skipped across device recovery.
+    auto f2 = std::make_unique<SyntheticFrameData>();
+    f2->start = kAuSamples * 2;
+    f2->pts = samplesTo100ns(kAuSamples * 2);
+    f2->pcm = makeStereoPcm(kAuSamples);
+    f2->labels = {255, 255};
+    f2->view = {f2->pcm.data(), f2->labels.data(), nullptr, nullptr, f2->pts,
+                kRate,          kAuSamples,        2u,      0u,      0u,
+                0u};
+    NspFrame v2 = f2->view;
+    decCtx->frames.push_back(std::move(f2));
+    assert(submit->enqueue(v2) == S_OK);
+
+    // Frame 3 (120..159): complete [FL, FR] declaration used for Frame 1
+    // lookahead in Cycle 2.
+    auto f3 = std::make_unique<SyntheticFrameData>();
+    f3->start = kAuSamples * 3;
+    f3->pts = samplesTo100ns(kAuSamples * 3);
+    f3->pcm = makeStereoPcm(kAuSamples);
+    f3->labels = {0, 1};
+    f3->view = {f3->pcm.data(), f3->labels.data(), nullptr, nullptr, f3->pts,
+                kRate,          kAuSamples,        2u,      0u,      0u,
+                0u};
+    NspFrame v3 = f3->view;
+    decCtx->frames.push_back(std::move(f3));
+    assert(submit->enqueue(v3) == S_OK);
+
+    // Cycles 0..1: render Frame 0 (0..19, 20..39).
+    clock->time100ns.store(0);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    clock->time100ns.store(samplesTo100ns(kAuSamples / 2));
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+
+    // Cycle 2: partially render Frame 1 (40..59 -> activeRendered becomes true,
+    // lookahead resolves [FL, FR] from Frame 3).
+    clock->time100ns.store(samplesTo100ns(kAuSamples));
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+
+    // Invalidate mid-Frame 1 before samples 60..79.
+    harness.injectInvalidateOnBegin.store(true);
+    auto t0 = std::chrono::steady_clock::now();
+    clock->time100ns.store(samplesTo100ns(kAuSamples + kAuSamples / 2));
+    harness.triggerCycle();
+    while (harness.activations.load() < 2) {
+      assert(std::chrono::steady_clock::now() - t0 <
+             std::chrono::milliseconds(500));
+      Sleep(5);
+    }
+    assert(submit->error.load() == S_OK);
+    assert(submit->deviceRecoveries.load() == 1);
+
+    // Clock jumps to sample 80 (past Frame 1 remainder 60..79):
+    // Frame 1 retires with activeRendered=true (lateFramesDropped stays 0 and
+    // pendingSegmentBoundary is not re-armed); Frame 2 ([255, 255]) rebuilds
+    // [FL, FR] cleanly.
+    clock->time100ns.store(samplesTo100ns(kAuSamples * 2));
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    assert(submit->error.load() == S_OK);
+    assert(submit->lateFramesDropped.load() == 0);
+
+    std::vector<MockAudioHarness::CapturedObject> snap;
+    {
+      std::lock_guard g(harness.objectLock);
+      snap = harness.lastCycleObjects;
+    }
+    assert(snap.size() == 2);
+    bool sawFl = false, sawFr = false;
+    for (const auto &obj : snap) {
+      assert(obj.samples.size() == kAuSamples / 2);
+      if (obj.type == AudioObjectType_FrontLeft) {
+        sawFl = true;
+        for (float v : obj.samples)
+          assert(std::fabs(v - 0.25f) < 1e-5f);
+      } else if (obj.type == AudioObjectType_FrontRight) {
+        sawFr = true;
+        for (float v : obj.samples)
+          assert(std::fabs(v - 0.50f) < 1e-5f);
+      }
+    }
+    assert(sawFl && sawFr);
+
+    submit->stop();
+    clock->Release();
+    decoder.close();
+    assert(harness.liveObjects.load() == 0);
+    assert(harness.objectsCreated.load() == harness.objectsReleased.load());
+  }
+
+  puts("{\"test\":\"deviceRecoveryNewSegmentOpenerSkippedAndPartiallyRendered\""
+       ",\"passed\":true}");
+}
+
 } // namespace
 
 int main() {
@@ -1673,6 +2029,7 @@ int main() {
   testDeviceRecoveryPreservesOamdAndDrc();
   testDeviceRecoveryTrueHdUnknownLabelAndChangedMask();
   testDeviceRecoveryClockJumpDroppedFrameDrcAndLayout();
+  testDeviceRecoveryNewSegmentOpenerSkippedAndPartiallyRendered();
   MFShutdown();
   CoUninitialize();
   puts("{\"allRecoveryTestsPassed\":true}");

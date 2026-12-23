@@ -4,12 +4,14 @@
 typedef struct NspDecoder NspDecoder;
 typedef struct NspOwnedFrame NspOwnedFrame;
 #define NSP_BED_EVENT_ID_FLAG 0x80000000u
+#define NSP_FRAME_FLAG_NEW_SEGMENT 1u
 #define NSP_DIALOGUE_LEVEL_NONE INT32_MIN
 #define NSP_DRC_MODE_OFF 0u
 #define NSP_DRC_MODE_STANDARD 1u
 #define NSP_DRC_MODE_HEAVY 2u
 typedef struct {uint32_t id,channel;} NspObject;
 typedef struct {uint32_t id,flags;uint64_t sample_pos;double pos[3],size[3];float gain_db;uint32_t ramp;} NspEvent;
+// reserved bit 0: NSP_FRAME_FLAG_NEW_SEGMENT (set when a new stream segment begins).
 typedef struct {const int32_t* pcm;const uint8_t* labels;const NspObject* objects;const NspEvent* events;int64_t pts;uint32_t rate,samples,channels,object_count,event_count,reserved;} NspFrame;
 // dialogue_level is exposed as pass-through metadata only and does not change mixer gain.
 typedef struct {float drc_gain;uint32_t drc_ramp_duration;int32_t dialogue_level;uint32_t reserved;} NspFrameLoudness;

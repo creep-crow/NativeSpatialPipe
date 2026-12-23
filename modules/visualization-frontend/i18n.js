@@ -1,53 +1,104 @@
-import {english} from './i18n-en.js';
+import {messages} from './i18n-messages.js';
 
 // The host receives FSA's resolved language. There is one language authority;
-// no browser preference, saved override or language-selector UI is used.
-let language='en';
-export function normalizeLanguage(value){return value==='zh'?'zh':'en';}
-export function translate(text,locale=language){
-  if(normalizeLanguage(locale)==='zh'||typeof text!=='string')return text;
-  const exact=english[text.trim()];
-  return (exact??text.replace(/第\s*(\d+)\s*路/gu,'channel $1').replace(/[\u3400-\u9fff]+/gu,phrase=>english[phrase]===undefined?phrase:` ${english[phrase]} `))
-    .replace(/[：，、。；（）？]/gu,ch=>({'：':': ','，':', ','、':', ','。':'. ','；':'; ','（':'(','）':')','？':'?'}[ch]))
-    .replace(/[ \t]+/g,' ').replace(/\s+([,.;:!?])/g,'$1').replace(/\(\s+/g,'(').replace(/\s+\)/g,')').replace(/\b1 hours\b/g,'1 hour').trim();
+// no browser preference, saved override, or language-selector UI is used.
+let language = 'en';
+
+export function normalizeLanguage(value) {
+  const lower = typeof value === 'string' ? value.toLowerCase() : '';
+  return lower === 'zh' || lower.startsWith('zh-') ? 'zh' : 'en';
 }
-const attributes=['title','aria-label','placeholder','alt','label'];
-const skip='script,style,textarea,pre,code,[data-i18n-preserve],#fileInfo,#endpointInfo,#runtimeConfig';
-export function localize(root=document){
-  if(language==='zh')return;
-  const element=root.nodeType===1?root:root.parentElement;
-  if(element?.closest?.(skip))return;
-  if(root.nodeType===3){
-    if(!/[\u3400-\u9fff]/u.test(root.nodeValue??''))return;
-    const value=translate(root.nodeValue);if(value!==root.nodeValue)root.nodeValue=value;
-    return;
-  }
-  if(root.nodeType===1){
-    for(const key of attributes){const value=root.getAttribute(key);if(value&&/[\u3400-\u9fff]/u.test(value)){const next=translate(value);if(value!==next)root.setAttribute(key,next);}}
-  }
-  for(const child of root.childNodes??[])localize(child);
+
+export function getLanguage() {
+  return language;
 }
-export async function initializeLocalization(){
-  // Non-browser contract fixtures exercise the form independently.
-  if(!globalThis.document?.documentElement||!globalThis.MutationObserver)return;
+
+export function setLanguage(value) {
+  language = normalizeLanguage(value);
+  return language;
+}
+
+export function hasMessage(key) {
+  return typeof key === 'string' && Object.hasOwn(messages.en, key);
+}
+
+const pluralPattern = /\{([a-zA-Z0-9_]+),\s*plural,\s*one\s*\{([^{}]*)\}\s*other\s*\{([^{}]*)\}\}/g;
+const paramPattern = /\{([a-zA-Z0-9_]+)\}/g;
+
+function formatTemplate(template, params = {}) {
+  const expanded = template.replace(pluralPattern, (_, name, one, other) => {
+    const raw = params?.[name];
+    const numeric = Number(raw);
+    const chosen = numeric === 1 ? one : other;
+    return chosen.replaceAll('#', raw == null ? '' : String(raw));
+  });
+  return expanded.replace(paramPattern, (match, name) => {
+    if (!params || !Object.hasOwn(params, name)) return match;
+    const value = params[name];
+    return value == null ? '' : String(value);
+  });
+}
+
+export function t(key, params = {}, locale = language) {
+  const catalog = messages[normalizeLanguage(locale)] ?? messages.en;
+  const template = Object.hasOwn(catalog, key)
+    ? catalog[key]
+    : Object.hasOwn(messages.en, key)
+      ? messages.en[key]
+      : String(key ?? '');
+  return formatTemplate(template, params);
+}
+
+const skipSelector = 'script,style,[data-i18n-preserve]';
+
+function isPreserved(element) {
+  return Boolean(element?.closest?.(skipSelector));
+}
+
+export function localize(root = document, locale = language) {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  const resolvedLocale = normalizeLanguage(locale);
+  const title = root.querySelector?.('title[data-i18n]');
+  const titleKey = title?.dataset?.i18n ?? title?.getAttribute?.('data-i18n');
+  if (titleKey && globalThis.document) {
+    document.title = t(titleKey, {}, resolvedLocale);
+  }
+  for (const element of root.querySelectorAll('[data-i18n]')) {
+    if (element.tagName === 'TITLE' || isPreserved(element)) continue;
+    const key = element.dataset?.i18n ?? element.getAttribute?.('data-i18n');
+    if (!key) continue;
+    let params = {};
+    const rawParams = element.dataset?.i18nParams ?? element.getAttribute?.('data-i18n-params');
+    if (rawParams) {
+      try { params = JSON.parse(rawParams); } catch {}
+    }
+    element.textContent = t(key, params, resolvedLocale);
+  }
+  for (const element of root.querySelectorAll('[data-i18n-attr]')) {
+    if (isPreserved(element)) continue;
+    const spec = element.dataset?.i18nAttr ?? element.getAttribute?.('data-i18n-attr');
+    if (!spec) continue;
+    for (const pair of spec.split(';')) {
+      const trimmed = pair.trim();
+      if (!trimmed) continue;
+      const sep = trimmed.indexOf(':');
+      if (sep <= 0) continue;
+      const attr = trimmed.slice(0, sep).trim();
+      const key = trimmed.slice(sep + 1).trim();
+      if (attr && key) element.setAttribute(attr, t(key, {}, resolvedLocale));
+    }
+  }
+}
+
+export async function initializeLocalization() {
+  // Non-browser contract fixtures exercise modules without a full DOM.
+  if (!globalThis.document?.documentElement) return;
   // Parser-blocking host script sets this before body parsing. The resolved
   // value stays fixed for this host; pages never poll or select a language.
-  language=document.documentElement.lang==='zh-CN'?'zh':'en';
-  document.documentElement.lang=language==='zh'?'zh-CN':'en';
-  const title=document.querySelector('title[data-ui-title]');
-  if(title)document.title=translate(title.dataset.uiTitle);
-  localize(document.documentElement);
-  if(language==='en'){
-    const observer=new MutationObserver(records=>{
-      const roots=new Set();
-      for(const record of records){
-        if(record.type==='childList')for(const node of record.addedNodes)roots.add(node);
-        else roots.add(record.target);
-      }
-      for(const node of roots)localize(node);
-    });
-    observer.observe(document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:attributes});
-  }
-  document.documentElement.dataset.uiLanguage='ready';
+  language = normalizeLanguage(document.documentElement.lang);
+  document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';
+  localize(document, language);
+  document.documentElement.dataset.uiLanguage = 'ready';
 }
-export const uiReady=initializeLocalization();
+
+export const uiReady = initializeLocalization();
