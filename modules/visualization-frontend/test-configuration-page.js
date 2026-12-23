@@ -4,6 +4,7 @@ import {execFileSync} from 'node:child_process';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
+import {getLanguage,setLanguage} from './i18n.js';
 function normalizeWindowsPath(value){
  return String(value??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 }
@@ -552,8 +553,13 @@ try{
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, runtime summary, structured errors, live DSP, and backend tab');
 }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 
-// Offline non-JSON 404 bootstrap recovery contract (e.g. serve.py without Web API Host).
-{
+// Offline non-JSON 404 bootstrap recovery contract (e.g. serve.py without Web API Host) in both en and zh.
+for(const expected of [
+ {locale:'en',hostOffline:'Web API Host offline',retryLabel:'Retry connection'},
+ {locale:'zh',hostOffline:'Web API Host 离线',retryLabel:'重试连接'},
+]){
+ const previousLanguage=getLanguage();
+ setLanguage(expected.locale);
  const offlineElements=new Map();
  const offlineEl=id=>{if(!offlineElements.has(id))offlineElements.set(id,new Element());return offlineElements.get(id);};
  offlineEl('configForm').append(offlineEl('fields'));
@@ -582,21 +588,24 @@ try{
   throw Error('Unexpected offline-recovery API '+url);
  };
  try{
-  await import(new URL('./configuration.js',import.meta.url).href+'?offline-fixture='+Date.now());
-  assert.equal(offlineEl('statusDot').dataset.state,'offline','#statusDot switches to offline on non-JSON 404 bootstrap');
-  assert.equal(offlineEl('runtime').textContent,'Web API Host offline','#runtime leaves Reading and shows Web API Host offline');
-  assert.ok(!offlineEl('result').textContent.includes('SyntaxError'),'#result does not surface raw SyntaxError');
+  await import(new URL('./configuration.js',import.meta.url).href+`?offline-fixture=${expected.locale}-${Date.now()}`);
+  assert.equal(offlineEl('statusDot').dataset.state,'offline',`[${expected.locale}] #statusDot switches to offline on non-JSON 404 bootstrap`);
+  assert.equal(offlineEl('runtime').textContent,expected.hostOffline,`[${expected.locale}] #runtime leaves Reading and shows localized host offline text`);
+  assert.ok(!offlineEl('result').textContent.includes('SyntaxError'),`[${expected.locale}] #result does not surface raw SyntaxError`);
   const retryBtn=offlineEl('fields').querySelectorAll('button').find(b=>b.id==='retryBootstrap');
-  assert.ok(retryBtn,'#fields renders inline Retry connection button');
-  assert.equal(retryBtn.textContent,'Retry connection');
-  assert.equal(offlineNextPoll,null,'poll() does not run while bootstrap is offline');
+  assert.ok(retryBtn,`[${expected.locale}] #fields renders inline Retry connection button`);
+  assert.equal(retryBtn.textContent,expected.retryLabel,`[${expected.locale}] retry button uses localized label`);
+  assert.equal(offlineNextPoll,null,`[${expected.locale}] poll() does not run while bootstrap is offline`);
 
   // Bring host online and click Retry connection.
   offlineHostUp=true;
   await retryBtn.onclick();
-  assert.ok(offlineEl('fields').querySelectorAll('[data-path]').some(el=>el.dataset.path==='outputBackend'),'Retry connection reloads configuration form');
-  assert.notEqual(offlineEl('statusDot').dataset.state,'offline','#statusDot recovers after Retry connection');
-  assert.ok(statusPolls>=1&&offlineNextPoll!==null,'Retry connection starts status polling');
-  console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry connection recovery');
- }finally{for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
+  assert.ok(offlineEl('fields').querySelectorAll('[data-path]').some(el=>el.dataset.path==='outputBackend'),`[${expected.locale}] Retry connection reloads configuration form`);
+  assert.notEqual(offlineEl('statusDot').dataset.state,'offline',`[${expected.locale}] #statusDot recovers after Retry connection`);
+  assert.ok(statusPolls>=1&&offlineNextPoll!==null,`[${expected.locale}] Retry connection starts status polling`);
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
 }
+console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry connection recovery (en & zh)');

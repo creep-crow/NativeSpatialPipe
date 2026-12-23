@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
+import {getLanguage,setLanguage} from './i18n.js';
 
 const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const appJs=readFileSync(new URL('./app.js',import.meta.url),'utf8');
@@ -137,7 +138,9 @@ async function flushMicrotasks(turns=10){
 }
 
 let sessionCounter=0;
-async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true,onSocket=null}){
+async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true,onSocket=null,locale='zh'}){
+  const previousLanguage=getLanguage();
+  setLanguage(locale);
   const elements=new Map();
   const getEl=id=>{
     if(!elements.has(id))elements.set(id,new MockElement('div',id));
@@ -233,7 +236,7 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
   globalThis.document={
     hidden:false,
     fullscreenElement:null,
-    documentElement:{lang:'zh-CN',dataset:{}},
+    documentElement:{lang:locale==='zh'?'zh-CN':'en',dataset:{}},
     getElementById:getEl,
     createElement:tag=>new MockElement(tag),
     createTextNode:text=>({nodeValue:String(text)}),
@@ -268,6 +271,7 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
   };
 
   const cleanup=()=>{
+    setLanguage(previousLanguage);
     Object.assign(globalThis,prior);
   };
   const fireNextTimeout=async()=>{
@@ -608,13 +612,31 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
   }finally{session.cleanup();}
 }
 
-// Scenario I: Repeated WebSocket error + close before open preserves failure count, uses bounded delays, leaves no timers at the cap, and recovers via Retry now.
-{
+// Scenario I: Repeated WebSocket error + close before open preserves failure count, uses bounded delays, leaves no timers at the cap, and recovers via Retry now in both zh and en.
+for(const expected of [
+  {
+    locale:'zh',
+    firstCountdown:'服务已断开 · 重试倒计时 2s (2 / 5)',
+    pausedDetail:'服务已断开 · 已暂停自动重试 (已尝试 5 次)',
+    retryNow:'立即重试',
+    stopRetrying:'停止重连',
+    connected:'已连接',
+  },
+  {
+    locale:'en',
+    firstCountdown:'Service disconnected · Retrying in 2s (2 / 5)',
+    pausedDetail:'Service disconnected · Auto-retry paused (tried 5)',
+    retryNow:'Retry now',
+    stopRetrying:'Stop retrying',
+    connected:'Connected',
+  },
+]){
   let allowOpen=false;
   let capsRequests=0;
   const session=await runAppSession({
     search:'',
     hash:'',
+    locale:expected.locale,
     onSocket:ws=>{
       queueMicrotask(()=>{
         if(ws.closed)return;
@@ -637,31 +659,46 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     },
   });
   try{
-    assert.equal(capsRequests,1,'initial WebSocket handshake failure sends 1 capabilities request');
-    assert.equal(session.sockets.length,1,'initial WebSocket handshake failure creates 1 socket');
+    assert.equal(capsRequests,1,`[${expected.locale}] initial WebSocket handshake failure sends 1 capabilities request`);
+    assert.equal(session.sockets.length,1,`[${expected.locale}] initial WebSocket handshake failure creates 1 socket`);
     const noticesAfterFirstFailure=session.noticeHistory.length;
-    assert.equal(session.timers.size,1,'initial WebSocket handshake failure schedules first retry timer');
+    assert.equal(session.timers.size,1,`[${expected.locale}] initial WebSocket handshake failure schedules first retry timer`);
+    assert.equal(session.getEl('liveDetail').textContent,expected.firstCountdown,`[${expected.locale}] #liveDetail renders localized countdown and pre-open retry counter`);
+    assert.equal(session.getEl('liveDisconnect').hidden,false,`[${expected.locale}] #liveDisconnect is visible while pre-open retries are scheduled`);
+    assert.equal(session.getEl('liveDisconnect').textContent,expected.stopRetrying,`[${expected.locale}] #liveDisconnect shows localized Stop retrying label`);
+    assert.equal(session.getEl('liveReconnect').textContent,expected.retryNow,`[${expected.locale}] #liveReconnect shows localized Retry now label`);
 
     while(await session.fireNextTimeout()){}
 
-    assert.equal(capsRequests,5,'repeated error + close before open caps at 5 automatic attempts');
-    assert.equal(session.sockets.length,5,'creates 5 WebSocket attempts before pausing');
-    assert.deepEqual(session.scheduledDelays,[2000,4000,8000,16000],'repeated error + close before open uses bounded exponential backoff delays');
-    assert.equal(session.timers.size,0,'no reconnect timers remain scheduled at the cap');
-    assert.ok(session.getEl('liveDetail').textContent.includes('已暂停自动重试'),'#liveDetail shows paused status at the cap');
-    assert.ok(session.getEl('notice').textContent.includes('Auto-retry paused')||session.getEl('notice').textContent.includes('已暂停自动重试'),'#notice announces paused state at the cap');
-    assert.equal(session.noticeHistory.length,noticesAfterFirstFailure+1,'#notice announces only on first failure and when paused at the cap');
-    assert.equal(session.getEl('liveDisconnect').hidden,true,'#liveDisconnect hides once automatic retries are paused');
+    assert.equal(capsRequests,5,`[${expected.locale}] repeated error + close before open caps at 5 automatic attempts`);
+    assert.equal(session.sockets.length,5,`[${expected.locale}] creates 5 WebSocket attempts before pausing`);
+    assert.deepEqual(session.scheduledDelays,[2000,4000,8000,16000],`[${expected.locale}] repeated error + close before open uses bounded exponential backoff delays`);
+    assert.equal(session.timers.size,0,`[${expected.locale}] no reconnect timers remain scheduled at the cap`);
+    assert.equal(session.getEl('liveDetail').textContent,expected.pausedDetail,`[${expected.locale}] #liveDetail shows localized paused status at the cap`);
+    assert.equal(session.getEl('notice').textContent,expected.pausedDetail,`[${expected.locale}] #notice announces localized paused state at the cap`);
+    assert.equal(session.noticeHistory.length,noticesAfterFirstFailure+1,`[${expected.locale}] #notice announces only on first failure and when paused at the cap`);
+    assert.equal(session.getEl('liveDisconnect').hidden,true,`[${expected.locale}] #liveDisconnect hides once automatic retries are paused`);
+
+    // Manual Retry now while still failing before open resets the pre-open failure counter and resumes backoff from 2s (2 / 5).
+    session.getEl('liveReconnect').click();
+    await flushMicrotasks();
+    assert.equal(capsRequests,6,`[${expected.locale}] manual Retry now resets pre-open failure counter and retries immediately`);
+    assert.equal(session.sockets.length,6,`[${expected.locale}] manual Retry now creates a fresh WebSocket attempt`);
+    assert.equal(session.timers.size,1,`[${expected.locale}] manual Retry now schedules a fresh backoff timer`);
+    assert.equal(session.scheduledDelays.at(-1),2000,`[${expected.locale}] manual Retry now resets backoff delay to 2000ms`);
+    assert.equal(session.getEl('liveDetail').textContent,expected.firstCountdown,`[${expected.locale}] manual Retry now resets localized counter to 2 / 5`);
+    assert.equal(session.getEl('liveDisconnect').hidden,false,`[${expected.locale}] #liveDisconnect reappears after manual Retry now`);
+    assert.equal(session.getEl('liveDisconnect').textContent,expected.stopRetrying,`[${expected.locale}] #liveDisconnect restores localized Stop retrying label`);
 
     // Recovery via Retry now resets counters and connects when WebSocket opens.
     allowOpen=true;
     session.getEl('liveReconnect').click();
     await flushMicrotasks();
-    assert.equal(capsRequests,6,'Retry now resets failure count and issues a fresh capabilities request');
-    assert.equal(session.sockets.length,6,'Retry now opens a new WebSocket');
-    assert.equal(session.getEl('liveStatus').textContent,'已连接','Retry now recovers to connected state once WebSocket opens');
-    assert.equal(session.getEl('offlineOverlay').hidden,true,'offline overlay hides upon recovery');
-    assert.equal(session.timers.size,0,'no reconnect timers remain after recovery');
+    assert.equal(capsRequests,7,`[${expected.locale}] Retry now after recovery issues a fresh capabilities request`);
+    assert.equal(session.sockets.length,7,`[${expected.locale}] Retry now opens a new WebSocket`);
+    assert.equal(session.getEl('liveStatus').textContent,expected.connected,`[${expected.locale}] Retry now recovers to localized connected state once WebSocket opens`);
+    assert.equal(session.getEl('offlineOverlay').hidden,true,`[${expected.locale}] offline overlay hides upon recovery`);
+    assert.equal(session.timers.size,0,`[${expected.locale}] no reconnect timers remain after recovery`);
   }finally{session.cleanup();}
 }
 

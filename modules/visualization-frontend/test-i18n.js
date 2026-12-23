@@ -116,6 +116,42 @@ assert.equal(t('app.inspector.clipSnapshots', {}, 'zh'), '削波快照');
 assert.equal(t('common.unavailable', {}, 'en'), 'Unavailable');
 assert.equal(t('common.unavailable', {}, 'zh'), '不可用');
 
+// Bounded backoff, paused state, manual retry, and offline guidance labels (#59)
+assert.equal(t('app.liveBar.retryNow', {}, 'en'), 'Retry now');
+assert.equal(t('app.liveBar.retryNow', {}, 'zh'), '立即重试');
+assert.equal(t('app.liveBar.stopRetrying', {}, 'en'), 'Stop retrying');
+assert.equal(t('app.liveBar.stopRetrying', {}, 'zh'), '停止重连');
+assert.equal(
+  t('app.liveBar.retryingDetail', {error: 'Service disconnected', attempt: 2, max: 5}, 'en'),
+  'Service disconnected · Retrying (2 / 5)',
+);
+assert.equal(
+  t('app.liveBar.retryingDetail', {error: '服务已断开', attempt: 2, max: 5}, 'zh'),
+  '服务已断开 · 正在重试 (2 / 5)',
+);
+assert.equal(
+  t('app.liveBar.countdownDetail', {error: 'Service disconnected', seconds: 4, attempt: 3, max: 5}, 'en'),
+  'Service disconnected · Retrying in 4s (3 / 5)',
+);
+assert.equal(
+  t('app.liveBar.countdownDetail', {error: '服务已断开', seconds: 4, attempt: 3, max: 5}, 'zh'),
+  '服务已断开 · 重试倒计时 4s (3 / 5)',
+);
+assert.equal(
+  t('app.liveBar.pausedDetail', {error: 'Service disconnected', max: 5}, 'en'),
+  'Service disconnected · Auto-retry paused (tried 5)',
+);
+assert.equal(
+  t('app.liveBar.pausedDetail', {error: '服务已断开', max: 5}, 'zh'),
+  '服务已断开 · 已暂停自动重试 (已尝试 5 次)',
+);
+assert.equal(t('app.offline.title', {}, 'en'), 'Waiting for live telemetry');
+assert.equal(t('app.offline.title', {}, 'zh'), '等待实时遥测');
+assert.equal(t('config.runtime.hostOffline', {}, 'en'), 'Web API Host offline');
+assert.equal(t('config.runtime.hostOffline', {}, 'zh'), 'Web API Host 离线');
+assert.equal(t('config.offline.retryConnection', {}, 'en'), 'Retry connection');
+assert.equal(t('config.offline.retryConnection', {}, 'zh'), '重试连接');
+
 // 5. Active language switching via setLanguage/getLanguage
 const previousLanguage = getLanguage();
 setLanguage('zh');
