@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
+import {getLanguage,setLanguage} from './i18n.js';
 
 const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const appJs=readFileSync(new URL('./app.js',import.meta.url),'utf8');
@@ -137,7 +138,9 @@ async function flushMicrotasks(turns=10){
 }
 
 let sessionCounter=0;
-async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true}){
+async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true,onSocket=null,locale='zh'}){
+  const previousLanguage=getLanguage();
+  setLanguage(locale);
   const elements=new Map();
   const getEl=id=>{
     if(!elements.has(id))elements.set(id,new MockElement('div',id));
@@ -173,7 +176,9 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
       this.sent=[];
       this.closed=false;
       sockets.push(this);
-      if(autoOpenSocket){
+      if(onSocket){
+        onSocket(this);
+      }else if(autoOpenSocket){
         queueMicrotask(()=>{
           if(this.closed)return;
           this.readyState=MockWebSocket.OPEN;
@@ -201,7 +206,24 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
     clearInterval:globalThis.clearInterval,
     Element:globalThis.Element,
   };
-  const timers=new Set();
+  const timers=new Map();
+  const scheduledDelays=[];
+  const noticeHistory=[];
+  const offlineClassHistory=[];
+  const noticeEl=getEl('notice');
+  let noticeText='';
+  Object.defineProperty(noticeEl,'textContent',{
+    get(){return noticeText;},
+    set(v){noticeText=String(v);noticeHistory.push(noticeText);},
+    configurable:true,
+  });
+  const liveBarEl=getEl('liveBar');
+  const origToggle=liveBarEl.classList.toggle.bind(liveBarEl.classList);
+  liveBarEl.classList.toggle=(name,force)=>{
+    const res=origToggle(name,force);
+    if(name==='offline')offlineClassHistory.push(res);
+    return res;
+  };
   globalThis.Element=MockElement;
   globalThis.location={search,hash};
   globalThis.localStorage={
@@ -214,7 +236,7 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
   globalThis.document={
     hidden:false,
     fullscreenElement:null,
-    documentElement:{lang:'zh-CN',dataset:{}},
+    documentElement:{lang:locale==='zh'?'zh-CN':'en',dataset:{}},
     getElementById:getEl,
     createElement:tag=>new MockElement(tag),
     createTextNode:text=>({nodeValue:String(text)}),
@@ -235,10 +257,10 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
     },
   };
   globalThis.WebSocket=MockWebSocket;
-  globalThis.setTimeout=(fn)=>{const id=Symbol('timeout');timers.add(id);return id;};
+  globalThis.setTimeout=(fn,delay=0)=>{const id=Symbol('timeout');timers.set(id,{fn,delay});scheduledDelays.push(delay);return id;};
   globalThis.clearTimeout=(id)=>{timers.delete(id);};
-  globalThis.setInterval=(fn)=>{const id=Symbol('interval');timers.add(id);return id;};
-  globalThis.clearInterval=(id)=>{timers.delete(id);};
+  globalThis.setInterval=(fn)=>{const id=Symbol('interval');return id;};
+  globalThis.clearInterval=()=>{};
   globalThis.fetch=async(input,init={})=>{
     const url=String(input);
     const method=(init.method||'GET').toUpperCase();
@@ -249,12 +271,22 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
   };
 
   const cleanup=()=>{
+    setLanguage(previousLanguage);
     Object.assign(globalThis,prior);
+  };
+  const fireNextTimeout=async()=>{
+    const next=timers.entries().next();
+    if(next.done)return false;
+    const [id,{fn}]=next.value;
+    timers.delete(id);
+    fn();
+    await flushMicrotasks();
+    return true;
   };
 
   await import(new URL('./app.js',import.meta.url).href+`?test=${++sessionCounter}-${Date.now()}`);
   await flushMicrotasks();
-  return {getEl,sockets,windowButtons,cleanup};
+  return {getEl,sockets,windowButtons,cleanup,timers,scheduledDelays,noticeHistory,offlineClassHistory,fireNextTimeout};
 }
 
 function makeCaps(routeId){
@@ -467,7 +499,210 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
   }finally{session.cleanup();}
 }
 
-// Scenario F: Per-channel peak bars, 0 dBFS clamping, clip latching, history overFullScale derivation, inspector rows, and reset.
+// Scenario F: Offline startup caps at 5 automatic /v1/capabilities attempts with exponential backoff, plain error copy, no flicker, and offline overlay controls.
+{
+  let capsRequests=0;
+  const session=await runAppSession({
+    search:'',
+    hash:'',
+    fetchHandler:async(url)=>{
+      if(url==='/replay/manifest.json')return {ok:false,status:404,json:async()=>({})};
+      if(url.endsWith('/v1/capabilities')){capsRequests++;throw new TypeError('Failed to fetch');}
+      return {ok:false,status:404,json:async()=>({})};
+    },
+  });
+  try{
+    assert.equal(capsRequests,1,'initial offline startup sends 1 capabilities request');
+    assert.ok(!session.getEl('liveDetail').textContent.includes('Failed to fetch'),'#liveDetail never surfaces raw Failed to fetch');
+    assert.ok(!session.getEl('notice').textContent.includes('Failed to fetch'),'#notice never surfaces raw Failed to fetch');
+    assert.equal(session.getEl('offlineOverlay').hidden,false,'offline overlay is visible when disconnected with no snapshot');
+    const noticesAfterFirstDisconnect=session.noticeHistory.length;
+    const offlineStateBeforeRetries=session.offlineClassHistory.length;
+
+    while(await session.fireNextTimeout()){}
+
+    assert.equal(capsRequests,5,'offline startup makes at most 5 automatic /v1/capabilities requests');
+    assert.deepEqual(session.scheduledDelays,[2000,4000,8000,16000],'exponential backoff delays increase from 2s to 16s across startup retries');
+    assert.equal(session.timers.size,0,'no further automatic retry timer is scheduled after cap');
+    assert.equal(session.noticeHistory.length,noticesAfterFirstDisconnect+1,'#notice announces only on first disconnect and when automatic retries pause');
+    assert.ok(session.offlineClassHistory.slice(offlineStateBeforeRetries).every(Boolean),'.live-bar.offline stays true without flickering during retry attempts');
+
+    // Clicking Retry now in offline overlay resets the attempt counter and triggers a new request.
+    session.getEl('offlineRetryNow').click();
+    await flushMicrotasks();
+    assert.equal(capsRequests,6,'clicking Retry now resets attempts and issues a fresh capabilities request');
+    assert.equal(session.timers.size,1,'fresh retry schedules a new backoff timer');
+
+    // Clicking Switch to Demo hides the offline overlay immediately and cancels timers.
+    session.getEl('offlineSwitchDemo').click();
+    await flushMicrotasks();
+    assert.equal(session.getEl('offlineOverlay').hidden,true,'offline overlay hides immediately when Demo mode starts');
+    assert.equal(session.timers.size,0,'switching to Demo cancels pending reconnect timer');
+  }finally{session.cleanup();}
+}
+
+// Scenario G: Stop retrying cancels pending reconnect timer before any WebSocket opens (via both #liveDisconnect and #connect).
+{
+  let capsRequests=0;
+  const session=await runAppSession({
+    search:'',
+    hash:'',
+    fetchHandler:async(url)=>{
+      if(url==='/replay/manifest.json')return {ok:false,status:404,json:async()=>({})};
+      if(url.endsWith('/v1/capabilities')){capsRequests++;throw new TypeError('Failed to fetch');}
+      return {ok:false,status:404,json:async()=>({})};
+    },
+  });
+  try{
+    assert.equal(session.sockets.length,0,'no WebSocket opened while offline');
+    assert.equal(session.timers.size,1,'pending reconnect timer is active');
+    assert.equal(session.getEl('liveDisconnect').hidden,false,'#liveDisconnect (Stop retrying) is visible while retrying before socket opens');
+    assert.equal(session.getEl('liveDisconnect').textContent,'停止重连','#liveDisconnect shows Stop retrying label');
+    assert.equal(session.getEl('connect').textContent,'停止重连','#connect can cancel pending reconnect before socket opens');
+
+    // Cancel via #liveDisconnect.
+    session.getEl('liveDisconnect').click();
+    await flushMicrotasks();
+    assert.equal(session.timers.size,0,'clicking #liveDisconnect cancels pending reconnect timer immediately');
+    assert.equal(session.getEl('liveDisconnect').hidden,true,'#liveDisconnect hides once retrying is stopped');
+    assert.equal(session.getEl('connect').textContent,'连接','#connect returns to Connect once retrying is stopped');
+
+    // Restart and cancel via #connect.
+    session.getEl('liveReconnect').click();
+    await flushMicrotasks();
+    assert.equal(capsRequests,2);
+    assert.equal(session.timers.size,1,'pending reconnect timer scheduled again');
+    assert.equal(session.getEl('connect').textContent,'停止重连','#connect shows Stop retrying again');
+    session.getEl('connect').click();
+    await flushMicrotasks();
+    assert.equal(session.timers.size,0,'clicking #connect cancels pending reconnect timer without opening a socket');
+  }finally{session.cleanup();}
+}
+
+// Scenario H: Socket disconnect backs off through 2s, 4s, 8s, 16s, 30s and caps at 5 attempts.
+{
+  let allowConnect=true;
+  let capsRequests=0;
+  const session=await runAppSession({
+    search:'',
+    hash:'',
+    fetchHandler:async(url)=>{
+      if(url==='/replay/manifest.json')return {ok:false,status:404,json:async()=>({})};
+      if(url.endsWith('/v1/capabilities')){
+        capsRequests++;
+        if(!allowConnect)throw new TypeError('Failed to fetch');
+        return {ok:true,status:200,json:async()=>makeCaps('native-route')};
+      }
+      if(url.endsWith('/layout'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
+      if(url.endsWith('/signal-path'))return {ok:false,status:404,json:async()=>null};
+      return {ok:false,status:404,json:async()=>({})};
+    },
+  });
+  try{
+    assert.equal(session.sockets.length,1);
+    assert.equal(session.getEl('offlineOverlay').hidden,true,'offline overlay hides when live telemetry connects');
+    allowConnect=false;
+    capsRequests=0;
+    session.scheduledDelays.length=0;
+    session.sockets[0].onclose();
+    await flushMicrotasks();
+    while(await session.fireNextTimeout()){}
+    assert.equal(capsRequests,5,'socket disconnect caps automatic reconnect attempts at 5');
+    assert.deepEqual(session.scheduledDelays,[2000,4000,8000,16000,30000],'socket disconnect exponential backoff reaches 30s');
+  }finally{session.cleanup();}
+}
+
+// Scenario I: Repeated WebSocket error + close before open preserves failure count, uses bounded delays, leaves no timers at the cap, and recovers via Retry now in both zh and en.
+for(const expected of [
+  {
+    locale:'zh',
+    firstCountdown:'服务已断开 · 重试倒计时 2s (2 / 5)',
+    pausedDetail:'服务已断开 · 已暂停自动重试 (已尝试 5 次)',
+    retryNow:'立即重试',
+    stopRetrying:'停止重连',
+    connected:'已连接',
+  },
+  {
+    locale:'en',
+    firstCountdown:'Service disconnected · Retrying in 2s (2 / 5)',
+    pausedDetail:'Service disconnected · Auto-retry paused (tried 5)',
+    retryNow:'Retry now',
+    stopRetrying:'Stop retrying',
+    connected:'Connected',
+  },
+]){
+  let allowOpen=false;
+  let capsRequests=0;
+  const session=await runAppSession({
+    search:'',
+    hash:'',
+    locale:expected.locale,
+    onSocket:ws=>{
+      queueMicrotask(()=>{
+        if(ws.closed)return;
+        if(allowOpen){
+          ws.readyState=1;
+          ws.onopen?.();
+        }else{
+          ws.onerror?.({});
+          ws.readyState=3;
+          ws.onclose?.({code:1006,wasClean:false});
+        }
+      });
+    },
+    fetchHandler:async(url)=>{
+      if(url==='/replay/manifest.json')return {ok:false,status:404,json:async()=>({})};
+      if(url.endsWith('/v1/capabilities')){capsRequests++;return {ok:true,status:200,json:async()=>makeCaps('native-route')};}
+      if(url.endsWith('/layout'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
+      if(url.endsWith('/signal-path'))return {ok:false,status:404,json:async()=>null};
+      return {ok:false,status:404,json:async()=>({})};
+    },
+  });
+  try{
+    assert.equal(capsRequests,1,`[${expected.locale}] initial WebSocket handshake failure sends 1 capabilities request`);
+    assert.equal(session.sockets.length,1,`[${expected.locale}] initial WebSocket handshake failure creates 1 socket`);
+    const noticesAfterFirstFailure=session.noticeHistory.length;
+    assert.equal(session.timers.size,1,`[${expected.locale}] initial WebSocket handshake failure schedules first retry timer`);
+    assert.equal(session.getEl('liveDetail').textContent,expected.firstCountdown,`[${expected.locale}] #liveDetail renders localized countdown and pre-open retry counter`);
+    assert.equal(session.getEl('liveDisconnect').hidden,false,`[${expected.locale}] #liveDisconnect is visible while pre-open retries are scheduled`);
+    assert.equal(session.getEl('liveDisconnect').textContent,expected.stopRetrying,`[${expected.locale}] #liveDisconnect shows localized Stop retrying label`);
+    assert.equal(session.getEl('liveReconnect').textContent,expected.retryNow,`[${expected.locale}] #liveReconnect shows localized Retry now label`);
+
+    while(await session.fireNextTimeout()){}
+
+    assert.equal(capsRequests,5,`[${expected.locale}] repeated error + close before open caps at 5 automatic attempts`);
+    assert.equal(session.sockets.length,5,`[${expected.locale}] creates 5 WebSocket attempts before pausing`);
+    assert.deepEqual(session.scheduledDelays,[2000,4000,8000,16000],`[${expected.locale}] repeated error + close before open uses bounded exponential backoff delays`);
+    assert.equal(session.timers.size,0,`[${expected.locale}] no reconnect timers remain scheduled at the cap`);
+    assert.equal(session.getEl('liveDetail').textContent,expected.pausedDetail,`[${expected.locale}] #liveDetail shows localized paused status at the cap`);
+    assert.equal(session.getEl('notice').textContent,expected.pausedDetail,`[${expected.locale}] #notice announces localized paused state at the cap`);
+    assert.equal(session.noticeHistory.length,noticesAfterFirstFailure+1,`[${expected.locale}] #notice announces only on first failure and when paused at the cap`);
+    assert.equal(session.getEl('liveDisconnect').hidden,true,`[${expected.locale}] #liveDisconnect hides once automatic retries are paused`);
+
+    // Manual Retry now while still failing before open resets the pre-open failure counter and resumes backoff from 2s (2 / 5).
+    session.getEl('liveReconnect').click();
+    await flushMicrotasks();
+    assert.equal(capsRequests,6,`[${expected.locale}] manual Retry now resets pre-open failure counter and retries immediately`);
+    assert.equal(session.sockets.length,6,`[${expected.locale}] manual Retry now creates a fresh WebSocket attempt`);
+    assert.equal(session.timers.size,1,`[${expected.locale}] manual Retry now schedules a fresh backoff timer`);
+    assert.equal(session.scheduledDelays.at(-1),2000,`[${expected.locale}] manual Retry now resets backoff delay to 2000ms`);
+    assert.equal(session.getEl('liveDetail').textContent,expected.firstCountdown,`[${expected.locale}] manual Retry now resets localized counter to 2 / 5`);
+    assert.equal(session.getEl('liveDisconnect').hidden,false,`[${expected.locale}] #liveDisconnect reappears after manual Retry now`);
+    assert.equal(session.getEl('liveDisconnect').textContent,expected.stopRetrying,`[${expected.locale}] #liveDisconnect restores localized Stop retrying label`);
+
+    // Recovery via Retry now resets counters and connects when WebSocket opens.
+    allowOpen=true;
+    session.getEl('liveReconnect').click();
+    await flushMicrotasks();
+    assert.equal(capsRequests,7,`[${expected.locale}] Retry now after recovery issues a fresh capabilities request`);
+    assert.equal(session.sockets.length,7,`[${expected.locale}] Retry now opens a new WebSocket`);
+    assert.equal(session.getEl('liveStatus').textContent,expected.connected,`[${expected.locale}] Retry now recovers to localized connected state once WebSocket opens`);
+    assert.equal(session.getEl('offlineOverlay').hidden,true,`[${expected.locale}] offline overlay hides upon recovery`);
+    assert.equal(session.timers.size,0,`[${expected.locale}] no reconnect timers remain after recovery`);
+  }finally{session.cleanup();}
+}
+
+// Scenario J: Per-channel peak bars, 0 dBFS clamping, clip latching, history overFullScale derivation, inspector rows, reset, and epoch switch history invalidation.
 {
   assert.ok(indexHtml.includes('id="clipSummary"'),'index.html includes #clipSummary badge');
   assert.ok(indexHtml.includes('id="resetClip"'),'index.html includes #resetClip button');
@@ -701,4 +936,4 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
   }finally{session.cleanup();}
 }
 
-console.log('PASS live-default telemetry, unified / routing, replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, and channel meter peak/clip latches');
+console.log('PASS live-default telemetry, unified / routing, replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, and channel meter peak/clip latches');

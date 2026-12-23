@@ -11,6 +11,7 @@ use std::{
 };
 
 pub const BED_EVENT_ID_FLAG: u32 = 0x8000_0000;
+pub const FRAME_FLAG_NEW_SEGMENT: u32 = 1;
 pub const DIALOGUE_LEVEL_NONE: i32 = i32::MIN;
 pub const DRC_MODE_OFF: u32 = 0;
 pub const DRC_MODE_STANDARD: u32 = 1;
@@ -84,7 +85,11 @@ impl Frame {
             channels: self.data.channel_count,
             object_count: self.objects.len() as u32,
             event_count: self.events.len() as u32,
-            reserved: 0,
+            reserved: if self.data.is_new_segment {
+                FRAME_FLAG_NEW_SEGMENT
+            } else {
+                0
+            },
         }
     }
     fn loudness(&self) -> FrameLoudness {
@@ -105,6 +110,7 @@ pub struct Decoder {
     drc_mode: u32,
     queue: VecDeque<Frame>,
     mapping: BTreeMap<u32, u32>,
+    pending_events: Vec<Event>,
     anchor: Option<i64>,
     cursor: u64,
     rate: u32,
@@ -125,6 +131,7 @@ impl Decoder {
             {
                 self.error = "invalid frame dimensions".into();
                 self.queue.clear();
+                self.pending_events.clear();
                 return -3;
             }
             // Early TrueHD frames may precede the first channel declaration.
@@ -135,24 +142,39 @@ impl Decoder {
             if bytes > 16 * 1024 * 1024 {
                 self.error = "decoded input exceeds 16 MiB".into();
                 self.queue.clear();
+                self.pending_events.clear();
                 return -3;
             }
             if self.rate != 0 && self.rate != f.sampling_frequency {
                 self.error = "mid-segment rate change".into();
                 self.queue.clear();
+                self.pending_events.clear();
                 return -3;
             }
             self.rate = f.sampling_frequency;
-            let mut events = Vec::new();
+            if f.is_new_segment {
+                self.mapping.clear();
+                self.pending_events.clear();
+            }
+            let mut frame_events = Vec::new();
             for m in f.metadata.iter() {
                 if !m.object_channels.is_empty() {
-                    self.mapping.clear();
                     for o in m.object_channels.iter() {
                         if o.channel >= f.channel_count {
                             self.error = "object channel outside PCM".into();
                             self.queue.clear();
+                            self.pending_events.clear();
                             return -3;
                         }
+                        if f.channel_labels[o.channel as usize] != RChannelLabel::Object {
+                            self.error = "object channel targets non-object label".into();
+                            self.queue.clear();
+                            self.pending_events.clear();
+                            return -3;
+                        }
+                    }
+                    self.mapping.clear();
+                    for o in m.object_channels.iter() {
                         self.mapping.insert(o.id, o.channel);
                     }
                 }
@@ -160,9 +182,10 @@ impl Decoder {
                     if cg.channel >= f.channel_count {
                         self.error = "bed gain channel outside PCM".into();
                         self.queue.clear();
+                        self.pending_events.clear();
                         return -3;
                     }
-                    events.push(Event {
+                    frame_events.push(Event {
                         id: BED_EVENT_ID_FLAG | cg.channel,
                         flags: 0,
                         sample_pos: m.sample_pos,
@@ -176,9 +199,10 @@ impl Decoder {
                     if !e.pos.iter().chain(e.size.iter()).all(|x| x.is_finite()) {
                         self.error = "nonfinite metadata".into();
                         self.queue.clear();
+                        self.pending_events.clear();
                         return -3;
                     }
-                    events.push(Event {
+                    frame_events.push(Event {
                         id: e.id,
                         flags: u32::from(e.has_pos),
                         sample_pos: e.sample_pos,
@@ -189,16 +213,25 @@ impl Decoder {
                     });
                 }
             }
+            let start = self.cursor;
+            let end = start + f.sample_count as u64;
+            let mut events = std::mem::take(&mut self.pending_events);
+            events.extend(frame_events);
             events.sort_by_key(|e| e.sample_pos);
+            let split = events.partition_point(|e| e.sample_pos <= end);
+            self.pending_events = events.split_off(split);
             let objects = self
                 .mapping
                 .iter()
+                .filter(|&(_, &channel)| {
+                    (channel as usize) < channels
+                        && f.channel_labels[channel as usize] == RChannelLabel::Object
+                })
                 .map(|(&id, &channel)| Object { id, channel })
                 .collect();
-            let start = self.cursor;
             let frame_pts = self.anchor.unwrap_or(0)
                 + ((self.cursor as u128 * 10_000_000) / self.rate as u128) as i64;
-            self.cursor += f.sample_count as u64;
+            self.cursor = end;
             self.queue.push_back(Frame {
                 data: f,
                 objects,
@@ -240,6 +273,7 @@ pub extern "C" fn nsp_decoder_create(codec: u32) -> *mut Decoder {
             drc_mode: DRC_MODE_OFF,
             queue: VecDeque::new(),
             mapping: BTreeMap::new(),
+            pending_events: Vec::new(),
             anchor: None,
             cursor: 0,
             rate: 0,
@@ -264,6 +298,7 @@ pub unsafe extern "C" fn nsp_decoder_reset(p: *mut Decoder) -> i32 {
         d.pipe = pipeline(d.codec, d.drc_mode);
         d.queue.clear();
         d.mapping.clear();
+        d.pending_events.clear();
         d.anchor = None;
         d.cursor = 0;
         d.rate = 0;
@@ -322,6 +357,7 @@ pub unsafe extern "C" fn nsp_decoder_push(
             if d.error.is_empty() {
                 d.error = "decoder reset".into();
             }
+            d.pending_events.clear();
             return -3;
         }
         d.ingest_frames(result.frames)
@@ -630,6 +666,614 @@ mod tests {
         assert!(len > 0);
         let msg = std::str::from_utf8(&buf[..len]).unwrap();
         assert!(msg.contains("bed gain channel"), "unexpected error: {msg}");
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    fn labeled_frame(
+        labels: &[RChannelLabel],
+        samples: u32,
+        metadata: RVec<RMetadataFrame>,
+        is_new_segment: bool,
+    ) -> RDecodedFrame {
+        let channels = labels.len() as u32;
+        RDecodedFrame {
+            sampling_frequency: 48_000,
+            sample_count: samples,
+            channel_count: channels,
+            pcm: vec![0i32; (channels * samples) as usize].into(),
+            channel_labels: labels.iter().copied().collect(),
+            metadata,
+            drc_gain: 1.0,
+            drc_ramp_duration: 0,
+            dialogue_level: ROption::RNone,
+            is_new_segment,
+        }
+    }
+
+    #[test]
+    fn new_segment_shrink_to_bed_clears_stale_object_mapping() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        let mut object_channels = RVec::new();
+        object_channels.push(RObjectChannel { id: 10, channel: 3 });
+        let mut metadata = RVec::new();
+        metadata.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+
+        let obj_frame = labeled_frame(
+            &[
+                RChannelLabel::L,
+                RChannelLabel::R,
+                RChannelLabel::C,
+                RChannelLabel::Object,
+            ],
+            40,
+            metadata,
+            false,
+        );
+        assert_eq!(d.ingest_frames([obj_frame]), 0);
+
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 4);
+        assert_eq!(view.object_count, 1);
+        assert_eq!(view.reserved, 0);
+        let objs = unsafe { std::slice::from_raw_parts(view.objects, view.object_count as usize) };
+        assert_eq!(objs[0].id, 10);
+        assert_eq!(objs[0].channel, 3);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        let bed_frame = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::C],
+            40,
+            RVec::new(),
+            true,
+        );
+        assert_eq!(d.ingest_frames([bed_frame]), 0);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 3);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(view.reserved, FRAME_FLAG_NEW_SEGMENT);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // Verify self.mapping was cleared on the new segment boundary.
+        let unannounced_obj_frame = labeled_frame(
+            &[
+                RChannelLabel::L,
+                RChannelLabel::R,
+                RChannelLabel::C,
+                RChannelLabel::Object,
+            ],
+            40,
+            RVec::new(),
+            false,
+        );
+        assert_eq!(d.ingest_frames([unannounced_obj_frame]), 0);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.object_count, 0);
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    #[test]
+    fn transient_bed_fallback_omits_objects_and_preserves_mapping_for_resume() {
+        let p = nsp_decoder_create(1);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        let mut object_channels = RVec::new();
+        object_channels.push(RObjectChannel { id: 10, channel: 3 });
+        let mut metadata = RVec::new();
+        metadata.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+
+        let initial_obj = labeled_frame(
+            &[
+                RChannelLabel::L,
+                RChannelLabel::R,
+                RChannelLabel::C,
+                RChannelLabel::Object,
+            ],
+            40,
+            metadata,
+            false,
+        );
+        assert_eq!(d.ingest_frames([initial_obj]), 0);
+
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.object_count, 1);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        let bed_fallback = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::C],
+            40,
+            RVec::new(),
+            false,
+        );
+        assert_eq!(d.ingest_frames([bed_fallback]), 0);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 3);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // Resumed JOC frame with sparse empty object_channels restores cached mapping.
+        let resumed_obj = labeled_frame(
+            &[
+                RChannelLabel::L,
+                RChannelLabel::R,
+                RChannelLabel::C,
+                RChannelLabel::Object,
+            ],
+            40,
+            RVec::new(),
+            false,
+        );
+        assert_eq!(d.ingest_frames([resumed_obj]), 0);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 4);
+        assert_eq!(view.object_count, 1);
+        let objs = unsafe { std::slice::from_raw_parts(view.objects, view.object_count as usize) };
+        assert_eq!(objs[0].id, 10);
+        assert_eq!(objs[0].channel, 3);
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    #[test]
+    fn rejects_explicit_object_channel_out_of_bounds_or_non_object_label() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        // Out-of-bounds object channel index.
+        let mut oob_objs = RVec::new();
+        oob_objs.push(RObjectChannel { id: 10, channel: 3 });
+        let mut oob_meta = RVec::new();
+        oob_meta.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels: oob_objs,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+        let oob_frame = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::Object],
+            40,
+            oob_meta,
+            false,
+        );
+        assert_eq!(d.ingest_frames([oob_frame]), -3);
+        assert!(d.queue.is_empty());
+
+        // In-bounds object channel targeting a bed label instead of Object.
+        let mut bad_label_objs = RVec::new();
+        bad_label_objs.push(RObjectChannel { id: 10, channel: 1 });
+        let mut bad_label_meta = RVec::new();
+        bad_label_meta.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels: bad_label_objs,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+        let bad_label_frame = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::Object],
+            40,
+            bad_label_meta,
+            false,
+        );
+        assert_eq!(d.ingest_frames([bad_label_frame]), -3);
+        assert!(d.queue.is_empty());
+
+        let mut buf = [0u8; 64];
+        let len = unsafe { nsp_decoder_error(p, buf.as_mut_ptr(), buf.len()) };
+        assert!(len > 0);
+        let msg = std::str::from_utf8(&buf[..len]).unwrap();
+        assert!(msg.contains("non-object"), "unexpected error: {msg}");
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    #[test]
+    fn same_width_new_segment_unknown_sets_flag_and_clears_mapping() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        let mut object_channels = RVec::new();
+        object_channels.push(RObjectChannel { id: 10, channel: 1 });
+        let mut metadata = RVec::new();
+        metadata.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+
+        let initial = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::Object],
+            40,
+            metadata,
+            false,
+        );
+        let same_seg_unknown = labeled_frame(
+            &[RChannelLabel::Unknown, RChannelLabel::Unknown],
+            40,
+            RVec::new(),
+            false,
+        );
+        let new_seg_unknown = labeled_frame(
+            &[RChannelLabel::Unknown, RChannelLabel::Unknown],
+            40,
+            RVec::new(),
+            true,
+        );
+        let new_seg_decl = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R],
+            40,
+            RVec::new(),
+            false,
+        );
+        assert_eq!(
+            d.ingest_frames([initial, same_seg_unknown, new_seg_unknown, new_seg_decl]),
+            0
+        );
+        assert_eq!(std::mem::size_of::<View>(), 64);
+
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        // Frame 0: [L, Object id=10], not a new segment.
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 2);
+        assert_eq!(view.object_count, 1);
+        assert_eq!(view.reserved, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // Frame 1: same-segment [Unknown, Unknown] omits objects and keeps reserved=0.
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 2);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(view.reserved, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // Frame 2: same-width new-segment [Unknown, Unknown] conveys FRAME_FLAG_NEW_SEGMENT
+        // via both front() and nsp_frame_view() without changing View ABI size.
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 2);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(view.reserved, FRAME_FLAG_NEW_SEGMENT);
+        let owned = unsafe { nsp_decoder_take(p) };
+        assert!(!owned.is_null());
+        let mut owned_view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_frame_view(owned, &mut owned_view) }, 1);
+        assert_eq!(owned_view.reserved, FRAME_FLAG_NEW_SEGMENT);
+        unsafe { nsp_frame_release(owned) };
+
+        // Frame 3: queued [L, R] declaration has reserved=0.
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 2);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(view.reserved, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // Verify mapping was cleared on the new segment boundary.
+        assert!(d.mapping.is_empty());
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    #[test]
+    fn future_events_carry_forward_across_truehd_frames_and_render_at_evo_offset() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        // Two 40-sample TrueHD AUs: frame 0 covers [0, 40), frame 1 covers [40, 80).
+        // With EVO offset = 8 and OAMD sample_offset = 40, both the bed mute and paired
+        // object gain land at frameStart + 48 = 48 (inside frame 1).
+        let mut channel_gains = RVec::new();
+        channel_gains.push(RChannelGain {
+            channel: 0,
+            gain_db: i8::MIN,
+        });
+        let mut object_channels = RVec::new();
+        object_channels.push(RObjectChannel { id: 10, channel: 1 });
+        let mut obj_events = RVec::new();
+        obj_events.push(REvent {
+            id: 10,
+            sample_pos: 48,
+            has_pos: true,
+            pos: [0.0, 1.0, 0.0],
+            gain_db: -6,
+            size: [0.0; 3],
+            ramp_duration: 0,
+        });
+        let mut meta0 = RVec::new();
+        meta0.push(RMetadataFrame {
+            events: obj_events,
+            object_channels,
+            channel_gains,
+            name_updates: RVec::new(),
+            sample_pos: 48,
+            ramp_duration: 0,
+        });
+
+        // Also schedule an event at sample_pos = 88 (landing in frame 2) on frame 0,
+        // and events at 44 and 60 on frame 1 to verify chronological interleaving.
+        let mut far_gains = RVec::new();
+        far_gains.push(RChannelGain {
+            channel: 0,
+            gain_db: 0,
+        });
+        meta0.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels: RVec::new(),
+            channel_gains: far_gains,
+            name_updates: RVec::new(),
+            sample_pos: 88,
+            ramp_duration: 0,
+        });
+
+        let mut meta1 = RVec::new();
+        let mut f1_early = RVec::new();
+        f1_early.push(RChannelGain {
+            channel: 0,
+            gain_db: -3,
+        });
+        meta1.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels: RVec::new(),
+            channel_gains: f1_early,
+            name_updates: RVec::new(),
+            sample_pos: 44,
+            ramp_duration: 0,
+        });
+        let mut f1_late = RVec::new();
+        f1_late.push(REvent {
+            id: 10,
+            sample_pos: 60,
+            has_pos: false,
+            pos: [0.0; 3],
+            gain_db: -12,
+            size: [0.0; 3],
+            ramp_duration: 0,
+        });
+        meta1.push(RMetadataFrame {
+            events: f1_late,
+            object_channels: RVec::new(),
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 60,
+            ramp_duration: 0,
+        });
+
+        let pcm_val = 4_194_304i32; // 0.5f full scale
+        let make_au = |metadata: RVec<RMetadataFrame>| {
+            let mut labels = RVec::new();
+            labels.push(RChannelLabel::L);
+            labels.push(RChannelLabel::Object);
+            RDecodedFrame {
+                sampling_frequency: 48_000,
+                sample_count: 40,
+                channel_count: 2,
+                pcm: vec![pcm_val; 80].into(),
+                channel_labels: labels,
+                metadata,
+                drc_gain: 1.0,
+                drc_ramp_duration: 0,
+                dialogue_level: ROption::RNone,
+                is_new_segment: false,
+            }
+        };
+
+        assert_eq!(
+            d.ingest_frames([make_au(meta0), make_au(meta1), make_au(RVec::new())]),
+            0
+        );
+
+        let f0 = unsafe { nsp_decoder_take(p) };
+        let f1 = unsafe { nsp_decoder_take(p) };
+        let f2 = unsafe { nsp_decoder_take(p) };
+        assert!(!f0.is_null() && !f1.is_null() && !f2.is_null());
+
+        let mut v0 = unsafe { std::mem::zeroed::<View>() };
+        let mut v1 = unsafe { std::mem::zeroed::<View>() };
+        let mut v2 = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_frame_view(f0, &mut v0) }, 1);
+        assert_eq!(unsafe { nsp_frame_view(f1, &mut v1) }, 1);
+        assert_eq!(unsafe { nsp_frame_view(f2, &mut v2) }, 1);
+
+        // Frame 0 [0, 40) must not hold future events at 48 or 88.
+        assert_eq!(v0.event_count, 0);
+        // Frame 1 [40, 80) carries 48 (bed + object) chronologically between 44 and 60.
+        assert_eq!(v1.event_count, 4);
+        let evs1 = unsafe { std::slice::from_raw_parts(v1.events, v1.event_count as usize) };
+        assert_eq!(evs1[0].sample_pos, 44);
+        assert_eq!(evs1[0].id, BED_EVENT_ID_FLAG);
+        assert_eq!(evs1[1].sample_pos, 48);
+        assert_eq!(evs1[1].id, BED_EVENT_ID_FLAG);
+        assert_eq!(evs1[1].gain_db, -128.0);
+        assert_eq!(evs1[2].sample_pos, 48);
+        assert_eq!(evs1[2].id, 10);
+        assert_eq!(evs1[2].gain_db, -6.0);
+        assert_eq!(evs1[3].sample_pos, 60);
+        assert_eq!(evs1[3].id, 10);
+        // Frame 2 [80, 120) receives the event at 88 carried across two frame boundaries.
+        assert_eq!(v2.event_count, 1);
+        let evs2 = unsafe { std::slice::from_raw_parts(v2.events, v2.event_count as usize) };
+        assert_eq!(evs2[0].sample_pos, 88);
+        assert_eq!(evs2[0].id, BED_EVENT_ID_FLAG);
+        assert_eq!(evs2[0].gain_db, 0.0);
+
+        // Render frames 0 and 1 using spatial_submit_run.h retirement semantics
+        // (apply events only through active.start + f.samples, then retire).
+        let mut bed_gain = 1.0f64;
+        let mut obj_gain = 1.0f64;
+        let mut bed_out = Vec::with_capacity(80);
+        let mut obj_out = Vec::with_capacity(80);
+        for owned in [f0, f1] {
+            let mut view = unsafe { std::mem::zeroed::<View>() };
+            assert_eq!(unsafe { nsp_frame_view(owned, &mut view) }, 1);
+            let start = unsafe { nsp_frame_start(owned) };
+            let pcm = unsafe {
+                std::slice::from_raw_parts(view.pcm, (view.samples * view.channels) as usize)
+            };
+            let evs = unsafe { std::slice::from_raw_parts(view.events, view.event_count as usize) };
+            let mut ev_idx = 0usize;
+            let apply_until =
+                |sample: u64, ev_idx: &mut usize, bed_gain: &mut f64, obj_gain: &mut f64| {
+                    while *ev_idx < evs.len() && evs[*ev_idx].sample_pos <= sample {
+                        let e = &evs[*ev_idx];
+                        *ev_idx += 1;
+                        let g = if e.gain_db <= -128.0 {
+                            0.0
+                        } else {
+                            10.0f64.powf(f64::from(e.gain_db) / 20.0)
+                        };
+                        if e.id == BED_EVENT_ID_FLAG {
+                            *bed_gain = g;
+                        } else if e.id == 10 {
+                            *obj_gain = g;
+                        }
+                    }
+                };
+            for i in 0..view.samples as usize {
+                let at = start + i as u64;
+                apply_until(at, &mut ev_idx, &mut bed_gain, &mut obj_gain);
+                bed_out.push((pcm[i * 2] as f64 / 8_388_608.0) * bed_gain);
+                obj_out.push((pcm[i * 2 + 1] as f64 / 8_388_608.0) * obj_gain);
+            }
+            apply_until(
+                start + view.samples as u64,
+                &mut ev_idx,
+                &mut bed_gain,
+                &mut obj_gain,
+            );
+        }
+
+        // Bed: unity for 0..44, -3 dB for 44..48, muted (0.0) from exact sample 48 onward.
+        let gain_m3 = 10.0f64.powf(-3.0 / 20.0);
+        let gain_m6 = 10.0f64.powf(-6.0 / 20.0);
+        let gain_m12 = 10.0f64.powf(-12.0 / 20.0);
+        for (i, &sample) in bed_out.iter().enumerate() {
+            let expected = if i < 44 {
+                0.5
+            } else if i < 48 {
+                0.5 * gain_m3
+            } else {
+                0.0
+            };
+            assert!(
+                (sample - expected).abs() < 1e-6,
+                "bed sample {i}: got {sample}, expected {expected}"
+            );
+        }
+        // Object: unity for 0..48, -6 dB for 48..60, -12 dB for 60..80.
+        for (i, &sample) in obj_out.iter().enumerate() {
+            let expected = if i < 48 {
+                0.5
+            } else if i < 60 {
+                0.5 * gain_m6
+            } else {
+                0.5 * gain_m12
+            };
+            assert!(
+                (sample - expected).abs() < 1e-6,
+                "object sample {i}: got {sample}, expected {expected}"
+            );
+        }
+
+        unsafe {
+            nsp_frame_release(f0);
+            nsp_frame_release(f1);
+            nsp_frame_release(f2);
+            nsp_decoder_destroy(p);
+        }
+    }
+
+    #[test]
+    fn future_events_clear_on_discontinuity_reset_and_error() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        let future_meta = |sample_pos: u64| {
+            let mut channel_gains = RVec::new();
+            channel_gains.push(RChannelGain {
+                channel: 0,
+                gain_db: i8::MIN,
+            });
+            let mut metadata = RVec::new();
+            metadata.push(RMetadataFrame {
+                events: RVec::new(),
+                object_channels: RVec::new(),
+                channel_gains,
+                name_updates: RVec::new(),
+                sample_pos,
+                ramp_duration: 0,
+            });
+            metadata
+        };
+
+        // 1. Discontinuity (is_new_segment = true) clears pending future events.
+        let frame0 = synthetic_frame(2, 40, future_meta(48), 1.0, 0, ROption::RNone);
+        let mut frame1 = synthetic_frame(2, 40, RVec::new(), 1.0, 0, ROption::RNone);
+        frame1.is_new_segment = true;
+        assert_eq!(d.ingest_frames([frame0, frame1]), 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.event_count, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // 2. Explicit reset clears pending future events.
+        let frame_before_reset = synthetic_frame(2, 40, future_meta(128), 1.0, 0, ROption::RNone);
+        assert_eq!(d.ingest_frames([frame_before_reset]), 0);
+        assert!(!d.pending_events.is_empty());
+        assert_eq!(unsafe { nsp_decoder_reset(p) }, 0);
+        assert!(d.pending_events.is_empty());
+        d.anchor = Some(0);
+        let post0 = synthetic_frame(2, 40, RVec::new(), 1.0, 0, ROption::RNone);
+        let post1 = synthetic_frame(2, 40, RVec::new(), 1.0, 0, ROption::RNone);
+        assert_eq!(d.ingest_frames([post0, post1]), 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.event_count, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // 3. Ingest error clears pending future events.
+        let frame_before_err = synthetic_frame(2, 40, future_meta(128), 1.0, 0, ROption::RNone);
+        assert_eq!(d.ingest_frames([frame_before_err]), 0);
+        assert!(!d.pending_events.is_empty());
+        let mut bad_frame = synthetic_frame(2, 40, RVec::new(), 1.0, 0, ROption::RNone);
+        bad_frame.sampling_frequency = 0;
+        assert_eq!(d.ingest_frames([bad_frame]), -3);
+        assert!(d.pending_events.is_empty());
 
         unsafe { nsp_decoder_destroy(p) };
     }

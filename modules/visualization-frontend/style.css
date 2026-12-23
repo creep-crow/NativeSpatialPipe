@@ -40,7 +40,7 @@ html[data-ui-language="pending"] body{visibility:hidden}
   :root{--text-muted:#e6f4f4;--text-on-active:#e6f4f4;--border-control:#9de6d4;--border-control-active:#c8f7ea;--surface-scrim:rgba(11,16,21,0.92);--clip-text:#ffd6d4;--clip-border:#ffb5b1;--meter-peak:#e6fff8;--meter-peak-lfe:#fff2cc;--meter-peak-clip:#ffd6d4;--meter-zero-line:#c8f7ea}
 }
 @media(forced-colors:active){
-  button,.file-button,.actions .config-link,#objectSelect,#endpoint,.connection input[type=text],.channel,.navigation-controls select,.view-switch,#sceneFullscreen,.live-bar,.signal-path-details summary,.configuration header nav a,.configuration input:not([type=checkbox]),.configuration select,.configuration textarea,.clip-summary,.clip-badge,.reset-clip{border-color:ButtonBorder}
+  button,.file-button,.actions .config-link,#objectSelect,#endpoint,.connection input[type=text],.channel,.navigation-controls select,.view-switch,#sceneFullscreen,.live-bar,.offline-card,.signal-path-details summary,.configuration header nav a,.configuration input:not([type=checkbox]),.configuration select,.configuration textarea,.clip-summary,.clip-badge,.reset-clip{border-color:ButtonBorder}
   button.active,.channel.selected,.channel.clipped,.clip-summary,.clip-badge{border-color:Highlight}
   .meter-peak,.meter-zero-line{background:Highlight;forced-color-adjust:none}
   :focus-visible{outline:2px solid Highlight;outline-offset:3px}
@@ -72,7 +72,14 @@ html[data-ui-language="pending"] body{visibility:hidden}
 .signal-path-details summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 #signalPathDiagMeta{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;color:var(--text-muted);text-align:right}
 #signalPathRows{margin-top:8px;padding-top:4px;border-top:1px solid var(--line)}
-@media(max-width:720px){#signalPath{grid-column:1/-1}}
+.offline-overlay{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;padding:72px 20px 64px;pointer-events:none}
+.offline-card{pointer-events:auto;max-width:410px;width:100%;margin-top:-32px;padding:18px 22px;border-radius:12px;border:1px solid #26484b;background:rgba(12,20,26,.84);backdrop-filter:blur(8px);text-align:center;box-shadow:0 18px 42px rgba(0,0,0,.45)}
+.offline-card h2{margin:0;font-size:14px;font-weight:500;color:#dce7e7}
+.offline-card p{margin:8px 0 0;font-size:12px;line-height:1.6;color:var(--text-muted)}
+.offline-actions{margin-top:14px;display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap}
+.offline-actions button{padding:6px 14px;font-size:12px;white-space:nowrap}
+.offline-actions .offline-primary{background:#1b3831;border-color:var(--border-control-active);color:#baf1e2}
+.offline-actions .offline-primary:hover{background:#244a41;color:#ffffff}
 .channel-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .clip-summary{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;font-size:10px;font-weight:600;color:var(--clip-text);background:var(--clip-badge-bg);border:1px solid var(--clip-border);white-space:nowrap;font-variant-numeric:tabular-nums}
 .reset-clip{font-size:10px;padding:6px 10px;background:#0e161c;white-space:nowrap}
@@ -90,4 +97,4 @@ html[data-ui-language="pending"] body{visibility:hidden}
 .channel.clipped .meter-peak{background:var(--meter-peak-clip);box-shadow:0 0 6px rgba(240,98,93,.85)}
 .channel.clipped .peak-value{color:var(--clip-text);font-weight:500}
 .status-row b.tone-clip{color:var(--clip-text);font-weight:600}
-@media(max-width:720px){.panel-heading{flex-wrap:wrap;gap:10px;margin-bottom:12px}.panel-heading h2{margin-bottom:0}.channel-controls{width:100%;justify-content:flex-start}.channel .channel-name{flex-wrap:wrap;gap:2px}.channel .clip-badge{padding:0 3px;font-size:7px;letter-spacing:0}.channel .peak-value{font-size:8px}}
+@media(max-width:720px){#signalPath{grid-column:1/-1}.offline-card{margin-top:0;padding:14px 16px}.panel-heading{flex-wrap:wrap;gap:10px;margin-bottom:12px}.panel-heading h2{margin-bottom:0}.channel-controls{width:100%;justify-content:flex-start}.channel .channel-name{flex-wrap:wrap;gap:2px}.channel .clip-badge{padding:0 3px;font-size:7px;letter-spacing:0}.channel .peak-value{font-size:8px}}
