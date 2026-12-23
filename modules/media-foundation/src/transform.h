@@ -4,6 +4,7 @@
 #include "../include/nsp_spatial_control.h"
 #include "async_mft.h"
 #include "decoder.h"
+#include "drc_config.h"
 #include "spatial_submit.h"
 #include <algorithm>
 #include <array>
@@ -53,6 +54,7 @@ struct TransformBase {
   bool draining = false, discontinuity = true;
   UINT32 bits = 16;
   bool preview = false, spatialEnabled = false, applyDrc = false;
+  UINT32 drcMode = NSP_DRC_MODE_OFF;
   std::unique_ptr<SpatialSubmitter> spatial;
   IUnknown *boundClock = nullptr;
   std::wstring boundEndpoint;
@@ -75,7 +77,13 @@ struct TransformBase {
     sibling(cfg, L"nsp-mft.ini");
     preview = GetPrivateProfileIntW(L"testing", L"pcmPreview", 0, cfg) != 0;
     spatialEnabled = GetPrivateProfileIntW(L"spatial", L"enabled", 0, cfg) != 0;
-    applyDrc = GetPrivateProfileIntW(L"spatial", L"applyDrc", 0, cfg) != 0;
+    const bool applyDrcFlag =
+        GetPrivateProfileIntW(L"spatial", L"applyDrc", 0, cfg) != 0;
+    wchar_t drcModeBuf[64]{};
+    GetPrivateProfileStringW(L"spatial", L"drcMode", L"", drcModeBuf,
+                             static_cast<DWORD>(std::size(drcModeBuf)), cfg);
+    drcMode = resolveDrcMode(applyDrcFlag, drcModeBuf);
+    applyDrc = isDrcEnabled(drcMode);
     asynchronous = configuredAsync();
     if (asynchronous) {
       if (attrs) {
@@ -188,7 +196,8 @@ struct TransformBase {
         spatial->flush();
       HRESULT hr = decoder.open(sub == TrueHD                    ? 2
                                 : sub == MFAudioFormat_Dolby_AC3 ? 3
-                                                                 : 1);
+                                                                 : 1,
+                                drcMode);
       if (FAILED(hr)) {
         diagnostic("DecoderLoadFailed", hr);
         return hr;
