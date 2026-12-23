@@ -175,7 +175,8 @@ struct SpatialMixer {
     int victim = -1;
     for (uint32_t i = 0; i < poseCount; i++) {
       if (!poses[i].inUse || poses[i].slot >= 0 ||
-          poses[i].lastActiveCycle >= cycleIndex)
+          poses[i].lastActiveCycle >= cycleIndex ||
+          isPoseReferenced(&poses[i]))
         continue;
       if (victim < 0 ||
           poses[i].lastActiveCycle < poses[victim].lastActiveCycle)
@@ -228,6 +229,12 @@ struct SpatialMixer {
   bool isSlotReferenced(const Slot *s) const {
     for (uint32_t ch = 0; ch < channels; ch++)
       if (routes[ch].slot == s)
+        return true;
+    return false;
+  }
+  bool isPoseReferenced(const PoseEntry *p) const {
+    for (uint32_t ch = 0; ch < channels; ch++)
+      if (routes[ch].pose == p)
         return true;
     return false;
   }
@@ -397,7 +404,13 @@ struct SpatialMixer {
         bool isObject = label == 24;
         uint32_t poseId = isObject ? id : (NSP_BED_EVENT_ID_FLAG | ch);
         PoseEntry *p = findPose(poseId);
-        if (!p) {
+        if (p) {
+          if (p->lastActiveCycle < cycleIndex) {
+            uint32_t idx = uint32_t(p - poses.data());
+            savedPoses[savedPoseCount++] = {idx, *p};
+            p->lastActiveCycle = cycleIndex;
+          }
+        } else {
           int idx = pickPoseIndex();
           if (idx < 0) {
             rollback();

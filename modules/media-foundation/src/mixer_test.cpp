@@ -857,6 +857,288 @@ static void prepareAtomicityTest() {
   puts("{\"case\":\"prepare-atomicity-rollback\",\"kernelHeapAllocations\":0,"
        "\"passed\":true}");
 }
+static void bedPoseEvictionAndAliasingTest() {
+  constexpr uint32_t period = 64;
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+  std::vector<int32_t> pcm1(period, 8388608);
+  std::vector<int32_t> pcm2(period * 2, 8388608);
+  std::vector<NspEvent> fillEvents(SpatialMixer::maxPoses);
+  // Case 1: prepare() cannot alias a muted bed channel when all 512 pose
+  // entries are full and the bed pose is not in the previous routes[].
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+      memset(s.buffer, 0, period * 4);
+    };
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    const uint32_t bedPoseId = NSP_BED_EVENT_ID_FLAG | 0u;
+    // Cycle 1: establish muted bed channel 0 (lastActiveCycle == 1).
+    uint8_t bedLabel = 0;
+    NspEvent muteBed{};
+    muteBed.id = bedPoseId;
+    muteBed.sample_pos = 0;
+    muteBed.gain_db = -128.f;
+    NspFrame f1{pcm1.data(), &bedLabel, nullptr, &muteBed, 0, 48000,
+                period,      1,         0,       1,        0};
+    mix->beginCycle();
+    assert(mix->prepare(f1, 0, noFuture, resolve, fixed));
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    assert(mix->render(f1, 0, ev, 0, period, 0, nonzero));
+    mix->finishCycle();
+    assert(nonzero == 0);
+    // Cycle 2: switch layout away from bed 0 and fill all 511 remaining pose
+    // entries so bed 0 has the oldest lastActiveCycle (1) and is not routed.
+    uint8_t objLabel = 24;
+    NspObject fillerObj{1000, 0};
+    for (uint32_t i = 0; i < SpatialMixer::maxPoses - 1; i++) {
+      fillEvents[i] = NspEvent{};
+      fillEvents[i].id = 1000u + i;
+      fillEvents[i].sample_pos = period;
+      fillEvents[i].gain_db = 0.f;
+    }
+    NspFrame f2{pcm1.data(),
+                &objLabel,
+                &fillerObj,
+                fillEvents.data(),
+                0,
+                48000,
+                period,
+                1,
+                1,
+                SpatialMixer::maxPoses - 1,
+                0};
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(f2, period, noFuture, resolve, fixed));
+    ev = 0;
+    assert(mix->render(f2, period, ev, 0, period, 0, nonzero));
+    mix->finishCycle();
+    assert(mix->activePoseCount() == SpatialMixer::maxPoses);
+    // Cycle 3: prepare() layout with muted bed 0 + brand-new object 0x270f.
+    uint8_t mixedLabels[2]{0, 24};
+    NspObject newObj{0x270fu, 1};
+    NspFrame f3{pcm2.data(), mixedLabels, &newObj, nullptr, 0, 48000,
+                period,      2,           1,       0,       0};
+    uint64_t before = allocations.load();
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(f3, period * 2, noFuture, resolve, fixed));
+    assert(mix->routes[0].pose != nullptr);
+    assert(mix->routes[1].pose != nullptr);
+    assert(mix->routes[0].pose != mix->routes[1].pose);
+    assert(mix->routes[0].pose->id == bedPoseId);
+    assert(mix->routes[0].pose->value.gain == 0.0);
+    assert(mix->routes[1].pose->id == 0x270fu);
+    ev = 0;
+    nonzero = 0;
+    assert(mix->render(f3, period * 2, ev, 0, period, 0, nonzero));
+    mix->finishCycle();
+    assert(allocations.load() == before);
+    for (uint32_t i = 0; i < period; i++) {
+      assert(mix->routes[0].slot->buffer[i] == 0.f);
+      assert(mix->routes[1].slot->buffer[i] > 0.5f);
+    }
+  }
+  // Case 2: apply() cannot evict a routed bed pose before render() refreshes
+  // its lastActiveCycle when all 512 pose entries are full.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+      memset(s.buffer, 0, period * 4);
+    };
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    const uint32_t bedPoseId = NSP_BED_EVENT_ID_FLAG | 0u;
+    uint8_t bedLabel = 0;
+    NspEvent muteBed{};
+    muteBed.id = bedPoseId;
+    muteBed.sample_pos = 0;
+    muteBed.gain_db = -128.f;
+    NspFrame f1{pcm1.data(), &bedLabel, nullptr, &muteBed, 0, 48000,
+                period,      1,         0,       1,        0};
+    mix->beginCycle();
+    assert(mix->prepare(f1, 0, noFuture, resolve, fixed));
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    assert(mix->render(f1, 0, ev, 0, period, 0, nonzero));
+    mix->finishCycle();
+    // Cycle 2: fill the other 511 pose entries via apply() without rendering
+    // bed 0, leaving routes[0].pose as the oldest entry (lastActiveCycle == 1).
+    for (uint32_t i = 0; i < SpatialMixer::maxPoses - 1; i++) {
+      fillEvents[i] = NspEvent{};
+      fillEvents[i].id = 2000u + i;
+      fillEvents[i].sample_pos = period;
+      fillEvents[i].gain_db = 0.f;
+    }
+    NspFrame fillFrame{pcm1.data(),
+                       &bedLabel,
+                       nullptr,
+                       fillEvents.data(),
+                       0,
+                       48000,
+                       period,
+                       1,
+                       0,
+                       SpatialMixer::maxPoses - 1,
+                       0};
+    mix->beginCycle();
+    ev = 0;
+    assert(mix->apply(fillFrame, ev, period));
+    mix->finishCycle();
+    assert(mix->activePoseCount() == SpatialMixer::maxPoses);
+    // Cycle 3: render() runs apply() for new object 0x1e61 before the channel
+    // loop refreshes routes[0].pose->lastActiveCycle.
+    NspEvent newObjEvent{};
+    newObjEvent.id = 0x1e61u;
+    newObjEvent.sample_pos = period * 2;
+    newObjEvent.gain_db = 0.f;
+    NspFrame f3{pcm1.data(), &bedLabel, nullptr, &newObjEvent, 0, 48000,
+                period,      1,         0,       1,            0};
+    uint64_t before = allocations.load();
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(f3, period * 2, noFuture, resolve, fixed));
+    ev = 0;
+    nonzero = 0;
+    assert(mix->render(f3, period * 2, ev, 0, period, 0, nonzero));
+    mix->finishCycle();
+    assert(allocations.load() == before);
+    assert(mix->routes[0].pose->id == bedPoseId);
+    assert(mix->routes[0].pose->value.gain == 0.0);
+    assert(nonzero == 0);
+    for (uint32_t i = 0; i < period; i++)
+      assert(mix->routes[0].slot->buffer[i] == 0.f);
+  }
+  // Case 3: failed prepare() rolls back touched lastActiveCycle values.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+      memset(s.buffer, 0, period * 4);
+    };
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    const uint32_t bedPoseId = NSP_BED_EVENT_ID_FLAG | 0u;
+    uint8_t bedLabel = 0;
+    NspFrame f1{pcm1.data(), &bedLabel, nullptr, nullptr, 0, 48000,
+                period,      1,         0,       0,       0};
+    mix->beginCycle();
+    assert(mix->prepare(f1, 0, noFuture, resolve, fixed));
+    mix->finishCycle();
+    auto *bedPose = mix->findPose(bedPoseId);
+    assert(bedPose != nullptr);
+    const uint64_t priorCycle = bedPose->lastActiveCycle;
+    assert(priorCycle == 1);
+    mix->beginCycle();
+    assert(mix->cycleIndex == 2);
+    uint8_t badLabels[2]{0, 24};
+    NspFrame badFrame{pcm2.data(), badLabels, nullptr, nullptr, 0, 48000,
+                      period,      2,         0,       0,       0};
+    uint64_t before = allocations.load();
+    assert(!mix->prepare(badFrame, period, noFuture, resolve, fixed));
+    assert(allocations.load() == before);
+    assert(bedPose->lastActiveCycle == priorCycle);
+  }
+  // Case 4: unused bed poses can be reclaimed after a layout change.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+      memset(s.buffer, 0, period * 4);
+    };
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    const uint32_t bed0Id = NSP_BED_EVENT_ID_FLAG | 0u;
+    const uint32_t bed1Id = NSP_BED_EVENT_ID_FLAG | 1u;
+    uint8_t twoBeds[2]{0, 1};
+    NspFrame f1{pcm2.data(), twoBeds, nullptr, nullptr, 0, 48000,
+                period,      2,       0,       0,       0};
+    mix->beginCycle();
+    assert(mix->prepare(f1, 0, noFuture, resolve, fixed));
+    mix->finishCycle();
+    assert(mix->findPose(bed0Id) != nullptr);
+    assert(mix->findPose(bed1Id) != nullptr);
+    // Cycle 2: shrink layout to bed 0 only, then fill the remaining 510 poses
+    // so unused bed 1 is the unique oldest pose (lastActiveCycle == 1).
+    uint8_t oneBed = 0;
+    for (uint32_t i = 0; i < SpatialMixer::maxPoses - 2; i++) {
+      fillEvents[i] = NspEvent{};
+      fillEvents[i].id = 3000u + i;
+      fillEvents[i].sample_pos = period;
+      fillEvents[i].gain_db = 0.f;
+    }
+    NspFrame f2{pcm1.data(),
+                &oneBed,
+                nullptr,
+                fillEvents.data(),
+                0,
+                48000,
+                period,
+                1,
+                0,
+                SpatialMixer::maxPoses - 2,
+                0};
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(f2, period, noFuture, resolve, fixed));
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    assert(mix->render(f2, period, ev, 0, period, 0, nonzero));
+    mix->finishCycle();
+    assert(mix->activePoseCount() == SpatialMixer::maxPoses);
+    // Cycle 3: allocating a new pose reclaims unused bed 1 while preserving
+    // active bed 0.
+    NspEvent reclaimEv{};
+    reclaimEv.id = 0x3333u;
+    reclaimEv.sample_pos = period * 2;
+    reclaimEv.gain_db = 0.f;
+    NspFrame f3{pcm1.data(), &oneBed, nullptr, &reclaimEv, 0, 48000,
+                period,      1,       0,       1,          0};
+    uint64_t before = allocations.load();
+    mix->beginCycle();
+    ev = 0;
+    assert(mix->apply(f3, ev, period * 2));
+    assert(allocations.load() == before);
+    assert(mix->findPose(0x3333u) != nullptr);
+    assert(mix->findPose(bed1Id) == nullptr);
+    assert(mix->routes[0].pose != nullptr);
+    assert(mix->routes[0].pose->id == bed0Id);
+  }
+  puts("{\"case\":\"bed-pose-eviction-and-aliasing\","
+       "\"kernelHeapAllocations\":0,\"passed\":true}");
+}
 static void bedLabelTest() {
   for (uint32_t label = 0; label <= 29; label++) {
     uint8_t lbl = uint8_t(label);
@@ -918,6 +1200,7 @@ static void runAllTests() {
   ringTest();
   churnTest();
   prepareAtomicityTest();
+  bedPoseEvictionAndAliasingTest();
   bedLabelTest();
   primaryBedFallbackCoordinatesTest();
   bedGainAndMuteSentinelTest();
