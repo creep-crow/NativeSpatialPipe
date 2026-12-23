@@ -230,8 +230,8 @@ static void optimizedCycle(SpatialMixer &mix, Buffers &buffers,
     while (index < frames.size() &&
            frames[index].start + frames[index].view.samples <=
                uint64_t(sample)) {
-      assert(mix.apply(frames[index].view, events[index],
-                       frames[index].start + frames[index].view.samples));
+      assert(mix.skipFrame(frames[index].view, frames[index].start,
+                           events[index], &frames[index].loudness));
       index++;
     }
     if (index == frames.size())
@@ -1222,6 +1222,317 @@ static void sameWidthNewSegmentAndUnknownContinuationTest() {
          sameSegLookaheadCalls, newSegLookaheadCalls,
          unsigned(mix->knownLabels[1]), rightSlot->buffer[0]);
 }
+static void droppedNewSegmentBoundaryTest() {
+  constexpr uint32_t samples = 40;
+  std::vector<int32_t> pcm(size_t(2) * samples);
+  for (uint32_t i = 0; i < samples; i++) {
+    pcm[size_t(i) * 2 + 0] = 2097152; // 0.25f
+    pcm[size_t(i) * 2 + 1] = 4194304; // 0.50f
+  }
+  uint8_t objLabels[2]{0, 24};
+  uint8_t unknownLabels[2]{255, 255};
+  uint8_t bedLabels[2]{0, 1};
+  NspObject obj{10, 1};
+  NspEvent muteObj{};
+  muteObj.id = 10;
+  muteObj.flags = 1;
+  muteObj.sample_pos = 0;
+  muteObj.pos[0] = 0.5;
+  muteObj.pos[1] = 1.0;
+  muteObj.pos[2] = 0.0;
+  muteObj.gain_db = -128.f;
+  muteObj.ramp = 0;
+
+  NspFrame frameObj{pcm.data(), objLabels, &obj,    &muteObj, 0, 48000,
+                    samples,    2,         1,       1,        0};
+  NspFrame frameNewSegUnknown{pcm.data(),
+                              unknownLabels,
+                              nullptr,
+                              nullptr,
+                              0,
+                              48000,
+                              samples,
+                              2,
+                              0,
+                              0,
+                              NSP_FRAME_FLAG_NEW_SEGMENT};
+  NspFrame frameUnknown{pcm.data(), unknownLabels, nullptr, nullptr, 0, 48000,
+                        samples,    2,             0,       0,       0};
+  NspFrame frameBedDecl{pcm.data(), bedLabels, nullptr, nullptr, 0, 48000,
+                        samples,    2,         0,       0,       0};
+  NspFrame frameNewSegBedDecl = frameBedDecl;
+  frameNewSegBedDecl.reserved = NSP_FRAME_FLAG_NEW_SEGMENT;
+
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+
+  auto makePrepare = [&](SpatialMixer &mix, Buffers &buffers) {
+    return [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix.slots.data()) * 4096;
+      memset(s.buffer, 0, samples * 4);
+    };
+  };
+
+  auto renderFrame0 = [&](SpatialMixer &mix, Buffers &buffers,
+                          uint64_t &nonzero) {
+    auto prepareBuffer = makePrepare(mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix.slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    mix.beginCycle();
+    assert(mix.prepare(frameObj, 0, noFuture, resolve, fixed));
+    uint32_t ev = 0;
+    assert(mix.render(frameObj, 0, ev, 0, samples, 0, nonzero));
+    mix.finishCycle();
+    assert(mix.retireInactive() == 0);
+    assert(mix.knownLabels[0] == 0 && mix.knownLabels[1] == 24);
+    assert(mix.knownIds[1] == 10);
+  };
+
+  Buffers buffers;
+  uint64_t nonzero = 0;
+
+  // Case 1: [L, muted Object #10] -> dropped NEW_SEGMENT [255,255] ->
+  // playable [255,255] -> queued [L,R].
+  uint32_t droppedOpenerLookaheadCalls = 0;
+  float droppedOpenerRightOutput = 0.f;
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint64_t before = allocations.load();
+    renderFrame0(*mix, buffers, nonzero);
+
+    // Drop wholly late NEW_SEGMENT [255, 255] opener.
+    uint32_t evDrop = 0;
+    assert(mix->skipFrame(frameNewSegUnknown, samples, evDrop, nullptr, false));
+    assert(mix->pendingSegmentBoundary);
+
+    // Negative check: without a queued declaration, playable [255, 255] fails
+    // and preserves pendingSegmentBoundary and prior routes.
+    assert(!mix->prepare(frameUnknown, samples * 2, noFuture, resolve, fixed));
+    assert(mix->pendingSegmentBoundary);
+    assert(mix->knownLabels[1] == 24 && mix->knownIds[1] == 10);
+
+    // Negative check: invalid dropped declaration (out-of-range object channel)
+    // fails atomically without clearing pendingSegmentBoundary.
+    NspObject badObj{99, 2};
+    NspFrame badDecl{pcm.data(), bedLabels, &badObj, nullptr, 0, 48000,
+                     samples,    2,         1,       0,       0};
+    uint32_t evBad = 0;
+    assert(!mix->skipFrame(badDecl, samples * 2, evBad, nullptr, false));
+    assert(mix->pendingSegmentBoundary);
+    assert(mix->knownLabels[1] == 24 && mix->knownIds[1] == 10);
+
+    // Playable [255, 255] with queued [L, R] resolves [L, R] via lookahead.
+    auto queuedBed = [&](size_t i, NspFrame &out) {
+      droppedOpenerLookaheadCalls++;
+      if (i == 0) {
+        out = frameBedDecl;
+        return true;
+      }
+      return false;
+    };
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(frameUnknown, samples * 2, queuedBed, resolve, fixed));
+    assert(droppedOpenerLookaheadCalls == 1);
+    assert(!mix->pendingSegmentBoundary);
+    assert(mix->knownLabels[0] == 0 && mix->knownLabels[1] == 1);
+    assert(mix->knownIds[1] == UINT32_MAX);
+    uint32_t evPlay = 0;
+    assert(mix->render(frameUnknown, samples * 2, evPlay, 0, samples, 0,
+                       nonzero));
+    mix->finishCycle();
+    assert(mix->retireInactive() == 1);
+    auto *leftSlot = mix->slot(key(0, UINT32_MAX), false, 0);
+    auto *rightSlot = mix->slot(key(1, UINT32_MAX), false, 1);
+    assert(leftSlot && rightSlot);
+    droppedOpenerRightOutput = rightSlot->buffer[0];
+    for (uint32_t i = 0; i < samples; i++) {
+      assert(leftSlot->buffer[i] == 0.25f);
+      assert(rightSlot->buffer[i] == 0.50f);
+    }
+    assert(allocations.load() == before);
+  }
+
+  // Case 2: [L, muted Object #10] -> dropped NEW_SEGMENT [255,255] ->
+  // dropped [255,255] -> dropped complete [L,R] -> playable [255,255] with
+  // empty lookahead.
+  uint32_t droppedDeclLookaheadCalls = 0;
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint64_t before = allocations.load();
+    renderFrame0(*mix, buffers, nonzero);
+
+    uint32_t ev1 = 0, ev2 = 0, ev3 = 0;
+    assert(mix->skipFrame(frameNewSegUnknown, samples, ev1, nullptr, false));
+    assert(mix->pendingSegmentBoundary);
+    assert(mix->skipFrame(frameUnknown, samples * 2, ev2, nullptr, false));
+    assert(mix->pendingSegmentBoundary);
+    assert(mix->skipFrame(frameBedDecl, samples * 3, ev3, nullptr, false));
+    assert(!mix->pendingSegmentBoundary);
+    assert(!mix->routesValid);
+    assert(mix->knownLabels[0] == 0 && mix->knownLabels[1] == 1);
+    assert(mix->knownIds[1] == UINT32_MAX);
+
+    auto countingNoFuture = [&](size_t, NspFrame &) {
+      droppedDeclLookaheadCalls++;
+      return false;
+    };
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(frameUnknown, samples * 4, countingNoFuture, resolve,
+                        fixed));
+    assert(droppedDeclLookaheadCalls == 0);
+    assert(mix->routesValid);
+    uint32_t ev4 = 0;
+    assert(mix->render(frameUnknown, samples * 4, ev4, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    assert(mix->retireInactive() == 1);
+    auto *rightSlot = mix->slot(key(1, UINT32_MAX), false, 1);
+    assert(rightSlot);
+    for (uint32_t i = 0; i < samples; i++)
+      assert(rightSlot->buffer[i] == 0.50f);
+    assert(allocations.load() == before);
+  }
+
+  // Case 3: dropped NEW_SEGMENT opener that already carries complete [L, R].
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint64_t before = allocations.load();
+    renderFrame0(*mix, buffers, nonzero);
+
+    uint32_t ev1 = 0;
+    assert(mix->skipFrame(frameNewSegBedDecl, samples, ev1, nullptr, false));
+    assert(!mix->pendingSegmentBoundary);
+    assert(!mix->routesValid);
+
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(frameUnknown, samples * 2, noFuture, resolve, fixed));
+    uint32_t ev2 = 0;
+    assert(mix->render(frameUnknown, samples * 2, ev2, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    assert(mix->retireInactive() == 1);
+    auto *rightSlot = mix->slot(key(1, UINT32_MAX), false, 1);
+    assert(rightSlot);
+    for (uint32_t i = 0; i < samples; i++)
+      assert(rightSlot->buffer[i] == 0.50f);
+    assert(allocations.load() == before);
+  }
+
+  // Case 4: partially rendered NEW_SEGMENT [255, 255] boundary frame must NOT
+  // be invalidated or re-armed when retired via skipFrame (both with
+  // mappedStart == start and after simulated device-recovery mappedStart reset
+  // when alreadyRendered == true).
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint64_t before = allocations.load();
+    renderFrame0(*mix, buffers, nonzero);
+
+    auto queuedBed = [&](size_t i, NspFrame &out) {
+      if (i == 0) {
+        out = frameBedDecl;
+        return true;
+      }
+      return false;
+    };
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(frameNewSegUnknown, samples, queuedBed, resolve,
+                        fixed));
+    assert(!mix->pendingSegmentBoundary);
+    assert(mix->routesValid);
+    assert(mix->mappedStart == samples);
+    uint32_t evPart = 0;
+    assert(mix->render(frameNewSegUnknown, samples, evPart, 0, samples / 2, 0,
+                       nonzero));
+    mix->finishCycle();
+    assert(mix->retireInactive() == 1);
+
+    // Retiring the remainder with alreadyRendered=false still sees
+    // mappedStart == samples and must not re-arm pendingSegmentBoundary.
+    assert(mix->skipFrame(frameNewSegUnknown, samples, evPart, nullptr, false));
+    assert(!mix->pendingSegmentBoundary);
+    assert(mix->routesValid);
+
+    // Simulating #71 device recovery mid-frame (mappedStart cleared,
+    // routesValid=false, knownLabels preserved) + skipFrame with
+    // alreadyRendered=true must also not re-arm pendingSegmentBoundary.
+    mix->mappedStart = UINT64_MAX;
+    mix->routesValid = false;
+    assert(mix->skipFrame(frameNewSegUnknown, samples, evPart, nullptr, true));
+    assert(!mix->pendingSegmentBoundary);
+
+    // Next playable [255, 255] with empty lookahead rebuilds [L, R] cleanly.
+    uint32_t postPartialLookaheadCalls = 0;
+    auto countingNoFuture = [&](size_t, NspFrame &) {
+      postPartialLookaheadCalls++;
+      return false;
+    };
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(frameUnknown, samples * 2, countingNoFuture, resolve,
+                        fixed));
+    assert(postPartialLookaheadCalls == 0);
+    assert(mix->routesValid);
+    uint32_t evNext = 0;
+    assert(mix->render(frameUnknown, samples * 2, evNext, 0, samples, 0,
+                       nonzero));
+    mix->finishCycle();
+    auto *rightSlot = mix->slot(key(1, UINT32_MAX), false, 1);
+    assert(rightSlot);
+    for (uint32_t i = 0; i < samples; i++)
+      assert(rightSlot->buffer[i] == 0.50f);
+    assert(allocations.load() == before);
+  }
+
+  printf("{\"case\":\"dropped-new-segment-boundary\","
+         "\"droppedOpenerLookaheadCalls\":%u,"
+         "\"droppedDeclLookaheadCalls\":%u,"
+         "\"rightOutput\":%.2f,\"kernelHeapAllocations\":0,\"passed\":true}\n",
+         droppedOpenerLookaheadCalls, droppedDeclLookaheadCalls,
+         droppedOpenerRightOutput);
+}
 static void runAllTests() {
   ringTest();
   churnTest();
@@ -1229,6 +1540,7 @@ static void runAllTests() {
   bedLabelTest();
   objectToBedShrinkAndResumeTest();
   sameWidthNewSegmentAndUnknownContinuationTest();
+  droppedNewSegmentBoundaryTest();
   primaryBedFallbackCoordinatesTest();
   bedGainAndMuteSentinelTest();
   dualLfeHeadroomTest();
