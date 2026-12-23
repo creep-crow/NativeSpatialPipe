@@ -1122,13 +1122,15 @@ mod truehd_oamd_warnings {
     #[test]
     fn truehd_metadata_frame_sample_pos_matches_dynamic_events() {
         let mut oamd = usable();
+        oamd.evo_sample_offset = 8;
         let elem = element(&mut oamd);
         elem.md_update_info.sample_offset = 40;
         elem.md_update_info.block_update_info[0].ramp_duration = 128;
         elem.object_data[0][0].object_basic_info.object_gain = -6;
         elem.object_data[1][0].object_basic_info.object_gain = -3;
 
-        let evo_base = 2000;
+        let frame_start = 2000;
+        let evo_base = frame_start + oamd.evo_sample_offset;
         let mut declared = None;
         let mut warnings = OamdWarnings::default();
         #[cfg(feature = "bridge-perf")]
@@ -1142,7 +1144,7 @@ mod truehd_oamd_warnings {
             &mut perf,
         );
 
-        assert_eq!(meta.sample_pos, 2040);
+        assert_eq!(meta.sample_pos, 2048);
         assert_eq!(meta.ramp_duration, 128);
         assert_eq!(meta.channel_gains.len(), 1);
         assert_eq!(meta.channel_gains[0].channel, 0);
