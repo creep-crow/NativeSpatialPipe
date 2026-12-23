@@ -1111,7 +1111,8 @@ mod tests {
             p.process(&mut bypass_block).unwrap();
             assert_eq!(bypass_block, expected_bypass);
             assert_eq!(p.delay_valid_frames, 512);
-            assert_eq!(p.pending_valid_frames, 512 - u64::from(delay));
+            assert_eq!(p.pending_valid_frames, 512);
+            assert_eq!(p.serial_pending_valid_frames, 512 - u64::from(delay));
 
             // Exit bypass live and verify continuous 0.5 output with zero silent frames or clicks.
             let mut active_cfg = cfg;
@@ -1153,8 +1154,9 @@ mod tests {
             let mut short_bypass = vec![0.5_f32; 100 * 2];
             p.process(&mut short_bypass).unwrap();
             assert_eq!(p.delay_valid_frames, 100);
+            assert_eq!(p.pending_valid_frames, 100);
             assert_eq!(
-                p.pending_valid_frames,
+                p.serial_pending_valid_frames,
                 100u64.saturating_sub(u64::from(delay))
             );
 
@@ -1281,7 +1283,8 @@ mod tests {
             let mut bypass_block = vec![0.5_f32; 100 * 2];
             p.process(&mut bypass_block).unwrap();
             assert_eq!(p.delay_valid_frames, 100);
-            assert_eq!(p.pending_valid_frames, 0);
+            assert_eq!(p.pending_valid_frames, 100);
+            assert_eq!(p.serial_pending_valid_frames, 0);
 
             let mut active_cfg = cfg;
             active_cfg.bypass = 0;
@@ -1469,6 +1472,117 @@ mod tests {
             "excursion during active delay crossfade"
         );
         assert_eq!(p.delay_xfade_left, 0);
+    }
+
+    #[test]
+    fn asymmetric_delay_preserves_per_channel_startup_padding_and_impulses_with_lookahead() {
+        for attach_live in [false, true] {
+            let mut cfg = Config {
+                channels: 2,
+                bypass: 0,
+                master: 1.0,
+                limiter: 1,
+                ceiling: 0.99,
+                lookahead_frames: 48,
+                ..Config::default()
+            };
+            cfg.delay_frames[0] = 0;
+            cfg.delay_frames[1] = 480;
+
+            let mut p = Processor::new(cfg).unwrap();
+            let _live = attach_live.then(|| p.attach_live_control());
+
+            let mut pcm = vec![0.0_f32; 1024 * 2];
+            pcm[0] = 0.5;
+            pcm[1] = 0.5;
+            p.process(&mut pcm).unwrap();
+
+            assert!(
+                (pcm[48 * 2] - 0.5).abs() < 1e-6,
+                "attach_live={attach_live}: left impulse missing at frame 48 (got {})",
+                pcm[48 * 2]
+            );
+            assert!(
+                (pcm[528 * 2 + 1] - 0.5).abs() < 1e-6,
+                "attach_live={attach_live}: right impulse missing at frame 528 (got {})",
+                pcm[528 * 2 + 1]
+            );
+            for f in 0..1024 {
+                let expected_l = if f == 48 { 0.5 } else { 0.0 };
+                let expected_r = if f == 528 { 0.5 } else { 0.0 };
+                assert!(
+                    (pcm[f * 2] - expected_l).abs() < 1e-6,
+                    "attach_live={attach_live}: unexpected left sample at frame {f}: {}",
+                    pcm[f * 2]
+                );
+                assert!(
+                    (pcm[f * 2 + 1] - expected_r).abs() < 1e-6,
+                    "attach_live={attach_live}: unexpected right sample at frame {f}: {}",
+                    pcm[f * 2 + 1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_bypass_entry_with_simultaneous_delay_increase_preserves_wet_tap_then_reprimes_once_dry()
+    {
+        let cfg = Config {
+            channels: 2,
+            bypass: 0,
+            master: 1.0,
+            limiter: 1,
+            ceiling: 0.99,
+            lookahead_frames: 48,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        // Warm 1024 active frames at constant stereo 0.5 with delay = 0 and lookahead = 48.
+        let mut warmup = vec![0.5_f32; 1024 * 2];
+        p.process(&mut warmup).unwrap();
+        assert!(warmup[48 * 2..].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+        // Publish bypass=1 and both delays 480 together while wet path is audible.
+        let mut next = cfg;
+        next.bypass = 1;
+        next.delay_frames[0] = 480;
+        next.delay_frames[1] = 480;
+        live.publish(next).unwrap();
+
+        // Bypass-entry crossfade (256 frames) must stay continuously at 0.5 without dropping,
+        // then trigger re-priming once bypass_mix reaches 1.0 (dry).
+        let mut entry = vec![0.5_f32; XFADE_FRAMES as usize * 2];
+        p.process(&mut entry).unwrap();
+        assert!(
+            entry.iter().all(|&s| (s - 0.5).abs() < 1e-5),
+            "dropout or dip during bypass entry with delay change (first={}, min={}, max={})",
+            entry[0],
+            entry.iter().copied().fold(f32::INFINITY, f32::min),
+            entry.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        );
+        assert_eq!(p.bypass_mix, 1.0);
+        assert_eq!(p.serial_pending_valid_frames, 0);
+        assert!(!p.reprime_pending_on_dry);
+
+        // Once dry, bypass warming re-primes serial pending history from the new 480-frame delay.
+        let mut dry_warm = vec![0.5_f32; 64 * 2];
+        p.process(&mut dry_warm).unwrap();
+        assert!(dry_warm.iter().all(|&s| s == 0.5));
+        assert_eq!(p.serial_pending_valid_frames, 64);
+
+        // Exiting bypass after re-priming stays continuous at 0.5 with zero dropouts.
+        let mut exit_cfg = next;
+        exit_cfg.bypass = 0;
+        live.publish(exit_cfg).unwrap();
+        let mut after_exit = vec![0.5_f32; 512 * 2];
+        p.process(&mut after_exit).unwrap();
+        assert!(
+            after_exit.iter().all(|&s| (s - 0.5).abs() < 1e-5),
+            "dropout or jump on bypass exit after re-priming"
+        );
+        assert_eq!(p.bypass_mix, 0.0);
     }
 }
 impl Default for Config {
@@ -1770,6 +1884,8 @@ pub struct Processor {
     prev_lookahead: u32,
     lookahead_xfade_left: u32,
     pending_valid_frames: u64,
+    serial_pending_valid_frames: u64,
+    reprime_pending_on_dry: bool,
     limit_threshold: f64,
     pre_peak: f64,
     post_peak: f64,
@@ -1826,6 +1942,8 @@ impl Processor {
             prev_lookahead: derived.lookahead,
             lookahead_xfade_left: 0,
             pending_valid_frames: 0,
+            serial_pending_valid_frames: 0,
+            reprime_pending_on_dry: false,
             limit_threshold: 10f64.powf(-0.1 / 20.),
             pre_peak: 0.,
             post_peak: 0.,
@@ -2017,23 +2135,38 @@ impl Processor {
                 break;
             }
         }
+        if !now_bypassed {
+            self.reprime_pending_on_dry = false;
+        }
         if delay_changed {
-            if now_bypassed || holding_full_bypass {
-                // While fully bypassed (or still holding dry waiting to exit bypass),
-                // flush serial pending history so pending only accumulates samples from the
-                // new delay tap; bypass_mix handles the dry-to-wet crossfade once primed.
-                self.pending_valid_frames = 0;
+            if holding_full_bypass {
+                // Already fully dry: flush serial bypass-exit readiness so pending only counts
+                // samples from the new delay tap; bypass_mix handles dry-to-wet crossfade once primed.
+                self.serial_pending_valid_frames = 0;
                 self.prev_delay_frames = next.delay_frames;
                 self.delay_xfade_left = 0;
+                self.reprime_pending_on_dry = false;
             } else {
-                // If an earlier delay change was still deferred waiting to prime, keep
-                // prev_delay_frames pointing at the tap actually being output.
+                // Wet path is still audible (including during bypass entry): preserve valid
+                // delay/pending history and crossfade from the previous valid tap.
+                let current_max_delay = if self.max_delay > 0 {
+                    self.max_delay
+                } else {
+                    self.config.delay_frames[..channels]
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(0)
+                };
                 let still_deferring_delay = self.delay_xfade_left == XFADE_FRAMES
-                    && self.delay_valid_frames < self.max_delay as u64;
+                    && self.delay_valid_frames < current_max_delay as u64;
                 if !still_deferring_delay {
                     self.prev_delay_frames = self.config.delay_frames;
                 }
                 self.delay_xfade_left = XFADE_FRAMES;
+                if now_bypassed {
+                    self.reprime_pending_on_dry = true;
+                }
             }
         } else if !now_bypassed && holding_full_bypass {
             self.prev_delay_frames = next.delay_frames;
@@ -2199,8 +2332,8 @@ impl Processor {
                                 }
                             };
                             self.delay[base + ch] = value;
-                            if delay_ready {
-                                let delay = self.config.delay_frames[ch] as usize;
+                            let delay = self.config.delay_frames[ch] as usize;
+                            if delay as u64 <= self.delay_valid_frames {
                                 let read = if delay_write >= delay {
                                     delay_write - delay
                                 } else {
@@ -2243,10 +2376,12 @@ impl Processor {
                     if use_pending_ring {
                         let base = pending_write * channels;
                         self.pending[base..base + channels].copy_from_slice(&aligned[..channels]);
+                        self.pending_valid_frames = self.pending_valid_frames.saturating_add(1);
                         if delay_ready {
-                            self.pending_valid_frames = self.pending_valid_frames.saturating_add(1);
+                            self.serial_pending_valid_frames =
+                                self.serial_pending_valid_frames.saturating_add(1);
                         } else {
-                            self.pending_valid_frames = 0;
+                            self.serial_pending_valid_frames = 0;
                         }
                         pending_write += 1;
                         if pending_write == pending_len {
@@ -2336,12 +2471,21 @@ impl Processor {
                     self.current_master += delta.clamp(-self.master_step, self.master_step);
                 }
             }
-            let delay_primed = self.max_delay == 0
+            let active_max_delay = if self.max_delay > 0 {
+                self.max_delay
+            } else {
+                self.config.delay_frames[..channels]
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0)
+            };
+            let delay_primed = active_max_delay == 0
                 || !use_delay_ring
-                || self.delay_valid_frames >= self.max_delay as u64;
-            let pending_primed = self.lookahead == 0
+                || self.delay_valid_frames >= active_max_delay as u64;
+            let serial_pending_primed = self.lookahead == 0
                 || !use_pending_ring
-                || self.pending_valid_frames >= self.lookahead as u64;
+                || self.serial_pending_valid_frames >= self.lookahead as u64;
             let boost = self.boost_linear;
             let mut aligned = [0f32; 32];
             let mut aligned_valid = true;
@@ -2636,16 +2780,18 @@ impl Processor {
                 self.lookahead_xfade_left -= 1;
             }
             if use_pending_ring {
+                self.pending_valid_frames = self.pending_valid_frames.saturating_add(1);
                 if aligned_valid {
-                    self.pending_valid_frames = self.pending_valid_frames.saturating_add(1);
+                    self.serial_pending_valid_frames =
+                        self.serial_pending_valid_frames.saturating_add(1);
                 } else {
-                    self.pending_valid_frames = 0;
+                    self.serial_pending_valid_frames = 0;
                 }
             }
             if crossfading_bypass {
                 let hold_bypass_exit = self.bypass_mix == 1.0
                     && self.target_bypass_mix < self.bypass_mix
-                    && !(delay_primed && pending_primed);
+                    && !(delay_primed && serial_pending_primed);
                 if !hold_bypass_exit {
                     let delta = self.target_bypass_mix - self.bypass_mix;
                     if delta.abs() <= bypass_step {
@@ -2658,6 +2804,17 @@ impl Processor {
                 for ch in 0..channels {
                     output[ch] =
                         ((output[ch] as f64) * (1.0 - mix) + (dry[ch] as f64) * mix) as f32;
+                }
+                if self.reprime_pending_on_dry
+                    && self.bypass_mix == 1.0
+                    && self.target_bypass_mix == 1.0
+                {
+                    self.serial_pending_valid_frames = 0;
+                    self.delay_xfade_left = 0;
+                    self.prev_delay_frames = self.config.delay_frames;
+                    self.lookahead_xfade_left = 0;
+                    self.prev_lookahead = self.lookahead;
+                    self.reprime_pending_on_dry = false;
                 }
             }
             if let Some(m) = self.meter.as_ref() {
