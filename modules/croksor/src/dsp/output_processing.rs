@@ -954,6 +954,175 @@ mod tests {
         }
         assert_eq!(drained, 13);
     }
+
+    #[test]
+    fn live_bypass_exit_with_warm_rings_has_no_silence_or_clicks_for_delay_and_lookahead() {
+        for (delay, lookahead) in [(480_u32, 0_u32), (0_u32, 480_u32)] {
+            let mut cfg = Config {
+                channels: 2,
+                bypass: 1,
+                master: 1.0,
+                limiter: if lookahead > 0 { 1 } else { 0 },
+                ceiling: 0.99,
+                lookahead_frames: lookahead,
+                ..Config::default()
+            };
+            cfg.delay_frames[0] = delay;
+            cfg.delay_frames[1] = delay;
+
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            // Warm both live rings while bypassed (bit-exact dry output).
+            let mut bypass_block = vec![0.5_f32; 512 * 2];
+            let expected_bypass = bypass_block.clone();
+            p.process(&mut bypass_block).unwrap();
+            assert_eq!(bypass_block, expected_bypass);
+            assert_eq!(p.delay_valid_frames, 512);
+            assert_eq!(p.pending_valid_frames, 512);
+
+            // Exit bypass live and verify continuous 0.5 output with zero silent frames or clicks.
+            let mut active_cfg = cfg;
+            active_cfg.bypass = 0;
+            live.publish(active_cfg).unwrap();
+
+            let mut after_exit = vec![0.5_f32; 1024 * 2];
+            p.process(&mut after_exit).unwrap();
+            assert!(
+                after_exit.iter().all(|&s| (s - 0.5).abs() < 1e-5),
+                "delay={delay}, lookahead={lookahead}: dropout or click after warm bypass exit (min={}, max={})",
+                after_exit.iter().copied().fold(f32::INFINITY, f32::min),
+                after_exit.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            );
+            assert_eq!(p.bypass_mix, 0.0);
+            assert_eq!(p.lookahead_xfade_left, 0);
+        }
+    }
+
+    #[test]
+    fn live_bypass_exit_before_rings_primed_holds_dry_until_ready() {
+        for (delay, lookahead) in [(480_u32, 0_u32), (0_u32, 480_u32)] {
+            let mut cfg = Config {
+                channels: 2,
+                bypass: 1,
+                master: 1.0,
+                limiter: if lookahead > 0 { 1 } else { 0 },
+                ceiling: 0.99,
+                lookahead_frames: lookahead,
+                ..Config::default()
+            };
+            cfg.delay_frames[0] = delay;
+            cfg.delay_frames[1] = delay;
+
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            // Run only 100 frames in bypass (< 480 required for priming).
+            let mut short_bypass = vec![0.5_f32; 100 * 2];
+            p.process(&mut short_bypass).unwrap();
+            assert_eq!(p.delay_valid_frames, 100);
+            assert_eq!(p.pending_valid_frames, 100);
+
+            // Exit bypass early: bypass_mix must stay held at 1.0 until primed, then crossfade cleanly.
+            let mut active_cfg = cfg;
+            active_cfg.bypass = 0;
+            live.publish(active_cfg).unwrap();
+
+            let mut unprimed_block = vec![0.5_f32; 380 * 2];
+            p.process(&mut unprimed_block).unwrap();
+            assert!(
+                unprimed_block.iter().all(|&s| (s - 0.5).abs() < 1e-6),
+                "delay={delay}, lookahead={lookahead}: dropout while waiting for priming"
+            );
+            assert_eq!(
+                p.bypass_mix, 1.0,
+                "delay={delay}, lookahead={lookahead}: bypass_mix started before rings were primed"
+            );
+
+            // Now rings have 480 valid frames: crossfade completes with zero dropouts.
+            let mut primed_block = vec![0.5_f32; 512 * 2];
+            p.process(&mut primed_block).unwrap();
+            assert!(
+                primed_block.iter().all(|&s| (s - 0.5).abs() < 1e-5),
+                "delay={delay}, lookahead={lookahead}: dropout or click during deferred bypass exit"
+            );
+            assert_eq!(p.bypass_mix, 0.0);
+        }
+    }
+
+    #[test]
+    fn live_bypass_sanitizes_non_finite_samples_in_warm_rings_while_preserving_dry_bits() {
+        let cfg = Config {
+            channels: 2,
+            bypass: 1,
+            master: 1.0,
+            limiter: 1,
+            ceiling: 0.99,
+            lookahead_frames: 4,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut raw = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0_f32];
+        let raw_bits = raw.map(f32::to_bits);
+        p.process(&mut raw).unwrap();
+        assert_eq!(raw.map(f32::to_bits), raw_bits);
+        assert_eq!(p.delay_valid_frames, 2);
+        assert_eq!(p.pending_valid_frames, 2);
+
+        // Exit bypass with finite audio: sanitized warm rings must never leak NaN/Inf.
+        let mut active_cfg = cfg;
+        active_cfg.bypass = 0;
+        live.publish(active_cfg).unwrap();
+        let mut finite_block = vec![0.25_f32; 512 * 2];
+        p.process(&mut finite_block).unwrap();
+        assert!(finite_block.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn live_lookahead_increase_at_100_valid_frames_defers_crossfade_without_silence_or_clicks() {
+        let cfg = Config {
+            channels: 2,
+            master: 1.0,
+            limiter: 1,
+            ceiling: 0.99,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        // Populate 100 valid frames with lookahead = 0.
+        let mut warmup = vec![0.5_f32; 100 * 2];
+        p.process(&mut warmup).unwrap();
+        assert_eq!(p.pending_valid_frames, 100);
+        assert!(warmup.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+        // Increase lookahead live from 0 to 480 while only 100 frames are valid.
+        let mut next = cfg;
+        next.lookahead_frames = 480;
+        live.publish(next).unwrap();
+
+        // Next 380 frames must hold the previous tap (0.5) and defer lookahead_xfade_left.
+        let mut priming = vec![0.5_f32; 380 * 2];
+        p.process(&mut priming).unwrap();
+        assert!(
+            priming.iter().all(|&s| (s - 0.5).abs() < 1e-5),
+            "silent dropout or click while priming new lookahead tap"
+        );
+        assert_eq!(p.pending_valid_frames, 480);
+        assert_eq!(p.lookahead_xfade_left, XFADE_FRAMES);
+
+        // Once primed, the 256-frame crossfade runs and finishes smoothly with no clicks.
+        let mut crossfade = vec![0.5_f32; 512 * 2];
+        p.process(&mut crossfade).unwrap();
+        assert!(
+            crossfade.iter().all(|&s| (s - 0.5).abs() < 1e-5),
+            "dropout or click during deferred lookahead crossfade"
+        );
+        assert_eq!(p.lookahead_xfade_left, 0);
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -1476,9 +1645,7 @@ impl Processor {
         if was_bypassed != now_bypassed {
             self.target_bypass_mix = if now_bypassed { 1.0 } else { 0.0 };
             if was_bypassed && !now_bypassed {
-                // Entering active DSP from full bypass: zero-bound delay/lookahead history.
-                self.delay_valid_frames = 0;
-                self.pending_valid_frames = 0;
+                // Entering active DSP from bypass: preserve warm ring history, reset limiter state.
                 self.reset_limiter_state(derived.smooth_len, false);
             }
         }
@@ -1574,6 +1741,59 @@ impl Processor {
         }
         let settled = self.is_settled();
         if self.config.bypass != 0 && self.bypass_mix == 1.0 {
+            if self.live.is_some() && frames > 0 {
+                let use_delay_ring = !self.delay.is_empty();
+                let delay_len = if use_delay_ring {
+                    self.delay.len() / channels
+                } else {
+                    1
+                };
+                let mut delay_write = if use_delay_ring {
+                    (self.frame % delay_len as u64) as usize
+                } else {
+                    0
+                };
+                let use_pending_ring = !self.pending.is_empty();
+                let pending_len = if use_pending_ring {
+                    self.pending.len() / channels
+                } else {
+                    1
+                };
+                let mut pending_write = if use_pending_ring {
+                    (self.frame % pending_len as u64) as usize
+                } else {
+                    0
+                };
+                for frame in samples.chunks_exact(channels) {
+                    if use_delay_ring {
+                        let base = delay_write * channels;
+                        for (ch, &s) in frame.iter().enumerate() {
+                            self.delay[base + ch] = if s.is_finite() { s } else { 0.0 };
+                        }
+                        delay_write += 1;
+                        if delay_write == delay_len {
+                            delay_write = 0;
+                        }
+                    }
+                    if use_pending_ring {
+                        let base = pending_write * channels;
+                        for (ch, &s) in frame.iter().enumerate() {
+                            self.pending[base + ch] = if s.is_finite() { s } else { 0.0 };
+                        }
+                        pending_write += 1;
+                        if pending_write == pending_len {
+                            pending_write = 0;
+                        }
+                    }
+                }
+                if use_delay_ring {
+                    self.delay_valid_frames = self.delay_valid_frames.saturating_add(frames as u64);
+                }
+                if use_pending_ring {
+                    self.pending_valid_frames =
+                        self.pending_valid_frames.saturating_add(frames as u64);
+                }
+            }
             self.frame += frames as u64;
             self.has_input |= frames > 0;
             return Ok(());
@@ -1655,6 +1875,12 @@ impl Processor {
                     self.current_master += delta.clamp(-self.master_step, self.master_step);
                 }
             }
+            let delay_primed = self.max_delay == 0
+                || !use_delay_ring
+                || self.delay_valid_frames >= self.max_delay as u64;
+            let pending_primed = self.lookahead == 0
+                || !use_pending_ring
+                || self.pending_valid_frames >= self.lookahead as u64;
             let boost = self.boost_linear;
             let mut aligned = [0f32; 32];
             let mut peak = 0f64;
@@ -1752,6 +1978,7 @@ impl Processor {
                 self.pending[write..write + channels].copy_from_slice(&aligned[..channels]);
             }
             let la_xfade_active = self.lookahead_xfade_left > 0;
+            let mut defer_la_xfade = false;
             let la_t = if la_xfade_active {
                 (XFADE_FRAMES - self.lookahead_xfade_left + 1) as f64 / XFADE_FRAMES as f64
             } else {
@@ -1828,7 +2055,43 @@ impl Processor {
                 }
                 if self.lookahead > 0 {
                     if self.pending_valid_frames < self.lookahead as u64 {
-                        output.fill(0.);
+                        if la_xfade_active {
+                            defer_la_xfade = true;
+                            if self.prev_lookahead == 0 {
+                                let tap_peak = aligned[..channels]
+                                    .iter()
+                                    .map(|x| (*x as f64).abs())
+                                    .fold(0f64, f64::max);
+                                let tap_env = self
+                                    .envelope
+                                    .min(self.config.ceiling / tap_peak.max(self.config.ceiling));
+                                for ch in 0..channels {
+                                    output[ch] = (aligned[ch] as f64 * tap_env) as f32;
+                                }
+                            } else if self.pending_valid_frames >= self.prev_lookahead as u64 {
+                                let old_read = ((self.frame - self.prev_lookahead as u64)
+                                    % pending_len as u64)
+                                    as usize
+                                    * channels;
+                                let tap_peak = self.pending[old_read..old_read + channels]
+                                    .iter()
+                                    .map(|x| (*x as f64).abs())
+                                    .fold(0f64, f64::max);
+                                let tap_env = self
+                                    .envelope
+                                    .min(self.config.ceiling / tap_peak.max(self.config.ceiling));
+                                for (out, &prev_sample) in output
+                                    .iter_mut()
+                                    .zip(&self.pending[old_read..old_read + channels])
+                                {
+                                    *out = (prev_sample as f64 * tap_env) as f32;
+                                }
+                            } else {
+                                output.fill(0.);
+                            }
+                        } else {
+                            output.fill(0.);
+                        }
                     } else {
                         let read = ((self.frame - self.lookahead as u64) % pending_len as u64)
                             as usize
@@ -1884,18 +2147,23 @@ impl Processor {
                     }
                 }
             }
-            if la_xfade_active {
+            if la_xfade_active && !defer_la_xfade {
                 self.lookahead_xfade_left -= 1;
             }
             if use_pending_ring {
                 self.pending_valid_frames = self.pending_valid_frames.saturating_add(1);
             }
             if crossfading_bypass {
-                let delta = self.target_bypass_mix - self.bypass_mix;
-                if delta.abs() <= bypass_step {
-                    self.bypass_mix = self.target_bypass_mix;
-                } else {
-                    self.bypass_mix += delta.clamp(-bypass_step, bypass_step);
+                let hold_bypass_exit = self.bypass_mix == 1.0
+                    && self.target_bypass_mix < self.bypass_mix
+                    && !(delay_primed && pending_primed);
+                if !hold_bypass_exit {
+                    let delta = self.target_bypass_mix - self.bypass_mix;
+                    if delta.abs() <= bypass_step {
+                        self.bypass_mix = self.target_bypass_mix;
+                    } else {
+                        self.bypass_mix += delta.clamp(-bypass_step, bypass_step);
+                    }
                 }
                 let mix = self.bypass_mix;
                 for ch in 0..channels {
