@@ -94,16 +94,18 @@ static void capture_inner(Capture *c,uint8_t *endpoint,uint64_t start){
  uint8_t *props=*(uint8_t**)(desc+c->layout.propsBase+index*c->layout.propStride);
  uint8_t *pcm=*(uint8_t**)(desc+c->layout.pcmBase+index*c->layout.propStride);
  if(!props||!pcm){c->invalid++;return;}
+ uint32_t frames[OBJECTS];uint32_t bytes=count*32;
+ for(uint32_t k=0;k<count;k++){uint32_t f=*(uint32_t*)(props+k*32+c->layout.frameCountOffset);if(f>4096||f*4>stride){c->invalid++;return;}frames[k]=f;bytes+=f*4;}
  uint32_t slot;for(slot=0;slot<c->block_count;slot++)if(c->blocks[slot]==(uintptr_t)b)break;
- if(slot==c->block_count){if(slot==SOURCE_LIMIT){c->invalid++;return;}c->blocks[slot]=(uintptr_t)b;c->block_count++;}
  uint32_t w=(uint32_t)acquire(&c->write_seq),r=(uint32_t)acquire(&c->read_seq);
- if(w-r>=CAP){c->sequences[slot]++;c->dropped++;return;}
- Packet *p=&c->slots[w%CAP];p->capture=ns(c);uint32_t bytes=count*32;
- for(uint32_t k=0;k<count;k++){uint32_t f=*(uint32_t*)(props+k*32+c->layout.frameCountOffset);if(f>4096||f*4>stride){c->invalid++;return;}p->frames[k]=f;bytes+=f*4;}
- if(c->total+bytes>c->budget){c->sequences[slot]++;c->budget_rejected++;return;}
+ if(w-r>=CAP){if(slot<c->block_count)c->sequences[slot]++;c->dropped++;return;}
+ if(c->total+bytes>c->budget){if(slot<c->block_count)c->sequences[slot]++;c->budget_rejected++;return;}
+ Packet *p=&c->slots[w%CAP];p->capture=ns(c);
+ memcpy(p->frames,frames,count*sizeof(uint32_t));
  memcpy(p->data,props,count*32);uint32_t offset=count*32;
- for(uint32_t k=0;k<count;k++){memcpy(p->data+offset,pcm+k*stride,p->frames[k]*4);offset+=p->frames[k]*4;}
+ for(uint32_t k=0;k<count;k++){memcpy(p->data+offset,pcm+k*stride,frames[k]*4);offset+=frames[k]*4;}
  if(b[c->layout.flagOffset]!=1||*(uint32_t*)(b+c->layout.indexOffset)!=index){c->invalid++;return;}
+ if(slot==c->block_count){if(slot==SOURCE_LIMIT){c->invalid++;return;}c->blocks[slot]=(uintptr_t)b;c->block_count++;}
  p->done=ns(c);p->block=(uintptr_t)b;p->pcm=(uintptr_t)pcm;p->props=(uintptr_t)props;
  p->count=count;p->stride=stride;p->index=index;p->bytes=bytes;p->start=start;p->tid=GetCurrentThreadId();
  p->sequence=c->sequences[slot]++;p->ordinal=c->copies;

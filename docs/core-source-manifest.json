@@ -4127,7 +4127,7 @@
       "path": "modules/native-capture/Native-Capture.c",
       "sourcePath": "modules/native-capture/Native-Capture.c",
       "sourceSha256": "3638abe8fb1561cd55f8a52c992055d2b830947edd6738e2cd6bc7d8c33710c3",
-      "sha256": "1babe982be2a346743dd11d0894e67a2d9f5fa2d0ed34b11efba4b7215b21b0a"
+      "sha256": "1af3307d9fdcddf0cc1a05a20afbe128fe60f5bb96e1e06f185567851ffb63d8"
     },
     {
       "path": "modules/native-capture/Native-Hook-Control.c",
@@ -4176,7 +4176,7 @@
     },
     {
       "path": "modules/native-capture/test_capture_recovery.c",
-      "sha256": "625aab49537753fb649123099fca504326be59db648c360918c2d42d97eacc55",
+      "sha256": "f9c1750605840b0ee78aaa6f5df4a322d4376a6d55ff5f69b518405ed3b7d5e0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

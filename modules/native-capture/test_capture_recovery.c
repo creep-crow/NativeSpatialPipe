@@ -441,12 +441,63 @@ static void test_ring_overflow_and_budget_rejection_advance_sequence(void) {
     nsp_capture_destroy(c);
 }
 
+static void test_invalid_descriptors_do_not_consume_source_slots(void) {
+    NspCaptureLayout layout;
+    init_layout(&layout);
+    uint8_t image_base[16] = {0};
+
+    SyntheticEndpoint invalid_eps[SOURCE_LIMIT];
+    for (uint32_t i = 0; i < SOURCE_LIMIT; i++) {
+        populate_endpoint(&invalid_eps[i], image_base, 0x20);
+        *(uint32_t *)(invalid_eps[i].props + 4) = 481; /* exceeds stride 480 * 4 */
+    }
+    SyntheticEndpoint valid_ep;
+    populate_endpoint(&valid_ep, image_base, 0x20);
+
+    SequenceLink link;
+    memset(&link, 0, sizeof(link));
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, 1024ULL * 1024 * 64);
+    assert(c != NULL);
+
+    for (uint32_t i = 0; i < SOURCE_LIMIT; i++) {
+        nsp_capture_packet(c, invalid_eps[i].storage);
+    }
+    assert(c->block_count == 0);
+    assert(c->invalid == SOURCE_LIMIT);
+    assert(c->copies == 0);
+
+    nsp_capture_packet(c, valid_ep.storage);
+    assert(c->block_count == 1);
+    assert(c->invalid == SOURCE_LIMIT);
+    assert(c->copies == 1);
+
+    /* An invalid descriptor on an already-registered source must not advance its sequence. */
+    *(uint32_t *)(valid_ep.props + 4) = 481;
+    nsp_capture_packet(c, valid_ep.storage);
+    assert(c->block_count == 1);
+    assert(c->invalid == SOURCE_LIMIT + 1);
+    assert(c->copies == 1);
+
+    *(uint32_t *)(valid_ep.props + 4) = 480;
+    nsp_capture_packet(c, valid_ep.storage);
+    assert(c->copies == 2);
+
+    wait_for_drain(c, 2);
+    assert(nsp_capture_stop(c) == 0);
+    assert(c->sent == 2);
+    assert(link.seq_count == 2);
+    assert(link.sequences[0] == 0);
+    assert(link.sequences[1] == 1);
+    nsp_capture_destroy(c);
+}
+
 int main(void) {
     test_backpressure_burst_normal_retry_recovery();
     test_backpressure_burst_early_deadline_recovery();
     test_concurrent_callbacks_and_vtable_reprobe();
     test_fatal_send_error_terminates_drain();
     test_ring_overflow_and_budget_rejection_advance_sequence();
+    test_invalid_descriptors_do_not_consume_source_slots();
     printf("Native-Capture recovery tests passed.\n");
     return 0;
 }
