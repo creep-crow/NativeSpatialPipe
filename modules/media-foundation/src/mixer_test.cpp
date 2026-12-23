@@ -6,6 +6,7 @@
 #else
 #include "../include/nsp_decoder.h"
 #endif
+#include "drc_config.h"
 #include "spatial_mixer.h"
 #include "spsc_ring.h"
 #include <atomic>
@@ -636,6 +637,38 @@ static void drcGainRampingTest() {
   differential(data.frames, 64, "drc-disabled", false);
   differential(data.frames, 64, "drc-enabled", true);
 }
+static void drcConfigResolutionTest() {
+  // Default / disabled: applyDrc=0 and omitted drcMode stays Off.
+  assert(resolveDrcMode(false, L"") == NSP_DRC_MODE_OFF);
+  assert(!isDrcEnabled(resolveDrcMode(false, L"")));
+  assert(resolveDrcMode(false, static_cast<const wchar_t *>(nullptr)) ==
+         NSP_DRC_MODE_OFF);
+
+  // Backward compatibility: applyDrc=1 with omitted drcMode maps to Standard.
+  assert(resolveDrcMode(true, L"") == NSP_DRC_MODE_STANDARD);
+  assert(isDrcEnabled(resolveDrcMode(true, L"")));
+  assert(resolveDrcMode(true, L"   ") == NSP_DRC_MODE_STANDARD);
+
+  // Explicit drcMode values (case-insensitive and whitespace-trimmed).
+  assert(resolveDrcMode(false, L"standard") == NSP_DRC_MODE_STANDARD);
+  assert(resolveDrcMode(false, L" Standard ") == NSP_DRC_MODE_STANDARD);
+  assert(isDrcEnabled(resolveDrcMode(false, L"standard")));
+
+  assert(resolveDrcMode(false, L"heavy") == NSP_DRC_MODE_HEAVY);
+  assert(resolveDrcMode(false, L"\tHEAVY\r\n") == NSP_DRC_MODE_HEAVY);
+  assert(isDrcEnabled(resolveDrcMode(false, L"heavy")));
+
+  assert(resolveDrcMode(true, L"off") == NSP_DRC_MODE_OFF);
+  assert(resolveDrcMode(true, L" OFF ") == NSP_DRC_MODE_OFF);
+  assert(!isDrcEnabled(resolveDrcMode(true, L"off")));
+
+  // Narrow-string overload and unknown-value fallback.
+  assert(resolveDrcMode(false, "heavy") == NSP_DRC_MODE_HEAVY);
+  assert(resolveDrcMode(true, "unknown") == NSP_DRC_MODE_STANDARD);
+  assert(resolveDrcMode(false, "unknown") == NSP_DRC_MODE_OFF);
+
+  puts("{\"case\":\"drc-config-resolution\",\"passed\":true}");
+}
 static void benchmark() {
   using clock = std::chrono::steady_clock;
   for (uint32_t channels : {16u, 32u, 128u}) {
@@ -1142,6 +1175,7 @@ static void runAllTests() {
   dualLfeHeadroomTest();
   drcGainRampingTest();
   deviceRecoveryResetTest();
+  drcConfigResolutionTest();
   for (uint32_t channels : {16u, 32u, 128u})
     for (uint32_t period : {32u, 480u, 4096u}) {
       Synthetic data(channels, 40, true, channels == 16);
