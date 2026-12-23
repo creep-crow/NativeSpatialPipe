@@ -242,6 +242,7 @@ impl Source {
         let id = NEXT_SOURCE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| Error::InvalidConfig)?;
+        let _ = sinc_table();
         Ok(Self {
             id,
             channels,
@@ -1438,5 +1439,14 @@ mod tests {
                 "phase {p} Nyquist stopband {mag_db:.2} dB did not meet <= -100 dB"
             );
         }
+    }
+
+    #[test]
+    fn sinc_table_initialized_before_streaming() {
+        let _src = Source::new(2, 8).unwrap();
+        assert!(
+            SINC_TABLE.get().is_some(),
+            "polyphase sinc table must be initialized in Source::new before streaming"
+        );
     }
 }
