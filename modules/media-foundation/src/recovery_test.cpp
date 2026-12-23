@@ -1476,6 +1476,186 @@ static void testDeviceRecoveryTrueHdUnknownLabelAndChangedMask() {
          (unsigned long long)submit->deviceRecoveries.load());
 }
 
+// --- Test 9: Clock jump during device recovery drops B and preserves DRC + layout ---
+static void testDeviceRecoveryClockJumpDroppedFrameDrcAndLayout() {
+  constexpr UINT32 kAuSamples = 40;
+  auto samplesTo100ns = [](UINT64 samples) -> LONGLONG {
+    return LONGLONG((samples * 10000000ULL + kRate - 1) / kRate);
+  };
+
+  Decoder decoder;
+  auto *decCtx = new MockDecoderContext();
+  wireMockDecoder(decoder, decCtx);
+
+  MockAudioHarness harness;
+  harness.periodFrames.store(kAuSamples);
+  harness.staticMask.store(AudioObjectType_FrontLeft |
+                           AudioObjectType_FrontRight);
+  auto submit = std::make_unique<SpatialSubmitter>(decoder, {}, true);
+  submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+    *out = new MockDeviceEnumerator(&harness);
+    return S_OK;
+  };
+
+  auto *clock = new MockClock();
+  assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+  assert(harness.activations.load() == 1);
+
+  // Frame A (samples 0..39): 2ch [FL, Obj 101], DRC gain 1.0.
+  auto frameA = std::make_unique<SyntheticFrameData>();
+  frameA->start = 0;
+  frameA->pts = 0;
+  frameA->pcm.assign(size_t(kAuSamples) * 2, 8388608);
+  frameA->labels = {0, 24};
+  frameA->objects = {{101u, 1u}};
+  frameA->loudness = {1.0f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
+  frameA->view = {frameA->pcm.data(),
+                  frameA->labels.data(),
+                  frameA->objects.data(),
+                  nullptr,
+                  frameA->pts,
+                  kRate,
+                  kAuSamples,
+                  2u,
+                  UINT32(frameA->objects.size()),
+                  0u,
+                  0u};
+  NspFrame viewA = frameA->view;
+  decCtx->frames.push_back(std::move(frameA));
+  assert(submit->enqueue(viewA) == S_OK);
+
+  // Frame B (samples 40..79): skipped as late after device recovery.
+  // Declares changed 3ch layout [FL, FR, Obj 202], OAMD pose for Obj 202,
+  // and a 40-sample DRC ramp to 0.25.
+  auto frameB = std::make_unique<SyntheticFrameData>();
+  frameB->start = kAuSamples;
+  frameB->pts = samplesTo100ns(kAuSamples);
+  frameB->pcm.assign(size_t(kAuSamples) * 3, 8388608);
+  frameB->labels = {0, 1, 24};
+  frameB->objects = {{202u, 2u}};
+  NspEvent objPoseB{};
+  objPoseB.id = 202u;
+  objPoseB.flags = 1u;
+  objPoseB.sample_pos = kAuSamples;
+  objPoseB.pos[0] = 1.0;
+  objPoseB.pos[1] = 1.0;
+  objPoseB.pos[2] = 0.5;
+  objPoseB.gain_db = -6.f;
+  objPoseB.ramp = 0;
+  frameB->events = {objPoseB};
+  frameB->loudness = {0.25f, kAuSamples, NSP_DIALOGUE_LEVEL_NONE, 0};
+  frameB->view = {frameB->pcm.data(),
+                  frameB->labels.data(),
+                  frameB->objects.data(),
+                  frameB->events.data(),
+                  frameB->pts,
+                  kRate,
+                  kAuSamples,
+                  3u,
+                  UINT32(frameB->objects.size()),
+                  UINT32(frameB->events.size()),
+                  0u};
+  NspFrame viewB = frameB->view;
+  decCtx->frames.push_back(std::move(frameB));
+  assert(submit->enqueue(viewB) == S_OK);
+
+  // Frame C (samples 80..119): Unknown (255) labels with no lookahead,
+  // 40-sample DRC ramp back to 1.0.
+  auto frameC = std::make_unique<SyntheticFrameData>();
+  frameC->start = kAuSamples * 2;
+  frameC->pts = samplesTo100ns(kAuSamples * 2);
+  frameC->pcm.assign(size_t(kAuSamples) * 3, 8388608);
+  frameC->labels = {255, 255, 255};
+  frameC->loudness = {1.0f, kAuSamples, NSP_DIALOGUE_LEVEL_NONE, 0};
+  frameC->view = {frameC->pcm.data(),
+                  frameC->labels.data(),
+                  nullptr,
+                  nullptr,
+                  frameC->pts,
+                  kRate,
+                  kAuSamples,
+                  3u,
+                  0u,
+                  0u,
+                  0u};
+  NspFrame viewC = frameC->view;
+  decCtx->frames.push_back(std::move(frameC));
+  assert(submit->enqueue(viewC) == S_OK);
+
+  // Cycle 0: render Frame A at gain 1.0.
+  clock->time100ns.store(0);
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(harness.liveObjects.load() == 2);
+
+  // Trigger device invalidation before Frame B and wait for recovery.
+  harness.injectInvalidateOnBegin.store(true);
+  auto t0 = std::chrono::steady_clock::now();
+  clock->time100ns.store(samplesTo100ns(kAuSamples));
+  harness.triggerCycle();
+  while (harness.activations.load() < 2) {
+    assert(std::chrono::steady_clock::now() - t0 <
+           std::chrono::milliseconds(500));
+    Sleep(5);
+  }
+  assert(submit->error.load() == S_OK);
+  assert(submit->deviceRecoveries.load() == 1);
+  assert(harness.liveObjects.load() == 0);
+
+  // Simulate clock advancing past Frame B during the 20 ms recovery backoff:
+  // sample cursor resamples at sample 80, dropping Frame B and rendering C.
+  clock->time100ns.store(samplesTo100ns(kAuSamples * 2));
+  harness.triggerCycle();
+  assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  assert(submit->error.load() == S_OK);
+  assert(submit->lateFramesDropped.load() == 1);
+
+  std::vector<MockAudioHarness::CapturedObject> snap;
+  {
+    std::lock_guard g(harness.objectLock);
+    snap = harness.lastCycleObjects;
+  }
+  assert(snap.size() == 3);
+  bool sawFl = false, sawFr = false, sawObj202 = false;
+  const double expectedObjGain = std::pow(10.0, -6.0 / 20.0);
+  for (const auto &obj : snap) {
+    assert(obj.samples.size() == kAuSamples);
+    if (obj.type == AudioObjectType_FrontLeft) {
+      sawFl = true;
+      for (UINT32 i = 0; i < kAuSamples; i++) {
+        double drc = 0.25 + (1.0 - 0.25) * (double(i) / double(kAuSamples));
+        assert(std::fabs(obj.samples[i] - float(drc)) < 1e-5f);
+      }
+    } else if (obj.type == AudioObjectType_FrontRight) {
+      sawFr = true;
+      for (UINT32 i = 0; i < kAuSamples; i++) {
+        double drc = 0.25 + (1.0 - 0.25) * (double(i) / double(kAuSamples));
+        assert(std::fabs(obj.samples[i] - float(drc)) < 1e-5f);
+      }
+    } else if (obj.type == AudioObjectType_Dynamic) {
+      sawObj202 = true;
+      assert(obj.positionSet);
+      assert(obj.position == (std::array<float, 3>{1.0f, 0.5f, -1.0f}));
+      for (UINT32 i = 0; i < kAuSamples; i++) {
+        double drc = 0.25 + (1.0 - 0.25) * (double(i) / double(kAuSamples));
+        float expected = float(expectedObjGain * drc);
+        assert(std::fabs(obj.samples[i] - expected) < 1e-5f);
+      }
+    }
+  }
+  assert(sawFl && sawFr && sawObj202);
+
+  submit->stop();
+  clock->Release();
+  decoder.close();
+  assert(harness.liveObjects.load() == 0);
+  assert(harness.objectsCreated.load() == harness.objectsReleased.load());
+  printf("{\"test\":\"deviceRecoveryClockJumpDroppedFrameDrcAndLayout\","
+         "\"passed\":true,\"lateFramesDropped\":%llu,\"recoveries\":%llu}\n",
+         (unsigned long long)submit->lateFramesDropped.load(),
+         (unsigned long long)submit->deviceRecoveries.load());
+}
+
 } // namespace
 
 int main() {
@@ -1490,6 +1670,7 @@ int main() {
   testCrossGenerationInvalidationNoOldBufferSubmit();
   testDeviceRecoveryPreservesOamdAndDrc();
   testDeviceRecoveryTrueHdUnknownLabelAndChangedMask();
+  testDeviceRecoveryClockJumpDroppedFrameDrcAndLayout();
   MFShutdown();
   CoUninitialize();
   puts("{\"allRecoveryTestsPassed\":true}");

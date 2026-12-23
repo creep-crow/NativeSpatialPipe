@@ -4013,7 +4013,7 @@
       "path": "modules/media-foundation/src/mixer_test.cpp",
       "sourcePath": "modules/media-foundation/src/mixer_test.cpp",
       "sourceSha256": "40f4a6a7ff4bc76cd71eb4944342ecb134ddf40272c106637f023d91666a67e6",
-      "sha256": "d8311a891906c6222967eba4bac66b411d5782fdafc425fdfe298766aba8e11e"
+      "sha256": "526a190c8fb6c6318b282737a0281587eef68a3d5b7d760e99d8e9bc9bcb2f59"
     },
     {
       "path": "modules/media-foundation/src/progress_signal.h",
@@ -4031,7 +4031,7 @@
       "path": "modules/media-foundation/src/recovery_test.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "edd5cd4af9b183ae9e816e2ac3f163b1a7520c2b93bd6846c2fa29e865e0861a"
+      "sha256": "b247418fecd2b09055f801cfc56a8b3a19a74c1e86cfef0bacf5e11c67b222a1"
     },
     {
       "path": "modules/media-foundation/src/registration.h",
@@ -4061,7 +4061,7 @@
       "path": "modules/media-foundation/src/spatial_mixer.h",
       "sourcePath": "modules/media-foundation/src/spatial_mixer.h",
       "sourceSha256": "c061fdaa42fb9c931b266ddc020f619ac87e49e97c2abfab41542d10ce6dba0c",
-      "sha256": "948cb730006bc393e5ec0b9ddb83f0d57bd076f6f7cda221021200899f147570"
+      "sha256": "f9239dcd567c3d0d584c247ffbbca5478341ec1c9211f88edcd65b74d8d04a80"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit.h",
@@ -4073,7 +4073,7 @@
       "path": "modules/media-foundation/src/spatial_submit_run.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit_run.h",
       "sourceSha256": "6d0d6ee8724c4145e8ccfc7cb2e7ac82d372528b16c77f99500a860cbdd4f9fa",
-      "sha256": "857004d36926a6a7fe10eb2dc14ac3576fa66c370f380e2c8f765cea65b2a3c3"
+      "sha256": "3e7d6badbc9f677341fea7bbdec182c85d43637380453e2526a19785ea0605c4"
     },
     {
       "path": "modules/media-foundation/src/spatial_test.cpp",

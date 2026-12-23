@@ -227,8 +227,8 @@ static void optimizedCycle(SpatialMixer &mix, Buffers &buffers,
     while (index < frames.size() &&
            frames[index].start + frames[index].view.samples <=
                uint64_t(sample)) {
-      assert(mix.apply(frames[index].view, events[index],
-                       frames[index].start + frames[index].view.samples));
+      assert(mix.skipFrame(frames[index].view, frames[index].start,
+                           events[index], &frames[index].loudness));
       index++;
     }
     if (index == frames.size())
@@ -1165,6 +1165,195 @@ static void deviceRecoveryResetTest() {
   puts("{\"case\":\"device-recovery-reset\",\"kernelHeapAllocations\":0,"
        "\"passed\":true}");
 }
+static void droppedFrameStateContinuityTest() {
+  constexpr uint32_t auSamples = 40;
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+
+  // 1. 40-sample AUs with device recovery + clock jump skipping B:
+  //    Render A at gain 1, skip B whose DRC target ramps to 0.25 over its
+  //    40 samples AND declares a changed 3-channel layout with object 202,
+  //    then resume Unknown-label C with a 40-sample DRC ramp to 1.
+  //    C must start at 0.25 (not 1.0) and use B's declared layout without
+  //    binding audio objects during skipFrame.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    mix->drcEnabled = true;
+    Buffers buffers;
+    auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+      memset(s.buffer, 0, auSamples * 4);
+    };
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24 || fallbackBeds, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+
+    std::vector<int32_t> pcmA(size_t(auSamples) * 2, 8388608);
+    uint8_t labelsA[2]{0, 24};
+    NspObject objA[1]{{101, 1}};
+    NspFrame frameA{pcmA.data(), labelsA, objA, nullptr, 0, 48000,
+                    auSamples,   2,       1,    0,       0};
+    NspFrameLoudness loudA{1.0f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
+
+    std::vector<int32_t> pcmBC(size_t(auSamples) * 3, 8388608);
+    uint8_t labelsB[3]{0, 1, 24};
+    NspObject objB[1]{{202, 2}};
+    NspEvent evB{};
+    evB.id = 202;
+    evB.flags = 1;
+    evB.sample_pos = auSamples;
+    evB.pos[0] = 1.0;
+    evB.pos[1] = 1.0;
+    evB.pos[2] = 0.5;
+    evB.gain_db = -6.f;
+    evB.ramp = 0;
+    NspFrame frameB{pcmBC.data(), labelsB, objB, &evB, 0, 48000,
+                    auSamples,    3,       1,    1,    0};
+    NspFrameLoudness loudB{0.25f, auSamples, NSP_DIALOGUE_LEVEL_NONE, 0};
+
+    uint8_t unknownC[3]{255, 255, 255};
+    NspFrame frameC{pcmBC.data(), unknownC, nullptr, nullptr, 0, 48000,
+                    auSamples,    3,        0,       0,       0};
+    NspFrameLoudness loudC{1.0f, auSamples, NSP_DIALOGUE_LEVEL_NONE, 0};
+
+    uint64_t before = allocations.load();
+    uint32_t evCursorA = 0, evCursorB = 0, evCursorC = 0;
+    uint64_t nonzero = 0;
+
+    // Render A (samples 0..39) at gain 1.0.
+    mix->beginCycle();
+    assert(mix->prepare(frameA, 0, noFuture, resolve, fixed));
+    assert(mix->render(frameA, 0, evCursorA, 0, auSamples, 0, nonzero, &loudA));
+    mix->finishCycle();
+    for (uint32_t i = 0; i < auSamples; i++) {
+      assert(std::fabs(mix->routes[0].slot->buffer[i] - 1.0f) < 1e-6f);
+      assert(std::fabs(mix->routes[1].slot->buffer[i] - 1.0f) < 1e-6f);
+    }
+
+    // Device recovery + clock jump past B (samples 40..79).
+    mix->resetForDeviceRecovery();
+    assert(mix->slotCount == 0 && mix->activeSlotCount() == 0);
+    assert(mix->skipFrame(frameB, auSamples, evCursorB, &loudB));
+    assert(evCursorB == 1);
+    assert(mix->slotCount == 0 && mix->activeSlotCount() == 0);
+    assert(!mix->routesValid && mix->mappedStart == UINT64_MAX);
+    assert(mix->channels == 3);
+    assert(mix->knownLabels[0] == 0 && mix->knownLabels[1] == 1 &&
+           mix->knownLabels[2] == 24);
+    assert(mix->knownIds[0] == UINT32_MAX && mix->knownIds[1] == UINT32_MAX &&
+           mix->knownIds[2] == 202);
+
+    // Resume Unknown-label C (samples 80..119) with 40-sample ramp to 1.0.
+    mix->beginCycle();
+    assert(mix->prepare(frameC, auSamples * 2, noFuture, resolve, fixed));
+    assert(mix->routesValid && mix->activeSlotCount() == 3);
+    assert(mix->render(frameC, auSamples * 2, evCursorC, 0, auSamples, 0,
+                       nonzero, &loudC));
+    mix->finishCycle();
+
+    const double expectedObjGain = std::pow(10.0, -6.0 / 20.0);
+    const std::array<float, 3> expectedWinPos{1.0f, 0.5f, -1.0f};
+    assert(mix->routes[2].slot->positioned);
+    assert(mix->routes[2].slot->position == expectedWinPos);
+    for (uint32_t i = 0; i < auSamples; i++) {
+      double expectedDrc = 0.25 + (1.0 - 0.25) * (double(i) / double(auSamples));
+      assert(std::fabs(mix->routes[0].slot->buffer[i] - float(expectedDrc)) <
+             1e-6f);
+      assert(std::fabs(mix->routes[1].slot->buffer[i] - float(expectedDrc)) <
+             1e-6f);
+      assert(std::fabs(mix->routes[2].slot->buffer[i] -
+                       float(expectedObjGain * expectedDrc)) < 1e-6f);
+    }
+    assert(allocations.load() == before);
+  }
+
+  // 2. Without device recovery (routesValid == true): dropping frames that
+  //    change the declared layout must invalidate obsolete routes without
+  //    binding audio objects, rebuild on Unknown C, and retire obsolete slots.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+      memset(s.buffer, 0, auSamples * 4);
+      if (!s.native)
+        s.native = reinterpret_cast<void *>(uintptr_t(s.key));
+    };
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24 || fallbackBeds, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+
+    std::vector<int32_t> pcm(size_t(auSamples) * 2, 8388608);
+    uint8_t labels[2]{0, 24};
+    NspObject obj101[1]{{101, 1}};
+    NspObject obj202[1]{{202, 1}};
+    NspObject obj303[1]{{303, 1}};
+    NspFrame frameA{pcm.data(), labels, obj101, nullptr, 0, 48000,
+                    auSamples,  2,      1,      0,       0};
+    NspFrame frameB1{pcm.data(), labels, obj202, nullptr, 0, 48000,
+                     auSamples,  2,      1,      0,       0};
+    NspFrame frameB2{pcm.data(), labels, obj303, nullptr, 0, 48000,
+                     auSamples,  2,      1,      0,       0};
+    uint8_t unknown[2]{255, 255};
+    NspFrame frameC{pcm.data(), unknown, nullptr, nullptr, 0, 48000,
+                    auSamples,  2,       0,       0,       0};
+
+    uint64_t before = allocations.load();
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+
+    mix->beginCycle();
+    assert(mix->prepare(frameA, 0, noFuture, resolve, fixed));
+    assert(mix->routesValid && mix->activeSlotCount() == 2);
+    assert(mix->render(frameA, 0, ev, 0, auSamples, 0, nonzero));
+    mix->finishCycle();
+    SpatialMixer::Slot *slot101 = mix->routes[1].slot;
+    assert(slot101 != nullptr);
+
+    // Next cycle: skip B1 (obj 202) and B2 (obj 303). Neither may bind slots,
+    // and obsolete routes must be invalidated.
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->skipFrame(frameB1, auSamples, ev));
+    assert(!mix->routesValid && mix->mappedStart == UINT64_MAX);
+    assert(mix->routes[0].slot == nullptr && mix->routes[1].slot == nullptr);
+    assert(mix->activeSlotCount() == 2);
+    assert(mix->skipFrame(frameB2, auSamples * 2, ev));
+    assert(!mix->routesValid && mix->activeSlotCount() == 2);
+    assert(mix->knownIds[1] == 303);
+
+    // Invalid dropped layout declaration must fail without mutating state.
+    uint8_t invalidLabels[2]{30, 24};
+    NspFrame invalidFrame{pcm.data(), invalidLabels, obj202, nullptr, 0, 48000,
+                          auSamples,  2,             1,      0,       0};
+    assert(!mix->skipFrame(invalidFrame, auSamples * 3, ev));
+    assert(mix->knownLabels[0] == 0 && mix->knownIds[1] == 303);
+
+    // Resume Unknown-label C: must rebuild routes for obj 303 and retire 101.
+    assert(mix->prepare(frameC, auSamples * 3, noFuture, resolve, fixed));
+    assert(mix->routesValid);
+    assert(mix->routes[1].slot != nullptr && mix->routes[1].slot != slot101);
+    assert(mix->routes[1].slot->key == key(24, 303));
+    assert(mix->render(frameC, auSamples * 3, ev, 0, auSamples, 0, nonzero));
+    mix->finishCycle();
+    uint32_t retired = mix->retireInactive([](SpatialMixer::Slot &s) {
+      assert(s.native != nullptr);
+      s.native = nullptr;
+    });
+    assert(retired == 1 && mix->activeSlotCount() == 2);
+    assert(allocations.load() == before);
+  }
+
+  puts("{\"case\":\"dropped-frame-state-continuity\",\"kernelHeapAllocations\":0,"
+       "\"passed\":true}");
+}
 static void runAllTests() {
   ringTest();
   churnTest();
@@ -1175,6 +1364,7 @@ static void runAllTests() {
   dualLfeHeadroomTest();
   drcGainRampingTest();
   deviceRecoveryResetTest();
+  droppedFrameStateContinuityTest();
   drcConfigResolutionTest();
   for (uint32_t channels : {16u, 32u, 128u})
     for (uint32_t period : {32u, 480u, 4096u}) {
