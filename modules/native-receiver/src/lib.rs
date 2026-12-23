@@ -188,6 +188,15 @@ impl PriorityRoutes {
             (d.count, payload)
         }
     }
+    fn bump_lease_on_backpressure(&mut self, slot: usize) -> Result<(), String> {
+        let lease = self.routes[slot]
+            .lease
+            .checked_add(1)
+            .ok_or("Route lease exhausted")?;
+        self.routes[slot].lease = lease;
+        self.live.leases[slot].store(lease, Ordering::Release);
+        Ok(())
+    }
     // Slot zero is reserved for the first dynamic stream (the primary telemetry
     // route). Static-only streams use the other prewarmed pipelines.
     fn select(
@@ -706,10 +715,14 @@ fn run(
                     };
                     let route = &routes.routes[slot];
                     let (count, bytes) = routes.submitted_payload(&d, payload);
+                    let submit_sequence = match submit {
+                        Submission::Leased(_) => route.submitted,
+                        Submission::Plain(_) | Submission::Timed(_) => d.sequence,
+                    };
                     (
                         route.block.unwrap(),
                         routes.pipelines[slot],
-                        route.submitted,
+                        submit_sequence,
                         keep,
                         Some(slot),
                         route.lease,
@@ -775,11 +788,16 @@ fn run(
                 };
                 if rc == -2 {
                     stats.backpressure_drops.fetch_add(1, Ordering::Relaxed);
-                    if let Some(routes) = stats.routes.as_ref() {
+                    if let Some(routes) = stats.routes.as_mut() {
                         routes
                             .live
                             .backpressure_drops
                             .fetch_add(1, Ordering::Relaxed);
+                        if matches!(submit, Submission::Leased(_))
+                            && let Some(slot) = route_slot
+                        {
+                            routes.bump_lease_on_backpressure(slot)?;
+                        }
                     }
                     stats.block = Some(block);
                     stats.first.get_or_insert(d.sequence);
@@ -1562,6 +1580,203 @@ mod tests {
         );
         assert!(stats.error.is_some());
         assert!(failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn non_leased_priority_modes_propagate_upstream_gaps_and_backpressure_drops() {
+        struct RecordSink {
+            calls: AtomicU64,
+            accepted_seqs: std::sync::Mutex<Vec<u64>>,
+        }
+        unsafe extern "C" fn stub_plain(
+            ctx: *mut c_void,
+            seq: u64,
+            _count: u32,
+            _data: *const u8,
+            _len: usize,
+        ) -> i32 {
+            let sink = unsafe { &*(ctx as *const RecordSink) };
+            let n = sink.calls.fetch_add(1, Ordering::Relaxed);
+            if n == 1 {
+                return -2;
+            }
+            sink.accepted_seqs.lock().unwrap().push(seq);
+            0
+        }
+        unsafe extern "C" fn stub_timed(
+            ctx: *mut c_void,
+            seq: u64,
+            count: u32,
+            data: *const u8,
+            len: usize,
+            _capture_ns: u64,
+        ) -> i32 {
+            unsafe { stub_plain(ctx, seq, count, data, len) }
+        }
+
+        let mut ring = vec![0u8; RING];
+        let header_words = [0x3150534eu32, 1, CAP as u32, SLOT as u32];
+        for (i, word) in header_words.iter().enumerate() {
+            ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let write_slot = |ring: &mut [u8], slot_idx: usize, seq: u64, time: u64| {
+            let base = 16 + (slot_idx % CAP) * SLOT;
+            let hdr = format!(
+                r#"{{"block":"0x123","sequence":{seq},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
+            );
+            let payload_len = 32 + 480 * 4;
+            ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
+            ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+            ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr.as_bytes());
+            let payload_base = base + 12 + HEADER;
+            ring[payload_base + 4..payload_base + 8].copy_from_slice(&480u32.to_le_bytes());
+            ring[payload_base + 8..payload_base + 12].copy_from_slice(&1u32.to_le_bytes());
+            let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
+            ready.store(1, Ordering::Release);
+        };
+
+        for mode in [Submission::Plain(stub_plain), Submission::Timed(stub_timed)] {
+            // Upstream sequences: 0, 1 (-2 drop), 2, 5 (upstream gap of 2), 6
+            let seqs = [0u64, 1, 2, 5, 6];
+            for (idx, &seq) in seqs.iter().enumerate() {
+                write_slot(&mut ring, idx, seq, 100 + idx as u64 * 10);
+            }
+            let sink = RecordSink {
+                calls: AtomicU64::new(0),
+                accepted_seqs: std::sync::Mutex::new(Vec::new()),
+            };
+            let mut pool = [0usize; 16];
+            pool[0] = std::ptr::from_ref(&sink) as usize;
+            pool[1] = pool[0] + 1;
+            let mut routes = PriorityRoutes::new(pool, 2, 1_000_000);
+            routes.submit_all = true;
+            let mut init_stats = Statistics::new();
+            init_stats.routes = Some(routes);
+
+            let map = Arc::new(Mapping {
+                handle: 0,
+                event: 0,
+                view: ring.as_ptr() as usize,
+            });
+            let received = Arc::new(AtomicU64::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let stats = run(
+                Arc::new(AtomicI32::new(-1)),
+                Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+                map,
+                Arc::new(AtomicBool::new(true)),
+                received.clone(),
+                failed.clone(),
+                pool[0],
+                mode,
+                480,
+                1_000_000_000,
+                false,
+                false,
+                init_stats,
+            );
+            assert!(stats.error.is_none(), "unexpected error: {:?}", stats.error);
+            assert!(!failed.load(Ordering::Acquire));
+            assert_eq!(received.load(Ordering::Acquire), 5);
+            assert_eq!(stats.backpressure_drops.load(Ordering::Acquire), 1);
+            let routes = stats.routes.as_ref().unwrap();
+            assert_eq!(routes.routes[0].submitted, 4);
+            assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+            assert_eq!(*sink.accepted_seqs.lock().unwrap(), vec![0, 2, 5, 6]);
+        }
+    }
+
+    #[test]
+    fn leased_priority_mode_bumps_lease_on_backpressure_and_keeps_submitted_contiguous() {
+        struct LeasedSink {
+            calls: AtomicU64,
+            attempts: std::sync::Mutex<Vec<(u64, u64, i32)>>,
+        }
+        unsafe extern "C" fn stub_leased(
+            ctx: *mut c_void,
+            seq: u64,
+            _count: u32,
+            _data: *const u8,
+            _len: usize,
+            _capture_ns: u64,
+            lease: u64,
+        ) -> i32 {
+            let sink = unsafe { &*(ctx as *const LeasedSink) };
+            let n = sink.calls.fetch_add(1, Ordering::Relaxed);
+            let rc = if n == 1 { -2 } else { 0 };
+            sink.attempts.lock().unwrap().push((seq, lease, rc));
+            rc
+        }
+
+        let mut ring = vec![0u8; RING];
+        let header_words = [0x3150534eu32, 1, CAP as u32, SLOT as u32];
+        for (i, word) in header_words.iter().enumerate() {
+            ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        for (idx, seq) in [0u64, 1, 2, 3].into_iter().enumerate() {
+            let base = 16 + (idx % CAP) * SLOT;
+            let time = 100 + idx as u64 * 10;
+            let hdr = format!(
+                r#"{{"block":"0x123","sequence":{seq},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
+            );
+            let payload_len = 32 + 480 * 4;
+            ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
+            ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+            ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr.as_bytes());
+            let payload_base = base + 12 + HEADER;
+            ring[payload_base + 4..payload_base + 8].copy_from_slice(&480u32.to_le_bytes());
+            ring[payload_base + 8..payload_base + 12].copy_from_slice(&1u32.to_le_bytes());
+            let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
+            ready.store(1, Ordering::Release);
+        }
+
+        let sink = LeasedSink {
+            calls: AtomicU64::new(0),
+            attempts: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut pool = [0usize; 16];
+        pool[0] = std::ptr::from_ref(&sink) as usize;
+        pool[1] = pool[0] + 1;
+        let mut routes = PriorityRoutes::new(pool, 2, 1_000_000);
+        routes.submit_all = true;
+        routes.allow_recycling = true;
+        let mut init_stats = Statistics::new();
+        init_stats.routes = Some(routes);
+
+        let map = Arc::new(Mapping {
+            handle: 0,
+            event: 0,
+            view: ring.as_ptr() as usize,
+        });
+        let received = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let stats = run(
+            Arc::new(AtomicI32::new(-1)),
+            Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            map,
+            Arc::new(AtomicBool::new(true)),
+            received.clone(),
+            failed.clone(),
+            pool[0],
+            Submission::Leased(stub_leased),
+            480,
+            1_000_000_000,
+            false,
+            false,
+            init_stats,
+        );
+        assert!(stats.error.is_none(), "unexpected error: {:?}", stats.error);
+        assert!(!failed.load(Ordering::Acquire));
+        assert_eq!(received.load(Ordering::Acquire), 4);
+        assert_eq!(stats.backpressure_drops.load(Ordering::Acquire), 1);
+        let routes = stats.routes.as_ref().unwrap();
+        assert_eq!(routes.routes[0].submitted, 3);
+        assert_eq!(routes.routes[0].lease, 2);
+        assert_eq!(routes.live.leases[0].load(Ordering::Acquire), 2);
+        assert_eq!(
+            *sink.attempts.lock().unwrap(),
+            vec![(0, 1, 0), (1, 1, -2), (1, 2, 0), (2, 2, 0)]
+        );
     }
     #[test]
     fn reject_ambiguous_and_variable_frames() {

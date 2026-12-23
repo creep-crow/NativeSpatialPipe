@@ -1132,7 +1132,7 @@
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "b8138d0e9b15c1f90fc83d49f9bed1f9762fd254df115a9e66a2e33603aca884"
+      "sha256": "75f9e8d761c3272a03d0c6d3f8be416777c9c91df835ff801bff90ed68126ef0"
     },
     {
       "path": "modules/croksor/src/lib.rs",
@@ -1186,7 +1186,7 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "8a857718ca800b86ed406daa26fe60d8e2121a3eecfb53e5f06540baa8f6b295"
+      "sha256": "bd85e1268f11d45c7ec74424b07562819257ca377b3c8730c94a42d3a1f1b5af"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
@@ -4121,7 +4121,7 @@
       "path": "modules/native-capture/Native-Capture.c",
       "sourcePath": "modules/native-capture/Native-Capture.c",
       "sourceSha256": "3638abe8fb1561cd55f8a52c992055d2b830947edd6738e2cd6bc7d8c33710c3",
-      "sha256": "67a6c0d12109305e3c52e87f97688ad77d8767240d75a791de04d1ec08f3292c"
+      "sha256": "1babe982be2a346743dd11d0894e67a2d9f5fa2d0ed34b11efba4b7215b21b0a"
     },
     {
       "path": "modules/native-capture/Native-Hook-Control.c",
@@ -4170,7 +4170,7 @@
     },
     {
       "path": "modules/native-capture/test_capture_recovery.c",
-      "sha256": "e68e4d6168fee181870defd81c2bd172f55c5a48e7b47890bc3c5bdd805710e8",
+      "sha256": "625aab49537753fb649123099fca504326be59db648c360918c2d42d97eacc55",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -4196,7 +4196,7 @@
       "path": "modules/native-receiver/src/lib.rs",
       "sourcePath": "modules/native-receiver/src/lib.rs",
       "sourceSha256": "83527180a8dce7d3ee1fe072a8e344324735e890d4caa4f61c888e0a9043b762",
-      "sha256": "a82fa8db12bca7800f3801904aee2c4ea3950bde1b10b4079e74197cc3155080"
+      "sha256": "443e656e01331085ddcd0fee659f19cbbcc8914cde858ab3c7434d4385e7e51f"
     },
     {
       "path": "modules/pcm-capture/Build.ps1",
@@ -4233,7 +4233,7 @@
       "path": "modules/pcm-capture/pcm_ingress.cpp",
       "sourcePath": "modules/pcm-capture/pcm_ingress.cpp",
       "sourceSha256": "fc6387fcc57ecfcaffe6b4fee4b1b18ab2fdacefe6ee3f8dca4a34a9c8ccc2ec",
-      "sha256": "8995fcd0a4f7fb8cf4ef6ec8b44926b8ce41ac60d1ed405a1f313ec870c9925d"
+      "sha256": "a49e99383f22d0c5b66357fb7bc608878334d480af3f5bc5623f3fa5e8cf3fb1"
     },
     {
       "path": "modules/pcm-capture/pcm_profile.h",
@@ -4294,7 +4294,7 @@
     },
     {
       "path": "modules/pcm-capture/test_pcm_ingress_recovery.cpp",
-      "sha256": "dab44cf70d1057023584fdd0f7375e963efea6f5c56faeb2b1f1d6fe3fe27ba0",
+      "sha256": "68d53dea16a24ff8a847c159cda6f7d95f08720a60383ddc8b83b2c7855f010f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

@@ -518,12 +518,9 @@ impl Engine {
         upmixed_bed: Option<&[f32]>,
     ) -> Result<&mut [f32], String> {
         let begin = Instant::now();
-        let discontinuity = self
+        let mut discontinuity = self
             .last
             .is_some_and(|last| last.checked_add(1) != Some(seq));
-        if discontinuity {
-            self.discontinuities.fetch_add(1, Ordering::Relaxed);
-        }
         let mut compact_source = [[0u8; SLOTS]; crate::unified_input::PCM];
         if let Some((storage, prepared, budget_drops)) = &mut self.compact {
             for buffer in prepared.try_iter() {
@@ -612,6 +609,9 @@ impl Engine {
                 continue;
             }
             if source_lease > self.source_leases[lane] {
+                if unified && self.source_leases[lane] != 0 {
+                    discontinuity = true;
+                }
                 let (start, slots) = if self.compact.is_some() {
                     (COMPACT_OBJECTS + 12 * lane, 12)
                 } else {
@@ -975,6 +975,7 @@ impl Engine {
             return err("Nonfinite rendered output");
         }
         if discontinuity {
+            self.discontinuities.fetch_add(1, Ordering::Relaxed);
             let fade = self.n.min(64);
             let channels = self.layout.labels.len();
             for ch in 0..channels {
@@ -3720,15 +3721,23 @@ mod source_lease_tests {
             assert!(out_folded.iter().all(|s| s.is_finite()));
             assert!(out_folded.iter().any(|&s| s.abs() > 1e-4));
 
-            // Subsequent stereo stream after a lease change continues cleanly.
+            // Subsequent stereo stream after a lease change applies bounded 64-sample fade-in concealment.
             let out_next = engine
                 .process_sources(1, &[(lane_8, 2, &stereo, 2)], None, true, None)
                 .unwrap();
             assert_eq!(out_next.len(), 480 * 12);
             assert!(out_next.iter().all(|s| s.is_finite()));
-            assert!(out_next[..480].iter().all(|&s| (s - 0.05).abs() < 1e-6));
-            assert!(out_next[480..960].iter().all(|&s| (s - 0.10).abs() < 1e-6));
+            assert_eq!(out_next[0], 0.0);
+            assert!(out_next[64..480].iter().all(|&s| (s - 0.05).abs() < 1e-6));
+            assert_eq!(out_next[480], 0.0);
+            assert!(
+                out_next[480 + 64..960]
+                    .iter()
+                    .all(|&s| (s - 0.10).abs() < 1e-6)
+            );
             assert_eq!(engine.source_leases[lane_8], 2);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
         }
     }
 
@@ -3804,6 +3813,60 @@ mod source_lease_tests {
                     .all(|&s| (s - expected).abs() < 1e-6),
                 "bed channel {ch} was not populated"
             );
+        }
+    }
+
+    #[test]
+    fn leased_unified_source_lease_bump_applies_concealment_and_counts_discontinuity() {
+        let pkt = make_bed_packet(0.5);
+        for compact in [false, true] {
+            let mut engine = Engine::new_layout_with_storage(
+                480, 48000, false, false, false, 1.0, 714, !compact,
+            )
+            .unwrap();
+            if compact {
+                let (_expansion, prepared) = Expansion::new(480);
+                engine
+                    .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+                    .unwrap();
+            } else {
+                engine.enable_unified();
+            }
+
+            // Initial lease acquisition (0 -> 1) must not trigger a spurious discontinuity.
+            let out0 = engine
+                .process_sources(0, &[(0, 1, &pkt, 1)], None, true, None)
+                .unwrap();
+            assert!((out0[0] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 0);
+
+            // Contiguous block on same lease remains untouched.
+            let out1 = engine
+                .process_sources(1, &[(0, 1, &pkt, 1)], None, true, None)
+                .unwrap();
+            assert!((out1[0] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 0);
+
+            // Per-lane source_lease bump (1 -> 2) with contiguous unified sequence triggers
+            // bounded 64-sample fade-in concealment and increments discontinuity/resync counters.
+            let out2 = engine
+                .process_sources(2, &[(0, 1, &pkt, 2)], None, true, None)
+                .unwrap();
+            assert_eq!(out2[0], 0.0);
+            assert!((out2[32] - 0.25).abs() < 1e-6);
+            assert!((out2[64] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+
+            // Next contiguous block on lease 2 returns to steady-state amplitude.
+            let out3 = engine
+                .process_sources(3, &[(0, 1, &pkt, 2)], None, true, None)
+                .unwrap();
+            assert!((out3[0] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
         }
     }
 

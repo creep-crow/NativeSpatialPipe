@@ -1149,6 +1149,50 @@ mod tests {
     }
 
     #[test]
+    fn primary_lane_lease_bump_recovers_without_invalid_data() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = primary_ingress(0);
+
+        // Enqueue two contiguous packets on lease 1.
+        ingress.enqueue(leased_packet(0, 1, 0, start, 100_000_000), &recycle, None);
+        let b0 = batch(&mut ingress, start, &recycle);
+        assert_eq!(b0[0].as_ref().unwrap().seq, 0);
+        assert_eq!(b0[0].as_ref().unwrap().source_lease, 1);
+
+        ingress.enqueue(
+            leased_packet(0, 1, 1, start + PERIOD, 110_000_000),
+            &recycle,
+            None,
+        );
+        let b1 = batch(&mut ingress, start + PERIOD, &recycle);
+        assert_eq!(b1[0].as_ref().unwrap().seq, 1);
+        assert_eq!(b1[0].as_ref().unwrap().source_lease, 1);
+
+        // Simulate a -2 backpressure drop in native-receiver: lease bumps to 2 while seq stays contiguous (2, 3).
+        ingress.enqueue(
+            leased_packet(0, 2, 2, start + PERIOD * 3, 130_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            leased_packet(0, 2, 3, start + PERIOD * 4, 140_000_000),
+            &recycle,
+            None,
+        );
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+
+        let b2 = batch(&mut ingress, start + PERIOD * 3, &recycle);
+        assert_eq!(b2[0].as_ref().unwrap().seq, 2);
+        assert_eq!(b2[0].as_ref().unwrap().source_lease, 2);
+
+        let b3 = batch(&mut ingress, start + PERIOD * 4, &recycle);
+        assert_eq!(b3[0].as_ref().unwrap().seq, 3);
+        assert_eq!(b3[0].as_ref().unwrap().source_lease, 2);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+    }
+
+    #[test]
     fn replacing_primary_rebases_sequence_and_keeps_matching_auxiliary_packets() {
         let start = Instant::now();
         let (recycle, _pool) = sync_channel(64);

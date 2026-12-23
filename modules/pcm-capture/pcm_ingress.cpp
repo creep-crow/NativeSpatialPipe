@@ -32,7 +32,7 @@ struct PcmIngress {
  std::array<unsigned char,PCM_BED_MAX_CHANNELS*(32+480*4)> packet{};
  std::vector<float> resampleRing=std::vector<float>(RESAMPLE_RING_FRAMES*PCM_BED_MAX_CHANNELS,0.0f);
  int64_t resampleHead=0,resampleTail=0;uint64_t resampleOutFrames=0;
- uint32_t fill=0,channels=0,outChannels=0,mask=0,generation=0,sampleRate=0;uint64_t stream=0,expected=0,lease=0;
+ uint32_t fill=0,channels=0,outChannels=0,mask=0,generation=0,sampleRate=0;uint64_t stream=0,expected=0,lease=0,nextSequence=0;
  std::atomic<uint32_t>browserPid{0},tabId{0},windowId{0},bindingGeneration{0};std::atomic<uint64_t>sourceKeyHi{0},sourceKeyLo{0};
  static bool rate_supported(uint32_t rate){return rate==44100||rate==48000||rate==96000;}
  // Maps the 12 core 7.1.4 Windows speaker bits 1:1 to croksor's ROAR Layout714 BED_TYPES.
@@ -137,10 +137,11 @@ struct PcmIngress {
     uint32_t property[8]={identity,480,plan.outTypes[channel],5,0,0,0,0x3f800000};memcpy(packet.data()+channel*32,property,32);
    }
    const size_t size=outChannels*(32+480*4);
-   int code=submitLeased?submitLeased(pipeline,submitted.load(),outChannels,packet.data(),size,0,lease)
-                        :submit(pipeline,submitted.load(),outChannels,packet.data(),size);
-   if(code==-2){backpressureDrops++;fill=0;return true;}
-   if(code){error=code;return false;}submitted++;frames+=480;if(plan.folded)downmixedBlocks++;fill=0;
+   const uint64_t seq=submitLeased?submitted.load():nextSequence;
+   int code=submitLeased?submitLeased(pipeline,seq,outChannels,packet.data(),size,0,lease)
+                        :submit(pipeline,seq,outChannels,packet.data(),size);
+   if(code==-2){backpressureDrops++;gaps++;if(!submitLeased)nextSequence++;fill=0;return true;}
+   if(code){error=code;return false;}submitted++;if(!submitLeased)nextSequence++;frames+=480;if(plan.folded)downmixedBlocks++;fill=0;
   }
   return true;
  }
@@ -151,7 +152,7 @@ struct PcmIngress {
   const bool sourceChanged=firstPacket||stream!=d.streamId||generation!=d.generation||channels!=d.channels||mask!=d.channelMask||sampleRate!=d.sampleRate;
   if(sourceChanged)lease++;
   const bool discontinuity=!firstPacket&&(sourceChanged||expected!=d.firstSourceFrame);
-  if(firstPacket||discontinuity){fill=0;reset_resampler();if(discontinuity)gaps++;stream=d.streamId;generation=d.generation;channels=d.channels;outChannels=plan.outChannels;mask=d.channelMask;sampleRate=d.sampleRate;}
+  if(firstPacket||discontinuity){fill=0;reset_resampler();if(discontinuity){gaps++;if(!submitLeased)nextSequence++;}stream=d.streamId;generation=d.generation;channels=d.channels;outChannels=plan.outChannels;mask=d.channelMask;sampleRate=d.sampleRate;}
   expected=d.firstSourceFrame+d.frames;
   browserPid=d.browser.browserPid;tabId=d.browser.tabId;windowId=d.browser.windowId;bindingGeneration=d.browser.generation;sourceKeyHi=d.browser.sourceKeyHi;sourceKeyLo=d.browser.sourceKeyLo;
   if(sampleRate==48000){
