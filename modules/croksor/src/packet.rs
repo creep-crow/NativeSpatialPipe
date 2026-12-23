@@ -526,9 +526,11 @@ impl Engine {
         upmixed_bed: Option<&[f32]>,
     ) -> Result<&mut [f32], String> {
         let begin = Instant::now();
-        let mut discontinuity = self
+        let seq_discontinuity = self
             .last
             .is_some_and(|last| last.checked_add(1) != Some(seq));
+        let mut any_lane_discontinuity = false;
+        let mut pcm_lane_discontinuity = false;
         let mut compact_source = [[0u8; SLOTS]; crate::unified_input::PCM];
         if let Some((storage, prepared, budget_drops)) = &mut self.compact {
             for buffer in prepared.try_iter() {
@@ -618,12 +620,10 @@ impl Engine {
             if source_lease < self.source_leases[lane] {
                 continue;
             }
-            if source_discontinuity {
-                discontinuity = true;
-            }
+            let mut lane_discontinuity = source_discontinuity;
             if source_lease > self.source_leases[lane] {
                 if unified && self.source_leases[lane] != 0 {
-                    discontinuity = true;
+                    lane_discontinuity = true;
                 }
                 let (start, slots) = if self.compact.is_some() {
                     (COMPACT_OBJECTS + 12 * lane, 12)
@@ -643,6 +643,12 @@ impl Engine {
                     state.position = None;
                 }
                 self.source_leases[lane] = source_lease;
+            }
+            if lane_discontinuity {
+                any_lane_discontinuity = true;
+                if lane == crate::unified_input::PCM {
+                    pcm_lane_discontinuity = true;
+                }
             }
             let input = CaptureInput::new(data, objects, self.n).map_err(str::to_string)?;
             if lane >= crate::unified_input::PCM && objects > PCM_CHANNELS {
@@ -706,6 +712,12 @@ impl Engine {
                     };
                     if !dst.is_finite() {
                         return err("Nonfinite PCM");
+                    }
+                }
+                if lane_discontinuity && !seq_discontinuity {
+                    let fade = self.n.min(64);
+                    for (i, sample) in dest[..fade].iter_mut().enumerate() {
+                        *sample *= i as f32 / fade as f32;
                     }
                 }
             }
@@ -799,6 +811,7 @@ impl Engine {
                 }
             }
             // Sum it directly into the ROAR bed buffer, without making a packet.
+            let fade = self.n.min(64);
             for (index, channel) in bed.chunks_exact(self.n).enumerate().take(BED_TYPES.len()) {
                 let bed = if let Some((storage, _, _)) = &mut self.compact {
                     storage.bed_mix_mut()
@@ -806,8 +819,13 @@ impl Engine {
                     &mut self.bed
                 };
                 let dest = &mut bed[index * self.n..(index + 1) * self.n];
-                for (sample, value) in dest.iter_mut().zip(channel) {
-                    *sample += value;
+                for (i, (sample, value)) in dest.iter_mut().zip(channel).enumerate() {
+                    let gain = if pcm_lane_discontinuity && !seq_discontinuity && i < fade {
+                        i as f32 / fade as f32
+                    } else {
+                        1.0
+                    };
+                    *sample += value * gain;
                 }
                 seen_bed[index] = true;
             }
@@ -987,7 +1005,7 @@ impl Engine {
         if !self.output.iter().all(|v| v.is_finite()) {
             return err("Nonfinite rendered output");
         }
-        if discontinuity {
+        if seq_discontinuity {
             self.discontinuities.fetch_add(1, Ordering::Relaxed);
             let fade = self.n.min(64);
             let channels = self.layout.labels.len();
@@ -997,6 +1015,9 @@ impl Engine {
                     *sample *= i as f32 / fade as f32;
                 }
             }
+            self.resync_count.fetch_add(1, Ordering::Relaxed);
+        } else if any_lane_discontinuity {
+            self.discontinuities.fetch_add(1, Ordering::Relaxed);
             self.resync_count.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(tap) = object_tap.filter(|tap| tap.active() && count != 0) {
@@ -3973,6 +3994,90 @@ mod source_lease_tests {
             unpack_source_lease(7 | SOURCE_LEASE_DISCONTINUITY),
             (7, true)
         );
+    }
+
+    #[test]
+    fn lane_only_discontinuity_isolates_fade_without_attenuating_other_lanes() {
+        let primary_bed = make_bed_packet(0.5);
+        let silent_aux = make_bed_packet(0.0);
+        let active_aux = make_bed_packet(0.2);
+
+        for compact in [false, true] {
+            let mut engine = Engine::new_layout_with_storage(
+                480, 48000, false, false, false, 1.0, 714, !compact,
+            )
+            .unwrap();
+            if compact {
+                let (_expansion, prepared) = Expansion::new(480);
+                engine
+                    .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+                    .unwrap();
+            } else {
+                engine.enable_unified();
+            }
+
+            // Establish steady 0.5 primary bed on lane 0 and silent auxiliary bed on lane 1.
+            let out0 = engine
+                .process_sources(
+                    0,
+                    &[(0, 1, &primary_bed, 1), (1, 1, &silent_aux, 1)],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert!(out0[..480].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+            // A silent auxiliary discontinuity must not zero or attenuate the steady 0.5 primary bed.
+            let out1 = engine
+                .process_sources(
+                    1,
+                    &[
+                        (0, 1, &primary_bed, 1),
+                        (1, 1, &silent_aux, 1 | SOURCE_LEASE_DISCONTINUITY),
+                    ],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                out1[..480].iter().all(|&s| (s - 0.5).abs() < 1e-6),
+                "silent auxiliary discontinuity attenuated primary bed: out1[0]={}, out1[32]={}",
+                out1[0],
+                out1[32]
+            );
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+
+            // A lease bump on auxiliary lane 1 fades only lane 1's 0.2 contribution while lane 0 stays 0.5.
+            let out2 = engine
+                .process_sources(
+                    2,
+                    &[(0, 1, &primary_bed, 1), (1, 1, &active_aux, 2)],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert!((out2[0] - 0.5).abs() < 1e-6);
+            assert!((out2[32] - 0.6).abs() < 1e-6);
+            assert!((out2[64] - 0.7).abs() < 1e-6);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 2);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 2);
+
+            // Next steady block renders the full 0.7 sum from sample 0.
+            let out3 = engine
+                .process_sources(
+                    3,
+                    &[(0, 1, &primary_bed, 1), (1, 1, &active_aux, 2)],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert!(out3[..480].iter().all(|&s| (s - 0.7).abs() < 1e-6));
+        }
     }
 
     #[test]
