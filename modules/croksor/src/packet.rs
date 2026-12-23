@@ -19,6 +19,14 @@ use std::{
 use crate::compact_storage::{CompactStorage, LaneKind, ObjectKey, PreparedLane};
 const COMPACT_OBJECTS: usize = crate::compact_storage::OBJECTS;
 const COMPACT_SLOTS: usize = COMPACT_OBJECTS + 12 * crate::unified_input::LANES;
+pub(crate) const SOURCE_LEASE_DISCONTINUITY: u64 = 1 << 63;
+
+fn unpack_source_lease(raw: u64) -> (u64, bool) {
+    (
+        raw & !SOURCE_LEASE_DISCONTINUITY,
+        raw & SOURCE_LEASE_DISCONTINUITY != 0,
+    )
+}
 
 fn compact_lane(lane: usize) -> (LaneKind, usize) {
     if lane < crate::unified_input::PCM {
@@ -518,12 +526,11 @@ impl Engine {
         upmixed_bed: Option<&[f32]>,
     ) -> Result<&mut [f32], String> {
         let begin = Instant::now();
-        let discontinuity = self
+        let seq_discontinuity = self
             .last
             .is_some_and(|last| last.checked_add(1) != Some(seq));
-        if discontinuity {
-            self.discontinuities.fetch_add(1, Ordering::Relaxed);
-        }
+        let mut any_lane_discontinuity = false;
+        let mut pcm_lane_discontinuity = false;
         let mut compact_source = [[0u8; SLOTS]; crate::unified_input::PCM];
         if let Some((storage, prepared, budget_drops)) = &mut self.compact {
             for buffer in prepared.try_iter() {
@@ -542,7 +549,8 @@ impl Engine {
             let mut new_count = 0;
             let mut seen_lanes = 0u32;
             let mut assignments = [0; COMPACT_OBJECTS];
-            for &(lane, objects, data, source_lease) in sources {
+            for &(lane, objects, data, raw_lease) in sources {
+                let (source_lease, _) = unpack_source_lease(raw_lease);
                 if lane >= crate::unified_input::PCM || source_lease < self.source_leases[lane] {
                     continue;
                 }
@@ -607,11 +615,17 @@ impl Engine {
         let mut occupied = [0usize; SLOT_CAPACITY];
         let mut lane_counts = [None; crate::unified_input::LANES];
         let mut count = 0;
-        for &(lane, objects, data, source_lease) in sources {
+        let tap_active = object_tap.as_ref().is_some_and(|tap| tap.active());
+        for &(lane, objects, data, raw_lease) in sources {
+            let (source_lease, source_discontinuity) = unpack_source_lease(raw_lease);
             if source_lease < self.source_leases[lane] {
                 continue;
             }
+            let mut lane_discontinuity = source_discontinuity;
             if source_lease > self.source_leases[lane] {
+                if unified && self.source_leases[lane] != 0 {
+                    lane_discontinuity = true;
+                }
                 let (start, slots) = if self.compact.is_some() {
                     (COMPACT_OBJECTS + 12 * lane, 12)
                 } else {
@@ -630,6 +644,15 @@ impl Engine {
                     state.position = None;
                 }
                 self.source_leases[lane] = source_lease;
+            }
+            if lane_discontinuity {
+                any_lane_discontinuity = true;
+                if lane == crate::unified_input::PCM {
+                    pcm_lane_discontinuity = true;
+                }
+            }
+            if lane == crate::unified_input::PCM && upmixed_bed.is_some() && !tap_active {
+                continue;
             }
             let input = CaptureInput::new(data, objects, self.n).map_err(str::to_string)?;
             if lane >= crate::unified_input::PCM && objects > PCM_CHANNELS {
@@ -693,6 +716,12 @@ impl Engine {
                     };
                     if !dst.is_finite() {
                         return err("Nonfinite PCM");
+                    }
+                }
+                if lane_discontinuity && !seq_discontinuity {
+                    let fade = self.n.min(64);
+                    for (i, sample) in dest[..fade].iter_mut().enumerate() {
+                        *sample *= i as f32 / fade as f32;
                     }
                 }
             }
@@ -786,6 +815,7 @@ impl Engine {
                 }
             }
             // Sum it directly into the ROAR bed buffer, without making a packet.
+            let fade = self.n.min(64);
             for (index, channel) in bed.chunks_exact(self.n).enumerate().take(BED_TYPES.len()) {
                 let bed = if let Some((storage, _, _)) = &mut self.compact {
                     storage.bed_mix_mut()
@@ -793,8 +823,13 @@ impl Engine {
                     &mut self.bed
                 };
                 let dest = &mut bed[index * self.n..(index + 1) * self.n];
-                for (sample, value) in dest.iter_mut().zip(channel) {
-                    *sample += value;
+                for (i, (sample, value)) in dest.iter_mut().zip(channel).enumerate() {
+                    let gain = if pcm_lane_discontinuity && !seq_discontinuity && i < fade {
+                        i as f32 / fade as f32
+                    } else {
+                        1.0
+                    };
+                    *sample += value * gain;
                 }
                 seen_bed[index] = true;
             }
@@ -974,7 +1009,8 @@ impl Engine {
         if !self.output.iter().all(|v| v.is_finite()) {
             return err("Nonfinite rendered output");
         }
-        if discontinuity {
+        if seq_discontinuity {
+            self.discontinuities.fetch_add(1, Ordering::Relaxed);
             let fade = self.n.min(64);
             let channels = self.layout.labels.len();
             for ch in 0..channels {
@@ -983,6 +1019,9 @@ impl Engine {
                     *sample *= i as f32 / fade as f32;
                 }
             }
+            self.resync_count.fetch_add(1, Ordering::Relaxed);
+        } else if any_lane_discontinuity {
+            self.discontinuities.fetch_add(1, Ordering::Relaxed);
             self.resync_count.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(tap) = object_tap.filter(|tap| tap.active() && count != 0) {
@@ -1127,6 +1166,7 @@ pub(crate) struct Packet {
     pub(crate) received: Instant,
     pub(crate) capture_ns: u64,
     pub(crate) source_lease: u64,
+    pub(crate) discontinuity: bool,
     pub(crate) upmix_ticket: Option<(u64, u32)>,
     pub(crate) upmix_eligible: bool,
 }
@@ -2593,7 +2633,7 @@ pub unsafe extern "C" fn nsp_pipeline_submit(
     data: *const u8,
     len: usize,
 ) -> i32 {
-    unsafe { submit_packet(p, 0, seq, count, data, len, 0, 0) }
+    unsafe { submit_packet(p, 0, seq, count, data, len, 0, 0, false) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_submit_timed(
@@ -2607,7 +2647,7 @@ pub unsafe extern "C" fn nsp_pipeline_submit_timed(
     if capture_ns == 0 || capture_ns > qpc_ns() {
         return -1;
     }
-    unsafe { submit_packet(p, 0, seq, count, data, len, capture_ns, 0) }
+    unsafe { submit_packet(p, 0, seq, count, data, len, capture_ns, 0, false) }
 }
 
 #[unsafe(no_mangle)]
@@ -2634,10 +2674,22 @@ pub unsafe extern "C" fn nsp_pipeline_submit_input_leased(
     capture_ns: u64,
     source_lease: u64,
 ) -> i32 {
-    if source_lease == 0 {
+    let (lease, discontinuity) = unpack_source_lease(source_lease);
+    if lease == 0 {
         return -1;
     }
-    unsafe { submit_input(input, seq, count, data, len, capture_ns, source_lease) }
+    unsafe {
+        submit_input(
+            input,
+            seq,
+            count,
+            data,
+            len,
+            capture_ns,
+            lease,
+            discontinuity,
+        )
+    }
 }
 
 unsafe fn submit_input(
@@ -2648,6 +2700,7 @@ unsafe fn submit_input(
     len: usize,
     capture_ns: u64,
     source_lease: u64,
+    discontinuity: bool,
 ) -> i32 {
     if input.is_null() || (capture_ns != 0 && capture_ns > qpc_ns()) {
         return -1;
@@ -2663,6 +2716,7 @@ unsafe fn submit_input(
             len,
             capture_ns,
             source_lease,
+            discontinuity,
         )
     }
 }
@@ -2802,6 +2856,7 @@ unsafe fn submit_packet(
     len: usize,
     capture_ns: u64,
     source_lease: u64,
+    discontinuity: bool,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if p.is_null() || data.is_null() {
@@ -2841,6 +2896,7 @@ unsafe fn submit_packet(
             received: Instant::now(),
             capture_ns,
             source_lease,
+            discontinuity,
             upmix_ticket: None,
             upmix_eligible: false,
         };
@@ -3587,18 +3643,31 @@ mod source_lease_tests {
 
         // Fatal invalid arguments return -1 (not -2).
         assert_eq!(
-            unsafe { submit_packet(std::ptr::null_mut(), 0, 0, 1, pkt.as_ptr(), pkt.len(), 0, 0) },
+            unsafe {
+                submit_packet(
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    1,
+                    pkt.as_ptr(),
+                    pkt.len(),
+                    0,
+                    0,
+                    false,
+                )
+            },
             -1
         );
         assert_eq!(
-            unsafe { submit_packet(ptr, 0, 0, 1, pkt.as_ptr(), pkt.len() - 4, 0, 0) },
+            unsafe { submit_packet(ptr, 0, 0, 1, pkt.as_ptr(), pkt.len() - 4, 0, 0, false) },
             -1
         );
 
         // Drive 48 kHz / 480-frame stream with a single dropped sequence (skip seq = 10).
         for seq in (0u64..10).chain(11u64..=30) {
             loop {
-                let rc = unsafe { submit_packet(ptr, 0, seq, 1, pkt.as_ptr(), pkt.len(), 0, 0) };
+                let rc =
+                    unsafe { submit_packet(ptr, 0, seq, 1, pkt.as_ptr(), pkt.len(), 0, 0, false) };
                 if rc == 0 {
                     break;
                 }
@@ -3613,14 +3682,14 @@ mod source_lease_tests {
         while let Ok(buf) = pipeline.free.lock().unwrap().try_recv() {
             drained.push(buf);
         }
-        let rc_full = unsafe { submit_packet(ptr, 0, 31, 1, pkt.as_ptr(), pkt.len(), 0, 0) };
+        let rc_full = unsafe { submit_packet(ptr, 0, 31, 1, pkt.as_ptr(), pkt.len(), 0, 0, false) };
         assert_eq!(rc_full, -2);
         assert!(pipeline.backpressure_drops.load(Ordering::Relaxed) >= 1);
         for buf in drained {
             let _ = pipeline.free_tx.try_send(buf);
         }
         // Submitting resumes cleanly once pool space returns.
-        let rc_ok = unsafe { submit_packet(ptr, 0, 32, 1, pkt.as_ptr(), pkt.len(), 0, 0) };
+        let rc_ok = unsafe { submit_packet(ptr, 0, 32, 1, pkt.as_ptr(), pkt.len(), 0, 0, false) };
         assert_eq!(rc_ok, 0);
 
         pipeline.finish();
@@ -3648,7 +3717,7 @@ mod source_lease_tests {
         let bad = make_bed_packet(f32::NAN);
 
         assert_eq!(
-            unsafe { submit_packet(ptr, 0, 0, 1, bad.as_ptr(), bad.len(), 0, 0) },
+            unsafe { submit_packet(ptr, 0, 0, 1, bad.as_ptr(), bad.len(), 0, 0, false) },
             0
         );
         // Wait for render worker to observe non-finite PCM and fail closed.
@@ -3661,7 +3730,7 @@ mod source_lease_tests {
         // Subsequent submits must return fatal -1, not transient -2.
         let good = make_bed_packet(0.25);
         assert_eq!(
-            unsafe { submit_packet(ptr, 0, 1, 1, good.as_ptr(), good.len(), 0, 0) },
+            unsafe { submit_packet(ptr, 0, 1, 1, good.as_ptr(), good.len(), 0, 0, false) },
             -1
         );
 
@@ -3720,15 +3789,23 @@ mod source_lease_tests {
             assert!(out_folded.iter().all(|s| s.is_finite()));
             assert!(out_folded.iter().any(|&s| s.abs() > 1e-4));
 
-            // Subsequent stereo stream after a lease change continues cleanly.
+            // Subsequent stereo stream after a lease change applies bounded 64-sample fade-in concealment.
             let out_next = engine
                 .process_sources(1, &[(lane_8, 2, &stereo, 2)], None, true, None)
                 .unwrap();
             assert_eq!(out_next.len(), 480 * 12);
             assert!(out_next.iter().all(|s| s.is_finite()));
-            assert!(out_next[..480].iter().all(|&s| (s - 0.05).abs() < 1e-6));
-            assert!(out_next[480..960].iter().all(|&s| (s - 0.10).abs() < 1e-6));
+            assert_eq!(out_next[0], 0.0);
+            assert!(out_next[64..480].iter().all(|&s| (s - 0.05).abs() < 1e-6));
+            assert_eq!(out_next[480], 0.0);
+            assert!(
+                out_next[480 + 64..960]
+                    .iter()
+                    .all(|&s| (s - 0.10).abs() < 1e-6)
+            );
             assert_eq!(engine.source_leases[lane_8], 2);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
         }
     }
 
@@ -3808,6 +3885,206 @@ mod source_lease_tests {
     }
 
     #[test]
+    fn leased_unified_source_lease_bump_applies_concealment_and_counts_discontinuity() {
+        let pkt = make_bed_packet(0.5);
+        for compact in [false, true] {
+            let mut engine = Engine::new_layout_with_storage(
+                480, 48000, false, false, false, 1.0, 714, !compact,
+            )
+            .unwrap();
+            if compact {
+                let (_expansion, prepared) = Expansion::new(480);
+                engine
+                    .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+                    .unwrap();
+            } else {
+                engine.enable_unified();
+            }
+
+            // Initial lease acquisition (0 -> 1) must not trigger a spurious discontinuity.
+            let out0 = engine
+                .process_sources(0, &[(0, 1, &pkt, 1)], None, true, None)
+                .unwrap();
+            assert!((out0[0] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 0);
+
+            // Contiguous block on same lease remains untouched.
+            let out1 = engine
+                .process_sources(1, &[(0, 1, &pkt, 1)], None, true, None)
+                .unwrap();
+            assert!((out1[0] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 0);
+
+            // Per-lane source_lease bump (1 -> 2) with contiguous unified sequence triggers
+            // bounded 64-sample fade-in concealment and increments discontinuity/resync counters.
+            let out2 = engine
+                .process_sources(2, &[(0, 1, &pkt, 2)], None, true, None)
+                .unwrap();
+            assert_eq!(out2[0], 0.0);
+            assert!((out2[32] - 0.25).abs() < 1e-6);
+            assert!((out2[64] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+
+            // Next contiguous block on lease 2 returns to steady-state amplitude.
+            let out3 = engine
+                .process_sources(3, &[(0, 1, &pkt, 2)], None, true, None)
+                .unwrap();
+            assert!((out3[0] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn leased_unified_same_source_discontinuity_conceals_without_retiring_lease() {
+        let pkt = make_bed_packet(0.5);
+        for compact in [false, true] {
+            let mut engine = Engine::new_layout_with_storage(
+                480, 48000, false, false, false, 1.0, 714, !compact,
+            )
+            .unwrap();
+            if compact {
+                let (_expansion, prepared) = Expansion::new(480);
+                engine
+                    .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+                    .unwrap();
+            } else {
+                engine.enable_unified();
+            }
+
+            let out0 = engine
+                .process_sources(0, &[(0, 1, &pkt, 1)], None, true, None)
+                .unwrap();
+            assert!((out0[0] - 0.5).abs() < 1e-6);
+            let out1 = engine
+                .process_sources(1, &[(0, 1, &pkt, 1)], None, true, None)
+                .unwrap();
+            assert!((out1[0] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.mapping.retires, 0);
+
+            // Same-source discontinuity flag on lease 1 applies 64-sample fade-in concealment
+            // and increments discontinuity/resync counters without retiring the lane's state.
+            let out2 = engine
+                .process_sources(
+                    2,
+                    &[(0, 1, &pkt, 1 | SOURCE_LEASE_DISCONTINUITY)],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(out2[0], 0.0);
+            assert!((out2[32] - 0.25).abs() < 1e-6);
+            assert!((out2[64] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.source_leases[0], 1);
+            assert_eq!(engine.mapping.retires, 0);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+
+            let out3 = engine
+                .process_sources(3, &[(0, 1, &pkt, 1)], None, true, None)
+                .unwrap();
+            assert!((out3[0] - 0.5).abs() < 1e-6);
+            assert_eq!(engine.source_leases[0], 1);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(unpack_source_lease(0), (0, false));
+        assert_eq!(unpack_source_lease(SOURCE_LEASE_DISCONTINUITY), (0, true));
+        assert_eq!(
+            unpack_source_lease(7 | SOURCE_LEASE_DISCONTINUITY),
+            (7, true)
+        );
+    }
+
+    #[test]
+    fn lane_only_discontinuity_isolates_fade_without_attenuating_other_lanes() {
+        let primary_bed = make_bed_packet(0.5);
+        let silent_aux = make_bed_packet(0.0);
+        let active_aux = make_bed_packet(0.2);
+
+        for compact in [false, true] {
+            let mut engine = Engine::new_layout_with_storage(
+                480, 48000, false, false, false, 1.0, 714, !compact,
+            )
+            .unwrap();
+            if compact {
+                let (_expansion, prepared) = Expansion::new(480);
+                engine
+                    .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+                    .unwrap();
+            } else {
+                engine.enable_unified();
+            }
+
+            // Establish steady 0.5 primary bed on lane 0 and silent auxiliary bed on lane 1.
+            let out0 = engine
+                .process_sources(
+                    0,
+                    &[(0, 1, &primary_bed, 1), (1, 1, &silent_aux, 1)],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert!(out0[..480].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+            // A silent auxiliary discontinuity must not zero or attenuate the steady 0.5 primary bed.
+            let out1 = engine
+                .process_sources(
+                    1,
+                    &[
+                        (0, 1, &primary_bed, 1),
+                        (1, 1, &silent_aux, 1 | SOURCE_LEASE_DISCONTINUITY),
+                    ],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                out1[..480].iter().all(|&s| (s - 0.5).abs() < 1e-6),
+                "silent auxiliary discontinuity attenuated primary bed: out1[0]={}, out1[32]={}",
+                out1[0],
+                out1[32]
+            );
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+
+            // A lease bump on auxiliary lane 1 fades only lane 1's 0.2 contribution while lane 0 stays 0.5.
+            let out2 = engine
+                .process_sources(
+                    2,
+                    &[(0, 1, &primary_bed, 1), (1, 1, &active_aux, 2)],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert!((out2[0] - 0.5).abs() < 1e-6);
+            assert!((out2[32] - 0.6).abs() < 1e-6);
+            assert!((out2[64] - 0.7).abs() < 1e-6);
+            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 2);
+            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 2);
+
+            // Next steady block renders the full 0.7 sum from sample 0.
+            let out3 = engine
+                .process_sources(
+                    3,
+                    &[(0, 1, &primary_bed, 1), (1, 1, &active_aux, 2)],
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert!(out3[..480].iter().all(|&s| (s - 0.7).abs() < 1e-6));
+        }
+    }
+
+    #[test]
     fn upmixed_bed_rejects_non_finite_samples_without_mutating_bed() {
         for bad_sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
@@ -3823,6 +4100,186 @@ mod source_lease_tests {
                 engine.bed.iter().all(|&s| s == 0.0),
                 "bed buffer must not be mutated when upmixed_bed contains {bad_sample:?}"
             );
+        }
+    }
+
+    #[test]
+    fn process_unified_preserves_pcm_lease_and_discontinuity_across_upmix_and_fallback() {
+        let make_stereo_packet = |sample: f32| {
+            let types = [BED_TYPES[0], BED_TYPES[1]];
+            let mut bytes = Vec::with_capacity(types.len() * (32 + 480 * 4));
+            for (ident, &typ) in types.iter().enumerate() {
+                for field in [ident as u32 + 1, 480, typ, 5] {
+                    bytes.extend(field.to_le_bytes());
+                }
+                for field in [0.0f32, 0.0, 0.0, 1.0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            for _ in 0..types.len() {
+                for _ in 0..480 {
+                    bytes.extend(sample.to_le_bytes());
+                }
+            }
+            bytes
+        };
+        let bed_bytes = make_stereo_packet(0.5);
+        let pcm_bytes = make_stereo_packet(0.2);
+        let mut upmixed = vec![0.0_f32; 480 * BED_TYPES.len()];
+        upmixed[..480].fill(0.2);
+        upmixed[480..960].fill(0.2);
+
+        let make_packet =
+            |lane: usize, seq: u64, data: &[u8], lease: u64, discontinuity: bool| Packet {
+                lane,
+                seq,
+                count: 2,
+                data: data.to_vec(),
+                received: Instant::now(),
+                capture_ns: 0,
+                source_lease: lease,
+                discontinuity,
+                upmix_ticket: None,
+                upmix_eligible: lane == crate::unified_input::PCM,
+            };
+
+        for compact in [false, true] {
+            for tap_enabled in [false, true] {
+                let mut engine = Engine::new_layout_with_storage(
+                    480, 48000, false, false, false, 1.0, 714, !compact,
+                )
+                .unwrap();
+                if compact {
+                    let (_expansion, prepared) = Expansion::new(480);
+                    engine
+                        .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+                        .unwrap();
+                } else {
+                    engine.enable_unified();
+                }
+                let mut backend = Backend::Roar(RoarMode::Olr(engine));
+                let control = telemetry::Control::objects(true);
+                if tap_enabled {
+                    assert!(control.enable(true));
+                }
+                let mut producer = control.producer();
+                assert_eq!(producer.active(), tap_enabled);
+
+                let mut output = vec![0.0_f32; 480 * BED_TYPES.len()];
+                let run_block = |backend: &mut Backend,
+                                 producer: &mut telemetry::Producer,
+                                 output: &mut [f32],
+                                 seq: u64,
+                                 pcm_lease: u64,
+                                 pcm_disc: bool,
+                                 upmix_ready: bool| {
+                    let mut packets: [Option<Packet>; crate::unified_input::LANES] =
+                        std::array::from_fn(|_| None);
+                    packets[0] = Some(make_packet(0, seq, &bed_bytes, 1, false));
+                    packets[crate::unified_input::PCM] = Some(make_packet(
+                        crate::unified_input::PCM,
+                        seq,
+                        &pcm_bytes,
+                        pcm_lease,
+                        pcm_disc,
+                    ));
+                    backend
+                        .process_unified(
+                            seq,
+                            &packets,
+                            producer,
+                            output,
+                            upmix_ready.then_some(upmixed.as_slice()),
+                        )
+                        .unwrap();
+                };
+
+                // Block 0: (lease=1, upmix=no) -> steady 0.5 + 0.2 = 0.7.
+                run_block(&mut backend, &mut producer, &mut output, 0, 1, false, false);
+                for ch in [0usize, 1] {
+                    for frame in [0usize, 32, 64, 479] {
+                        assert!(
+                            (output[frame * 12 + ch] - 0.7).abs() < 1e-6,
+                            "compact={compact} tap={tap_enabled} block 0 ch={ch} frame={frame}: {}",
+                            output[frame * 12 + ch]
+                        );
+                    }
+                }
+
+                // Block 1: (lease=2, upmix=yes) -> lease bump fades only PCM/upmix (0.5/0.6/0.7)
+                // and must not mix raw PCM twice.
+                run_block(&mut backend, &mut producer, &mut output, 1, 2, false, true);
+                for ch in [0usize, 1] {
+                    assert!((output[ch] - 0.5).abs() < 1e-6);
+                    assert!((output[32 * 12 + ch] - 0.6).abs() < 1e-6);
+                    assert!((output[64 * 12 + ch] - 0.7).abs() < 1e-6);
+                    assert!((output[479 * 12 + ch] - 0.7).abs() < 1e-6);
+                }
+                if let Backend::Roar(RoarMode::Olr(ref engine)) = backend {
+                    assert_eq!(engine.source_leases[crate::unified_input::PCM], 2);
+                    assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+                    assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+                } else {
+                    unreachable!();
+                }
+
+                // Block 2: (lease=2, upmix=yes) -> steady 0.7 without double-mixing raw PCM.
+                run_block(&mut backend, &mut producer, &mut output, 2, 2, false, true);
+                for ch in [0usize, 1] {
+                    for frame in [0usize, 32, 64, 479] {
+                        assert!((output[frame * 12 + ch] - 0.7).abs() < 1e-6);
+                    }
+                }
+
+                // Block 3: (lease=2, upmix=no) -> upmix->fallback on lease 2 must stay 0.7 without dipping.
+                run_block(&mut backend, &mut producer, &mut output, 3, 2, false, false);
+                for ch in [0usize, 1] {
+                    for frame in [0usize, 32, 64, 479] {
+                        assert!(
+                            (output[frame * 12 + ch] - 0.7).abs() < 1e-6,
+                            "compact={compact} tap={tap_enabled} fallback ch={ch} frame={frame}: {}",
+                            output[frame * 12 + ch]
+                        );
+                    }
+                }
+                if let Backend::Roar(RoarMode::Olr(ref engine)) = backend {
+                    assert_eq!(engine.source_leases[crate::unified_input::PCM], 2);
+                    assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
+                    assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+                } else {
+                    unreachable!();
+                }
+
+                // Block 4: (lease=2, upmix=yes, discontinuity=true) -> same-source discontinuity
+                // while upmix is ready fades only the upmixed PCM contribution even with tap off.
+                run_block(&mut backend, &mut producer, &mut output, 4, 2, true, true);
+                for ch in [0usize, 1] {
+                    assert!((output[ch] - 0.5).abs() < 1e-6);
+                    assert!((output[32 * 12 + ch] - 0.6).abs() < 1e-6);
+                    assert!((output[64 * 12 + ch] - 0.7).abs() < 1e-6);
+                    assert!((output[479 * 12 + ch] - 0.7).abs() < 1e-6);
+                }
+                if let Backend::Roar(RoarMode::Olr(ref engine)) = backend {
+                    assert_eq!(engine.source_leases[crate::unified_input::PCM], 2);
+                    assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 2);
+                    assert_eq!(engine.resync_count.load(Ordering::Relaxed), 2);
+                } else {
+                    unreachable!();
+                }
+
+                // Block 5: (lease=2, upmix=no) -> fallback after steady upmix stays 0.7.
+                run_block(&mut backend, &mut producer, &mut output, 5, 2, false, false);
+                for ch in [0usize, 1] {
+                    for frame in [0usize, 32, 64, 479] {
+                        assert!((output[frame * 12 + ch] - 0.7).abs() < 1e-6);
+                    }
+                }
+                if tap_enabled {
+                    let mut wire = vec![0; telemetry::OBJECT_SIZE];
+                    assert_eq!(control.read(&mut wire), 32 + 4 * (48 + 480 * 4));
+                    assert_eq!(u16::from_le_bytes(wire[6..8].try_into().unwrap()), 4);
+                }
+            }
         }
     }
 }

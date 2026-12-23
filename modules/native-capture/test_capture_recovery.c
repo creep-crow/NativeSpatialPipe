@@ -83,10 +83,9 @@ typedef struct {
     uint32_t drop_attempts_total;
 } StubLink;
 
-static int parse_header_ordinal(const char *header, uint32_t nh, uint64_t *ordinal_out) {
-    static const char key[] = "\"ordinal\":";
-    const uint32_t key_len = (uint32_t)(sizeof(key) - 1);
-    if (!header || !ordinal_out || nh <= key_len) return 0;
+static int parse_header_u64(const char *header, uint32_t nh, const char *key, uint64_t *out) {
+    const uint32_t key_len = (uint32_t)strlen(key);
+    if (!header || !out || nh <= key_len) return 0;
     for (uint32_t i = 0; i + key_len < nh; i++) {
         if (memcmp(header + i, key, key_len) == 0) {
             uint32_t pos = i + key_len;
@@ -96,11 +95,15 @@ static int parse_header_ordinal(const char *header, uint32_t nh, uint64_t *ordin
                 val = val * 10ULL + (uint64_t)(header[pos] - '0');
                 pos++;
             }
-            *ordinal_out = val;
+            *out = val;
             return 1;
         }
     }
     return 0;
+}
+
+static int parse_header_ordinal(const char *header, uint32_t nh, uint64_t *ordinal_out) {
+    return parse_header_u64(header, nh, "\"ordinal\":", ordinal_out);
 }
 
 static void wait_at_least_ms(const LARGE_INTEGER *hz, uint32_t ms) {
@@ -356,11 +359,145 @@ static void test_fatal_send_error_terminates_drain(void) {
     nsp_capture_destroy(c);
 }
 
+typedef struct {
+    volatile LONG delivered;
+    HANDLE first_call_gate;
+    uint64_t sequences[32];
+    uint32_t seq_count;
+} SequenceLink;
+
+static int sequence_send(void *ctx, const char *header, uint32_t nh, const void *data, uint32_t nd) {
+    (void)data;
+    (void)nd;
+    SequenceLink *link = (SequenceLink *)ctx;
+    LONG n = InterlockedIncrement(&link->delivered);
+    if (link->first_call_gate != NULL && n == 1) {
+        WaitForSingleObject(link->first_call_gate, 5000);
+    }
+    uint64_t seq = 0;
+    assert(parse_header_u64(header, nh, "\"sequence\":", &seq) == 1);
+    if (link->seq_count < 32) {
+        link->sequences[link->seq_count++] = seq;
+    }
+    return 0;
+}
+
+static void test_ring_overflow_and_budget_rejection_advance_sequence(void) {
+    NspCaptureLayout layout;
+    init_layout(&layout);
+    uint8_t image_base[16] = {0};
+    SyntheticEndpoint ep;
+    populate_endpoint(&ep, image_base, 0x20);
+
+    /* 1. Fill all 16 ring slots, drop 5 on overflow, drain, capture 1 more -> sequence 21. */
+    HANDLE gate = CreateEventW(NULL, TRUE, FALSE, NULL);
+    assert(gate != NULL);
+    SequenceLink link;
+    memset(&link, 0, sizeof(link));
+    link.first_call_gate = gate;
+
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, 1024ULL * 1024 * 64);
+    assert(c != NULL);
+    for (int i = 0; i < CAP; i++) {
+        nsp_capture_packet(c, ep.storage);
+    }
+    for (int i = 0; i < 5; i++) {
+        nsp_capture_packet(c, ep.storage);
+    }
+    assert(c->dropped == 5);
+    assert(SetEvent(gate) != 0);
+    wait_for_drain(c, 1);
+    nsp_capture_packet(c, ep.storage);
+    wait_for_drain(c, CAP + 1);
+    assert(nsp_capture_stop(c) == 0);
+    CloseHandle(gate);
+
+    assert(c->sent == CAP + 1);
+    assert(link.seq_count == CAP + 1);
+    uint32_t gaps = 0;
+    for (uint32_t i = 1; i < link.seq_count; i++) {
+        if (link.sequences[i] != link.sequences[i - 1] + 1) gaps++;
+    }
+    assert(link.sequences[CAP - 1] == CAP - 1);
+    assert(link.sequences[CAP] == CAP + 5);
+    assert(gaps == 1);
+    nsp_capture_destroy(c);
+
+    /* 2. Budget rejection also advances per-source sequence. */
+    memset(&link, 0, sizeof(link));
+    uint64_t one_packet_bytes = 32 + 480 * 4;
+    c = nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, one_packet_bytes);
+    assert(c != NULL);
+    nsp_capture_packet(c, ep.storage); /* seq 0 accepted */
+    nsp_capture_packet(c, ep.storage); /* seq 1 budget-rejected */
+    assert(c->budget_rejected == 1);
+    c->budget = one_packet_bytes * 4;
+    nsp_capture_packet(c, ep.storage); /* seq 2 accepted */
+    wait_for_drain(c, 2);
+    assert(nsp_capture_stop(c) == 0);
+    assert(link.seq_count == 2);
+    assert(link.sequences[0] == 0);
+    assert(link.sequences[1] == 2);
+    nsp_capture_destroy(c);
+}
+
+static void test_invalid_descriptors_do_not_consume_source_slots(void) {
+    NspCaptureLayout layout;
+    init_layout(&layout);
+    uint8_t image_base[16] = {0};
+
+    SyntheticEndpoint invalid_eps[SOURCE_LIMIT];
+    for (uint32_t i = 0; i < SOURCE_LIMIT; i++) {
+        populate_endpoint(&invalid_eps[i], image_base, 0x20);
+        *(uint32_t *)(invalid_eps[i].props + 4) = 481; /* exceeds stride 480 * 4 */
+    }
+    SyntheticEndpoint valid_ep;
+    populate_endpoint(&valid_ep, image_base, 0x20);
+
+    SequenceLink link;
+    memset(&link, 0, sizeof(link));
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, 1024ULL * 1024 * 64);
+    assert(c != NULL);
+
+    for (uint32_t i = 0; i < SOURCE_LIMIT; i++) {
+        nsp_capture_packet(c, invalid_eps[i].storage);
+    }
+    assert(c->block_count == 0);
+    assert(c->invalid == SOURCE_LIMIT);
+    assert(c->copies == 0);
+
+    nsp_capture_packet(c, valid_ep.storage);
+    assert(c->block_count == 1);
+    assert(c->invalid == SOURCE_LIMIT);
+    assert(c->copies == 1);
+
+    /* An invalid descriptor on an already-registered source must not advance its sequence. */
+    *(uint32_t *)(valid_ep.props + 4) = 481;
+    nsp_capture_packet(c, valid_ep.storage);
+    assert(c->block_count == 1);
+    assert(c->invalid == SOURCE_LIMIT + 1);
+    assert(c->copies == 1);
+
+    *(uint32_t *)(valid_ep.props + 4) = 480;
+    nsp_capture_packet(c, valid_ep.storage);
+    assert(c->copies == 2);
+
+    wait_for_drain(c, 2);
+    assert(nsp_capture_stop(c) == 0);
+    assert(c->sent == 2);
+    assert(link.seq_count == 2);
+    assert(link.sequences[0] == 0);
+    assert(link.sequences[1] == 1);
+    nsp_capture_destroy(c);
+}
+
 int main(void) {
     test_backpressure_burst_normal_retry_recovery();
     test_backpressure_burst_early_deadline_recovery();
     test_concurrent_callbacks_and_vtable_reprobe();
     test_fatal_send_error_terminates_drain();
+    test_ring_overflow_and_budget_rejection_advance_sequence();
+    test_invalid_descriptors_do_not_consume_source_slots();
     printf("Native-Capture recovery tests passed.\n");
     return 0;
 }

@@ -210,10 +210,84 @@ static void test_folded_resampled_backpressure_and_fatal() {
     }
 }
 
+struct SequenceRecordPipeline {
+    uint64_t calls = 0;
+    uint64_t drop_on_call = 1;
+    std::vector<uint64_t> seqs;
+    std::vector<uint32_t> idents;
+};
+
+static int record_submit_leased(void *ctx, uint64_t seq, uint32_t channels,
+                                const unsigned char *data, size_t size,
+                                uint64_t capture_ns, uint64_t lease) {
+    (void)channels;
+    (void)size;
+    (void)capture_ns;
+    (void)lease;
+    auto *p = static_cast<SequenceRecordPipeline *>(ctx);
+    uint64_t call = p->calls++;
+    if (call == p->drop_on_call) return -2;
+    uint32_t ident = 0;
+    std::memcpy(&ident, data, sizeof(ident));
+    p->seqs.push_back(seq);
+    p->idents.push_back(ident);
+    return 0;
+}
+
+static int record_submit_standalone(void *ctx, uint64_t seq, uint32_t channels,
+                                    const unsigned char *data, size_t size) {
+    return record_submit_leased(ctx, seq, channels, data, size, 0, 0);
+}
+
+static void test_drop_and_gap_propagation_leased_and_standalone() {
+    std::vector<float> pcm(480 * 2, 0.25f);
+
+    /* 1. Leased mode: 1 accepted, 1 -2 drop, 1 accepted, 1 upstream 960-frame gap -> 2 PcmUpmix discontinuities. */
+    {
+        SequenceRecordPipeline pipe;
+        PcmIngress ingress;
+        ingress.pipeline = &pipe;
+        ingress.submitLeased = record_submit_leased;
+
+        assert(ingress.consume(make_descriptor(0), pcm.data()));
+        assert(ingress.consume(make_descriptor(480), pcm.data()));      /* -2 drop */
+        assert(ingress.consume(make_descriptor(960), pcm.data()));      /* accepted after -2 */
+        assert(ingress.consume(make_descriptor(960 + 480 + 960), pcm.data())); /* 960-frame gap */
+
+        assert(ingress.submitted.load() == 3);
+        assert(ingress.backpressureDrops.load() == 1);
+        assert(ingress.gaps.load() == 2);
+        assert(pipe.seqs.size() == 3);
+        assert(pipe.seqs[0] == 0 && pipe.seqs[1] == 1 && pipe.seqs[2] == 2);
+        assert(pipe.idents[0] == 0x001u && pipe.idents[1] == 0x101u && pipe.idents[2] == 0x201u);
+    }
+
+    /* 2. Standalone mode: same sequence triggers 2 Engine sequence discontinuities with accurate submitted count. */
+    {
+        SequenceRecordPipeline pipe;
+        PcmIngress ingress;
+        ingress.pipeline = &pipe;
+        ingress.submit = record_submit_standalone;
+
+        assert(ingress.consume(make_descriptor(0), pcm.data()));
+        assert(ingress.consume(make_descriptor(480), pcm.data()));      /* -2 drop */
+        assert(ingress.consume(make_descriptor(960), pcm.data()));      /* accepted after -2 */
+        assert(ingress.consume(make_descriptor(960 + 480 + 960), pcm.data())); /* 960-frame gap */
+
+        assert(ingress.submitted.load() == 3);
+        assert(ingress.backpressureDrops.load() == 1);
+        assert(ingress.gaps.load() == 2);
+        assert(pipe.seqs.size() == 3);
+        assert(pipe.seqs[0] == 0 && pipe.seqs[1] == 2 && pipe.seqs[2] == 4);
+        assert(pipe.idents[0] == 0x001u && pipe.idents[1] == 0x101u && pipe.idents[2] == 0x201u);
+    }
+}
+
 int main() {
     test_backpressure_burst_recovery();
     test_fatal_submit_terminates_run();
     test_folded_resampled_backpressure_and_fatal();
+    test_drop_and_gap_propagation_leased_and_standalone();
     std::cout << "PcmIngress recovery tests passed.\n";
     return 0;
 }

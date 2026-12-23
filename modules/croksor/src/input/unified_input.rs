@@ -285,6 +285,10 @@ impl PrimaryIngress {
             // Auxiliary arrivals and upmix completions never create output ticks.
             return Poll::Wait(None);
         };
+        if main.discontinuity {
+            self.clock = Some(SpatialClock::new(&main));
+            self.first_sequence = Some(main.seq);
+        }
         let slot = main.seq - self.first_sequence.unwrap();
         let oldest = slot.saturating_sub(1);
         let cutoff = main.received + PRIMARY_MATCH_WINDOW;
@@ -1084,6 +1088,7 @@ mod tests {
             received,
             capture_ns,
             source_lease: 0,
+            discontinuity: false,
             upmix_ticket: None,
             upmix_eligible: false,
         }
@@ -1119,6 +1124,18 @@ mod tests {
         packet
     }
 
+    fn discontinuous_leased_packet(
+        lane: usize,
+        lease: u64,
+        seq: u64,
+        received: Instant,
+        capture_ns: u64,
+    ) -> Packet {
+        let mut packet = leased_packet(lane, lease, seq, received, capture_ns);
+        packet.discontinuity = true;
+        packet
+    }
+
     #[test]
     fn source_lease_purges_sealed_and_pending_audio_preserving_other_lanes() {
         let start = Instant::now();
@@ -1146,6 +1163,216 @@ mod tests {
             2
         );
         assert_eq!(ingress.spatial[1].packets[1].as_ref().unwrap().seq, 21);
+    }
+
+    #[test]
+    fn primary_lane_buffered_discontinuity_burst_preserves_accepted_audio_through_next() {
+        let start = Instant::now();
+        let (tx, rx) = sync_channel(16);
+        let (recycle, _pool) = sync_channel(64);
+        let wake = RenderWake::new().unwrap();
+        let trace = OnceLock::new();
+        let mut ingress = primary_ingress(0);
+
+        // Queue (seq, lease) = (0,1), (1,1), one -2 backpressure drop, then (2,1,disc), (3,1)
+        // on primary lane 0 before polling Ingress::next.
+        tx.send(leased_packet(0, 1, 0, start, 100_000_000)).unwrap();
+        tx.send(leased_packet(0, 1, 1, start + PERIOD, 110_000_000))
+            .unwrap();
+        tx.send(discontinuous_leased_packet(
+            0,
+            1,
+            2,
+            start + PERIOD * 3,
+            130_000_000,
+        ))
+        .unwrap();
+        tx.send(leased_packet(0, 1, 3, start + PERIOD * 4, 140_000_000))
+            .unwrap();
+        drop(tx);
+
+        let mut delivered = Vec::new();
+        while let Some(batch) = ingress.next(&rx, &recycle, &wake, &trace).unwrap() {
+            let pkt = batch[0].as_ref().unwrap();
+            delivered.push((pkt.seq, pkt.source_lease, pkt.discontinuity));
+        }
+
+        assert_eq!(
+            delivered,
+            vec![(0, 1, false), (1, 1, false), (2, 1, true), (3, 1, false),]
+        );
+        assert_eq!(ingress.discarded, 0);
+        assert_eq!(ingress.primary_dropped[0], 0);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+    }
+
+    #[test]
+    fn primary_discontinuity_reanchors_two_lane_playback_after_backpressure() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(128);
+        let mut ingress = primary_ingress(0);
+
+        let mut primary_seq = 0u64;
+        let mut primary_out = Vec::new();
+        let mut aux_out = Vec::new();
+
+        for t in 0u64..=15 {
+            let at = start + PERIOD * t as u32;
+            let capture_ns = 100_000_000 + t * 10_000_000;
+            ingress.enqueue(leased_packet(1, 1, t, at, capture_ns), &recycle, None);
+
+            // Four -2 backpressure drops on primary at t=2..=5.
+            if (2..=5).contains(&t) {
+                continue;
+            }
+
+            let pkt = if t == 6 {
+                discontinuous_leased_packet(0, 1, primary_seq, at, capture_ns)
+            } else {
+                leased_packet(0, 1, primary_seq, at, capture_ns)
+            };
+            primary_seq += 1;
+            ingress.enqueue(pkt, &recycle, None);
+
+            let out = batch(&mut ingress, at, &recycle);
+            let p = out[0].as_ref().unwrap();
+            primary_out.push((p.seq, p.discontinuity));
+            aux_out.push(out[1].as_ref().map(|a| a.seq));
+        }
+
+        assert_eq!(
+            primary_out,
+            (0..=11).map(|seq| (seq, seq == 2)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            aux_out,
+            vec![
+                Some(0),
+                Some(1),
+                Some(6),
+                Some(7),
+                Some(8),
+                Some(9),
+                Some(10),
+                Some(11),
+                Some(12),
+                Some(13),
+                Some(14),
+                Some(15),
+            ]
+        );
+        assert_eq!(ingress.primary_same[0], 12);
+        assert_eq!(ingress.primary_same[1], 12);
+        assert_eq!(ingress.primary_dropped[0], 0);
+    }
+
+    #[test]
+    fn primary_discontinuity_reanchors_on_dequeue_for_buffered_burst_and_upstream_gaps() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(128);
+        let mut ingress = primary_ingress(0);
+
+        // Buffer a burst across an upstream gap (t=2..=7 missing on primary) before polling:
+        // re-anchoring must happen when seq=2 is dequeued so seq=0,1 still match aux t=0,1.
+        for (seq, t, disc) in [
+            (0u64, 0u64, false),
+            (1, 1, false),
+            (2, 8, true),
+            (3, 9, false),
+        ] {
+            let at = start + PERIOD * t as u32;
+            let capture_ns = 100_000_000 + t * 10_000_000;
+            ingress.enqueue(leased_packet(1, 1, t, at, capture_ns), &recycle, None);
+            let pkt = if disc {
+                discontinuous_leased_packet(0, 1, seq, at, capture_ns)
+            } else {
+                leased_packet(0, 1, seq, at, capture_ns)
+            };
+            ingress.enqueue(pkt, &recycle, None);
+        }
+
+        let mut pairs = Vec::new();
+        for t in [0u32, 1, 8, 9] {
+            let out = batch(&mut ingress, start + PERIOD * t, &recycle);
+            pairs.push((
+                out[0].as_ref().unwrap().seq,
+                out[0].as_ref().unwrap().discontinuity,
+                out[1].as_ref().map(|a| a.seq),
+            ));
+        }
+
+        // Follow with a second upstream gap (t=10..=12 skipped) to verify repeated re-anchoring.
+        for (seq, t, disc) in [(4u64, 13u64, true), (5, 14, false)] {
+            let at = start + PERIOD * t as u32;
+            let capture_ns = 100_000_000 + t * 10_000_000;
+            ingress.enqueue(leased_packet(1, 1, t, at, capture_ns), &recycle, None);
+            let pkt = if disc {
+                discontinuous_leased_packet(0, 1, seq, at, capture_ns)
+            } else {
+                leased_packet(0, 1, seq, at, capture_ns)
+            };
+            ingress.enqueue(pkt, &recycle, None);
+            let out = batch(&mut ingress, at, &recycle);
+            pairs.push((
+                out[0].as_ref().unwrap().seq,
+                out[0].as_ref().unwrap().discontinuity,
+                out[1].as_ref().map(|a| a.seq),
+            ));
+        }
+
+        assert_eq!(
+            pairs,
+            vec![
+                (0, false, Some(0)),
+                (1, false, Some(1)),
+                (2, true, Some(8)),
+                (3, false, Some(9)),
+                (4, true, Some(13)),
+                (5, false, Some(14)),
+            ]
+        );
+        assert_eq!(ingress.primary_same[0], 6);
+        assert_eq!(ingress.primary_same[1], 6);
+        assert_eq!(ingress.primary_dropped[0], 0);
+    }
+
+    #[test]
+    fn spatial_buffered_discontinuity_burst_preserves_earlier_frames() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+
+        ingress.enqueue(leased_packet(0, 1, 0, start, 100_000_000), &recycle, None);
+        ingress.enqueue(
+            leased_packet(0, 1, 1, start + PERIOD, 110_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            discontinuous_leased_packet(0, 1, 2, start + PERIOD * 3, 130_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            leased_packet(0, 1, 3, start + PERIOD * 4, 140_000_000),
+            &recycle,
+            None,
+        );
+
+        assert_eq!(ingress.discarded, 0);
+        assert_eq!(ingress.spatial.len(), 4);
+        let queued: Vec<_> = ingress
+            .spatial
+            .iter()
+            .map(|frame| {
+                let pkt = frame.packets[0].as_ref().unwrap();
+                (pkt.seq, pkt.source_lease, pkt.discontinuity)
+            })
+            .collect();
+        assert_eq!(
+            queued,
+            vec![(0, 1, false), (1, 1, false), (2, 1, true), (3, 1, false),]
+        );
     }
 
     #[test]

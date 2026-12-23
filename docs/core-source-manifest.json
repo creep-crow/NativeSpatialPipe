@@ -1132,7 +1132,7 @@
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "b8138d0e9b15c1f90fc83d49f9bed1f9762fd254df115a9e66a2e33603aca884"
+      "sha256": "a6fd352256a2895abd67866c52edd020d0747c8a4dd19bf3b6ae31a63b5aeed0"
     },
     {
       "path": "modules/croksor/src/lib.rs",
@@ -1186,13 +1186,13 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "8a857718ca800b86ed406daa26fe60d8e2121a3eecfb53e5f06540baa8f6b295"
+      "sha256": "3dd370fa846a7c92e8cc5b3a5a9b72b0d8e9894fc1b82a8db50b394d6beb92e3"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
       "sourcePath": "modules/croksor/src/render/backend.rs",
       "sourceSha256": "b3c4290b8f26681ea923cd5dc7a11eba37cce7499131979d1eafcaf8c36a7c73",
-      "sha256": "a2cbea6419e0526d0220aad470ddadb1f6bfea30b253ef1b88b60b09fc8567a1"
+      "sha256": "0ef4d9a9151f32a71915b82a8b0c5661216ab1a2fbe6ab4312ba4f5b96e6c891"
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
@@ -4127,7 +4127,7 @@
       "path": "modules/native-capture/Native-Capture.c",
       "sourcePath": "modules/native-capture/Native-Capture.c",
       "sourceSha256": "3638abe8fb1561cd55f8a52c992055d2b830947edd6738e2cd6bc7d8c33710c3",
-      "sha256": "67a6c0d12109305e3c52e87f97688ad77d8767240d75a791de04d1ec08f3292c"
+      "sha256": "1af3307d9fdcddf0cc1a05a20afbe128fe60f5bb96e1e06f185567851ffb63d8"
     },
     {
       "path": "modules/native-capture/Native-Hook-Control.c",
@@ -4176,7 +4176,7 @@
     },
     {
       "path": "modules/native-capture/test_capture_recovery.c",
-      "sha256": "e68e4d6168fee181870defd81c2bd172f55c5a48e7b47890bc3c5bdd805710e8",
+      "sha256": "f9c1750605840b0ee78aaa6f5df4a322d4376a6d55ff5f69b518405ed3b7d5e0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -4202,7 +4202,7 @@
       "path": "modules/native-receiver/src/lib.rs",
       "sourcePath": "modules/native-receiver/src/lib.rs",
       "sourceSha256": "83527180a8dce7d3ee1fe072a8e344324735e890d4caa4f61c888e0a9043b762",
-      "sha256": "79bf71a4419495d36d3ff3acd472ccb57d2aad1f5d2371f71b35e98633d82ba9"
+      "sha256": "1f82ceb345b5395b1a81d2dc17144338822f09d60f68f269c9c36bcd5ccb3806"
     },
     {
       "path": "modules/pcm-capture/Build.ps1",
@@ -4239,7 +4239,7 @@
       "path": "modules/pcm-capture/pcm_ingress.cpp",
       "sourcePath": "modules/pcm-capture/pcm_ingress.cpp",
       "sourceSha256": "fc6387fcc57ecfcaffe6b4fee4b1b18ab2fdacefe6ee3f8dca4a34a9c8ccc2ec",
-      "sha256": "8995fcd0a4f7fb8cf4ef6ec8b44926b8ce41ac60d1ed405a1f313ec870c9925d"
+      "sha256": "a49e99383f22d0c5b66357fb7bc608878334d480af3f5bc5623f3fa5e8cf3fb1"
     },
     {
       "path": "modules/pcm-capture/pcm_profile.h",
@@ -4300,7 +4300,7 @@
     },
     {
       "path": "modules/pcm-capture/test_pcm_ingress_recovery.cpp",
-      "sha256": "dab44cf70d1057023584fdd0f7375e963efea6f5c56faeb2b1f1d6fe3fe27ba0",
+      "sha256": "68d53dea16a24ff8a847c159cda6f7d95f08720a60383ddc8b83b2c7855f010f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
