@@ -235,9 +235,18 @@ struct SpatialMixer {
     return false;
   }
   bool isPoseReferenced(const PoseEntry *p) const {
-    for (uint32_t ch = 0; ch < channels; ch++)
-      if (routes[ch].pose == p)
+    if (routesValid) {
+      for (uint32_t ch = 0; ch < channels; ch++)
+        if (routes[ch].pose == p)
+          return true;
+      return false;
+    }
+    for (uint32_t ch = 0; ch < channels; ch++) {
+      uint32_t poseId =
+          knownLabels[ch] == 24 ? knownIds[ch] : (NSP_BED_EVENT_ID_FLAG | ch);
+      if (p->id == poseId)
         return true;
+    }
     return false;
   }
   template <class Cleanup>
@@ -285,6 +294,16 @@ struct SpatialMixer {
     for (uint32_t i = 0; i < slotCount; i++)
       if (slots[i].inUse)
         finishPosition(slots[i]);
+  }
+  void resetForDeviceRecovery() {
+    slots.fill(Slot{});
+    slotCount = 0;
+    routes.fill(Route{});
+    mappedStart = UINT64_MAX;
+    routesValid = false;
+    for (uint32_t p = 0; p < poseCount; p++)
+      if (poses[p].inUse)
+        poses[p].slot = -1;
   }
   bool apply(const NspFrame &f, uint32_t &event, uint64_t sample) {
     while (event < f.event_count && f.events[event].sample_pos <= sample) {
@@ -366,10 +385,6 @@ struct SpatialMixer {
       updateLayout = layoutChanged;
       nextPendingSegmentBoundary = false;
     }
-    if (!apply(f, event, start + f.samples))
-      return false;
-    applyDrc(start, loudness);
-    pendingSegmentBoundary = nextPendingSegmentBoundary;
     if (updateLayout) {
       channels = f.channels;
       for (uint32_t ch = 0; ch < channels; ch++) {
@@ -380,6 +395,10 @@ struct SpatialMixer {
       mappedStart = UINT64_MAX;
       routesValid = false;
     }
+    if (!apply(f, event, start + f.samples))
+      return false;
+    applyDrc(start, loudness);
+    pendingSegmentBoundary = nextPendingSegmentBoundary;
     return true;
   }
   // future(i, view) only borrows queued frames while the caller remains their

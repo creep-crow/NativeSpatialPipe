@@ -90,8 +90,7 @@ inline void SpatialSubmitter::run() {
   auto recoverDevice = [&]() -> HRESULT {
     static constexpr DWORD backoffs[5] = {20, 40, 80, 160, 200};
     releaseAudioObjects();
-    mix = SpatialMixer{};
-    mix.drcEnabled = applyDrc;
+    mix.resetForDeviceRecovery();
     haveCursor = false;
     underrunHeld = 0;
     HRESULT rhr = AUDCLNT_E_DEVICE_INVALIDATED;
@@ -104,7 +103,7 @@ inline void SpatialSubmitter::run() {
       if (SUCCEEDED(rhr)) {
         if (audioEvent)
           ResetEvent(audioEvent);
-        deviceRecoveries.fetch_add(1, std::memory_order_relaxed);
+        deviceRecoveries.fetch_add(1, std::memory_order_release);
         return S_OK;
       }
     }
