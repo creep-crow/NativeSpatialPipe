@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 9980,
-      "sha256": "0705df5271be5eace57fa27cf792b59b9aef1acc3fa3dc56ab176412477db4a0"
+      "bytes": 10985,
+      "sha256": "55699cad2aa3efc27fc18ca81b3d361736ab89b604ee9d98a27a7f4c522679a7"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -1266,7 +1266,7 @@
     },
     {
       "path": "modules/freesurround/test_fidelity.cpp",
-      "sha256": "e1654b2502b1ed85d342005b9915c2b612cb6c3181b5e5dd2707809a29678f64",
+      "sha256": "7dba48b6b94fe253e64694fbf0fee53773185e1414a7d68ab92f8407acc8ab0b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1286,7 +1286,7 @@
       "path": "modules/freesurround/vendor/FreeSurroundDecoder.cpp",
       "sourcePath": "modules/freesurround/vendor/FreeSurroundDecoder.cpp",
       "sourceSha256": "46fa7ceb81022339c0048f230144dcf330c157e1a6266e5c72fd700c82013625",
-      "sha256": "ed13eb49d77f3bcd30be8c7d9aaab8f24c6b6ce00e1629f465dc9dbc0fc270b3"
+      "sha256": "c46a56afbf1cc667a25eb32ac041e19550ed6067be73e663e3ce8c04b35f74e9"
     },
     {
       "path": "modules/freesurround/vendor/FreeSurroundDecoder.h",
@@ -3491,7 +3491,7 @@
       "path": "modules/media-foundation/decoder/src/lib.rs",
       "sourcePath": "modules/media-foundation/decoder/src/lib.rs",
       "sourceSha256": "859583640cf709dfbf69a814968998dac90cbb02b279c2db30861cc8a42440da",
-      "sha256": "e190fa20112b8d72b9b4a3ef086f60c302eecfb5f99cdf4eca6746c92b7adac5"
+      "sha256": "cbeacc8fc107e5a1dc5d3f60f7b76fe8acdfb67646797e8ce314e04c22c7325e"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/ORIGINS.json",
@@ -3965,7 +3965,7 @@
       "path": "modules/media-foundation/include/nsp_decoder.h",
       "sourcePath": "modules/media-foundation/include/nsp_decoder.h",
       "sourceSha256": "abc9224c8136f78436cb2b7f2966bb12133d7b9c103f38217ef90e637d5b88a0",
-      "sha256": "6c8232ca01df148cc6c42315cb2cbf42f1e961273f9e9f929174466ec7e88126"
+      "sha256": "aabab19bb47f0c0e1b9771cdbb67ddda9c20068b008170842c63affddd7fb395"
     },
     {
       "path": "modules/media-foundation/include/nsp_spatial_control.h",
@@ -3977,7 +3977,7 @@
       "path": "modules/media-foundation/nsp-mft.example.ini",
       "sourcePath": "modules/media-foundation/nsp-mft.example.ini",
       "sourceSha256": "f613f220de5e265753703bb531883e7e767f25c11fa8f1d752110542fac14ac8",
-      "sha256": "d32b383cbbf85946bd690d39773ca0b5e2414e74102f796df136e689b7ec1586"
+      "sha256": "0ce9d89e287c65e934a4f9ac14c05e3bccd0e40987bb3e13e9638479b392656b"
     },
     {
       "path": "modules/media-foundation/src/async_mft.h",
@@ -3989,7 +3989,13 @@
       "path": "modules/media-foundation/src/decoder.h",
       "sourcePath": "modules/media-foundation/src/decoder.h",
       "sourceSha256": "ecdb3a791bc7a6722b6d11c1474566f119f738e9d094790afa0734a0c541d587",
-      "sha256": "157e2039fa6a33bd3a94792a5023d098773fc2f93f6ac9bef2698ea2bac8918c"
+      "sha256": "5c718979af020c815ddb30eb2cc9c350944f9eaee0bcc17ed34097af837d1b2f"
+    },
+    {
+      "path": "modules/media-foundation/src/drc_config.h",
+      "sha256": "fd0e8da10e9b51a5b4cab0e8dfd54850d029b0b7e804f228f13de58e6038abed",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/media-foundation/src/films_tv_persistent.h",
@@ -4007,7 +4013,7 @@
       "path": "modules/media-foundation/src/mixer_test.cpp",
       "sourcePath": "modules/media-foundation/src/mixer_test.cpp",
       "sourceSha256": "40f4a6a7ff4bc76cd71eb4944342ecb134ddf40272c106637f023d91666a67e6",
-      "sha256": "17c6641baf8e8194563edd5f9936959bc46514f38a9acc1f83b3f3a00327000a"
+      "sha256": "13416acf49e1da482537c7bfc8c703bf25ecd48cde1cd6cb0a307e6f6df11823"
     },
     {
       "path": "modules/media-foundation/src/progress_signal.h",
@@ -4091,7 +4097,7 @@
       "path": "modules/media-foundation/src/transform.h",
       "sourcePath": "modules/media-foundation/src/transform.h",
       "sourceSha256": "208d8253dd0c19997dfee6523f11623c5136d6ba58e43833625417e574db8d99",
-      "sha256": "a644eb99f9effcc173c7b093b6299e4b229f888caaeeeaa3cc2122034ad8e657"
+      "sha256": "f29666cfdc2c3cd07213db1efe3ab2472f6d4d15377fff5d0543b1480c0c2417"
     },
     {
       "path": "modules/native-capture/Build-CaptureScheduler.ps1",

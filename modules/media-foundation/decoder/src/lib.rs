@@ -12,6 +12,18 @@ use std::{
 
 pub const BED_EVENT_ID_FLAG: u32 = 0x8000_0000;
 pub const DIALOGUE_LEVEL_NONE: i32 = i32::MIN;
+pub const DRC_MODE_OFF: u32 = 0;
+pub const DRC_MODE_STANDARD: u32 = 1;
+pub const DRC_MODE_HEAVY: u32 = 2;
+
+fn drc_mode_str(mode: u32) -> Option<&'static str> {
+    match mode {
+        DRC_MODE_OFF => Some("Off"),
+        DRC_MODE_STANDARD => Some("Standard"),
+        DRC_MODE_HEAVY => Some("Heavy"),
+        _ => None,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -90,6 +102,7 @@ impl Frame {
 pub struct Decoder {
     pipe: PluginBridge<DolbyPipeline>,
     codec: u32,
+    drc_mode: u32,
     queue: VecDeque<Frame>,
     mapping: BTreeMap<u32, u32>,
     pending_events: Vec<Event>,
@@ -212,7 +225,7 @@ impl Decoder {
         0
     }
 }
-fn pipeline(codec: u32) -> PluginBridge<DolbyPipeline> {
+fn pipeline(codec: u32, drc_mode: u32) -> PluginBridge<DolbyPipeline> {
     let mut p = PluginBridge::new(true);
     assert!(
         p.configure(
@@ -226,6 +239,7 @@ fn pipeline(codec: u32) -> PluginBridge<DolbyPipeline> {
             .into()
         )
     );
+    assert!(p.set_drc_mode(drc_mode_str(drc_mode).unwrap().into()));
     assert!(p.configure("presentation".into(), "best".into()));
     p
 }
@@ -236,8 +250,9 @@ pub extern "C" fn nsp_decoder_create(codec: u32) -> *mut Decoder {
             return ptr::null_mut();
         }
         Box::into_raw(Box::new(Decoder {
-            pipe: pipeline(codec),
+            pipe: pipeline(codec, DRC_MODE_OFF),
             codec,
+            drc_mode: DRC_MODE_OFF,
             queue: VecDeque::new(),
             mapping: BTreeMap::new(),
             pending_events: Vec::new(),
@@ -262,7 +277,7 @@ pub unsafe extern "C" fn nsp_decoder_reset(p: *mut Decoder) -> i32 {
     }
     catch_unwind(AssertUnwindSafe(|| {
         let d = unsafe { &mut *p };
-        d.pipe = pipeline(d.codec);
+        d.pipe = pipeline(d.codec, d.drc_mode);
         d.queue.clear();
         d.mapping.clear();
         d.pending_events.clear();
@@ -270,6 +285,27 @@ pub unsafe extern "C" fn nsp_decoder_reset(p: *mut Decoder) -> i32 {
         d.cursor = 0;
         d.rate = 0;
         d.error.clear();
+        0
+    }))
+    .unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_decoder_set_drc_mode(p: *mut Decoder, mode: u32) -> i32 {
+    if p.is_null() {
+        return -1;
+    }
+    let Some(mode_str) = drc_mode_str(mode) else {
+        return -1;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let d = unsafe { &mut *p };
+        if !d.pipe.set_drc_mode(mode_str.into()) {
+            return -1;
+        }
+        if d.anchor.is_none() && d.cursor == 0 && d.queue.is_empty() {
+            assert!(d.pipe.configure("presentation".into(), "best".into()));
+        }
+        d.drc_mode = mode;
         0
     }))
     .unwrap_or(-1)
@@ -907,5 +943,54 @@ mod tests {
         assert!(d.pending_events.is_empty());
 
         unsafe { nsp_decoder_destroy(p) };
+    }
+
+    #[test]
+    fn set_drc_mode_validates_inputs_and_persists_across_reset() {
+        unsafe {
+            assert_eq!(nsp_decoder_set_drc_mode(ptr::null_mut(), DRC_MODE_OFF), -1);
+            assert_eq!(
+                nsp_decoder_set_drc_mode(ptr::null_mut(), DRC_MODE_STANDARD),
+                -1
+            );
+            assert_eq!(
+                nsp_decoder_set_drc_mode(ptr::null_mut(), DRC_MODE_HEAVY),
+                -1
+            );
+
+            for codec in 1..=3 {
+                let p = nsp_decoder_create(codec);
+                assert!(!p.is_null());
+                let d = &*p;
+                assert_eq!(d.drc_mode, DRC_MODE_OFF);
+
+                assert_eq!(nsp_decoder_set_drc_mode(p, DRC_MODE_STANDARD), 0);
+                assert_eq!((&*p).drc_mode, DRC_MODE_STANDARD);
+
+                // Invalid modes fail and leave the current mode unchanged.
+                assert_eq!(nsp_decoder_set_drc_mode(p, 3), -1);
+                assert_eq!((&*p).drc_mode, DRC_MODE_STANDARD);
+                assert_eq!(nsp_decoder_set_drc_mode(p, u32::MAX), -1);
+                assert_eq!((&*p).drc_mode, DRC_MODE_STANDARD);
+
+                // Reset preserves Standard mode on the recreated pipeline.
+                assert_eq!(nsp_decoder_reset(p), 0);
+                assert_eq!((&*p).drc_mode, DRC_MODE_STANDARD);
+
+                // Switch to Heavy and verify persistence across reset.
+                assert_eq!(nsp_decoder_set_drc_mode(p, DRC_MODE_HEAVY), 0);
+                assert_eq!((&*p).drc_mode, DRC_MODE_HEAVY);
+                assert_eq!(nsp_decoder_reset(p), 0);
+                assert_eq!((&*p).drc_mode, DRC_MODE_HEAVY);
+
+                // Switch back to Off and verify persistence across reset.
+                assert_eq!(nsp_decoder_set_drc_mode(p, DRC_MODE_OFF), 0);
+                assert_eq!((&*p).drc_mode, DRC_MODE_OFF);
+                assert_eq!(nsp_decoder_reset(p), 0);
+                assert_eq!((&*p).drc_mode, DRC_MODE_OFF);
+
+                nsp_decoder_destroy(p);
+            }
+        }
     }
 }
