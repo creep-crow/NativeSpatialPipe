@@ -58,6 +58,14 @@ int main(void){
     main.state.language=FSA_ZH;
     assert(!wcscmp(main_label(&main.state,row(FSA_CMD_WEB_UI)),fsa_text(FSA_ZH,TXT_WEB_UI)));
     assert(!wcscmp(main_label(&main.state,row(FSA_CMD_WEB_CONFIG)),fsa_text(FSA_ZH,TXT_WEB_CONFIG)));
+    assert(!wcscmp(main_label(&main.state,row(103)),fsa_text(FSA_ZH,TXT_ATMOS_HT)));
+    assert(!wcscmp(main_label(&main.state,row(104)),fsa_text(FSA_ZH,TXT_DTS_HT)));
+    assert(!wcscmp(advanced_label(FSA_ZH,6),fsa_text(FSA_ZH,TXT_NSP_LOCK)));
+    assert(!wcscmp(advanced_label(FSA_ZH,ADVANCED_EXTREME_ROW),fsa_text(FSA_ZH,TXT_NS_EXTREME)));
+    menu.state.language=FSA_ZH;
+    assert(!wcscmp(label_at(&menu,0),fsa_text(FSA_ZH,TXT_HT_SUPPORT)));
+    menu.state.language=FSA_EN;
+    assert(!wcscmp(label_at(&menu,0),fsa_text(FSA_EN,TXT_HT_SUPPORT)));
     puts("PASS independent HT availability, hidden rows and interaction, Web UI entries, route lock, existing enumeration groups and other entries");
     return 0;
 }
