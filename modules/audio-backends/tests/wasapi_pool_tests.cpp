@@ -1258,11 +1258,151 @@ void testUnityBypassToSincTransitionMinimalPrefill(double skewPpm) {
   expect(excessStep <= 0.05, "Waveform discontinuity detected across unity bypass to sinc transition");
 }
 
+// Verify resamplerRun reserves SourceHistory headroom for both gap silence and incoming
+// block frames so continuity gaps never overwrite unread queued audio.
+void testGapSilenceHeadroomPreservesUnreadAudio() {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 960;
+  cfg.skewPpm = 0.0;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+  expect(ctx != nullptr, "open_v2 failed for gap-silence headroom test");
+
+  auto waitResamplerIdle = [&](uint64_t prevIdle) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) <= prevIdle &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) > prevIdle,
+           "Timed out waiting for resampler idle in gap-silence headroom test");
+  };
+
+  auto preGapSample = [](uint64_t f) -> float {
+    return 0.25f + 0.25f * static_cast<float>(f % 64ULL) / 64.0f;
+  };
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  constexpr uint32_t kPreGapBlockFrames = 480;
+  constexpr uint32_t kPreGapBlocks = 32;  // 15,360 frames total (~11,520 unread after 960 preroll + 2,880 targetFill).
+  constexpr uint64_t kPreGapFrames = static_cast<uint64_t>(kPreGapBlockFrames) * kPreGapBlocks;
+  constexpr uint32_t kGapFrames = 4096;
+  constexpr uint32_t kPostGapFrames = 4096;
+
+  uint64_t srcFrame = 0;
+  for (uint32_t b = 0; b < 3; ++b) {
+    block.resize(static_cast<size_t>(kPreGapBlockFrames) * 2);
+    for (uint32_t i = 0; i < kPreGapBlockFrames; ++i) {
+      const float v = preGapSample(srcFrame + i);
+      block[static_cast<size_t>(i) * 2] = v;
+      block[static_cast<size_t>(i) * 2 + 1] = -v;
+    }
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPreGapBlockFrames, 2, 0, &tokens, releaseCallback) == 0,
+           "gap headroom preroll publish failed");
+    srcFrame += kPreGapBlockFrames;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire),
+         "Device did not start during gap-silence headroom preroll");
+
+  for (uint32_t b = 3; b < kPreGapBlocks; ++b) {
+    block.resize(static_cast<size_t>(kPreGapBlockFrames) * 2);
+    for (uint32_t i = 0; i < kPreGapBlockFrames; ++i) {
+      const float v = preGapSample(srcFrame + i);
+      block[static_cast<size_t>(i) * 2] = v;
+      block[static_cast<size_t>(i) * 2 + 1] = -v;
+    }
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPreGapBlockFrames, 2, 0, &tokens, releaseCallback) == 0,
+           "gap headroom pre-gap publish failed");
+    srcFrame += kPreGapBlockFrames;
+  }
+
+  // Wait for resamplerRun to ingest all 15,360 frames into SourceHistory and fill renderRing.
+  waitResamplerIdle(cfg.resamplerIdleSeq.load(std::memory_order_acquire));
+
+  // Publish a 4,096-frame block after a 4,096-frame continuity gap.
+  block.resize(static_cast<size_t>(kPostGapFrames) * 2);
+  for (uint32_t i = 0; i < kPostGapFrames; ++i) {
+    block[static_cast<size_t>(i) * 2] = -0.25f;
+    block[static_cast<size_t>(i) * 2 + 1] = 0.25f;
+  }
+  expect(nsp_wasapi_publish(ctx, kPreGapFrames + kGapFrames, block.data(), kPostGapFrames, 2, 0, &tokens,
+                            releaseCallback) == 0,
+         "gap headroom post-gap publish failed");
+
+  // Allow resamplerRun to inspect the gapped block while unreadSrc is ~11,520.
+  waitResamplerIdle(cfg.resamplerIdleSeq.load(std::memory_order_acquire));
+
+  // Grant simulated periods and drain the full stream.
+  cfg.grantSimPeriods(256);
+  const int drainRc = nsp_wasapi_drain(ctx, 2000);
+  const std::string stats = getStatsJson(ctx);
+  const uint64_t overflow = parseJsonUint64(stats, "overflow");
+  const uint64_t silenceFrames = parseJsonUint64(stats, "silenceFrames");
+
+  std::vector<float> captured;
+  {
+    std::lock_guard<std::mutex> lock(cfg.captureMu);
+    captured = cfg.capturedPcm;
+  }
+  nsp_wasapi_close(ctx);
+
+  const size_t expectedTotalFrames = static_cast<size_t>(kPreGapFrames + kGapFrames + kPostGapFrames);
+  expect(drainRc == 0, "nsp_wasapi_drain failed in gap-silence headroom test");
+  expect(overflow == 0, "Unexpected overflow in gap-silence headroom test");
+  expect(silenceFrames == 0, "Unexpected underrun silenceFrames in gap-silence headroom test");
+  expect(captured.size() / 2 >= expectedTotalFrames,
+         "Insufficient captured frames in gap-silence headroom test");
+
+  size_t corruptedPreGap = 0;
+  for (uint64_t f = 0; f < kPreGapFrames; ++f) {
+    const float expL = preGapSample(f);
+    const float expR = -expL;
+    if (captured[static_cast<size_t>(f) * 2] != expL || captured[static_cast<size_t>(f) * 2 + 1] != expR) {
+      ++corruptedPreGap;
+    }
+  }
+
+  size_t nonZeroGap = 0;
+  for (uint64_t f = kPreGapFrames; f < kPreGapFrames + kGapFrames; ++f) {
+    if (captured[static_cast<size_t>(f) * 2] != 0.0f || captured[static_cast<size_t>(f) * 2 + 1] != 0.0f) {
+      ++nonZeroGap;
+    }
+  }
+
+  size_t corruptedPostGap = 0;
+  for (uint64_t f = kPreGapFrames + kGapFrames; f < expectedTotalFrames; ++f) {
+    if (captured[static_cast<size_t>(f) * 2] != -0.25f || captured[static_cast<size_t>(f) * 2 + 1] != 0.25f) {
+      ++corruptedPostGap;
+    }
+  }
+
+  std::cout << "[Gap Silence Headroom] capturedFrames=" << (captured.size() / 2)
+            << " corruptedPreGap=" << corruptedPreGap << " nonZeroGap=" << nonZeroGap
+            << " corruptedPostGap=" << corruptedPostGap << "\n";
+
+  expect(corruptedPreGap == 0, "Unread pre-gap frames were corrupted by gap silence write");
+  expect(nonZeroGap == 0, "Continuity gap silence region contained non-zero samples");
+  expect(corruptedPostGap == 0, "Post-gap frames were corrupted");
+}
+
 }  // namespace
 
 int main() {
   expect(nsp_wasapi_abi_version() == 1, "ABI version must remain 1");
   testPeriodBoundsAndUnsupportedFormat();
+  testGapSilenceHeadroomPreservesUnreadAudio();
   testUnityBypass48kHz();
   testUnityBypassToSincTransitionMinimalPrefill(100.0);
   testUnityBypassToSincTransitionMinimalPrefill(-100.0);

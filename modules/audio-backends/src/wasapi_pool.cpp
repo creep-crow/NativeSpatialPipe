@@ -517,11 +517,19 @@ struct WasapiPool {
       // 1. Drain available 48 kHz input blocks from lock-free InputBlockRing into SourceHistory.
       bool ingested = false;
       while (const InputBlock* blk = inputRing.peek()) {
-        // Leave headroom in circular source history for sinc filter lookback.
+        // Leave headroom in circular source history for sinc filter lookback,
+        // including any gap silence that will be appended before this block.
         const uint64_t unreadSrc = (srcHistory.end > static_cast<uint64_t>(srcCursor))
                                        ? (srcHistory.end - static_cast<uint64_t>(srcCursor))
                                        : 0;
-        if (unreadSrc + blk->frames + 512 >= kSrcHistoryFrames) break;
+        uint64_t pendingGapFrames = 0;
+        if (hasFirstAnchor && blk->first > expectedFirst) {
+          const uint64_t gap = blk->first - expectedFirst;
+          if (gap <= kMaxBlockFrames) {
+            pendingGapFrames = gap;
+          }
+        }
+        if (unreadSrc + pendingGapFrames + blk->frames + 512 >= kSrcHistoryFrames) break;
 
         if (!hasFirstAnchor) {
           expectedFirst = blk->first;
