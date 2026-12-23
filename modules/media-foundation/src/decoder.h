@@ -48,6 +48,7 @@ struct Decoder {
   decltype(&nsp_frame_start) frameStart = nullptr;
   decltype(&nsp_decoder_front_loudness) frontLoudness = nullptr;
   decltype(&nsp_frame_loudness) frameLoudness = nullptr;
+  decltype(&nsp_decoder_set_drc_mode) setDrcMode = nullptr;
   ~Decoder() {
     close();
     if (dll)
@@ -59,7 +60,7 @@ struct Decoder {
       context = nullptr;
     }
   }
-  HRESULT open(UINT32 codec) {
+  HRESULT open(UINT32 codec, UINT32 drcMode = NSP_DRC_MODE_OFF) {
     close();
     if (!dll) {
       wchar_t path[32768];
@@ -90,12 +91,25 @@ struct Decoder {
           GetProcAddress(dll, "nsp_decoder_front_loudness"));
       frameLoudness = reinterpret_cast<decltype(frameLoudness)>(
           GetProcAddress(dll, "nsp_frame_loudness"));
+      setDrcMode = reinterpret_cast<decltype(setDrcMode)>(
+          GetProcAddress(dll, "nsp_decoder_set_drc_mode"));
     }
     if (!create || !destroy || !push || !front || !pop || !reset || !take ||
         !releaseFrame || !viewFrame || !frameStart)
       return E_NOINTERFACE;
     context = create(codec);
-    return context ? S_OK : E_FAIL;
+    if (!context)
+      return E_FAIL;
+    if (setDrcMode) {
+      if (setDrcMode(context, drcMode) != 0) {
+        close();
+        return E_FAIL;
+      }
+    } else if (drcMode != NSP_DRC_MODE_OFF) {
+      close();
+      return E_NOINTERFACE;
+    }
+    return S_OK;
   }
   bool ready() {
     NspFrame frame{};

@@ -313,3 +313,160 @@ test "actual ASIO ABI lifecycle stays on owner worker (fake DLL only)" {
     try expect(second.worker == null);
     second.destroy();
 }
+
+const AsioHandle = @TypeOf(@as(asio.Backend, .{}).handle);
+const AsioStatsPtr = @typeInfo(@typeInfo(@TypeOf(@as(asio.Backend, .{}).stats_fn)).Pointer.child).Fn.params[1].type.?;
+
+const FakeAsio = struct {
+    starvation_frames: u64 = 0,
+    buffered_source_frames: u64 = 0,
+    minimum_prime_frames: u32 = 256,
+    callbacks: u64 = 0,
+    held: bool = false,
+    hold_calls: usize = 0,
+    stats_calls: usize = 0,
+    starve_on_hold: u64 = 0,
+    starve_on_held_service: u64 = 0,
+    starve_on_second_stats: u64 = 0,
+    buffered_after_second_stats: ?u64 = null,
+
+    fn fromHandle(handle: AsioHandle) *FakeAsio {
+        return @ptrCast(@alignCast(handle.?));
+    }
+
+    fn service(handle: AsioHandle) callconv(.C) i32 {
+        const self = fromHandle(handle);
+        if (self.held and self.starve_on_held_service > 0) {
+            self.starvation_frames += self.starve_on_held_service;
+            self.starve_on_held_service = 0;
+        }
+        return 0;
+    }
+
+    fn stats(handle: AsioHandle, out: AsioStatsPtr) callconv(.C) i32 {
+        const self = fromHandle(handle);
+        self.stats_calls += 1;
+        if (self.stats_calls == 2 and self.starve_on_second_stats > 0) {
+            self.starvation_frames += self.starve_on_second_stats;
+            self.starve_on_second_stats = 0;
+            if (self.buffered_after_second_stats) |buffered| {
+                self.buffered_source_frames = buffered;
+            }
+        }
+        out.*.callbacks = self.callbacks;
+        out.*.starvation_frames = self.starvation_frames;
+        out.*.buffered_source_frames = self.buffered_source_frames;
+        out.*.minimum_prime_frames = self.minimum_prime_frames;
+        out.*.device_sample_rate = 48000;
+        out.*.device_buffer_frames = 256;
+        return 0;
+    }
+
+    fn hold(handle: AsioHandle, enabled: u32) callconv(.C) i32 {
+        const self = fromHandle(handle);
+        self.hold_calls += 1;
+        self.held = enabled != 0;
+        if (self.held and self.starve_on_hold > 0) {
+            self.starvation_frames += self.starve_on_hold;
+            self.starve_on_hold = 0;
+        }
+        return 0;
+    }
+
+    fn submit(_: AsioHandle, _: u64, _: [*c]const f32, _: u32) callconv(.C) i32 {
+        return 0;
+    }
+
+    fn prime(_: AsioHandle) callconv(.C) i32 {
+        return 0;
+    }
+
+    fn finishInput(_: AsioHandle) callconv(.C) i32 {
+        return 0;
+    }
+
+    fn lastError(_: [*c]u8, _: u32) callconv(.C) u32 {
+        return 0;
+    }
+
+    fn initBackend(self: *FakeAsio, stream: *asio.Stream) !asio.Backend {
+        return .{
+            .handle = @ptrCast(self),
+            .error_fn = lastError,
+            .submit_fn = submit,
+            .prime_fn = prime,
+            .service_fn = service,
+            .finish_fn = finishInput,
+            .stats_fn = stats,
+            .hold_fn = hold,
+            .stream = stream,
+            .timer = try std.time.Timer.start(),
+            .state = .playing,
+        };
+    }
+};
+
+test "same-pass rebuffer recovery refreshes last_starved before unhold" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    var fake = FakeAsio{
+        .starvation_frames = 128,
+        .buffered_source_frames = 1000,
+        .starve_on_hold = 64,
+        .starve_on_held_service = 32,
+    };
+    var backend = try fake.initBackend(stream);
+
+    // Pass 1: enters .rebuffering, in-flight callbacks increment starvation_frames
+    // after hold_fn(1) and during held service_fn, then recovers in the same pass.
+    try backend.pump();
+    try std.testing.expectEqual(@import("output_stream.zig").State.playing, backend.state);
+    try std.testing.expectEqual(@as(u32, 1), backend.rebuffers);
+    try std.testing.expectEqual(@as(u64, 224), backend.last_starved);
+    try std.testing.expect(!fake.held);
+    try std.testing.expectEqual(@as(usize, 2), fake.hold_calls);
+
+    // Pass 2: no new starvation; must stay .playing without a second rebuffer.
+    try backend.pump();
+    try std.testing.expectEqual(@import("output_stream.zig").State.playing, backend.state);
+    try std.testing.expectEqual(@as(u32, 1), backend.rebuffers);
+    try std.testing.expectEqual(@as(usize, 2), fake.hold_calls);
+    try std.testing.expectEqual(@import("output_stream.zig").State.playing, stream.snapshot().state);
+    try std.testing.expectEqual(@as(u32, 1), stream.snapshot().rebuffers);
+
+    // Pass 3: genuine post-recovery starvation must still trigger a new rebuffer.
+    fake.starvation_frames += 64;
+    fake.buffered_source_frames = 0;
+    try backend.pump();
+    try std.testing.expectEqual(@import("output_stream.zig").State.rebuffering, backend.state);
+    try std.testing.expectEqual(@as(u32, 2), backend.rebuffers);
+    try std.testing.expect(fake.held);
+}
+
+test "playing starvation between first and second stats_fn triggers rebuffer on next pass" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    var fake = FakeAsio{
+        .starvation_frames = 0,
+        .buffered_source_frames = 1000,
+        .starve_on_second_stats = 128,
+        .buffered_after_second_stats = 0,
+    };
+    var backend = try fake.initBackend(stream);
+
+    // Pass 1: starvation occurs between the first and second stats_fn calls while .playing.
+    // last_starved must remain 0 so the next pass detects it.
+    try backend.pump();
+    try std.testing.expectEqual(@import("output_stream.zig").State.playing, backend.state);
+    try std.testing.expectEqual(@as(u32, 0), backend.rebuffers);
+    try std.testing.expectEqual(@as(u64, 0), backend.last_starved);
+    try std.testing.expect(!fake.held);
+
+    // Pass 2: detects the underrun and enters .rebuffering.
+    try backend.pump();
+    try std.testing.expectEqual(@import("output_stream.zig").State.rebuffering, backend.state);
+    try std.testing.expectEqual(@as(u32, 1), backend.rebuffers);
+    try std.testing.expect(fake.held);
+    try std.testing.expectEqual(@import("output_stream.zig").State.rebuffering, stream.snapshot().state);
+    try std.testing.expectEqual(@as(u32, 1), stream.snapshot().rebuffers);
+}

@@ -46,7 +46,7 @@
       "enabled": true,
       "ceiling": 0.99,
       "releaseMs": 50,
-      "lookaheadFrames": 0
+      "lookaheadFrames": 48
     }
   },
   "positionMapping": {
