@@ -322,10 +322,13 @@ struct SpatialMixer {
           return false;
       return true;
     };
+    bool newSegment = (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0;
     bool known = complete(f);
-    if (!known && channels != f.channels) {
+    if (!known && (newSegment || channels != f.channels)) {
       bool found = false;
       for (size_t i = 0; future(i, lookahead); i++) {
+        if (lookahead.reserved & NSP_FRAME_FLAG_NEW_SEGMENT)
+          break;
         if (lookahead.channels == f.channels && complete(lookahead)) {
           found = true;
           break;

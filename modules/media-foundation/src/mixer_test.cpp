@@ -126,6 +126,7 @@ struct Reference {
       bool known = true;
       for (uint32_t ch = 0; ch < f.channels; ch++)
         known &= f.labels[ch] != 255;
+      bool newSegment = (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0;
       if (known) {
         channels = f.channels;
         for (uint32_t ch = 0; ch < channels; ch++) {
@@ -135,9 +136,11 @@ struct Reference {
         for (uint32_t j = 0; j < f.object_count; j++)
           ids[f.objects[j].channel] = f.objects[j].id;
       }
-      if (!known && channels != f.channels) {
-        for (size_t future = index; future < frames.size(); future++) {
+      if (!known && (newSegment || channels != f.channels)) {
+        for (size_t future = index + 1; future < frames.size(); future++) {
           auto &next = frames[future].view;
+          if (next.reserved & NSP_FRAME_FLAG_NEW_SEGMENT)
+            break;
           bool complete = next.channels == f.channels;
           for (uint32_t ch = 0; ch < next.channels; ch++)
             complete &= next.labels[ch] != 255;
@@ -1037,12 +1040,195 @@ static void objectToBedShrinkAndResumeTest() {
          "d,\"kernelHeapAllocations\":0,\"passed\":true}\n",
          int(frame1PrepareOk));
 }
+static void sameWidthNewSegmentAndUnknownContinuationTest() {
+  constexpr uint32_t samples = 40;
+  std::vector<int32_t> pcm(size_t(2) * samples);
+  for (uint32_t i = 0; i < samples; i++) {
+    pcm[size_t(i) * 2 + 0] = 2097152; // 0.25f
+    pcm[size_t(i) * 2 + 1] = 4194304; // 0.50f
+  }
+  uint8_t objLabels[2]{0, 24};
+  uint8_t unknownLabels[2]{255, 255};
+  uint8_t bedLabels[2]{0, 1};
+  NspObject obj{10, 1};
+  NspEvent muteObj{};
+  muteObj.id = 10;
+  muteObj.flags = 1;
+  muteObj.sample_pos = 0;
+  muteObj.pos[0] = 0.5;
+  muteObj.pos[1] = 1.0;
+  muteObj.pos[2] = 0.0;
+  muteObj.gain_db = -128.f;
+  muteObj.ramp = 0;
+
+  NspFrame frame0Obj{pcm.data(), objLabels, &obj,    &muteObj, 0, 48000,
+                     samples,    2,         1,       1,        0};
+  NspFrame frame1SameSegUnknown{pcm.data(), unknownLabels, nullptr, nullptr,
+                                0,          48000,         samples, 2,
+                                0,          0,             0};
+  NspFrame frame2NewSegUnknown{pcm.data(),
+                               unknownLabels,
+                               nullptr,
+                               nullptr,
+                               0,
+                               48000,
+                               samples,
+                               2,
+                               0,
+                               0,
+                               NSP_FRAME_FLAG_NEW_SEGMENT};
+  NspFrame frame3BedDecl{pcm.data(), bedLabels, nullptr, nullptr, 0, 48000,
+                         samples,    2,         0,       0,       0};
+
+  auto mix = std::make_unique<SpatialMixer>();
+  Buffers buffers;
+  auto prepareBuffer = [&](SpatialMixer::Slot &s) {
+    s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+    memset(s.buffer, 0, samples * 4);
+  };
+  auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+    auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+    if (s && !s->buffer)
+      prepareBuffer(*s);
+    return s;
+  };
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+
+  uint64_t nonzero = 0;
+  uint64_t before = allocations.load();
+
+  // Frame 0: [L, Object id=10 muted].
+  mix->beginCycle();
+  assert(mix->prepare(frame0Obj, 0, noFuture, resolve, fixed));
+  uint32_t ev0 = 0;
+  assert(mix->render(frame0Obj, 0, ev0, 0, samples, 0, nonzero));
+  mix->finishCycle();
+  assert(mix->retireInactive() == 0);
+  assert(mix->channels == 2);
+  assert(mix->knownLabels[0] == 0 && mix->knownLabels[1] == 24);
+  assert(mix->knownIds[1] == 10);
+  auto *leftSlot = mix->slot(key(0, UINT32_MAX), false, 0);
+  auto *objSlot = mix->slot(key(24, 10), true, 24);
+  assert(leftSlot && objSlot);
+  for (uint32_t i = 0; i < samples; i++) {
+    assert(leftSlot->buffer[i] == 0.25f);
+    assert(objSlot->buffer[i] == 0.0f);
+  }
+
+  // Path 1: same-segment [Unknown, Unknown] continuation must NOT look ahead
+  // and must preserve [L, Object id=10].
+  uint32_t sameSegLookaheadCalls = 0;
+  auto queuedBedFuture = [&](size_t i, NspFrame &out) {
+    sameSegLookaheadCalls++;
+    if (i == 0) {
+      out = frame3BedDecl;
+      return true;
+    }
+    return false;
+  };
+  mix->beginCycle();
+  for (uint32_t i = 0; i < mix->slotCount; i++)
+    if (mix->slots[i].inUse)
+      prepareBuffer(mix->slots[i]);
+  assert(mix->prepare(frame1SameSegUnknown, samples, queuedBedFuture, resolve,
+                      fixed));
+  assert(sameSegLookaheadCalls == 0);
+  assert(mix->knownLabels[0] == 0 && mix->knownLabels[1] == 24);
+  assert(mix->knownIds[1] == 10);
+  uint32_t ev1 = 0;
+  assert(
+      mix->render(frame1SameSegUnknown, samples, ev1, 0, samples, 0, nonzero));
+  mix->finishCycle();
+  assert(mix->retireInactive() == 0);
+  for (uint32_t i = 0; i < samples; i++) {
+    assert(leftSlot->buffer[i] == 0.25f);
+    assert(objSlot->buffer[i] == 0.0f);
+  }
+
+  // Negative check: same-width new-segment [Unknown, Unknown] without a
+  // same-segment future declaration fails without mutating routes.
+  assert(!mix->prepare(frame2NewSegUnknown, samples * 2, noFuture, resolve,
+                       fixed));
+  assert(mix->knownLabels[1] == 24 && mix->knownIds[1] == 10);
+
+  // Negative check: lookahead must not cross another new-segment boundary.
+  NspFrame laterSegmentDecl = frame3BedDecl;
+  laterSegmentDecl.reserved = NSP_FRAME_FLAG_NEW_SEGMENT;
+  auto crossSegFuture = [&](size_t i, NspFrame &out) {
+    if (i == 0) {
+      out = laterSegmentDecl;
+      return true;
+    }
+    return false;
+  };
+  assert(!mix->prepare(frame2NewSegUnknown, samples * 2, crossSegFuture,
+                       resolve, fixed));
+  assert(mix->knownLabels[1] == 24 && mix->knownIds[1] == 10);
+
+  // Path 2: same-width new-segment [Unknown, Unknown] with queued [L, R]
+  // declaration resolves [L, R] via lookahead, retires Object id=10, and
+  // renders 0.50f on Right.
+  uint32_t newSegLookaheadCalls = 0;
+  auto newSegFuture = [&](size_t i, NspFrame &out) {
+    newSegLookaheadCalls++;
+    if (i == 0) {
+      out = frame3BedDecl;
+      return true;
+    }
+    return false;
+  };
+  mix->beginCycle();
+  for (uint32_t i = 0; i < mix->slotCount; i++)
+    if (mix->slots[i].inUse)
+      prepareBuffer(mix->slots[i]);
+  assert(mix->prepare(frame2NewSegUnknown, samples * 2, newSegFuture, resolve,
+                      fixed));
+  assert(newSegLookaheadCalls == 1);
+  assert(mix->knownLabels[0] == 0 && mix->knownLabels[1] == 1);
+  assert(mix->knownIds[1] == UINT32_MAX);
+  uint32_t ev2 = 0;
+  assert(mix->render(frame2NewSegUnknown, samples * 2, ev2, 0, samples, 0,
+                     nonzero));
+  mix->finishCycle();
+  assert(mix->retireInactive() == 1);
+  auto *rightSlot = mix->slot(key(1, UINT32_MAX), false, 1);
+  assert(rightSlot);
+  for (uint32_t i = 0; i < samples; i++) {
+    assert(leftSlot->buffer[i] == 0.25f);
+    assert(rightSlot->buffer[i] == 0.50f);
+  }
+  assert(allocations.load() == before);
+
+  // Differential check against Reference across both paths (including two
+  // consecutive Unknown frames at the start of the new segment).
+  Frame df0{}, df1{}, df2{}, df3{}, df4{};
+  df0.start = 0;
+  df0.view = frame0Obj;
+  df1.start = samples;
+  df1.view = frame1SameSegUnknown;
+  df2.start = samples * 2;
+  df2.view = frame2NewSegUnknown;
+  df3.start = samples * 3;
+  df3.view = frame1SameSegUnknown; // second Unknown frame in new segment
+  df4.start = samples * 4;
+  df4.view = frame3BedDecl;
+  std::vector<Frame> seq{df0, df1, df2, df3, df4};
+  differential(seq, 64, "same-width-new-segment-and-unknown-continuation");
+
+  printf("{\"case\":\"same-width-new-segment-and-unknown-continuation\","
+         "\"sameSegLookaheadCalls\":%u,\"newSegLookaheadCalls\":%u,"
+         "\"ch1Label\":%u,\"rightOutput\":%.2f,\"kernelHeapAllocations\":0,"
+         "\"passed\":true}\n",
+         sameSegLookaheadCalls, newSegLookaheadCalls,
+         unsigned(mix->knownLabels[1]), rightSlot->buffer[0]);
+}
 static void runAllTests() {
   ringTest();
   churnTest();
   prepareAtomicityTest();
   bedLabelTest();
   objectToBedShrinkAndResumeTest();
+  sameWidthNewSegmentAndUnknownContinuationTest();
   primaryBedFallbackCoordinatesTest();
   bedGainAndMuteSentinelTest();
   dualLfeHeadroomTest();

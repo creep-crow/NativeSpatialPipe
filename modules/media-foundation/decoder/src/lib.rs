@@ -11,6 +11,7 @@ use std::{
 };
 
 pub const BED_EVENT_ID_FLAG: u32 = 0x8000_0000;
+pub const FRAME_FLAG_NEW_SEGMENT: u32 = 1;
 pub const DIALOGUE_LEVEL_NONE: i32 = i32::MIN;
 pub const DRC_MODE_OFF: u32 = 0;
 pub const DRC_MODE_STANDARD: u32 = 1;
@@ -84,7 +85,11 @@ impl Frame {
             channels: self.data.channel_count,
             object_count: self.objects.len() as u32,
             event_count: self.events.len() as u32,
-            reserved: 0,
+            reserved: if self.data.is_new_segment {
+                FRAME_FLAG_NEW_SEGMENT
+            } else {
+                0
+            },
         }
     }
     fn loudness(&self) -> FrameLoudness {
@@ -705,6 +710,7 @@ mod tests {
         assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
         assert_eq!(view.channels, 4);
         assert_eq!(view.object_count, 1);
+        assert_eq!(view.reserved, 0);
         let objs = unsafe { std::slice::from_raw_parts(view.objects, view.object_count as usize) };
         assert_eq!(objs[0].id, 10);
         assert_eq!(objs[0].channel, 3);
@@ -720,6 +726,7 @@ mod tests {
         assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
         assert_eq!(view.channels, 3);
         assert_eq!(view.object_count, 0);
+        assert_eq!(view.reserved, FRAME_FLAG_NEW_SEGMENT);
         assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
 
         // Verify self.mapping was cleared on the new segment boundary.
@@ -867,6 +874,96 @@ mod tests {
         assert!(len > 0);
         let msg = std::str::from_utf8(&buf[..len]).unwrap();
         assert!(msg.contains("non-object"), "unexpected error: {msg}");
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    #[test]
+    fn same_width_new_segment_unknown_sets_flag_and_clears_mapping() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        let mut object_channels = RVec::new();
+        object_channels.push(RObjectChannel { id: 10, channel: 1 });
+        let mut metadata = RVec::new();
+        metadata.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels,
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        });
+
+        let initial = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::Object],
+            40,
+            metadata,
+            false,
+        );
+        let same_seg_unknown = labeled_frame(
+            &[RChannelLabel::Unknown, RChannelLabel::Unknown],
+            40,
+            RVec::new(),
+            false,
+        );
+        let new_seg_unknown = labeled_frame(
+            &[RChannelLabel::Unknown, RChannelLabel::Unknown],
+            40,
+            RVec::new(),
+            true,
+        );
+        let new_seg_decl = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R],
+            40,
+            RVec::new(),
+            false,
+        );
+        assert_eq!(
+            d.ingest_frames([initial, same_seg_unknown, new_seg_unknown, new_seg_decl]),
+            0
+        );
+        assert_eq!(std::mem::size_of::<View>(), 64);
+
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        // Frame 0: [L, Object id=10], not a new segment.
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 2);
+        assert_eq!(view.object_count, 1);
+        assert_eq!(view.reserved, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // Frame 1: same-segment [Unknown, Unknown] omits objects and keeps reserved=0.
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 2);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(view.reserved, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // Frame 2: same-width new-segment [Unknown, Unknown] conveys FRAME_FLAG_NEW_SEGMENT
+        // via both front() and nsp_frame_view() without changing View ABI size.
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 2);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(view.reserved, FRAME_FLAG_NEW_SEGMENT);
+        let owned = unsafe { nsp_decoder_take(p) };
+        assert!(!owned.is_null());
+        let mut owned_view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_frame_view(owned, &mut owned_view) }, 1);
+        assert_eq!(owned_view.reserved, FRAME_FLAG_NEW_SEGMENT);
+        unsafe { nsp_frame_release(owned) };
+
+        // Frame 3: queued [L, R] declaration has reserved=0.
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.channels, 2);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(view.reserved, 0);
+        assert_eq!(unsafe { nsp_decoder_pop(p) }, 1);
+
+        // Verify mapping was cleared on the new segment boundary.
+        assert!(d.mapping.is_empty());
 
         unsafe { nsp_decoder_destroy(p) };
     }

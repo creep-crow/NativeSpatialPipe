@@ -3491,7 +3491,7 @@
       "path": "modules/media-foundation/decoder/src/lib.rs",
       "sourcePath": "modules/media-foundation/decoder/src/lib.rs",
       "sourceSha256": "859583640cf709dfbf69a814968998dac90cbb02b279c2db30861cc8a42440da",
-      "sha256": "b51984a78e435e1e9f8ab438ce819dc195022de8edd0bdd4d080615775707bff"
+      "sha256": "4ae0947ba8a6f0f82ce2b75abffbc95bef84d5c910a659b44ea0f21896ee0de5"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/ORIGINS.json",
@@ -3965,7 +3965,7 @@
       "path": "modules/media-foundation/include/nsp_decoder.h",
       "sourcePath": "modules/media-foundation/include/nsp_decoder.h",
       "sourceSha256": "abc9224c8136f78436cb2b7f2966bb12133d7b9c103f38217ef90e637d5b88a0",
-      "sha256": "aabab19bb47f0c0e1b9771cdbb67ddda9c20068b008170842c63affddd7fb395"
+      "sha256": "d68002949eb87aa8ac468668779dbe5cfba9cfd1a8bf3f8ba2c6d7ff3fc7415e"
     },
     {
       "path": "modules/media-foundation/include/nsp_spatial_control.h",
@@ -4013,7 +4013,7 @@
       "path": "modules/media-foundation/src/mixer_test.cpp",
       "sourcePath": "modules/media-foundation/src/mixer_test.cpp",
       "sourceSha256": "40f4a6a7ff4bc76cd71eb4944342ecb134ddf40272c106637f023d91666a67e6",
-      "sha256": "0f74e13f4d17185bed0a25c24d13a432b3367efc8049dcd86c303b9978816f01"
+      "sha256": "ebb974b56c0068ba4fa14c0855c255665484ea9ccfba83d2215081f47358b55b"
     },
     {
       "path": "modules/media-foundation/src/progress_signal.h",
@@ -4061,7 +4061,7 @@
       "path": "modules/media-foundation/src/spatial_mixer.h",
       "sourcePath": "modules/media-foundation/src/spatial_mixer.h",
       "sourceSha256": "c061fdaa42fb9c931b266ddc020f619ac87e49e97c2abfab41542d10ce6dba0c",
-      "sha256": "f742901eb905a12c6937245848c99afac7d2af26fbe0fa6b57dacf1d25da7b09"
+      "sha256": "98271f2007f443a4cc6b8ea26fd4d6518a1feaa272253d6fa2b32d215a1b2c27"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit.h",
