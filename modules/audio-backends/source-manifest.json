@@ -71,11 +71,11 @@
     },
     {
       "path": "src\\metadata_renderer.cpp",
-      "sha256": "7d9ec2b6f481d297ac2ec8756d20d0a070d6449c8e7b0b7c226d2ffb9c54007a"
+      "sha256": "344bc51f32d969c161212731967ece13c0dcf829e89cb392d4af098c955f6529"
     },
     {
       "path": "src\\metadata_renderer.h",
-      "sha256": "2aa81c1f054408b99be1b12f0299257665f599ec22f01ef7c701921ccfa28858"
+      "sha256": "3d35cb9d56b5ed4c769da54f64d9566d80ca8c71edd2e47cf111346aeae7e63b"
     },
     {
       "path": "src\\native_scene.cpp",
