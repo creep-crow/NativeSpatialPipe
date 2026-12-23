@@ -4031,7 +4031,7 @@
       "path": "modules/media-foundation/src/recovery_test.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "eb6712e9fc6ddd4834bbc70c0cecc7abe5c1e1d7dc19118fb6fe83e1256f84fc"
+      "sha256": "1cc7ed5f59da26b324dddbd44875e2c095759a8ac67a8908171d3fcc8568d8be"
     },
     {
       "path": "modules/media-foundation/src/registration.h",
@@ -4073,7 +4073,7 @@
       "path": "modules/media-foundation/src/spatial_submit_run.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit_run.h",
       "sourceSha256": "6d0d6ee8724c4145e8ccfc7cb2e7ac82d372528b16c77f99500a860cbdd4f9fa",
-      "sha256": "adcd4ee33be47deb4259d982d0e6b43dbe7822b61de936c30a2b37068388fc6c"
+      "sha256": "d6ae2daeeeb35c33d865450ebc6da8d9d209bbf02e532f7ff252decbb258c3dd"
     },
     {
       "path": "modules/media-foundation/src/spatial_test.cpp",

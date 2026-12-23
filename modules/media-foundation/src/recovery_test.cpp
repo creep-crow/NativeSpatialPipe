@@ -618,6 +618,24 @@ struct MockDeviceEnumerator final : IMMDeviceEnumerator {
   }
 };
 
+static std::chrono::milliseconds waitForRecovery(
+    const MockAudioHarness &harness, const SpatialSubmitter &submit,
+    UINT32 expectedActivations, UINT64 expectedRecoveries,
+    std::chrono::steady_clock::time_point start,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(500)) {
+  while (harness.activations.load() < expectedActivations ||
+         submit.deviceRecoveries.load(std::memory_order_acquire) <
+             expectedRecoveries) {
+    assert(submit.error.load() == S_OK);
+    assert(std::chrono::steady_clock::now() - start < timeout);
+    Sleep(1);
+  }
+  auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start);
+  assert(elapsed < timeout);
+  return elapsed;
+}
+
 // --- Test 1: Async preview (spatial == nullptr) drain test ---
 static void testAsyncPreviewDrain() {
   TransformBase mft;
@@ -950,16 +968,13 @@ static void testDeviceInvalidationRecovery() {
   clock->time100ns.store(100000);
   harness.triggerCycle();
 
-  while (harness.activations.load() < 2) {
-    assert(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
-    Sleep(5);
-  }
-  auto beginRecoverMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - t0)
-                            .count();
+  auto beginRecoverMs =
+      waitForRecovery(harness, *mft.spatial, 2, 1, t0).count();
   assert(beginRecoverMs < 500);
+  assert(harness.activations.load() == 2);
   assert(harness.defaultEndpointCalls.load() >= 1);
   assert(mft.spatial->error.load() == S_OK);
+  assert(mft.spatial->deviceRecoveries.load() == 1);
 
   // Resume playback after fault 1
   clock->time100ns.store(200000);
@@ -976,15 +991,12 @@ static void testDeviceInvalidationRecovery() {
   clock->time100ns.store(300000);
   harness.triggerCycle();
 
-  while (harness.activations.load() < 3) {
-    assert(std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(500));
-    Sleep(5);
-  }
-  auto endRecoverMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - t1)
-                          .count();
+  auto endRecoverMs =
+      waitForRecovery(harness, *mft.spatial, 3, 2, t1).count();
   assert(endRecoverMs < 500);
+  assert(harness.activations.load() == 3);
   assert(mft.spatial->error.load() == S_OK);
+  assert(mft.spatial->deviceRecoveries.load() == 2);
 
   // Resume playback after fault 2
   clock->time100ns.store(400000);
@@ -1065,10 +1077,8 @@ static void testRetiredSlotNotDoubleReleasedOnInvalidation() {
   clock->time100ns.store(100000);
   harness.triggerCycle();
 
-  while (harness.activations.load() < 2) {
-    assert(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
-    Sleep(5);
-  }
+  waitForRecovery(harness, *submit, 2, 1, t0);
+  assert(harness.activations.load() == 2);
   assert(harness.endOfStreamCalls.load() == 1);
   assert(harness.liveObjects.load() == 0);
   assert(harness.objectsCreated.load() == 5);
@@ -1146,14 +1156,13 @@ static void testCrossGenerationInvalidationNoOldBufferSubmit() {
   clock->time100ns.store(100000);
   harness.triggerCycle();
 
-  while (harness.activations.load() < 2) {
-    assert(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(500));
-    Sleep(5);
-  }
+  waitForRecovery(harness, *submit, 2, 1, t0);
   harness.onSetPosition = nullptr;
+  assert(harness.activations.load() == 2);
   assert(flushedOnce.load());
   assert(harness.nonzeroBuffersAtInvalidatedEnd.load() == 0);
   assert(submit->error.load() == S_OK);
+  assert(submit->deviceRecoveries.load() == 1);
 
   // Generation 1: reset decoder timeline and enqueue gen-1 frame.
   mockReset(decoder.context);
@@ -1170,11 +1179,10 @@ static void testCrossGenerationInvalidationNoOldBufferSubmit() {
   mockReset(decoder.context);
   enqueueWithObject(0, 2003u);
   auto t1 = std::chrono::steady_clock::now();
-  while (harness.activations.load() < 3) {
-    assert(std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(500));
-    Sleep(5);
-  }
+  waitForRecovery(harness, *submit, 3, 2, t1);
+  assert(harness.activations.load() == 3);
   assert(submit->error.load() == S_OK);
+  assert(submit->deviceRecoveries.load() == 2);
 
   // Verify generation 2 renders cleanly on the newly recovered stream.
   UINT64 nonzeroBeforeGen2 = harness.nonzeroBuffersAtEnd.load();
@@ -1269,11 +1277,8 @@ static void testDeviceRecoveryPreservesOamdAndDrc() {
   auto t0 = std::chrono::steady_clock::now();
   clock->time100ns.store(50000);
   harness.triggerCycle();
-  while (harness.activations.load() < 2) {
-    assert(std::chrono::steady_clock::now() - t0 <
-           std::chrono::milliseconds(500));
-    Sleep(5);
-  }
+  waitForRecovery(harness, *submit, 2, 1, t0);
+  assert(harness.activations.load() == 2);
   assert(submit->error.load() == S_OK);
   assert(submit->deviceRecoveries.load() == 1);
 
@@ -1416,11 +1421,8 @@ static void testDeviceRecoveryTrueHdUnknownLabelAndChangedMask() {
   auto t0 = std::chrono::steady_clock::now();
   clock->time100ns.store(100000);
   harness.triggerCycle();
-  while (harness.activations.load() < 2) {
-    assert(std::chrono::steady_clock::now() - t0 <
-           std::chrono::milliseconds(500));
-    Sleep(5);
-  }
+  waitForRecovery(harness, *submit, 2, 1, t0);
+  assert(harness.activations.load() == 2);
   assert(submit->error.load() == S_OK);
   assert(submit->deviceRecoveries.load() == 1);
 
@@ -1595,11 +1597,8 @@ static void testDeviceRecoveryClockJumpDroppedFrameDrcAndLayout() {
   auto t0 = std::chrono::steady_clock::now();
   clock->time100ns.store(samplesTo100ns(kAuSamples));
   harness.triggerCycle();
-  while (harness.activations.load() < 2) {
-    assert(std::chrono::steady_clock::now() - t0 <
-           std::chrono::milliseconds(500));
-    Sleep(5);
-  }
+  waitForRecovery(harness, *submit, 2, 1, t0);
+  assert(harness.activations.load() == 2);
   assert(submit->error.load() == S_OK);
   assert(submit->deviceRecoveries.load() == 1);
   assert(harness.liveObjects.load() == 0);
@@ -1792,11 +1791,8 @@ static void testDeviceRecoveryNewSegmentOpenerSkippedAndPartiallyRendered() {
     auto t0 = std::chrono::steady_clock::now();
     clock->time100ns.store(samplesTo100ns(kAuSamples));
     harness.triggerCycle();
-    while (harness.activations.load() < 2) {
-      assert(std::chrono::steady_clock::now() - t0 <
-             std::chrono::milliseconds(500));
-      Sleep(5);
-    }
+    waitForRecovery(harness, *submit, 2, 1, t0);
+    assert(harness.activations.load() == 2);
     assert(submit->error.load() == S_OK);
     assert(submit->deviceRecoveries.load() == 1);
 
@@ -1964,11 +1960,8 @@ static void testDeviceRecoveryNewSegmentOpenerSkippedAndPartiallyRendered() {
     auto t0 = std::chrono::steady_clock::now();
     clock->time100ns.store(samplesTo100ns(kAuSamples + kAuSamples / 2));
     harness.triggerCycle();
-    while (harness.activations.load() < 2) {
-      assert(std::chrono::steady_clock::now() - t0 <
-             std::chrono::milliseconds(500));
-      Sleep(5);
-    }
+    waitForRecovery(harness, *submit, 2, 1, t0);
+    assert(harness.activations.load() == 2);
     assert(submit->error.load() == S_OK);
     assert(submit->deviceRecoveries.load() == 1);
 

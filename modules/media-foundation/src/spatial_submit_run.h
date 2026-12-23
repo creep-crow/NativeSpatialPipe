@@ -103,7 +103,7 @@ inline void SpatialSubmitter::run() {
       if (SUCCEEDED(rhr)) {
         if (audioEvent)
           ResetEvent(audioEvent);
-        deviceRecoveries.fetch_add(1, std::memory_order_relaxed);
+        deviceRecoveries.fetch_add(1, std::memory_order_release);
         return S_OK;
       }
     }
