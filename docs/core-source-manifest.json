@@ -1266,7 +1266,7 @@
     },
     {
       "path": "modules/freesurround/test_fidelity.cpp",
-      "sha256": "e1654b2502b1ed85d342005b9915c2b612cb6c3181b5e5dd2707809a29678f64",
+      "sha256": "7dba48b6b94fe253e64694fbf0fee53773185e1414a7d68ab92f8407acc8ab0b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1286,7 +1286,7 @@
       "path": "modules/freesurround/vendor/FreeSurroundDecoder.cpp",
       "sourcePath": "modules/freesurround/vendor/FreeSurroundDecoder.cpp",
       "sourceSha256": "46fa7ceb81022339c0048f230144dcf330c157e1a6266e5c72fd700c82013625",
-      "sha256": "ed13eb49d77f3bcd30be8c7d9aaab8f24c6b6ce00e1629f465dc9dbc0fc270b3"
+      "sha256": "c46a56afbf1cc667a25eb32ac041e19550ed6067be73e663e3ce8c04b35f74e9"
     },
     {
       "path": "modules/freesurround/vendor/FreeSurroundDecoder.h",

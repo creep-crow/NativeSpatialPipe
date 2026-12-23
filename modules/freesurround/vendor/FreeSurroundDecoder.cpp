@@ -225,6 +225,10 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
   const bool applyCenterImage = (idxFL >= 0 && idxFC >= 0 && idxFR >= 0);
   const float centerGain = m_CenterImage;
   const float sideGain = static_cast<float>(sqrt(Max(0.0, 1.0 - sqr(static_cast<double>(m_CenterImage)))) * 0.7071067811865475244);
+  const alloc_lut &alloc = chn_alloc[m_ChannelSetup];
+  const std::vector<float> &xsf = chn_xsf[m_ChannelSetup];
+  const std::vector<float> &ysf = chn_ysf[m_ChannelSetup];
+  const unsigned activeChannels = (m_Channels > 1 && m_Channels <= 17) ? (m_Channels - 1) : 0;
 
   //! compute multichannel output signal in the spectral domain
   for (unsigned int f = 0; f <= m_BufferSizeHalf; ++f)
@@ -249,6 +253,7 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
     TransformFocus(x,y,m_Focus);                                            //!< add focus control
     x = clamp(x * (m_FrontSeparation*(1+y)/2 + m_RearSeparation*(1-y)/2));  //!< add crossfeed control
     double amp_total = sqrt(ampL*ampL + ampR*ampR);                         //!< get total signal amplitude
+    double maxInputAmp = Max(ampL, ampR);
 
     //! and total L/C/R signal phases
     double phase_of[] =
@@ -260,22 +265,78 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
 
     int p = MapToGrid(x), q=MapToGrid(y);                                   //!< compute 2d channel map indexes p/q and update x/y to fractional offsets in the map grid
 
-    //! map position to channel volumes
-    for (unsigned c = 0; c < m_Channels-1; ++c)
+    //! map position to channel volumes with constant-power weight normalization
+    double weights[17];
+    double weightEnergy = 0.0;
+    for (unsigned c = 0; c < activeChannels; ++c)
     {
-      //! look up channel map at respective position (with bilinear interpolation) and build the signal
-      std::vector<float*> &a = chn_alloc[m_ChannelSetup][c];
+      const std::vector<float*> &a = alloc[c];
+      const double w = (1-x)*(1-y)*a[q][p] + x*(1-y)*a[q][p+1] + (1-x)*y*a[q+1][p] + x*y*a[q+1][p+1];
+      weights[c] = w;
+      weightEnergy += w * w;
+    }
 
-      m_Signal[c][f] = polar(amp_total*((1-x)*(1-y)*a[q][p] + x*(1-y)*a[q][p+1] + (1-x)*y*a[q+1][p] + x*y*a[q+1][p+1]), phase_of[1+(int)sign(chn_xsf[m_ChannelSetup][c])]);
+    const double invWeightNorm = (weightEnergy > epsilon) ? (1.0 / sqrt(weightEnergy)) : 1.0;
+    double maxSurroundAmp = 0.0;
+    for (unsigned c = 0; c < activeChannels; ++c)
+    {
+      weights[c] *= invWeightNorm;
+      if (c < ysf.size() && ysf[c] <= 0.0f)
+      {
+        const double chAmp = amp_total * weights[c];
+        if (chAmp > maxSurroundAmp)
+          maxSurroundAmp = chAmp;
+      }
+    }
+
+    const double maxSurroundCeiling = maxInputAmp * (1.0 - 1e-5);
+    const double surroundScale =
+        (maxSurroundAmp > maxSurroundCeiling && maxSurroundAmp > 0.0) ? (maxSurroundCeiling / maxSurroundAmp) : 1.0;
+
+    for (unsigned c = 0; c < activeChannels; ++c)
+    {
+      const double chScale = (c < ysf.size() && ysf[c] <= 0.0f) ? surroundScale : 1.0;
+      m_Signal[c][f] = polar(amp_total * weights[c] * chScale, phase_of[1+(int)sign(xsf[c])]);
     }
 
     //! apply center image redistribution before LFE redirection
     if (applyCenterImage && centerGain < 1.0f)
     {
+      const cplx flBefore = m_Signal[idxFL][f];
       const cplx centerBin = m_Signal[idxFC][f];
+      const cplx frBefore = m_Signal[idxFR][f];
+      const double centerEnergy = sqr(static_cast<double>(centerBin.real())) + sqr(static_cast<double>(centerBin.imag()));
+      const double targetSideEnergy =
+          sqr(static_cast<double>(flBefore.real())) + sqr(static_cast<double>(flBefore.imag())) +
+          sqr(static_cast<double>(frBefore.real())) + sqr(static_cast<double>(frBefore.imag())) +
+          Max(0.0, 1.0 - sqr(static_cast<double>(centerGain))) * centerEnergy;
+
       m_Signal[idxFC][f] = centerBin * centerGain;
       m_Signal[idxFL][f] += centerBin * sideGain;
       m_Signal[idxFR][f] += centerBin * sideGain;
+
+      const double flEnergy = sqr(static_cast<double>(m_Signal[idxFL][f].real())) + sqr(static_cast<double>(m_Signal[idxFL][f].imag()));
+      const double frEnergy = sqr(static_cast<double>(m_Signal[idxFR][f].real())) + sqr(static_cast<double>(m_Signal[idxFR][f].imag()));
+      const double actualSideEnergy = flEnergy + frEnergy;
+      const double maxSideEnergy = targetSideEnergy * 1.18;
+      double sideScale = 1.0;
+      if (actualSideEnergy > maxSideEnergy && actualSideEnergy > epsilon * epsilon)
+        sideScale = sqrt(maxSideEnergy / actualSideEnergy);
+
+      if (centerEnergy > epsilon * epsilon)
+      {
+        const double maxSideAmp = sqrt(Max(flEnergy, frEnergy)) * sideScale;
+        const double maxFrontCeiling = maxInputAmp * (1.0 - 1e-4);
+        if (maxSideAmp > maxFrontCeiling && maxSideAmp > 0.0)
+          sideScale *= maxFrontCeiling / maxSideAmp;
+      }
+
+      if (sideScale < 1.0)
+      {
+        const float s = static_cast<float>(sideScale);
+        m_Signal[idxFL][f] *= s;
+        m_Signal[idxFR][f] *= s;
+      }
     }
 
     //! optionally redirect bass
