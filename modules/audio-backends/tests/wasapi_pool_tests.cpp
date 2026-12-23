@@ -1274,14 +1274,33 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
   void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
   expect(ctx != nullptr, "open_v2 failed for gap-silence headroom test");
 
-  auto waitResamplerIdle = [&](uint64_t prevIdle) {
+  auto waitResamplerIdle = [&](uint64_t targetIdle) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) <= prevIdle &&
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < targetIdle &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::yield();
     }
-    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) > prevIdle,
+    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= targetIdle,
            "Timed out waiting for resampler idle in gap-silence headroom test");
+  };
+
+  auto advanceOneSimPeriod = [&]() {
+    const uint64_t nextPeriod = cfg.simPeriodsCompleted.load(std::memory_order_acquire) + 1;
+    const uint64_t nextRelease = cfg.releaseBufferCalls.load(std::memory_order_acquire) + 1;
+    cfg.grantSimPeriods(1);
+    const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((cfg.simPeriodsCompleted.load(std::memory_order_acquire) < nextPeriod ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < nextRelease) &&
+           std::chrono::steady_clock::now() < periodDeadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= nextPeriod &&
+               cfg.releaseBufferCalls.load(std::memory_order_acquire) >= nextRelease,
+           "Timed out waiting for simulated period render in gap-silence headroom test");
+    // Wait two idle ticks after ReleaseBuffer so resamplerRun is guaranteed to have
+    // processed SetEvent(inputReadyEvent) and refilled renderRing before the next period.
+    const uint64_t idleAfterRelease = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    waitResamplerIdle(idleAfterRelease + 2);
   };
 
   auto preGapSample = [](uint64_t f) -> float {
@@ -1295,6 +1314,7 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
   constexpr uint64_t kPreGapFrames = static_cast<uint64_t>(kPreGapBlockFrames) * kPreGapBlocks;
   constexpr uint32_t kGapFrames = 4096;
   constexpr uint32_t kPostGapFrames = 4096;
+  constexpr uint64_t kExpectedTotalFrames = kPreGapFrames + kGapFrames + kPostGapFrames;
 
   uint64_t srcFrame = 0;
   for (uint32_t b = 0; b < 3; ++b) {
@@ -1310,11 +1330,14 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
   }
 
   const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (!cfg.deviceStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
+  while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+          cfg.releaseBufferCalls.load(std::memory_order_acquire) < 1) &&
+         std::chrono::steady_clock::now() < startDeadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   expect(cfg.deviceStarted.load(std::memory_order_acquire),
          "Device did not start during gap-silence headroom preroll");
+  waitResamplerIdle(cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 2);
 
   for (uint32_t b = 3; b < kPreGapBlocks; ++b) {
     block.resize(static_cast<size_t>(kPreGapBlockFrames) * 2);
@@ -1329,7 +1352,7 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
   }
 
   // Wait for resamplerRun to ingest all 15,360 frames into SourceHistory and fill renderRing.
-  waitResamplerIdle(cfg.resamplerIdleSeq.load(std::memory_order_acquire));
+  waitResamplerIdle(cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 2);
 
   // Publish a 4,096-frame block after a 4,096-frame continuity gap.
   block.resize(static_cast<size_t>(kPostGapFrames) * 2);
@@ -1342,14 +1365,54 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
          "gap headroom post-gap publish failed");
 
   // Allow resamplerRun to inspect the gapped block while unreadSrc is ~11,520.
-  waitResamplerIdle(cfg.resamplerIdleSeq.load(std::memory_order_acquire));
+  waitResamplerIdle(cfg.resamplerIdleSeq.load(std::memory_order_acquire) + 2);
 
-  // Grant simulated periods and drain the full stream.
-  cfg.grantSimPeriods(256);
-  const int drainRc = nsp_wasapi_drain(ctx, 2000);
+  // Step simulated periods one-by-one so renderThread never outruns resamplerThread and
+  // ClockRateServo stays strictly in 48 kHz unity bypass (ratio == 1.0) until drain.
+  while (cfg.totalWrittenFrames.load(std::memory_order_acquire) + 2880ULL < kExpectedTotalFrames) {
+    advanceOneSimPeriod();
+  }
+
+  // Drain deterministically: start nsp_wasapi_drain so resamplerRun flushes the final
+  // lookahead tail into renderRing, then step the remaining device periods one-by-one.
+  std::atomic<int> drainRc{-999};
+  std::atomic<bool> drainDone{false};
+  std::thread drainThread([&] {
+    drainRc.store(nsp_wasapi_drain(ctx, 2000), std::memory_order_release);
+    drainDone.store(true, std::memory_order_release);
+  });
+
+  const auto flushDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!drainDone.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < flushDeadline) {
+    const std::string curStats = getStatsJson(ctx);
+    const uint64_t produced =
+        parseJsonUint64(curStats, "unityBypassFrames") + parseJsonUint64(curStats, "sincResampledFrames");
+    if (produced >= kExpectedTotalFrames) break;
+    std::this_thread::yield();
+  }
+
+  for (uint32_t drainStep = 0;
+       drainStep < 32 && !drainDone.load(std::memory_order_acquire) &&
+       cfg.totalWrittenFrames.load(std::memory_order_acquire) < kExpectedTotalFrames;
+       ++drainStep) {
+    const uint64_t nextPeriod = cfg.simPeriodsCompleted.load(std::memory_order_acquire) + 1;
+    const uint64_t nextRelease = cfg.releaseBufferCalls.load(std::memory_order_acquire) + 1;
+    cfg.grantSimPeriods(1);
+    const auto stepDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!drainDone.load(std::memory_order_acquire) &&
+           (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < nextPeriod ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < nextRelease) &&
+           std::chrono::steady_clock::now() < stepDeadline) {
+      std::this_thread::yield();
+    }
+  }
+  drainThread.join();
+
   const std::string stats = getStatsJson(ctx);
   const uint64_t overflow = parseJsonUint64(stats, "overflow");
   const uint64_t silenceFrames = parseJsonUint64(stats, "silenceFrames");
+  const uint64_t bypassFrames = parseJsonUint64(stats, "unityBypassFrames");
+  const uint64_t sincFrames = parseJsonUint64(stats, "sincResampledFrames");
 
   std::vector<float> captured;
   {
@@ -1358,18 +1421,31 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
   }
   nsp_wasapi_close(ctx);
 
-  const size_t expectedTotalFrames = static_cast<size_t>(kPreGapFrames + kGapFrames + kPostGapFrames);
-  expect(drainRc == 0, "nsp_wasapi_drain failed in gap-silence headroom test");
+  const size_t expectedTotalFrames = static_cast<size_t>(kExpectedTotalFrames);
+  expect(drainRc.load(std::memory_order_acquire) == 0, "nsp_wasapi_drain failed in gap-silence headroom test");
   expect(overflow == 0, "Unexpected overflow in gap-silence headroom test");
   expect(silenceFrames == 0, "Unexpected underrun silenceFrames in gap-silence headroom test");
+  expect(bypassFrames == kExpectedTotalFrames,
+         "Expected all frames in gap-silence headroom test to stay in unity bypass");
+  expect(sincFrames == 0, "Unexpected HighQualitySinc resampling in gap-silence headroom test");
   expect(captured.size() / 2 >= expectedTotalFrames,
          "Insufficient captured frames in gap-silence headroom test");
 
   size_t corruptedPreGap = 0;
+  int64_t firstDiffFrame = -1;
+  float firstDiffExpected = 0.0f;
+  float firstDiffActual = 0.0f;
   for (uint64_t f = 0; f < kPreGapFrames; ++f) {
     const float expL = preGapSample(f);
     const float expR = -expL;
-    if (captured[static_cast<size_t>(f) * 2] != expL || captured[static_cast<size_t>(f) * 2 + 1] != expR) {
+    const float gotL = captured[static_cast<size_t>(f) * 2];
+    const float gotR = captured[static_cast<size_t>(f) * 2 + 1];
+    if (gotL != expL || gotR != expR) {
+      if (firstDiffFrame < 0) {
+        firstDiffFrame = static_cast<int64_t>(f);
+        firstDiffExpected = expL;
+        firstDiffActual = gotL;
+      }
       ++corruptedPreGap;
     }
   }
@@ -1377,6 +1453,11 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
   size_t nonZeroGap = 0;
   for (uint64_t f = kPreGapFrames; f < kPreGapFrames + kGapFrames; ++f) {
     if (captured[static_cast<size_t>(f) * 2] != 0.0f || captured[static_cast<size_t>(f) * 2 + 1] != 0.0f) {
+      if (firstDiffFrame < 0) {
+        firstDiffFrame = static_cast<int64_t>(f);
+        firstDiffExpected = 0.0f;
+        firstDiffActual = captured[static_cast<size_t>(f) * 2];
+      }
       ++nonZeroGap;
     }
   }
@@ -1384,13 +1465,24 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
   size_t corruptedPostGap = 0;
   for (uint64_t f = kPreGapFrames + kGapFrames; f < expectedTotalFrames; ++f) {
     if (captured[static_cast<size_t>(f) * 2] != -0.25f || captured[static_cast<size_t>(f) * 2 + 1] != 0.25f) {
+      if (firstDiffFrame < 0) {
+        firstDiffFrame = static_cast<int64_t>(f);
+        firstDiffExpected = -0.25f;
+        firstDiffActual = captured[static_cast<size_t>(f) * 2];
+      }
       ++corruptedPostGap;
     }
   }
 
   std::cout << "[Gap Silence Headroom] capturedFrames=" << (captured.size() / 2)
+            << " bypassFrames=" << bypassFrames << " sincFrames=" << sincFrames
             << " corruptedPreGap=" << corruptedPreGap << " nonZeroGap=" << nonZeroGap
-            << " corruptedPostGap=" << corruptedPostGap << "\n";
+            << " corruptedPostGap=" << corruptedPostGap;
+  if (firstDiffFrame >= 0) {
+    std::cout << " firstDiffFrame=" << firstDiffFrame << " expected=" << firstDiffExpected
+              << " actual=" << firstDiffActual;
+  }
+  std::cout << "\n";
 
   expect(corruptedPreGap == 0, "Unread pre-gap frames were corrupted by gap silence write");
   expect(nonZeroGap == 0, "Continuity gap silence region contained non-zero samples");
