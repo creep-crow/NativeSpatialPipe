@@ -1,8 +1,8 @@
 # Listener wireframe model
 
-Source model: Toilet from Kenney's Furniture Kit (CC0 1.0). Original author authorization page: https://kenney.nl/assets/furniture-kit. The `toilet-kenney.glb` saved in this warehouse is obtained from the direct download interface provided by https://www.innerscene.com/tools/library/3d-parts/toilet-3f1ac211. The original author and CC0 source are also marked on this page. Download file SHA-256: `16165cfd03c56c2cb443b800570810a22ef770f65e7a468f6761d9dc14eaaeae`.
+Geometry source: `toilet-wire.js` generates the geometric acoustic listener glyph procedurally via `buildListenerGlyph()` — an orientation ring, inner center marker, and forward directional chevron pointing along `-Z` (listener front) — without external 3D model files or a glTF runtime.
 
-Run `python modules/visualization-frontend/assets/build-toilet-wire.py` to re-extract `toilet-wire.js` from the original GLB. The extractor preserves boundaries and sharp corners, skipping diagonals of planar triangulation; currently results in 187 thin lines. The front end only loads the extracted static line segments, does not display materials or faces, and does not introduce the glTF runtime.
+`toilet-wire.js` exports `listenerLines`, `listenerFaces`, `listenerConeFaces`, and `listenerCore` for the visualization frontend, along with compatibility aliases `toiletLines` and `toiletFaces` used by existing offline tests.
 
 The original bottom of the wireframe is y=-0.8 of the reference grid. The front end is moved up by 0.20 screen units by default, and the bottom is displayed at y=-0.60; the height saved by the old version of the slider will continue to be read; the slider will no longer be displayed on the interface. The seated head (listener coordinates) is always the origin y=0. These are relative scales within the frame and do not claim that Wwise object coordinates have metric calibration. The interface does not display additional listener text labels.
 

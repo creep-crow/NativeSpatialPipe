@@ -23,10 +23,6 @@ Windows binaries, proprietary audio codecs, game audio and Wwise projects are no
 
 The FSA source under `modules/fsa-integration` derives from BestGreed/Final_Spatial_Audio revision `decba9b` and retains its own Unlicense in that directory. Its icon artwork is included with the project owner's authorization and retains its separate asset notice. See `modules/fsa-integration/README.md` and `modules/fsa-integration/native/assets/LICENSE.txt` before reusing artwork. The root Apache license does not override these notices or grant rights in third-party marks.
 
-## Frontend listener model
-
-The small listener model and derived wire geometry originate from Kenney Furniture Kit under CC0 1.0. See modules/visualization-frontend/assets/README.md for provenance and the original model hash. They retain their upstream dedication.
-
 ## Spatial ASIO / LIRA and ASIO device integration
 
 Source by hikari-taritsu (rmj), preserved from 0.2.7-preview.14 and adapted into modules/audio-backends. See its LICENSING.md, source-manifest.json, upstream notices and third_party license files. LIRA retains Apache-2.0; ASIO device code/SDK retain their GPL-3.0-only scope. libsamplerate coefficients retain their own license and ORIGIN. The full desktop/installer project is excluded. Root Apache terms do not replace these licenses.
