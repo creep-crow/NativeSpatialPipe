@@ -146,3 +146,92 @@ for(const mutate of [
  assert.equal(hasStructuralChanges(wasapiBase,structural),true);
 }
 console.log('PASS live DSP vs structural configuration change classification');
+
+const {
+ DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
+ linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput
+}=await import('./configuration-model.js');
+assert.equal(DSP_SAMPLE_RATE,48000);
+assert.equal(MIN_LINEAR_GAIN,0);
+assert.equal(MAX_LINEAR_GAIN,16);
+assert.equal(MIN_DELAY_FRAMES,0);
+assert.equal(MAX_DELAY_FRAMES,48000);
+assert.equal(MAX_DELAY_MS,1000);
+assert.equal(MUTE_DB_TOKEN,'-inf');
+
+// linearToDb & dbToLinear conversions and zero-gain mute handling
+assert.equal(linearToDb(1),0);
+assert.equal(linearToDb(0),-Infinity);
+assert.ok(Math.abs(linearToDb(0.5)-(-6.020599913279624))<1e-12);
+assert.ok(Math.abs(linearToDb(2)-6.020599913279624)<1e-12);
+assert.ok(Math.abs(linearToDb(16)-MAX_GAIN_DB)<1e-12);
+assert.ok(Number.isNaN(linearToDb(-0.1)));
+assert.ok(Number.isNaN(linearToDb(Number.NaN)));
+assert.equal(dbToLinear(0),1);
+assert.equal(dbToLinear(-Infinity),0);
+assert.ok(Math.abs(dbToLinear(-6.020599913279624)-0.5)<1e-12);
+assert.ok(Math.abs(dbToLinear(MAX_GAIN_DB)-16)<1e-12);
+assert.ok(Number.isNaN(dbToLinear(Number.NaN)));
+assert.ok(Number.isNaN(dbToLinear(Infinity)));
+
+// framesToMs & msToFrames conversions at 48 kHz
+assert.equal(framesToMs(0),0);
+assert.equal(framesToMs(48),1);
+assert.equal(framesToMs(24),0.5);
+assert.equal(framesToMs(48000),1000);
+assert.equal(msToFrames(0),0);
+assert.equal(msToFrames(1),48);
+assert.equal(msToFrames(0.5),24);
+assert.equal(msToFrames(1000),48000);
+assert.equal(msToFrames(-0),0);
+assert.equal(Object.is(msToFrames(-0),0),true);
+assert.ok(Number.isNaN(framesToMs(Number.NaN)));
+assert.ok(Number.isNaN(msToFrames(Number.NaN)));
+
+// Input formatting & lossless 48 kHz frame round-trips
+assert.equal(formatDbInput(1),'0');
+assert.equal(formatDbInput(0),'-inf');
+assert.equal(formatDbInput(0.5),'-6.02');
+assert.equal(formatDbInput(16),'24.08');
+assert.equal(formatMsInput(0),'0');
+assert.equal(formatMsInput(48),'1');
+assert.equal(formatMsInput(12),'0.25');
+assert.equal(formatMsInput(48000),'1000');
+for(const f of [0,1,2,3,4,7,12,24,47,48,49,123,480,4800,48000]){
+ assert.equal(parseDelayInput(formatMsInput(f),'ms'),f,`48 kHz frame ${f} must round-trip losslessly via formatMsInput`);
+}
+
+// parseGainInput validation, mute tokens, and boundary clamping
+assert.equal(parseGainInput('0','db'),1);
+assert.equal(parseGainInput('-inf','db'),0);
+assert.equal(parseGainInput(' -INF ','db'),0);
+assert.equal(parseGainInput('-infinity','db'),0);
+assert.equal(parseGainInput('-∞','db'),0);
+assert.equal(parseGainInput('-inf dB','db'),0);
+assert.ok(Math.abs(parseGainInput('-6','db')-10**(-6/20))<1e-12);
+assert.equal(parseGainInput(String(MAX_GAIN_DB),'db'),16);
+assert.ok(parseGainInput('24.08','db')<=16&&parseGainInput('24.08','db')>15.99);
+assert.equal(parseGainInput('0','linear'),0);
+assert.equal(parseGainInput('1','linear'),1);
+assert.equal(parseGainInput('16','linear'),16);
+for(const bad of ['',' ','abc','NaN','Infinity','+inf','24.09','30']){
+ assert.throws(()=>parseGainInput(bad,'db'),`Invalid dB input "${bad}" must throw`);
+}
+for(const bad of ['',' ','-0.01','16.01','100','NaN','Infinity']){
+ assert.throws(()=>parseGainInput(bad,'linear'),`Invalid linear gain "${bad}" must throw`);
+}
+
+// parseDelayInput validation and boundary clamping
+assert.equal(parseDelayInput('0','ms'),0);
+assert.equal(parseDelayInput('1','ms'),48);
+assert.equal(parseDelayInput('1000','ms'),48000);
+assert.equal(parseDelayInput('0','frames'),0);
+assert.equal(parseDelayInput('48','frames'),48);
+assert.equal(parseDelayInput('48000','frames'),48000);
+for(const bad of ['',' ','-0.1','1000.1','2000','NaN','Infinity']){
+ assert.throws(()=>parseDelayInput(bad,'ms'),`Invalid ms delay "${bad}" must throw`);
+}
+for(const bad of ['',' ','-1','1.5','48001','NaN','Infinity']){
+ assert.throws(()=>parseDelayInput(bad,'frames'),`Invalid frames delay "${bad}" must throw`);
+}
+console.log('PASS calibration unit conversions (dB/linear, ms/frames), zero-gain mute handling, and boundary validation');

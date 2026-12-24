@@ -170,6 +170,21 @@ assert.equal(t('config.runtime.hostOffline', {}, 'zh'), 'Web API Host 离线');
 assert.equal(t('config.offline.retryConnection', {}, 'en'), 'Retry connection');
 assert.equal(t('config.offline.retryConnection', {}, 'zh'), '重试连接');
 
+// Calibration dB / ms unit controls and live readouts across EN and ZH
+assert.equal(t('config.field.masterDb', {}, 'en'), 'Master volume (dB, 0 = unity, -inf = mute)');
+assert.equal(t('config.field.masterDb', {}, 'zh'), '主音量（dB，0 为原值，-inf 为静音）');
+assert.equal(t('config.table.trimDb', {}, 'en'), 'Trim (dB)');
+assert.equal(t('config.table.trimDb', {}, 'zh'), 'Trim（dB）');
+assert.equal(t('config.table.delayMs', {}, 'en'), 'Delay (ms)');
+assert.equal(t('config.table.delayMs', {}, 'zh'), '延迟（ms）');
+assert.equal(t('config.unit.readoutLinear', {value: '0.5'}, 'en'), '≈ 0.5× linear');
+assert.equal(t('config.unit.readoutLinear', {value: '0.5'}, 'zh'), '≈ 0.5× 线性');
+assert.equal(t('config.unit.readoutFrames', {frames: 1}, 'en'), '1 frame');
+assert.equal(t('config.unit.readoutFrames', {frames: 48}, 'en'), '48 frames');
+assert.equal(t('config.unit.readoutFrames', {frames: 48}, 'zh'), '48 帧');
+assert.equal(t('config.unit.readoutMs', {value: '1'}, 'en'), '1 ms');
+assert.equal(t('config.unit.readoutMs', {value: '1'}, 'zh'), '1 ms');
+
 // 5. Active language switching via setLanguage/getLanguage
 const previousLanguage = getLanguage();
 setLanguage('zh');

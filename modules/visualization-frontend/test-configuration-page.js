@@ -64,7 +64,9 @@ class Element {
 let focusedElement=null;
 const elements=new Map();
 const element=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
-const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,confirm:globalThis.confirm};
+const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,confirm:globalThis.confirm,localStorage:globalThis.localStorage};
+const storageMap=new Map();
+globalThis.localStorage={getItem:k=>storageMap.has(k)?storageMap.get(k):null,setItem:(k,v)=>storageMap.set(k,String(v)),removeItem:k=>storageMap.delete(k),clear:()=>storageMap.clear()};
 globalThis.document={getElementById:element,createElement:tag=>new Element(tag),hidden:false};
 // Mirror the real form hierarchy used by configuration.js.
 element('configForm').append(element('fields'));
@@ -195,6 +197,73 @@ globalThis.fetch=async(url,options={})=>{
 try{
  await import(new URL('./configuration.js',import.meta.url).href+'?fixture='+Date.now());
  const input=path=>element('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
+ const unitToggle=(kind,val)=>element('fields').querySelectorAll('button').find(b=>b.dataset.unitToggle===kind&&b.dataset.unitValue===val);
+ const unitReadout=path=>element('fields').querySelectorAll('small').find(s=>s.dataset.unitReadoutFor===path);
+ // Verify default dB and ms calibration unit rendering, readouts, mute handling, untouched precision, validation, and JSON round-trip.
+ assert.equal(unitToggle('gain','db').attrs['aria-pressed'],'true');
+ assert.equal(unitToggle('gain','linear').attrs['aria-pressed'],'false');
+ assert.equal(unitToggle('delay','ms').attrs['aria-pressed'],'true');
+ assert.equal(unitToggle('delay','frames').attrs['aria-pressed'],'false');
+ assert.equal(input('master').type,'text');
+ assert.equal(input('master').value,'0');
+ assert.equal(unitReadout('master').textContent,'≈ 1× linear');
+ assert.equal(input('outputProcessing.trim.0').value,'0');
+ assert.equal(input('outputProcessing.delayFrames.0').value,'0');
+ assert.equal(unitReadout('outputProcessing.delayFrames.0').textContent,'0 frames');
+ // Load precise linear trim & delay values via JSON; verify untouched channels keep exact linear values on save (no rounding drift).
+ const preciseTrim=0.731234;
+ element('rawConfig').value=JSON.stringify({...playback,master:0.5,outputProcessing:{bypass:false,trim:[preciseTrim,1,0,1,1,1,1,1,1,1,1,1],delayFrames:[7,48,0,0,0,0,0,0,0,0,0,0],limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}}});
+ element('rawConfig').listeners.input();
+ element('fromJson').onclick();
+ assert.equal(input('master').value,'-6.02');
+ assert.equal(unitReadout('master').textContent,'≈ 0.5× linear');
+ assert.equal(input('outputProcessing.trim.2').value,'-inf');
+ assert.equal(unitReadout('outputProcessing.trim.2').textContent,'0× linear (mute)');
+ assert.equal(input('outputProcessing.delayFrames.1').value,'1');
+ assert.equal(unitReadout('outputProcessing.delayFrames.1').textContent,'48 frames');
+ // Edit only trim[1] in dB (-6 dB), delayFrames[2] in ms (1.5 ms -> 72 frames), and trim[3] to -inf (mute -> 0 linear).
+ input('outputProcessing.trim.1').value='-6';input('outputProcessing.trim.1').listeners.input();
+ assert.equal(unitReadout('outputProcessing.trim.1').textContent,'≈ 0.501× linear');
+ input('outputProcessing.trim.3').value='-inf';input('outputProcessing.trim.3').listeners.input();
+ assert.equal(unitReadout('outputProcessing.trim.3').textContent,'0× linear (mute)');
+ input('outputProcessing.delayFrames.2').value='1.5';input('outputProcessing.delayFrames.2').listeners.input();
+ assert.equal(unitReadout('outputProcessing.delayFrames.2').textContent,'72 frames');
+ // Out-of-range dB value (+30 dB > +24.08 dB) is rejected with inline field error.
+ input('master').value='30';input('master').listeners.input();
+ const savesBeforeInvalidDb=saves;
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(saves,savesBeforeInvalidDb);
+ assert.equal(input('master').attrs['aria-invalid'],'true');
+ assert.ok(input('master').parentElement.querySelector('.field-error'));
+ // Restore valid master in dB (0 dB -> 1 linear) and verify JSON sync + save round-trip.
+ input('master').value='0';input('master').listeners.input();
+ assert.equal(input('master').attrs['aria-invalid'],undefined);
+ element('toJson').onclick();
+ const syncedJson=JSON.parse(element('rawConfig').value);
+ assert.equal(syncedJson.master,1);
+ assert.equal(syncedJson.outputProcessing.trim[0],preciseTrim,'Untouched channel must preserve exact linear value');
+ assert.ok(Math.abs(syncedJson.outputProcessing.trim[1]-10**(-6/20))<1e-12);
+ assert.equal(syncedJson.outputProcessing.trim[2],0,'Untouched mute channel must stay exact 0');
+ assert.equal(syncedJson.outputProcessing.trim[3],0,'Edited -inf mute must serialize to 0');
+ assert.equal(syncedJson.outputProcessing.delayFrames[0],7,'Untouched delay must preserve exact integer frames');
+ assert.equal(syncedJson.outputProcessing.delayFrames[1],48);
+ assert.equal(syncedJson.outputProcessing.delayFrames[2],72,'1.5 ms at 48 kHz must serialize to 72 frames');
+ // Toggle display units to Linear and Frames without marking dirty; verify localStorage persistence and readouts.
+ unitToggle('gain','linear').onclick();
+ unitToggle('delay','frames').onclick();
+ assert.equal(storageMap.get('nsp.config.gainUnit'),'linear');
+ assert.equal(storageMap.get('nsp.config.delayUnit'),'frames');
+ assert.equal(unitToggle('gain','linear').attrs['aria-pressed'],'true');
+ assert.equal(unitToggle('delay','frames').attrs['aria-pressed'],'true');
+ assert.equal(input('master').type,'number');
+ assert.equal(input('outputProcessing.trim.0').value,String(preciseTrim));
+ assert.equal(input('outputProcessing.trim.2').value,'0');
+ assert.equal(unitReadout('outputProcessing.trim.2').textContent,'-inf dB (mute)');
+ assert.equal(input('outputProcessing.delayFrames.1').value,'48');
+ assert.equal(unitReadout('outputProcessing.delayFrames.1').textContent,'1 ms');
+ assert.equal(input('outputProcessing.delayFrames.2').value,'72');
+ // Reset fixture back to clean initial state in Linear/Frames mode for existing regression checks.
+ await element('reload').onclick();
  assert.ok(input('outputProcessing.bypass'));
  assert.equal(input('pcmCapture.captureDll').value,formDefaults.pcmCapture.captureDll);
  assert.equal(input('pcmCapture.captureDll').disabled,true);

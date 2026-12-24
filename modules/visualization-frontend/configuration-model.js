@@ -62,6 +62,85 @@ export function prepare(config,id){
  if(value.roarCustomLayout?.measurementFile==='')value.roarCustomLayout.measurementFile=null;
  return value;
 }
+export const DSP_SAMPLE_RATE=48000;
+export const MIN_LINEAR_GAIN=0;
+export const MAX_LINEAR_GAIN=16;
+export const MAX_GAIN_DB=20*Math.log10(MAX_LINEAR_GAIN);
+export const MIN_DELAY_FRAMES=0;
+export const MAX_DELAY_FRAMES=48000;
+export const MAX_DELAY_MS=(MAX_DELAY_FRAMES*1000)/DSP_SAMPLE_RATE;
+export const MUTE_DB_TOKEN='-inf';
+export function linearToDb(linear){
+ const value=Number(linear);
+ if(!Number.isFinite(value)||value<0)return Number.NaN;
+ if(value===0)return -Infinity;
+ return 20*Math.log10(value);
+}
+export function dbToLinear(db){
+ if(db===-Infinity)return 0;
+ const value=Number(db);
+ if(!Number.isFinite(value))return Number.NaN;
+ const linear=10**(value/20);
+ return linear===0?0:linear;
+}
+export function framesToMs(frames,sampleRate=DSP_SAMPLE_RATE){
+ const value=Number(frames);
+ if(!Number.isFinite(value)||!Number.isFinite(sampleRate)||sampleRate<=0)return Number.NaN;
+ const ms=(value*1000)/sampleRate;
+ return ms===0?0:ms;
+}
+export function msToFrames(ms,sampleRate=DSP_SAMPLE_RATE){
+ const value=Number(ms);
+ if(!Number.isFinite(value)||!Number.isFinite(sampleRate)||sampleRate<=0)return Number.NaN;
+ const frames=Math.round((value*sampleRate)/1000);
+ return frames===0?0:frames;
+}
+export function formatDbInput(linear){
+ const value=Number(linear);
+ if(!Number.isFinite(value)||value<0)return '';
+ if(value===0)return MUTE_DB_TOKEN;
+ const rounded=Math.round(linearToDb(value)*100)/100;
+ return String(rounded===0?0:rounded);
+}
+export function formatMsInput(frames,sampleRate=DSP_SAMPLE_RATE){
+ const value=Number(frames);
+ if(!Number.isFinite(value))return '';
+ const rounded=Math.round(framesToMs(value,sampleRate)*1000)/1000;
+ return String(rounded===0?0:rounded);
+}
+export function isMuteDbText(text){
+ const normalized=String(text??'').trim().toLowerCase().replace(/\s*db$/,'').trim();
+ return normalized==='-inf'||normalized==='-infinity'||normalized==='-∞';
+}
+export function parseGainInput(text,unit='db'){
+ const trimmed=String(text??'').trim();
+ if(trimmed==='')throw Error(t('model.error.emptyNumber'));
+ if(unit==='db'){
+  if(isMuteDbText(trimmed))return 0;
+  const db=Number(trimmed);
+  if(!Number.isFinite(db))throw Error(t('model.error.invalidDb'));
+  if(db>MAX_GAIN_DB+1e-6)throw Error(t('model.error.gainOutOfRange'));
+  const linear=dbToLinear(db);
+  if(!Number.isFinite(linear)||linear<MIN_LINEAR_GAIN)throw Error(t('model.error.gainOutOfRange'));
+  return Math.min(MAX_LINEAR_GAIN,linear);
+ }
+ const linear=numeric(trimmed,false);
+ if(linear<MIN_LINEAR_GAIN||linear>MAX_LINEAR_GAIN)throw Error(t('model.error.gainOutOfRange'));
+ return linear===0?0:linear;
+}
+export function parseDelayInput(text,unit='ms',sampleRate=DSP_SAMPLE_RATE){
+ const trimmed=String(text??'').trim();
+ if(trimmed==='')throw Error(t('model.error.emptyNumber'));
+ if(unit==='ms'){
+  const ms=numeric(trimmed,false);
+  const maxMs=framesToMs(MAX_DELAY_FRAMES,sampleRate);
+  if(ms<0||ms>maxMs+1e-9)throw Error(t('model.error.delayOutOfRange'));
+  return Math.min(MAX_DELAY_FRAMES,Math.max(MIN_DELAY_FRAMES,msToFrames(ms,sampleRate)));
+ }
+ const frames=numeric(trimmed,true);
+ if(frames<MIN_DELAY_FRAMES||frames>MAX_DELAY_FRAMES)throw Error(t('model.error.delayOutOfRange'));
+ return frames===0?0:frames;
+}
 export function numeric(text,integer=false){if(text.trim()==='')throw Error(t('model.error.emptyNumber'));const number=Number(text);if(!Number.isFinite(number)||(integer&&!Number.isInteger(number)))throw Error(t(integer?'model.error.invalidInteger':'model.error.invalidNumber'));return number;}
 export function finish(value,{preserveInactive=false}={}){
  if(value.sourcePolicy==='unified'&&value.pcmCapture)delete value.pcmCapture.inputEndpointId;
