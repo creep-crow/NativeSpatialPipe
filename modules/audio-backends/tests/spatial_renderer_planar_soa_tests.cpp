@@ -848,6 +848,143 @@ void TestStableSlotAccumulationOrderAcrossRetirementAndReuse() {
     }
 }
 
+void TestMetadataRendererPlanarEdgeCases() {
+    constexpr unsigned kFrames = 480;
+    constexpr unsigned kChannels = 12;
+    constexpr unsigned kObjects = 3;
+    const auto layout = Layout714();
+
+    // 1. Non-finite PCM rejection on both live and non-live active lanes.
+    {
+        spatial::MetadataRenderer renderer(layout, 48000, kObjects);
+        std::vector<float> goodPcm(kFrames, 0.25f);
+        std::vector<float> nanPcm(kFrames, 0.25f);
+        nanPcm[200] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> out(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+
+        // Live active lane with NaN must throw std::invalid_argument.
+        bool liveThrew = false;
+        try {
+            const std::array<spatial::MetadataEvent, 1> events{{
+                {0, 0, spatial::MetadataBegin | spatial::MetadataBed | spatial::MetadataGain, 0,
+                 0.f, 0.f, 0.f, 1.f, 0},
+            }};
+            bool nz = false;
+            const std::array<spatial::MetadataRenderer::PlanarLaneInput, 1> active{{{0, nanPcm, &nz}}};
+            renderer.ProcessPlanar(active, kFrames, events, out);
+        } catch (const std::invalid_argument&) {
+            liveThrew = true;
+        }
+        Expect(liveThrew, "Live active planar lane with NaN must throw std::invalid_argument");
+
+        // Non-live active lane with NaN must also throw std::invalid_argument.
+        renderer.Reset();
+        bool nonLiveThrew = false;
+        try {
+            const std::array<spatial::MetadataEvent, 1> events{{
+                {0, 0, spatial::MetadataBegin | spatial::MetadataBed | spatial::MetadataGain, 0,
+                 0.f, 0.f, 0.f, 1.f, 0},
+            }};
+            const std::array<spatial::MetadataRenderer::PlanarLaneInput, 2> active{{
+                {0, goodPcm, nullptr},
+                {1, nanPcm, nullptr},  // lane 1 is not live
+            }};
+            renderer.ProcessPlanar(active, kFrames, events, out);
+        } catch (const std::invalid_argument&) {
+            nonLiveThrew = true;
+        }
+        Expect(nonLiveThrew, "Non-live active planar lane with NaN must throw std::invalid_argument");
+    }
+
+    // 2. Unmapped live lane zero-fill, nonzero flag tracking, trailing boundary events,
+    //    and multi-chunk / cross-period gain ramp equivalence against Process.
+    {
+        spatial::MetadataRenderer ref(layout, 48000, kObjects);
+        spatial::MetadataRenderer planar(layout, 48000, kObjects);
+
+        std::vector<float> refOut(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        std::vector<float> planarOut(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
+        std::vector<float> interleaved(static_cast<std::size_t>(kFrames) * kObjects, 0.f);
+
+        // Packet 0: lane 0 (FL bed, nonzero), lane 1 (FR bed, all zeros), lane 2 (FC bed, nonzero).
+        // End lane 2 at trailing boundary offset == kFrames.
+        std::vector<float> lane0Pcm(kFrames, 0.5f);
+        std::vector<float> lane1Pcm(kFrames, 0.0f);
+        std::vector<float> lane2Pcm(kFrames, 0.25f);
+        for (unsigned f = 0; f < kFrames; ++f) {
+            interleaved[static_cast<std::size_t>(f) * kObjects + 0] = lane0Pcm[f];
+            interleaved[static_cast<std::size_t>(f) * kObjects + 1] = lane1Pcm[f];
+            interleaved[static_cast<std::size_t>(f) * kObjects + 2] = lane2Pcm[f];
+        }
+        const std::array<spatial::MetadataEvent, 4> pkt0Events{{
+            {0, 0, spatial::MetadataBegin | spatial::MetadataBed | spatial::MetadataGain, 0, 0.f, 0.f, 0.f, 0.5f, 0},
+            {0, 1, spatial::MetadataBegin | spatial::MetadataBed | spatial::MetadataGain, 1, 0.f, 0.f, 0.f, 1.0f, 0},
+            {0, 2, spatial::MetadataBegin | spatial::MetadataBed | spatial::MetadataGain, 2, 0.f, 0.f, 0.f, 1.0f, 0},
+            {kFrames, 2, spatial::MetadataEnd, -1, 0.f, 0.f, 0.f, 0.f, 0},
+        }};
+        bool nz0 = false;
+        bool nz1 = false;
+        bool nz2 = false;
+        const std::array<spatial::MetadataRenderer::PlanarLaneInput, 3> pkt0Active{{
+            {0, lane0Pcm, &nz0},
+            {1, lane1Pcm, &nz1},
+            {2, lane2Pcm, &nz2},
+        }};
+        ref.Process(interleaved, kFrames, pkt0Events, refOut);
+        planar.ProcessPlanar(pkt0Active, kFrames, pkt0Events, planarOut);
+        Expect(nz0, "Nonzero lane 0 must set nonzero flag");
+        Expect(!nz1, "All-zero lane 1 must leave nonzero flag false");
+        Expect(nz2, "Nonzero lane 2 must set nonzero flag");
+
+        // Packet 1: lane 0 is live and unmapped in ProcessPlanar (must zero-fill instead of keeping
+        // stale 0.5f PCM); lane 1 ramps gain across period boundary (512) and mid-packet event;
+        // lane 2 was ended at offset == kFrames in Packet 0 so its non-zero PCM must be ignored.
+        std::fill(interleaved.begin(), interleaved.end(), 0.f);
+        std::vector<float> pkt1Lane1(kFrames, 0.0f);
+        pkt1Lane1[10] = 0.4f;   // non-zero in first chunk (before period boundary at 32)
+        pkt1Lane1[300] = -0.3f; // non-zero in later chunk
+        for (unsigned f = 0; f < kFrames; ++f) {
+            interleaved[static_cast<std::size_t>(f) * kObjects + 0] = 0.0f;  // unmapped in planar
+            interleaved[static_cast<std::size_t>(f) * kObjects + 1] = pkt1Lane1[f];
+            interleaved[static_cast<std::size_t>(f) * kObjects + 2] = 0.9f;  // ended at pkt0 boundary
+        }
+        const std::array<spatial::MetadataEvent, 2> pkt1Events{{
+            {0, 1, spatial::MetadataGain, 1, 0.f, 0.f, 0.f, 0.2f, 600},
+            {200, 1, spatial::MetadataGain, 1, 0.f, 0.f, 0.f, 0.9f, 400},
+        }};
+        bool pkt1Nz1 = false;
+        const std::array<spatial::MetadataRenderer::PlanarLaneInput, 2> pkt1Active{{
+            {1, pkt1Lane1, &pkt1Nz1},
+            {2, lane2Pcm, nullptr},  // non-live finite lane
+        }};
+        ref.Process(interleaved, kFrames, pkt1Events, refOut);
+        planar.ProcessPlanar(pkt1Active, kFrames, pkt1Events, planarOut);
+        Expect(pkt1Nz1, "Lane 1 with non-zero sample in chunk must set nonzero flag");
+
+        double maxErr = 0.0;
+        for (std::size_t i = 0; i < refOut.size(); ++i) {
+            maxErr = std::max(maxErr, std::abs(static_cast<double>(refOut[i]) - static_cast<double>(planarOut[i])));
+        }
+        std::vector<float> refFlush(ref.Period() * kChannels, 0.f);
+        std::vector<float> planarFlush(planar.Period() * kChannels, 0.f);
+        const unsigned rf = ref.Flush(refFlush);
+        const unsigned pf = planar.Flush(planarFlush);
+        Expect(rf == pf, "Flush frame count mismatch in edge-case test");
+        for (std::size_t i = 0; i < static_cast<std::size_t>(rf) * kChannels; ++i) {
+            maxErr = std::max(maxErr, std::abs(static_cast<double>(refFlush[i]) - static_cast<double>(planarFlush[i])));
+        }
+        Expect(maxErr <= 1e-5,
+               "ProcessPlanar vs Process edge-case max error exceeded 1e-5: " + std::to_string(maxErr));
+        // Verify unmapped live lane 0 produced silence in flushed Packet 1 frames (after the 32 frames from Packet 0).
+        for (unsigned f = 32; f < rf; ++f) {
+            Expect(planarFlush[static_cast<std::size_t>(f) * kChannels + 0] == 0.0f,
+                   "Unmapped live lane 0 did not zero-fill in Packet 1");
+            Expect(planarFlush[static_cast<std::size_t>(f) * kChannels + 2] == 0.0f,
+                   "Lane 2 ended at trailing boundary offset == frames was not silenced");
+        }
+    }
+}
+
 void TestObjectCountScalingPerformanceCheck() {
     constexpr std::uint32_t kFrames = 480;
     constexpr std::uint32_t kChannels = 12;
@@ -914,6 +1051,7 @@ int main() {
         TestOverlappingInputOutputBuffers();
         TestTblDefaultCoordinateSymmetryWithoutRearTopSpeakers();
         TestStableSlotAccumulationOrderAcrossRetirementAndReuse();
+        TestMetadataRendererPlanarEdgeCases();
         TestObjectCountScalingPerformanceCheck();
         std::cout << "spatial_renderer_planar_soa_tests: all tests passed\n";
         return 0;

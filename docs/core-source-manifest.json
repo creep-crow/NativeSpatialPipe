@@ -502,7 +502,7 @@
       "path": "modules/audio-backends/source-manifest.json",
       "sourcePath": "modules/audio-backends/source-manifest.json",
       "sourceSha256": "9d72116e528c30070ba5ee754a402a6a953cf677cdaae99e0c39941310eb75fc",
-      "sha256": "d56a35d4ada508c0adaaa3d391301499f247d1bb2381db14a8204e215e928ed5"
+      "sha256": "c99c7fcd8601c7fa698de853c5289c6190efdb3322ffefb5ab78030655424b50"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
@@ -616,13 +616,13 @@
       "path": "modules/audio-backends/src/metadata_renderer.cpp",
       "sourcePath": "modules/audio-backends/src/metadata_renderer.cpp",
       "sourceSha256": "7d9ec2b6f481d297ac2ec8756d20d0a070d6449c8e7b0b7c226d2ffb9c54007a",
-      "sha256": "28fb267b41c16d3eede5e9b35b4454a0f6b5b30c13d3c8f5a184f494a4b0f59f"
+      "sha256": "344bc51f32d969c161212731967ece13c0dcf829e89cb392d4af098c955f6529"
     },
     {
       "path": "modules/audio-backends/src/metadata_renderer.h",
       "sourcePath": "modules/audio-backends/src/metadata_renderer.h",
       "sourceSha256": "2aa81c1f054408b99be1b12f0299257665f599ec22f01ef7c701921ccfa28858",
-      "sha256": "0e4214682c8979485af96d3462828778dc66aae44f967d28969f879657249e7f"
+      "sha256": "3d35cb9d56b5ed4c769da54f64d9566d80ca8c71edd2e47cf111346aeae7e63b"
     },
     {
       "path": "modules/audio-backends/src/native_scene.cpp",
@@ -767,7 +767,7 @@
     {
       "path": "modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp",
       "origin": "public-maintained",
-      "sha256": "3370b90c2f56670f2600002b069447b4006414b57261cb4015895550be6782e9",
+      "sha256": "ddc9c09810619611299c5b91e0ce7c9510f3ab41291e721ea1d9ed240d4e7f66",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {

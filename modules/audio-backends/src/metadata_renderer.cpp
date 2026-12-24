@@ -120,18 +120,9 @@ void MetadataRenderer::ValidateEvents(unsigned frames, std::span<const MetadataE
         previous=e.offset;
     }
 }
-void MetadataRenderer::ProcessPlanar(std::span<const PlanarLaneInput> activeLanes, unsigned frames,
-    std::span<const MetadataEvent> events, std::span<float> output) {
-    if (finished_ || frames>65536 || output.size()!=static_cast<std::size_t>(frames)*channels_ ||
-        events.size()>1048576 || activeLanes.size()>objects_)
-        throw std::invalid_argument("Invalid metadata stream block dimensions or finished stream");
-    ValidateEvents(frames,events);
-    std::array<const PlanarLaneInput*,160> laneInputs{};
-    for (const auto& entry:activeLanes) {
-        if (entry.lane>=objects_ || entry.pcm.size()!=frames || laneInputs[entry.lane]!=nullptr)
-            throw std::invalid_argument("Invalid planar lane input");
-        laneInputs[entry.lane]=&entry;
-    }
+template <typename InputSource>
+void MetadataRenderer::ProcessChunks(unsigned frames, std::span<const MetadataEvent> events,
+    std::span<float> output, InputSource& source) {
     std::size_t event=0;
     unsigned chunkStart=0;
     while (chunkStart<frames) {
@@ -143,60 +134,99 @@ void MetadataRenderer::ProcessPlanar(std::span<const PlanarLaneInput> activeLane
         const unsigned n=nextStop-chunkStart;
         std::copy_n(ready_.data()+fill_*channels_,static_cast<std::size_t>(n)*channels_,
                     output.data()+static_cast<std::size_t>(chunkStart)*channels_);
-        std::size_t activeIngested=0;
+        source.BeginChunk();
         for (unsigned word=0;word<3;++word) {
             for (std::uint64_t bits=liveMask_[word];bits!=0;bits&=bits-1) {
                 const unsigned object=(word<<6)|static_cast<unsigned>(std::countr_zero(bits));
                 auto& lane=lanes_[object];
                 AppendSegment(object,fill_,fill_+n);
                 float* dst=lane.pcm.data()+fill_;
-                const PlanarLaneInput* input=laneInputs[object];
-                if (!input) {
+                auto reader=source.BeginLane(object,chunkStart);
+                if (!reader.HasInput()) {
                     std::fill_n(dst,n,0.f);
                     continue;
                 }
-                ++activeIngested;
-                const float* src=input->pcm.data()+chunkStart;
-                bool nz=false;
                 const bool ramping=lane.ramp!=0 && lane.initial!=lane.target &&
                     position_<lane.gainStart+lane.ramp;
                 if (!ramping) {
                     const float amp=static_cast<float>(lane.target);
                     for (unsigned k=0;k<n;++k) {
-                        const float s=src[k];
-                        if (!std::isfinite(s)) throw std::invalid_argument("Nonfinite object PCM");
-                        nz|=(s!=0.f);
-                        dst[k]=s*amp;
+                        dst[k]=reader.Read(k)*amp;
                     }
                 } else {
                     const double diff=lane.target-lane.initial;
                     const double rampDenom=static_cast<double>(lane.ramp);
                     for (unsigned k=0;k<n;++k) {
-                        const float s=src[k];
-                        if (!std::isfinite(s)) throw std::invalid_argument("Nonfinite object PCM");
-                        nz|=(s!=0.f);
+                        const float s=reader.Read(k);
                         const double alpha=std::min(1.0,static_cast<double>((position_+k)-lane.gainStart)/rampDenom);
                         dst[k]=s*static_cast<float>(lane.initial+diff*alpha);
                     }
                 }
-                if (input->nonzero && nz) *input->nonzero=true;
+                reader.Finish();
             }
         }
-        if (activeIngested<activeLanes.size()) {
-            for (const auto& entry:activeLanes) {
-                if ((liveMask_[entry.lane>>6]&(std::uint64_t{1}<<(entry.lane&63)))!=0) continue;
-                const float* src=entry.pcm.data()+chunkStart;
-                for (unsigned k=0;k<n;++k) {
-                    if (!std::isfinite(src[k])) throw std::invalid_argument("Nonfinite object PCM");
-                }
-            }
-        }
+        source.FinishChunk(liveMask_,chunkStart,n);
         position_+=n;
         fill_+=n;
         if (fill_==period_) { RenderPeriod(period_); fill_=0; }
         chunkStart=nextStop;
     }
     while (event<events.size()) Apply(events[event++]); // zero-duration boundary events
+}
+void MetadataRenderer::ProcessPlanar(std::span<const PlanarLaneInput> activeLanes, unsigned frames,
+    std::span<const MetadataEvent> events, std::span<float> output) {
+    if (finished_ || frames>65536 || output.size()!=static_cast<std::size_t>(frames)*channels_ ||
+        events.size()>1048576 || activeLanes.size()>objects_)
+        throw std::invalid_argument("Invalid metadata stream block dimensions or finished stream");
+    ValidateEvents(frames,events);
+    struct PlanarInputSource {
+        std::span<const PlanarLaneInput> activeLanes;
+        std::array<const PlanarLaneInput*,160> laneInputs{};
+        std::size_t activeIngested{};
+
+        struct LaneReader {
+            const PlanarLaneInput* input{};
+            const float* src{};
+            bool nz{};
+
+            bool HasInput() const { return input!=nullptr; }
+            float Read(unsigned k) {
+                const float s=src[k];
+                if (!std::isfinite(s)) throw std::invalid_argument("Nonfinite object PCM");
+                nz|=(s!=0.f);
+                return s;
+            }
+            void Finish() const {
+                if (input->nonzero && nz) *input->nonzero=true;
+            }
+        };
+
+        void BeginChunk() { activeIngested=0; }
+        LaneReader BeginLane(unsigned object, unsigned chunkStart) {
+            const PlanarLaneInput* input=laneInputs[object];
+            if (!input) return {};
+            ++activeIngested;
+            return {input,input->pcm.data()+chunkStart,false};
+        }
+        void FinishChunk(const std::array<std::uint64_t,3>& liveMask, unsigned chunkStart, unsigned n) const {
+            if (activeIngested<activeLanes.size()) {
+                for (const auto& entry:activeLanes) {
+                    if ((liveMask[entry.lane>>6]&(std::uint64_t{1}<<(entry.lane&63)))!=0) continue;
+                    const float* src=entry.pcm.data()+chunkStart;
+                    for (unsigned k=0;k<n;++k) {
+                        if (!std::isfinite(src[k])) throw std::invalid_argument("Nonfinite object PCM");
+                    }
+                }
+            }
+        }
+    };
+    PlanarInputSource source{activeLanes};
+    for (const auto& entry:activeLanes) {
+        if (entry.lane>=objects_ || entry.pcm.size()!=frames || source.laneInputs[entry.lane]!=nullptr)
+            throw std::invalid_argument("Invalid planar lane input");
+        source.laneInputs[entry.lane]=&entry;
+    }
+    ProcessChunks(frames,events,output,source);
 }
 void MetadataRenderer::Process(std::span<const float> input, unsigned frames,
     std::span<const MetadataEvent> events, std::span<float> output) {
@@ -205,47 +235,29 @@ void MetadataRenderer::Process(std::span<const float> input, unsigned frames,
         throw std::invalid_argument("Invalid metadata stream block dimensions or finished stream");
     ValidateEvents(frames,events);
     for (float value:input) if (!std::isfinite(value)) throw std::invalid_argument("Nonfinite object PCM");
-    std::size_t event=0;
-    unsigned chunkStart=0;
-    while (chunkStart<frames) {
-        while (event<events.size() && events[event].offset==chunkStart) Apply(events[event++]);
-        unsigned nextStop=frames;
-        if (event<events.size() && events[event].offset<nextStop) nextStop=events[event].offset;
-        const unsigned periodSpace=period_-fill_;
-        if (chunkStart+periodSpace<nextStop) nextStop=chunkStart+periodSpace;
-        const unsigned n=nextStop-chunkStart;
-        std::copy_n(ready_.data()+fill_*channels_,static_cast<std::size_t>(n)*channels_,
-                    output.data()+static_cast<std::size_t>(chunkStart)*channels_);
-        for (unsigned word=0;word<3;++word) {
-            for (std::uint64_t bits=liveMask_[word];bits!=0;bits&=bits-1) {
-                const unsigned object=(word<<6)|static_cast<unsigned>(std::countr_zero(bits));
-                auto& lane=lanes_[object];
-                AppendSegment(object,fill_,fill_+n);
-                float* dst=lane.pcm.data()+fill_;
-                const bool ramping=lane.ramp!=0 && lane.initial!=lane.target &&
-                    position_<lane.gainStart+lane.ramp;
-                if (!ramping) {
-                    const float amp=static_cast<float>(lane.target);
-                    for (unsigned k=0;k<n;++k) {
-                        dst[k]=input[static_cast<std::size_t>(chunkStart+k)*objects_+object]*amp;
-                    }
-                } else {
-                    const double diff=lane.target-lane.initial;
-                    const double rampDenom=static_cast<double>(lane.ramp);
-                    for (unsigned k=0;k<n;++k) {
-                        const double alpha=std::min(1.0,static_cast<double>((position_+k)-lane.gainStart)/rampDenom);
-                        dst[k]=input[static_cast<std::size_t>(chunkStart+k)*objects_+object]*
-                            static_cast<float>(lane.initial+diff*alpha);
-                    }
-                }
+    struct InterleavedInputSource {
+        std::span<const float> input;
+        unsigned objects{};
+
+        struct LaneReader {
+            const float* base{};
+            unsigned stride{};
+
+            static constexpr bool HasInput() { return true; }
+            float Read(unsigned k) const {
+                return base[static_cast<std::size_t>(k)*stride];
             }
+            static constexpr void Finish() {}
+        };
+
+        static constexpr void BeginChunk() {}
+        LaneReader BeginLane(unsigned object, unsigned chunkStart) const {
+            return {input.data()+static_cast<std::size_t>(chunkStart)*objects+object,objects};
         }
-        position_+=n;
-        fill_+=n;
-        if (fill_==period_) { RenderPeriod(period_); fill_=0; }
-        chunkStart=nextStop;
-    }
-    while (event<events.size()) Apply(events[event++]); // zero-duration boundary events
+        static constexpr void FinishChunk(const std::array<std::uint64_t,3>&, unsigned, unsigned) {}
+    };
+    InterleavedInputSource source{input,objects_};
+    ProcessChunks(frames,events,output,source);
 }
 bool MetadataRenderer::GainBlock(Lane& lane, const std::array<float,16>& target, bool changed,
                                  std::array<float,16>& steadyGains, unsigned blockLen) {

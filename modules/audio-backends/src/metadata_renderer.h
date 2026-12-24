@@ -71,6 +71,9 @@ private:
     void Apply(const MetadataEvent& event);
     void AppendSegment(unsigned object, unsigned start, unsigned end);
     void ValidateEvents(unsigned frames, std::span<const MetadataEvent> events) const;
+    template <typename InputSource>
+    void ProcessChunks(unsigned frames, std::span<const MetadataEvent> events,
+                       std::span<float> output, InputSource& source);
     void RenderPeriod(unsigned frames);
     bool GainBlock(Lane& lane, const std::array<float,16>& target, bool changed,
                    std::array<float,16>& steadyGains, unsigned blockLen);
