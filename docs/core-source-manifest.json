@@ -3575,19 +3575,19 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/ac3_native.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/ac3_native.rs",
       "sourceSha256": "86228b5d7c327971ccb599dfa91c76f35e6a9e87a3383dd2a499091fdd5bc656",
-      "sha256": "86228b5d7c327971ccb599dfa91c76f35e6a9e87a3383dd2a499091fdd5bc656"
+      "sha256": "c9712dbc6a9b4a810c0b0fbf9cd691514814cdef48f08496aa6c4f6bd33e8d59"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/dolby.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/dolby.rs",
       "sourceSha256": "39ab0c32e42b4f82fed97684112f0bd3e71dcb9276248de7ae2e432bda7129db",
-      "sha256": "03d60cb5edc9fef7b037dd0a35c8188ffcc5c4fca920ddbbfaabb26c79f366ef"
+      "sha256": "ce9671aaa6f3dc34bc4c0808695117443ffcfa9f90979ac9d5de69a5ee150c37"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourceSha256": "773e6834e20360f2be031b3d5ee61ccb5612214b9fa3eec7950284344e19136c",
-      "sha256": "1a2978f27fbea4d1c7008126c018afe8b61e070acc57533f10e86ad8750b82a0"
+      "sha256": "91a21f05725218abfa8a77e25f0bde8e2a35a0380c951e02cdafac0eda1d9946"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_spdif.rs",
@@ -3731,7 +3731,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/pcm.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/pcm.rs",
       "sourceSha256": "d7b673ed844c6ef52a03d80b120769e29d0f0a96d1926e6a1b31bc1049e5eb42",
-      "sha256": "d7b673ed844c6ef52a03d80b120769e29d0f0a96d1926e6a1b31bc1049e5eb42"
+      "sha256": "5df0f82e2f40da473d9cea65f984535427d541627180a053380ed3f95502de9b"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/qmf.rs",
@@ -3743,7 +3743,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourceSha256": "17a979b91db249e687e97d22ca47659358cc5c090cdb76b7194a503a174991c1",
-      "sha256": "a66cbfafac72de1936029c4264964b98d241acfaa998c1b3f889b8af379602c4"
+      "sha256": "ecf8e30588d4c593a09d45a0edda0b671ac8a31380f7228bf43421c7f5f485ed"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/extract.rs",
