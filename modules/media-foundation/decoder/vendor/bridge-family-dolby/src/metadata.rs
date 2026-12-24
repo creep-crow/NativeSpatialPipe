@@ -212,14 +212,9 @@ fn extract_eac3_block(
         let has_pos = block.valid_position;
         let pos: [f64; 3] = if has_pos {
             match block.position.as_ref() {
-                Some(p) if !block.differential_position => [
+                Some(p) => [
                     ((p.x as f64).clamp(0.0, 1.0) - 0.5) * 2.0,
                     (0.5 - (p.y as f64).clamp(0.0, 1.0)) * 2.0,
-                    (p.z as f64).clamp(-1.0, 1.0),
-                ],
-                Some(p) => [
-                    (p.x as f64).clamp(-1.0, 1.0),
-                    (-(p.y as f64)).clamp(-1.0, 1.0),
                     (p.z as f64).clamp(-1.0, 1.0),
                 ],
                 None => [0.0; 3],
@@ -747,6 +742,145 @@ mod tests {
             gains,
             vec![(1, -1), (2, -2), (3, -3), (0, i8::MIN), (4, -4), (5, -5)]
         );
+    }
+
+    #[test]
+    fn eac3_multi_block_differential_and_reused_blocks_emit_adm_pos_gain_and_offsets() {
+        use eac3::{
+            OamdBlockUpdate, OamdElement, OamdElementKind, OamdObjectBlock, OamdObjectElement, Vec3,
+        };
+
+        let mut bridge = TestBridge::new(false);
+
+        // Frame 0 reproducer: block 0 at (1.0, 0.0, 1.0) -6 dB offset 0,
+        // block 1 differential (-1/62, +1/62, 0) resolved to (61/62, 1/62, 1.0),
+        // reused -6 dB, block_offset_factor = 24 -> offset 768.
+        let mut frame0 = empty_oamd_payload();
+        frame0.object_count = 1;
+        frame0.beds = 0;
+        frame0.bed_instances = 0;
+        frame0.bed_or_isf_objects = 0;
+        frame0.dynamic_objects = 1;
+        frame0.bed_assignment.clear();
+        frame0.element_count = 1;
+        frame0.elements = vec![OamdElement {
+            element_index: 1,
+            byte_length: 0,
+            kind: OamdElementKind::Object(OamdObjectElement {
+                sample_offset: 0,
+                block_updates: vec![
+                    OamdBlockUpdate {
+                        offset: 0,
+                        ramp_duration: 0,
+                    },
+                    OamdBlockUpdate {
+                        offset: 24 * 32,
+                        ramp_duration: 512,
+                    },
+                ],
+                object_blocks: vec![vec![
+                    OamdObjectBlock {
+                        gain_db: Some(-6.0),
+                        valid_position: true,
+                        differential_position: false,
+                        position: Some(Vec3 {
+                            x: 1.0,
+                            y: 0.0,
+                            z: 1.0,
+                        }),
+                        ..OamdObjectBlock::default()
+                    },
+                    OamdObjectBlock {
+                        gain_db: Some(-6.0),
+                        valid_position: true,
+                        differential_position: true,
+                        position: Some(Vec3 {
+                            x: 61.0 / 62.0,
+                            y: 1.0 / 62.0,
+                            z: 1.0,
+                        }),
+                        ..OamdObjectBlock::default()
+                    },
+                ]],
+            }),
+        }];
+
+        let frames0 = build_eac3_metadata_frames(&frame0, 0, 0, 0, 1, false, &mut bridge.shared);
+        assert_eq!(frames0.len(), 2);
+        assert_eq!(frames0[0].sample_pos, 0);
+        assert_eq!(frames0[0].events[0].gain_db, -6);
+        assert_eq!(frames0[0].events[0].pos, [1.0, 1.0, 1.0]);
+
+        assert_eq!(frames0[1].sample_pos, 768);
+        assert_eq!(frames0[1].events[0].sample_pos, 768);
+        assert_eq!(frames0[1].events[0].gain_db, -6);
+        assert!(frames0[1].events[0].has_pos);
+        let expected_xy = (61.0_f32 / 62.0_f32 - 0.5) as f64 * 2.0;
+        assert!(
+            (frames0[1].events[0].pos[0] - expected_xy).abs() < 1e-4,
+            "pos.x={}",
+            frames0[1].events[0].pos[0]
+        );
+        assert!(
+            (frames0[1].events[0].pos[1] - expected_xy).abs() < 1e-4,
+            "pos.y={}",
+            frames0[1].events[0].pos[1]
+        );
+        assert!((frames0[1].events[0].pos[2] - 1.0).abs() < 1e-6);
+
+        // Frame 1 reproducer: block 0 at (0.0, 1.0, -1.0) -12 dB offset 0,
+        // block 1 reuses both basic and render info, block_offset_factor = 47 -> offset 1504.
+        let mut frame1 = frame0.clone();
+        frame1.elements = vec![OamdElement {
+            element_index: 1,
+            byte_length: 0,
+            kind: OamdElementKind::Object(OamdObjectElement {
+                sample_offset: 0,
+                block_updates: vec![
+                    OamdBlockUpdate {
+                        offset: 0,
+                        ramp_duration: 0,
+                    },
+                    OamdBlockUpdate {
+                        offset: 47 * 32,
+                        ramp_duration: 0,
+                    },
+                ],
+                object_blocks: vec![vec![
+                    OamdObjectBlock {
+                        gain_db: Some(-12.0),
+                        valid_position: true,
+                        differential_position: false,
+                        position: Some(Vec3 {
+                            x: 0.0,
+                            y: 1.0,
+                            z: -1.0,
+                        }),
+                        ..OamdObjectBlock::default()
+                    },
+                    OamdObjectBlock {
+                        gain_db: Some(-12.0),
+                        valid_position: true,
+                        differential_position: false,
+                        position: Some(Vec3 {
+                            x: 0.0,
+                            y: 1.0,
+                            z: -1.0,
+                        }),
+                        ..OamdObjectBlock::default()
+                    },
+                ]],
+            }),
+        }];
+
+        let frames1 =
+            build_eac3_metadata_frames(&frame1, 1536, 1536, 0, 1, false, &mut bridge.shared);
+        assert_eq!(frames1.len(), 2);
+        assert_eq!(frames1[1].sample_pos, 1536 + 1504);
+        assert_eq!(frames1[1].events[0].sample_pos, 1536 + 1504);
+        assert_eq!(frames1[1].events[0].gain_db, -12);
+        assert!(frames1[1].events[0].has_pos);
+        assert_eq!(frames1[1].events[0].pos, [-1.0, -1.0, -1.0]);
     }
 }
 
