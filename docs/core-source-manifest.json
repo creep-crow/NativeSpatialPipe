@@ -508,7 +508,7 @@
       "path": "modules/audio-backends/src/asio_backend.cpp",
       "sourcePath": "modules/audio-backends/src/asio_backend.cpp",
       "sourceSha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76",
-      "sha256": "999627976cee3c5a2629a43fcc83836f8287faea5c6202cc718ccd4e7957bbea"
+      "sha256": "e73f2cd3d5218306785fcc7c51b59524b13b7ad1a8a749a92cd2bbbf34d541f4"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -556,7 +556,7 @@
       "path": "modules/audio-backends/src/audio_gap_ramp.h",
       "sourcePath": "modules/audio-backends/src/audio_gap_ramp.h",
       "sourceSha256": "8860e92322fc15958ffaddc3074a28afa9987fecbf21de6968b550323c3cbcfa",
-      "sha256": "e068849098c6ab7717c7b3631e9d5ae929093e4bda825f8ecfa45776eaab25eb"
+      "sha256": "837ee7fc5d91dc985b2f933e0a9229bc14840503bd0e557ee6914db961c09d81"
     },
     {
       "path": "modules/audio-backends/src/audio_platform.h",
@@ -700,8 +700,8 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "31c899fe271f4048c3b42d51ee0c3939935086402ad58da4541ba268c1c321f2",
-      "size": 50616
+      "sha256": "4d1b01cbcfe8b6cf627d1444aea99789a34ad7028458001860d023d9b54307b6",
+      "size": 50978
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -743,7 +743,7 @@
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourceSha256": "55961a7d424aa69943ace8613d6b2466511590f3f3de02eca11036b6449340e0",
-      "sha256": "f40a0421c24c91c4076f46f7d7c2460b0c5d53ba459a50f414564ecc30c0a3dd"
+      "sha256": "27a838687df69300befc1c12c12d298cec43994a40696b5df0a97e5146c33452"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
@@ -778,10 +778,10 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "153dd59a7206d4557cb588a74ce8a5f137d5d48c3c052e19c7a6435ecdc750ba",
+      "sha256": "519db24970c8e99fa579384836c6c74a00a9b74e40c131e77656fec6bccdc6c4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "size": 101675
+      "size": 123354
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -1090,7 +1090,7 @@
       "path": "modules/croksor/src/dsp/joint.rs",
       "sourcePath": "modules/croksor/src/dsp/joint.rs",
       "sourceSha256": "701c0a0b4da2c7a42cbc97e09ddd6185170dbbdec7ae980050a3498ca04aad6b",
-      "sha256": "1c06c5bbee1864e7c9ca9c8d19e9f96321488e1bccba13b9f27e4abfee8552d9"
+      "sha256": "5dce4bd7d98514591a00d9a55fd4eaecc2632843ff0f3dcf085b925082b9a841"
     },
     {
       "path": "modules/croksor/src/dsp/limiter_control.rs",
@@ -1102,7 +1102,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "331e660329ce0573250b9e292e38cde32b51455061c6338f53076e2effca69a5"
+      "sha256": "7a4508ec025b4e606da3007a02d17451bf41b81836cea6d8c758664985cdf873"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -1132,7 +1132,7 @@
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "a6fd352256a2895abd67866c52edd020d0747c8a4dd19bf3b6ae31a63b5aeed0"
+      "sha256": "8152d30b98044bb8b5afaae01dd60fa1059b05ae39ce0ed0ac1a0f1c68662082"
     },
     {
       "path": "modules/croksor/src/lib.rs",
@@ -3617,7 +3617,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/metadata.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/metadata.rs",
       "sourceSha256": "3b861040f7f962613a523bb1403d4c46a21c53db692de7183c555b3cb58bed5e",
-      "sha256": "c2ab0ec587eed791eb53a49ebce4d0a33a83eca2470cddaba74ebfe56d11fc7f"
+      "sha256": "9936647bab572d917746c0389c1742fcc8bc8da3d5783f46e9f3e2fe5421e3e6"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/perf.rs",
@@ -3719,7 +3719,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/metadata.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/metadata.rs",
       "sourceSha256": "0c7a3387c1736bed7a96ac9622fb1e0344524fce2b63d6b2386063f99a0503dc",
-      "sha256": "0c7a3387c1736bed7a96ac9622fb1e0344524fce2b63d6b2386063f99a0503dc"
+      "sha256": "54d1f21a19825d71534d6b77a26319432cba6ab33e9ac18c21774ed4323f1891"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/mod.rs",
@@ -4791,7 +4791,7 @@
       "path": "modules/visualization-frontend/configuration-model.js",
       "sourcePath": "modules/visualization-frontend/configuration-model.js",
       "sourceSha256": "3000996c39c9d8f35cded181654ec78c5a5de47b1cde2506109e588919b1ecbd",
-      "sha256": "c1a88181b90917dc11ce47c14fb2073760b60838bc272fcfe3decfcb845fbd03"
+      "sha256": "56f2f26d29480ac01cb0a1dbd5d1b905dc6578b15eb1058fb83ce9f3fb5fff3a"
     },
     {
       "path": "modules/visualization-frontend/configuration.css",
@@ -4809,7 +4809,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "a95b0c56d2b087942c6abfab92b7fa6eca313ef1bce3f527fe86dcb5fb46d8e2"
+      "sha256": "bb1f0febdd72d6e29632daae5a3d4dd0376fa666b2d21a55de02f242c5080ad5"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4833,7 +4833,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "1ba2c69f3df8161257774f557a19bc420553f292c96199915ab175a14661b503"
+      "sha256": "367725a18f906ac4af481ebbe34750a7356bf814ea3292665d9c0c659dfbc77b"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4968,14 +4968,14 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "e74860a1d10f5a1fec1c114f8d4fd41bd191b1b1d60df4e386a1b417b51dd3ed",
+      "sha256": "4b645010def61e9327c5b60ec5f5b8aa2993ca059bdde8c77def8dacc725d2e6",
       "bytes": 65691
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
       "sourcePath": "modules/visualization-frontend/test-configuration.js",
       "sourceSha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909",
-      "sha256": "66d7b227904fad141a1835b1a4239fb2667b8dbe3803b0a8c0d58c3e56e37461"
+      "sha256": "9da07c677bcfdd2374d1b4be4974846ad8d86599f93d27b58e03b075f8b11591"
     },
     {
       "path": "modules/visualization-frontend/test-contrast.js",

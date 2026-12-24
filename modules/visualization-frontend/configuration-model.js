@@ -74,6 +74,14 @@ export function evaluateEqMagnitudeDb(bands,freqHz,preampDb=0,sampleRate=48000){
  }
  return totalDb;
 }
+export const EQ_CHANNEL_LABELS=['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr','Lw','Rw','Ltm','Rtm'];
+const EQ_CHANNEL_ALIASES=Object.freeze({
+ l:'L',r:'R',c:'C',lfe:'LFE',sub:'LFE',
+ ls:'Ls',rs:'Rs',sl:'Ls',sr:'Rs',
+ lrs:'Lrs',rrs:'Rrs',rl:'Lrs',rr:'Rrs',
+ ltf:'Ltf',rtf:'Rtf',ltr:'Ltr',rtr:'Rtr',
+ lw:'Lw',rw:'Rw',ltm:'Ltm',rtm:'Rtm'
+});
 const EQ_TYPE_ALIASES={
  PK:'PK',PEQ:'PK',
  LS:'LS',LSC:'LS',LSQ:'LS',
@@ -83,47 +91,157 @@ const EQ_TYPE_ALIASES={
  NO:'NO',NOTCH:'NO',
  AP:'AP',APQ:'AP'
 };
+const STRICT_NUMBER_RE=/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+function parseStrictNumber(token){
+ if(typeof token!=='string'||!STRICT_NUMBER_RE.test(token))return null;
+ const val=Number(token);
+ return Number.isFinite(val)?val:null;
+}
+function parseNumericWithUnit(tokens,index,unit){
+ if(index>=tokens.length)return null;
+ const raw=tokens[index];
+ const lowerUnit=unit.toLowerCase();
+ if(raw.length>unit.length&&raw.toLowerCase().endsWith(lowerUnit)){
+  const val=parseStrictNumber(raw.slice(0,-unit.length));
+  return val===null?null:{value:val,nextIndex:index+1};
+ }
+ const val=parseStrictNumber(raw);
+ if(val===null)return null;
+ if(index+1<tokens.length&&tokens[index+1].toLowerCase()===lowerUnit){
+  return {value:val,nextIndex:index+2};
+ }
+ return {value:val,nextIndex:index+1};
+}
 export function parseEqFilterText(text){
  const bands=[];
+ const globalBands=[];
+ const channelBands={};
+ const unsupportedDirectives=[];
  let preampDb=null;
  let skipped=0;
+ let truncated=0;
+ let hasChannelDirectives=false;
+ let activeScopes=['Global'];
  const lines=String(text??'').split(/\r?\n/);
  for(const rawLine of lines){
   const line=rawLine.trim();
-  if(!line||line.startsWith('#')||line.startsWith('*')||/^notes:/i.test(line))continue;
-  const preampMatch=line.match(/^Preamp\s*:\s*([+-]?\d+(?:\.\d+)?)\s*dB\b/i);
-  if(preampMatch){
-   const val=Number(preampMatch[1]);
-   if(Number.isFinite(val))preampDb=Math.min(24,Math.max(-24,val));
+  if(!line||line.startsWith('#')||line.startsWith('*'))continue;
+  if(/^(?:notes|dated|equalis?er)\s*:/i.test(line))continue;
+  if(/^(?:filter settings file|room eq v\S*|no measurement)$/i.test(line))continue;
+  const channelMatch=line.match(/^Channel\s*:(.*)$/i);
+  if(channelMatch){
+   const rawChannels=channelMatch[1].trim();
+   if(!rawChannels){
+    unsupportedDirectives.push(line);
+    continue;
+   }
+   const tokens=rawChannels.split(/\s+/);
+   const resolved=[];
+   let valid=true;
+   for(const tok of tokens){
+    const key=tok.toLowerCase();
+    if(key==='all'){
+     if(!resolved.includes('Global'))resolved.push('Global');
+     continue;
+    }
+    const mapped=EQ_CHANNEL_ALIASES[key];
+    if(!mapped){valid=false;break;}
+    if(!resolved.includes(mapped))resolved.push(mapped);
+   }
+   if(!valid||resolved.length===0){
+    unsupportedDirectives.push(line);
+    continue;
+   }
+   if(!hasChannelDirectives){
+    hasChannelDirectives=true;
+    if(bands.length>0){
+     globalBands.push(...bands);
+     bands.length=0;
+    }
+   }
+   activeScopes=resolved;
    continue;
   }
-  const filterMatch=line.match(/^Filter(?:\s+\d+)?\s*:\s*(ON|OFF)\s+([A-Za-z0-9]+)\s+(.*)$/i);
-  if(!filterMatch)continue;
-  const enabled=filterMatch[1].toUpperCase()==='ON';
-  const rawType=filterMatch[2].toUpperCase();
-  if(rawType==='NONE')continue;
-  const type=EQ_TYPE_ALIASES[rawType];
-  if(!type){skipped++;continue;}
-  const rest=filterMatch[3];
-  const fcMatch=rest.match(/\bFc\s+([+-]?\d+(?:\.\d+)?)\s*(?:Hz)?\b/i);
-  if(!fcMatch){skipped++;continue;}
-  const frequencyHz=Number(fcMatch[1]);
-  const gainMatch=rest.match(/\bGain\s+([+-]?\d+(?:\.\d+)?)\s*(?:dB)?\b/i);
-  const gainDb=gainMatch?Number(gainMatch[1]):0;
-  const qMatch=rest.match(/\bQ\s+([+-]?\d+(?:\.\d+)?)\b/i);
-  const defaultQ=(type==='LS'||type==='HS'||type==='LP'||type==='HP')?0.707:1.41;
-  const q=qMatch?Number(qMatch[1]):defaultQ;
-  if(!Number.isFinite(frequencyHz)||!Number.isFinite(gainDb)||!Number.isFinite(q)){skipped++;continue;}
-  if(bands.length>=EQ_MAX_BANDS){skipped++;continue;}
-  bands.push({
-   enabled,
-   type,
-   frequencyHz:Math.min(23900,Math.max(10,frequencyHz)),
-   gainDb:Math.min(24,Math.max(-24,gainDb)),
-   q:Math.min(30,Math.max(0.1,q))
-  });
+  const preampMatch=line.match(/^Preamp\s*:(.*)$/i);
+  if(preampMatch){
+   if(hasChannelDirectives&&(activeScopes.length!==1||activeScopes[0]!=='Global')){
+    unsupportedDirectives.push(line);
+    continue;
+   }
+   const tokens=preampMatch[1].trim().split(/\s+/).filter(Boolean);
+   const parsedPreamp=parseNumericWithUnit(tokens,0,'dB');
+   if(!parsedPreamp||parsedPreamp.nextIndex!==tokens.length||parsedPreamp.value<-24||parsedPreamp.value>24){
+    unsupportedDirectives.push(line);
+    continue;
+   }
+   preampDb=parsedPreamp.value;
+   continue;
+  }
+  if(/^Filter\b/i.test(line)){
+   const filterMatch=line.match(/^Filter(?:\s+\d+)?\s*:\s*(ON|OFF)\s+([A-Za-z0-9]+)(?:\s+(.*))?$/i);
+   if(!filterMatch){skipped++;continue;}
+   const enabled=filterMatch[1].toUpperCase()==='ON';
+   const rawType=filterMatch[2].toUpperCase();
+   if(rawType==='NONE')continue;
+   const type=EQ_TYPE_ALIASES[rawType];
+   if(!type){skipped++;continue;}
+   const rest=(filterMatch[3]??'').trim();
+   if(!rest){skipped++;continue;}
+   const tokens=rest.split(/\s+/);
+   let frequencyHz=null;
+   let gainDb=null;
+   let q=null;
+   let invalid=false;
+   for(let i=0;i<tokens.length;){
+    const key=tokens[i].toLowerCase();
+    if(key==='fc'){
+     if(frequencyHz!==null){invalid=true;break;}
+     const parsed=parseNumericWithUnit(tokens,i+1,'Hz');
+     if(!parsed){invalid=true;break;}
+     frequencyHz=parsed.value;
+     i=parsed.nextIndex;
+    }else if(key==='gain'){
+     if(gainDb!==null){invalid=true;break;}
+     const parsed=parseNumericWithUnit(tokens,i+1,'dB');
+     if(!parsed){invalid=true;break;}
+     gainDb=parsed.value;
+     i=parsed.nextIndex;
+    }else if(key==='q'){
+     if(q!==null){invalid=true;break;}
+     if(i+1>=tokens.length){invalid=true;break;}
+     const parsedQ=parseStrictNumber(tokens[i+1]);
+     if(parsedQ===null){invalid=true;break;}
+     q=parsedQ;
+     i+=2;
+    }else{
+     invalid=true;break;
+    }
+   }
+   const defaultQ=(type==='LS'||type==='HS'||type==='LP'||type==='HP')?0.707:1.41;
+   const finalGain=gainDb===null?0:gainDb;
+   const finalQ=q===null?defaultQ:q;
+   if(invalid||frequencyHz===null||frequencyHz<10||frequencyHz>23900||finalGain<-24||finalGain>24||finalQ<0.1||finalQ>30){
+    skipped++;
+    continue;
+   }
+   const band={enabled,type,frequencyHz,gainDb:finalGain,q:finalQ};
+   if(!hasChannelDirectives){
+    if(bands.length>=EQ_MAX_BANDS){truncated++;continue;}
+    bands.push(band);
+   }else{
+    for(const scope of activeScopes){
+     const target=scope==='Global'?globalBands:(channelBands[scope]??=[]);
+     if(target.length>=EQ_MAX_BANDS){truncated++;continue;}
+     target.push({...band});
+    }
+   }
+   continue;
+  }
+  if(/^[A-Za-z][A-Za-z0-9_-]*\s*:/.test(line)){
+   unsupportedDirectives.push(line);
+  }
  }
- return {preampDb,bands,skipped};
+ return {preampDb,bands,hasChannelDirectives,globalBands,channelBands,skipped,truncated,unsupportedDirectives};
 }
 export const orders={olr:[0,1,2,3,4,5,6,7,8,9,10,11],'dvs-speakers':[0,2,1,5,4,7,6,3,10,8,9,11]};
 export function getPath(object,path){return path.split('.').reduce((value,key)=>value?.[key],object);}

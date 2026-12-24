@@ -165,6 +165,10 @@ Filter 8: ON AP Fc 400 Hz Q 1.0
 const parsedEq=parseEqFilterText(rewSample);
 assert.equal(parsedEq.preampDb,-3.5);
 assert.equal(parsedEq.bands.length,8);
+assert.equal(parsedEq.hasChannelDirectives,false);
+assert.equal(parsedEq.skipped,0);
+assert.equal(parsedEq.truncated,0);
+assert.deepEqual(parsedEq.unsupportedDirectives,[]);
 assert.deepEqual(parsedEq.bands[0],{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5});
 assert.deepEqual(parsedEq.bands[1],{enabled:true,type:'LS',frequencyHz:120,gainDb:2.5,q:0.71});
 assert.deepEqual(parsedEq.bands[2],{enabled:true,type:'HS',frequencyHz:8000,gainDb:-1.5,q:0.71});
@@ -173,6 +177,46 @@ assert.equal(parsedEq.bands[4].type,'LP');
 assert.equal(parsedEq.bands[5].type,'HP');
 assert.equal(parsedEq.bands[6].type,'NO');
 assert.equal(parsedEq.bands[7].type,'AP');
+// Regression: explicit Channel: directives must preserve per-channel scopes rather than flattening.
+const multiChannelSample='Channel: L\nFilter 1: ON PK Fc 200 Hz Gain -4 dB Q 1\nChannel: R\nFilter 2: ON PK Fc 400 Hz Gain 3 dB Q 1';
+const parsedMultiCh=parseEqFilterText(multiChannelSample);
+assert.equal(parsedMultiCh.hasChannelDirectives,true);
+assert.deepEqual(parsedMultiCh.bands,[]);
+assert.deepEqual(parsedMultiCh.globalBands,[]);
+assert.equal(parsedMultiCh.skipped,0);
+assert.equal(parsedMultiCh.truncated,0);
+assert.deepEqual(parsedMultiCh.unsupportedDirectives,[]);
+assert.deepEqual(parsedMultiCh.channelBands,{
+ L:[{enabled:true,type:'PK',frequencyHz:200,gainDb:-4,q:1}],
+ R:[{enabled:true,type:'PK',frequencyHz:400,gainDb:3,q:1}]
+});
+// Mixed global + multi-channel target (Channel: L R) + Channel: all.
+const mixedScopeSample='Preamp: -2 dB\nFilter 1: ON HP Fc 30 Hz Q 0.707\nChannel: L R\nFilter 2: ON PK Fc 100 Hz Gain -3 dB Q 2\nChannel: all\nFilter 3: ON HS Fc 10000 Hz Gain -1 dB Q 0.71';
+const parsedMixed=parseEqFilterText(mixedScopeSample);
+assert.equal(parsedMixed.hasChannelDirectives,true);
+assert.equal(parsedMixed.preampDb,-2);
+assert.equal(parsedMixed.globalBands.length,2);
+assert.equal(parsedMixed.channelBands.L.length,1);
+assert.equal(parsedMixed.channelBands.R.length,1);
+assert.equal(parsedMixed.skipped,0);
+assert.deepEqual(parsedMixed.unsupportedDirectives,[]);
+// Regression: malformed numeric tokens like 1,000 Hz must not truncate to 1 -> 10 Hz.
+const commaFreqSample='Filter 1: ON PK Fc 1,000 Hz Gain -4 dB Q 1\nFilter 2: ON PK Fc 500 Hz Gain -2,5 dB Q 1\nFilter 3: ON PK Fc 800 Hz Gain -1 dB Q 1.2.3\nFilter 4: ON PK Fc 250 Hz Gain -3 dB Q 2';
+const parsedComma=parseEqFilterText(commaFreqSample);
+assert.equal(parsedComma.bands.length,1);
+assert.equal(parsedComma.bands[0].frequencyHz,250);
+assert.equal(parsedComma.skipped,3);
+assert.equal(parsedComma.truncated,0);
+// Regression: unsupported directives and per-channel Preamp must be flagged, not silently ignored.
+const unsupportedSample='Include: other.txt\nChannel: L\nPreamp: -3 dB\nChannel: UNKNOWN_CH\nGraphicEQ: 25 0; 40 -2\nFilter 1: ON PK Fc 200 Hz Gain -2 dB Q 1';
+const parsedUnsupported=parseEqFilterText(unsupportedSample);
+assert.equal(parsedUnsupported.unsupportedDirectives.length,4);
+// Regression: filters exceeding EQ_MAX_BANDS (16) are reported as truncated separately from skipped.
+const overLimitLines=Array.from({length:18},(_,i)=>`Filter ${i+1}: ON PK Fc ${100+i*100} Hz Gain -1 dB Q 2`).join('\n');
+const parsedOverLimit=parseEqFilterText(overLimitLines);
+assert.equal(parsedOverLimit.bands.length,EQ_MAX_BANDS);
+assert.equal(parsedOverLimit.truncated,2);
+assert.equal(parsedOverLimit.skipped,0);
 const peakMag=evaluateEqMagnitudeDb([{enabled:true,type:'PK',frequencyHz:1000,gainDb:6,q:2}],1000,-3.5,48000);
 assert.ok(Math.abs(peakMag-2.5)<0.05,`Expected +2.5 dB at 1 kHz (+6 dB peak - 3.5 dB preamp), got ${peakMag}`);
 const flatMag=evaluateEqMagnitudeDb([{enabled:false,type:'PK',frequencyHz:1000,gainDb:12,q:2}],1000,0,48000);

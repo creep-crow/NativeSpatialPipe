@@ -1055,6 +1055,38 @@ try{
  assert.equal(playback.outputProcessing.eq.enabled,true,'Preset activation restores EQ enabled state');
  assert.equal(playback.outputProcessing.eq.preampDb,-3.5,'Preset activation restores EQ preampDb');
  assert.equal(playback.outputProcessing.eq.channelBands.L.length,2,'Preset activation restores per-channel EQ bands');
+ // Regression: explicit Channel: L / Channel: R import while on Global scope must preserve L and R scopes without clobbering Global.
+ eqScopeBtn('Global').listeners.click();
+ assert.equal(eqScopeBtn('Global').attrs['aria-pressed'],'true');
+ eqImport().files=[{text:async()=>'Channel: L\nFilter 1: ON PK Fc 200 Hz Gain -4 dB Q 1\nChannel: R\nFilter 2: ON PK Fc 400 Hz Gain 3 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false');
+ await element('saveApply').onclick();
+ assert.equal(playback.outputProcessing.eq.globalBands.length,1,'Global bands preserved when importing explicit L/R channel scopes');
+ assert.deepEqual(playback.outputProcessing.eq.channelBands.L,[{enabled:true,type:'PK',frequencyHz:200,gainDb:-4,q:1}]);
+ assert.deepEqual(playback.outputProcessing.eq.channelBands.R,[{enabled:true,type:'PK',frequencyHz:400,gainDb:3,q:1}]);
+ // Regression: unsupported directives and malformed numeric tokens reject before mutating existing EQ state.
+ const eqBeforeRejectedImport=structuredClone(playback.outputProcessing.eq);
+ eqImport().files=[{text:async()=>'Include: extra.txt\nFilter 1: ON PK Fc 250 Hz Gain -2 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'true','Unsupported directive is rejected');
+ eqImport().files=[{text:async()=>'Filter 1: ON PK Fc 1,000 Hz Gain -4 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'true','Malformed 1,000 Hz token is rejected without becoming 10 Hz');
+ assert.ok(element('result').textContent.includes('1'),'Rejected malformed import reports skipped count');
+ // Confirm existing EQ settings were not mutated by either rejected import.
+ assert.equal(element('dirtyState').dataset.tone,'live','Rejected imports do not mark form dirty');
+ assert.deepEqual(playback.outputProcessing.eq,eqBeforeRejectedImport);
+ // Regression: partial import with skipped and truncated filters reports both counts.
+ eqScopeBtn('Global').listeners.click();
+ const partialWithOverflow=[
+  'Filter 1: ON PK Fc 1,000 Hz Gain -4 dB Q 1',
+  ...Array.from({length:18},(_,i)=>`Filter ${i+2}: ON PK Fc ${100+i*100} Hz Gain -1 dB Q 2`)
+ ].join('\n');
+ eqImport().files=[{text:async()=>partialWithOverflow}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false');
+ assert.ok(element('result').textContent.includes('1 skipped')&&element('result').textContent.includes('2 truncated'),`Expected skipped and truncated counts in result: ${element('result').textContent}`);
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 

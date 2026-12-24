@@ -1586,8 +1586,28 @@ function renderParametricEq(channelLabels){
   try{
    const text=typeof file.text==='function'?await file.text():String(file.content??'');
    const parsed=parseEqFilterText(text);
-   if(parsed.bands.length===0&&parsed.preampDb===null){
-    message(t('config.eq.importEmpty'),true);
+   if(parsed.unsupportedDirectives.length>0){
+    message(t('config.eq.importUnsupported',{directives:parsed.unsupportedDirectives.join(', ')}),true);
+    return;
+   }
+   const importedChannelKeys=Object.keys(parsed.channelBands);
+   if(parsed.hasChannelDirectives){
+    const unknownChannels=importedChannelKeys.filter(ch=>!channelLabels.includes(ch));
+    if(unknownChannels.length>0){
+     message(t('config.eq.importUnknownChannel',{channels:unknownChannels.join(', ')}),true);
+     return;
+    }
+   }
+   const importedCount=parsed.hasChannelDirectives
+    ?parsed.globalBands.length+importedChannelKeys.reduce((sum,ch)=>sum+parsed.channelBands[ch].length,0)
+    :parsed.bands.length;
+   if(importedCount===0&&parsed.preampDb===null){
+    message(
+     parsed.skipped>0
+      ?t('config.eq.importEmptySkipped',{skipped:parsed.skipped})
+      :t('config.eq.importEmpty'),
+     true
+    );
     return;
    }
    const state=ensureEqState();
@@ -1597,17 +1617,44 @@ function renderParametricEq(channelLabels){
     state.preampDb=parsed.preampDb;
     preampInput.value=String(parsed.preampDb);
    }
-   if(parsed.bands.length>0){
+   let scopeSummary=scopeDisplayLabel(eqScope);
+   let scopeSwitched=false;
+   if(parsed.hasChannelDirectives){
+    const touchedScopes=[];
+    if(parsed.globalBands.length>0){
+     state.globalBands=parsed.globalBands;
+     touchedScopes.push('Global');
+    }
+    for(const ch of importedChannelKeys){
+     if(parsed.channelBands[ch].length>0){
+      state.channelBands[ch]=parsed.channelBands[ch];
+      touchedScopes.push(ch);
+     }
+    }
+    if(touchedScopes.length>0){
+     scopeSummary=touchedScopes.map(scopeDisplayLabel).join(', ');
+     if(!touchedScopes.includes(eqScope)){
+      eqScope=touchedScopes[0];
+      scopeSwitched=true;
+     }
+    }
+   }else if(parsed.bands.length>0){
     if(eqScope==='Global')state.globalBands=parsed.bands;
     else state.channelBands[eqScope]=parsed.bands;
    }
-   renderBandTable();markDirty();updateActionButtons();
-   message(
-    parsed.preampDb!==null
-     ?t('config.eq.importedWithPreamp',{count:parsed.bands.length,preamp:parsed.preampDb,scope:scopeDisplayLabel(eqScope)})
-     :t('config.eq.imported',{count:parsed.bands.length,scope:scopeDisplayLabel(eqScope)}),
-    false
-   );
+   if(scopeSwitched)render();
+   else renderBandTable();
+   markDirty();updateActionButtons();
+   const warningParts=[];
+   if(parsed.skipped>0)warningParts.push(t('config.eq.importSkippedNote',{count:parsed.skipped}));
+   if(parsed.truncated>0)warningParts.push(t('config.eq.importTruncatedNote',{count:parsed.truncated}));
+   const suffix=warningParts.length>0
+    ?t('config.eq.importWarningsSuffix',{details:warningParts.join(t('config.eq.importListSeparator'))})
+    :'';
+   const baseMsg=parsed.preampDb!==null
+    ?t('config.eq.importedWithPreamp',{count:importedCount,preamp:parsed.preampDb,scope:scopeSummary})
+    :t('config.eq.imported',{count:importedCount,scope:scopeSummary});
+   message(baseMsg+suffix,false);
   }catch(error){
    applyValidationError(error);
   }
