@@ -1273,6 +1273,34 @@ function renderParametricEq(channelLabels){
  scopeStrip.setAttribute('role','group');
  scopeStrip.setAttribute('aria-label',t('config.eq.scopeAria'));
  const scopes=['Global',...channelLabels];
+ const scopePills=[];
+ function syncScopePills(){
+  for(const pill of scopePills){
+   pill.setAttribute('aria-pressed',String(eqScope===pill.dataset.eqScope));
+  }
+ }
+ function validateActiveEqBandFields(){
+  const bandInputs=Array.from(tableWrap.querySelectorAll('input')).filter(item=>Boolean(item.dataset?.eqField));
+  const bandErrors=[];
+  for(const input of bandInputs){
+   if(input.disabled)continue;
+   try{
+    numeric(input.value,false);
+   }catch(error){
+    error.field=input.dataset.eqField;
+    bandErrors.push(error);
+   }
+  }
+  if(bandErrors.length===0)return true;
+  const first=bandErrors[0];
+  const invalidFields=bandErrors.map(e=>e.field);
+  if(!preampInput.disabled){
+   try{numeric(preampInput.value,false);}catch{invalidFields.push(preampInput.dataset.eqField);}
+  }
+  first.invalidFields=invalidFields;
+  applyValidationError(first);
+  return false;
+ }
  for(const scope of scopes){
   const pill=document.createElement('button');
   pill.type='button';
@@ -1281,9 +1309,13 @@ function renderParametricEq(channelLabels){
   pill.setAttribute('aria-pressed',String(eqScope===scope));
   pill.textContent=scopeDisplayLabel(scope);
   pill.addEventListener('click',()=>{
+   if(scope===eqScope)return;
+   if(!validateActiveEqBandFields())return;
    eqScope=scope;
-   render();
+   syncScopePills();
+   renderBandTable();
   });
+  scopePills.push(pill);
   scopeStrip.append(pill);
  }
  eqBody.append(scopeStrip);
@@ -1604,6 +1636,7 @@ function renderParametricEq(channelLabels){
  preampInput.addEventListener('change',()=>{updateActionButtons();});
 
  addBtn.addEventListener('click',()=>{
+  if(!validateActiveEqBandFields())return;
   const state=ensureEqState();
   const list=getEqBandsForScope(state,eqScope,true);
   if(list.length>=EQ_MAX_BANDS){
@@ -1647,40 +1680,41 @@ function renderParametricEq(channelLabels){
     );
     return;
    }
+   const touchedScopes=[];
+   if(parsed.hasChannelDirectives){
+    if(parsed.globalBands.length>0)touchedScopes.push('Global');
+    for(const ch of importedChannelKeys){
+     if(parsed.channelBands[ch].length>0)touchedScopes.push(ch);
+    }
+   }
+   const willSwitchScope=parsed.hasChannelDirectives&&touchedScopes.length>0&&!touchedScopes.includes(eqScope);
+   if(willSwitchScope&&!validateActiveEqBandFields())return;
    const state=ensureEqState();
    state.enabled=true;
    toggleBtn.setAttribute('aria-checked','true');
    if(parsed.preampDb!==null){
     state.preampDb=parsed.preampDb;
     preampInput.value=String(parsed.preampDb);
+    clearFieldError(preampInput);
    }
    let scopeSummary=scopeDisplayLabel(eqScope);
-   let scopeSwitched=false;
    if(parsed.hasChannelDirectives){
-    const touchedScopes=[];
-    if(parsed.globalBands.length>0){
-     state.globalBands=parsed.globalBands;
-     touchedScopes.push('Global');
-    }
+    if(parsed.globalBands.length>0)state.globalBands=parsed.globalBands;
     for(const ch of importedChannelKeys){
-     if(parsed.channelBands[ch].length>0){
-      state.channelBands[ch]=parsed.channelBands[ch];
-      touchedScopes.push(ch);
-     }
+     if(parsed.channelBands[ch].length>0)state.channelBands[ch]=parsed.channelBands[ch];
     }
     if(touchedScopes.length>0){
      scopeSummary=touchedScopes.map(scopeDisplayLabel).join(', ');
-     if(!touchedScopes.includes(eqScope)){
+     if(willSwitchScope){
       eqScope=touchedScopes[0];
-      scopeSwitched=true;
+      syncScopePills();
      }
     }
    }else if(parsed.bands.length>0){
     if(eqScope==='Global')state.globalBands=parsed.bands;
     else state.channelBands[eqScope]=parsed.bands;
    }
-   if(scopeSwitched)render();
-   else renderBandTable();
+   renderBandTable();
    markDirty();updateActionButtons();
    const warningParts=[];
    if(parsed.skipped>0)warningParts.push(t('config.eq.importSkippedNote',{count:parsed.skipped}));

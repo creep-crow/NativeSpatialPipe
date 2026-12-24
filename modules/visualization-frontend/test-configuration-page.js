@@ -1221,6 +1221,71 @@ try{
  const [lastX,lastY]=lastCoord.split(',').map(Number);
  assert.equal(lastX,900,'Last curve point is at 20 kHz right edge (x=900)');
  assert.equal(lastY,212,'20 kHz magnitude for 15 kHz LP Q=0.7 on 96 kHz ASIO device plots at 48 kHz DSP rate (-16.01 dB clamped to y=212, not 96 kHz y~161.5)');
+ // Regression: manual and automatic EQ scope switches must preserve unsaved form drafts (e.g. master) and block leaving a scope with a blank EQ field instead of silently reverting it.
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[],channelBands:{L:[{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5}]}}}
+ };
+ currentRevision='eq-scope-draft-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true');
+ // Path 1: edit master to 0.734, fire input + change, then manually switch scope L -> R.
+ input('master').value='0.734';
+ input('master').listeners.input();
+ input('master').listeners.change();
+ eqScopeBtn('R').listeners.click();
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Manual scope switch activates R');
+ assert.equal(input('master').value,'0.734','Manual EQ scope switch preserves unsaved master draft');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.734,'Save after manual EQ scope switch writes 0.734 instead of reverting to 1');
+ // Path 2: reset master to 1 on server, edit master to 0.734, then import Channel: R while on L (automatic scope switch).
+ playback.master=1;
+ currentRevision='eq-scope-auto-import-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ eqScopeBtn('L').listeners.click();
+ input('master').value='0.734';
+ input('master').listeners.input();
+ input('master').listeners.change();
+ eqImport().files=[{text:async()=>'Channel: R\nFilter 1: ON PK Fc 400 Hz Gain 3 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false');
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Automatic Channel: R import switches active scope to R');
+ assert.equal(input('master').value,'0.734','Automatic EQ scope switch on import preserves unsaved master draft');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.734,'Save after automatic Channel: R import writes 0.734 instead of reverting to 1');
+ assert.deepEqual(playback.outputProcessing.eq.channelBands.R,[{enabled:true,type:'PK',frequencyHz:400,gainDb:3,q:1}]);
+ // Path 3: blank EQ band field on R must not silently revert to 400 when attempting R -> L (manual or automatic import).
+ const rFreqInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
+ assert.equal(rFreqInputs.length,1);
+ assert.equal(rFreqInputs[0].value,'400');
+ rFreqInputs[0].value='';
+ rFreqInputs[0].listeners.input();
+ assert.equal(rFreqInputs[0].attrs['aria-invalid'],'true');
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Manual R -> L is blocked while R has a blank EQ field');
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'false');
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz')[0].value,'','Blank EQ field on R is preserved instead of reverting to 400');
+ // Automatic import targeting L while R has a blank field is also blocked before mutating L.
+ eqImport().files=[{text:async()=>'Channel: L\nFilter 1: ON PK Fc 250 Hz Gain -2 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Automatic Channel: L import does not leave R while R has a blank EQ field');
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz')[0].value,'');
+ assert.equal(playback.outputProcessing.eq.channelBands.L[0].frequencyHz,63);
+ // Restoring a valid value on R allows switching R -> L cleanly.
+ rFreqInputs[0].value='420';
+ rFreqInputs[0].listeners.input();
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true','R -> L succeeds after restoring valid frequency on R');
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz')[0].value,'63');
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 
