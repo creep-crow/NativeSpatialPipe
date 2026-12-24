@@ -3479,7 +3479,7 @@
       "path": "modules/media-foundation/decoder/src/lib.rs",
       "sourcePath": "modules/media-foundation/decoder/src/lib.rs",
       "sourceSha256": "859583640cf709dfbf69a814968998dac90cbb02b279c2db30861cc8a42440da",
-      "sha256": "74a64fbc6bde15146b9ea3c2e1e6ce3231e5d7c03d12b70e4bc00a491d0076e5"
+      "sha256": "b9e6a15c66f26a2ba1b5647b85cdbaf232f7df5cd34329540caf258b9319620f"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/ORIGINS.json",
@@ -3503,13 +3503,13 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-common/src/family.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-common/src/family.rs",
       "sourceSha256": "e7b85228c174d55e2dcd6e5e7d41be942d0d309cb4207372d80da7f9c74a6b16",
-      "sha256": "e7b85228c174d55e2dcd6e5e7d41be942d0d309cb4207372d80da7f9c74a6b16"
+      "sha256": "fe883735fbf7e3c8f69fee0b36fb1d4d17c2e9d29b999fd8abce8e04bd37acfd"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-common/src/frame_builders.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-common/src/frame_builders.rs",
       "sourceSha256": "282841cc9e734bc9be5a1de7c62163f488db9c987a6bf7b32f3afc845349a4e1",
-      "sha256": "282841cc9e734bc9be5a1de7c62163f488db9c987a6bf7b32f3afc845349a4e1"
+      "sha256": "93db9aa9744fbc1408e855d0858d8f87bc8fb4a055e24cfc04fc0839c9f162a4"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-common/src/lib.rs",
@@ -3569,13 +3569,13 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/dolby.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/dolby.rs",
       "sourceSha256": "39ab0c32e42b4f82fed97684112f0bd3e71dcb9276248de7ae2e432bda7129db",
-      "sha256": "ce9671aaa6f3dc34bc4c0808695117443ffcfa9f90979ac9d5de69a5ee150c37"
+      "sha256": "d39914032d2efafb43f212b54abad994d4e0d05a24e47c790e33eb6716080414"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourceSha256": "773e6834e20360f2be031b3d5ee61ccb5612214b9fa3eec7950284344e19136c",
-      "sha256": "91a21f05725218abfa8a77e25f0bde8e2a35a0380c951e02cdafac0eda1d9946"
+      "sha256": "bcbe5b31efc0079c60b717abf925261f10851dd0210d12df210e69e89f5a1485"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_spdif.rs",
@@ -3623,7 +3623,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/truehd_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/truehd_pipeline.rs",
       "sourceSha256": "df2e73197caae3319b73f1c95cdea3c7b624ef357aa925a4d273857e82f162a2",
-      "sha256": "5f08eca9d409cef0cbf5d592f0b3cfe9e2ed6c7611b06fc960233dedb7f5992c"
+      "sha256": "55177abba4314221bdf1ccca94e48554c37b77390b9c80011db2b504fe34e4f0"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge_api/Cargo.toml",
@@ -3647,7 +3647,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge_api/src/lib.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge_api/src/lib.rs",
       "sourceSha256": "9debdc0f19cd9ff5c6bf0e9ef8872d52b8396dc9e387414de4675a4451d6f213",
-      "sha256": "9debdc0f19cd9ff5c6bf0e9ef8872d52b8396dc9e387414de4675a4451d6f213"
+      "sha256": "8267dd7442703686ceb885b76f167819b89cda25b04b30ea94365bbd89f8fc08"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/Cargo.toml",
@@ -3953,7 +3953,7 @@
       "path": "modules/media-foundation/include/nsp_decoder.h",
       "sourcePath": "modules/media-foundation/include/nsp_decoder.h",
       "sourceSha256": "abc9224c8136f78436cb2b7f2966bb12133d7b9c103f38217ef90e637d5b88a0",
-      "sha256": "d68002949eb87aa8ac468668779dbe5cfba9cfd1a8bf3f8ba2c6d7ff3fc7415e"
+      "sha256": "388ad5d8d0a1e6161ac8c2e41018cc954ad9a4fd796ad2b36220a45d1b7253dc"
     },
     {
       "path": "modules/media-foundation/include/nsp_spatial_control.h",
@@ -3977,7 +3977,7 @@
       "path": "modules/media-foundation/src/decoder.h",
       "sourcePath": "modules/media-foundation/src/decoder.h",
       "sourceSha256": "ecdb3a791bc7a6722b6d11c1474566f119f738e9d094790afa0734a0c541d587",
-      "sha256": "5c718979af020c815ddb30eb2cc9c350944f9eaee0bcc17ed34097af837d1b2f"
+      "sha256": "c59e7b014ed90b5b6ad7654cf34a27107853c430b73fab8de67da02dbc5be140"
     },
     {
       "path": "modules/media-foundation/src/drc_config.h",
@@ -4001,7 +4001,7 @@
       "path": "modules/media-foundation/src/mixer_test.cpp",
       "sourcePath": "modules/media-foundation/src/mixer_test.cpp",
       "sourceSha256": "40f4a6a7ff4bc76cd71eb4944342ecb134ddf40272c106637f023d91666a67e6",
-      "sha256": "fa2f6be672ce593a332cf51775fd045954f9cffd00cf15a3e24776015891e2f5"
+      "sha256": "4791fe32aa44ed4f4571d1e960392497d27f2cfbc1acddf645c1d7a2a37e455b"
     },
     {
       "path": "modules/media-foundation/src/progress_signal.h",
@@ -4049,19 +4049,19 @@
       "path": "modules/media-foundation/src/spatial_mixer.h",
       "sourcePath": "modules/media-foundation/src/spatial_mixer.h",
       "sourceSha256": "c061fdaa42fb9c931b266ddc020f619ac87e49e97c2abfab41542d10ce6dba0c",
-      "sha256": "49cb6e0ea79ab48f09b41a00720f58bfc28e7068491ba7c3eef1a2ce8870bebf"
+      "sha256": "17ea46b12ec214560bcdb5f10c27e54883c67cf0a824d126c03b503e1ec07770"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit.h",
       "sourceSha256": "f0c9afb330353ae31a3d505b4363a6cbba02ac08ecaaa31db550cd5c7915e82c",
-      "sha256": "cb411ee900aef40b648a419408f7b2be43418178bd9a778c3078291cbb2a78e8"
+      "sha256": "801826b1abc219a26f77d5083f4133ef3f2bbe99f323f7585a655f6cf73b5529"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit_run.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit_run.h",
       "sourceSha256": "6d0d6ee8724c4145e8ccfc7cb2e7ac82d372528b16c77f99500a860cbdd4f9fa",
-      "sha256": "b462b8823f179e36b1442cd25f002ef5c7ac9dfc6dcbf55f34d3addbceafff7f"
+      "sha256": "2b931148e99a636619dce52fe48a2922075cae841d4b5c3fc0a8a4c2d7114224"
     },
     {
       "path": "modules/media-foundation/src/spatial_test.cpp",

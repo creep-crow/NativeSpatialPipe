@@ -48,6 +48,8 @@ struct Decoder {
   decltype(&nsp_frame_start) frameStart = nullptr;
   decltype(&nsp_decoder_front_loudness) frontLoudness = nullptr;
   decltype(&nsp_frame_loudness) frameLoudness = nullptr;
+  decltype(&nsp_decoder_front_drc_events) frontDrcEvents = nullptr;
+  decltype(&nsp_frame_drc_events) frameDrcEvents = nullptr;
   decltype(&nsp_decoder_set_drc_mode) setDrcMode = nullptr;
   ~Decoder() {
     close();
@@ -91,6 +93,10 @@ struct Decoder {
           GetProcAddress(dll, "nsp_decoder_front_loudness"));
       frameLoudness = reinterpret_cast<decltype(frameLoudness)>(
           GetProcAddress(dll, "nsp_frame_loudness"));
+      frontDrcEvents = reinterpret_cast<decltype(frontDrcEvents)>(
+          GetProcAddress(dll, "nsp_decoder_front_drc_events"));
+      frameDrcEvents = reinterpret_cast<decltype(frameDrcEvents)>(
+          GetProcAddress(dll, "nsp_frame_drc_events"));
       setDrcMode = reinterpret_cast<decltype(setDrcMode)>(
           GetProcAddress(dll, "nsp_decoder_set_drc_mode"));
     }
