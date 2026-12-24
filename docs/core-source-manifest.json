@@ -1090,7 +1090,7 @@
       "path": "modules/croksor/src/dsp/joint.rs",
       "sourcePath": "modules/croksor/src/dsp/joint.rs",
       "sourceSha256": "701c0a0b4da2c7a42cbc97e09ddd6185170dbbdec7ae980050a3498ca04aad6b",
-      "sha256": "1c06c5bbee1864e7c9ca9c8d19e9f96321488e1bccba13b9f27e4abfee8552d9"
+      "sha256": "5dce4bd7d98514591a00d9a55fd4eaecc2632843ff0f3dcf085b925082b9a841"
     },
     {
       "path": "modules/croksor/src/dsp/limiter_control.rs",
@@ -1132,7 +1132,7 @@
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "a6fd352256a2895abd67866c52edd020d0747c8a4dd19bf3b6ae31a63b5aeed0"
+      "sha256": "8152d30b98044bb8b5afaae01dd60fa1059b05ae39ce0ed0ac1a0f1c68662082"
     },
     {
       "path": "modules/croksor/src/lib.rs",
