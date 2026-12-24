@@ -204,6 +204,33 @@ struct Flow {
     generation: u64,
 }
 
+/// Piecewise-linear resampling span within a packet.
+/// For frame `k` in `0..frames`, the source position is evaluated as
+/// `base_pos + ((base_offset + k) as f64) * step` so sub-spans sliced from a
+/// shared timeline segment produce bit-identical `f64` positions across flows
+/// with different packet sizes.
+#[derive(Debug, Clone, Copy)]
+pub struct ResampleSpan {
+    pub base_pos: f64,
+    pub base_offset: usize,
+    pub step: f64,
+    pub frames: usize,
+}
+
+#[inline]
+fn is_unity_integer_span(span: ResampleSpan) -> bool {
+    (span.step - 1.0).abs() == 0.0 && span.base_pos >= 0.0 && span.base_pos.fract() == 0.0
+}
+
+#[inline]
+fn quantize_s24(sample: f32) -> [u8; 3] {
+    let value = ((sample as f64).clamp(-1.0, 1.0) * 8_388_608.0)
+        .round()
+        .clamp(-8_388_608.0, 8_388_607.0) as i32;
+    let be = value.to_be_bytes();
+    [be[1], be[2], be[3]]
+}
+
 /// A prepared payload does not advance consumption. Commit only after a full
 /// successful datagram send. Failed sends can retry while retaining the blocks.
 #[derive(Debug, Clone, Copy)]
@@ -446,34 +473,82 @@ impl Source {
         payload: &mut [u8],
         pad_tail: bool,
     ) -> Result<Prepared, Error> {
+        self.prepare_s24_resampled_spans(
+            index,
+            &[ResampleSpan {
+                base_pos: start_pos,
+                base_offset: 0,
+                step,
+                frames,
+            }],
+            mapping,
+            payload,
+            pad_tail,
+        )
+    }
+
+    /// Retry-safe piecewise-linear resampled S24 preparation across one or more
+    /// contiguous `ResampleSpan`s. Delegates to `prepare` when every span is
+    /// unity-rate integer-aligned starting at `flow.cursor`.
+    pub fn prepare_s24_resampled_spans(
+        &self,
+        index: usize,
+        spans: &[ResampleSpan],
+        mapping: &[Option<usize>],
+        payload: &mut [u8],
+        pad_tail: bool,
+    ) -> Result<Prepared, Error> {
         let flow = self
             .flows
             .get(index)
             .copied()
             .flatten()
             .ok_or(Error::InvalidFlow)?;
-        if (step - 1.0).abs() == 0.0
-            && start_pos >= 0.0
-            && start_pos.fract() == 0.0
-            && start_pos as u64 == flow.cursor
-        {
-            return self.prepare(index, frames, mapping, payload, pad_tail);
+        if spans.is_empty() {
+            return Err(Error::InvalidPacket);
+        }
+        let mut total_frames = 0usize;
+        let mut all_unity_at_cursor = true;
+        let mut expected_cursor = flow.cursor;
+        for &span in spans {
+            if span.frames == 0
+                || !span.base_pos.is_finite()
+                || !span.step.is_finite()
+                || span.base_pos < 0.0
+                || span.step <= 0.0
+            {
+                return Err(Error::InvalidPacket);
+            }
+            total_frames = total_frames
+                .checked_add(span.frames)
+                .ok_or(Error::InvalidPacket)?;
+            if all_unity_at_cursor {
+                if !is_unity_integer_span(span) {
+                    all_unity_at_cursor = false;
+                } else if let Some(start_frame) =
+                    (span.base_pos as u64).checked_add(span.base_offset as u64)
+                    && start_frame == expected_cursor
+                {
+                    expected_cursor = expected_cursor.saturating_add(span.frames as u64);
+                } else {
+                    all_unity_at_cursor = false;
+                }
+            }
+        }
+        if all_unity_at_cursor {
+            return self.prepare(index, total_frames, mapping, payload, pad_tail);
         }
         if self.closed {
             return Err(Error::Closed);
         }
-        if !(2..=256).contains(&frames)
+        if !(2..=256).contains(&total_frames)
             || mapping.is_empty()
             || mapping.len() > MAX_CHANNELS_PER_FLOW
             || mapping.iter().flatten().any(|&c| c >= self.channels)
-            || !start_pos.is_finite()
-            || !step.is_finite()
-            || start_pos < 0.0
-            || step <= 0.0
         {
             return Err(Error::InvalidPacket);
         }
-        let bytes = frames * mapping.len() * 3;
+        let bytes = total_frames * mapping.len() * 3;
         if payload.len() < bytes {
             return Err(Error::InvalidPacket);
         }
@@ -481,36 +556,53 @@ impl Source {
             return Err(Error::SourceUnavailable);
         }
         let oldest = self.oldest_frame();
-        let first_idx = start_pos.floor() as u64;
-        if first_idx < oldest || first_idx >= self.next_frame {
-            return Err(Error::SourceUnavailable);
-        }
         let max_valid_frame = self.next_frame - 1;
         let mut valid_frames = 0usize;
-        for k in 0..frames {
-            let pos = start_pos + (k as f64) * step;
-            let idx = pos.floor() as u64;
-            if idx >= self.next_frame {
-                break;
+        let mut min_tap = u64::MAX;
+        let mut max_tap = 0u64;
+        'bounds: for &span in spans {
+            let unity = is_unity_integer_span(span);
+            let base_frame = if unity { span.base_pos as u64 } else { 0 };
+            for k in 0..span.frames {
+                let idx = if unity {
+                    base_frame
+                        .checked_add((span.base_offset + k) as u64)
+                        .ok_or(Error::InvalidPacket)?
+                } else {
+                    let pos = span.base_pos + ((span.base_offset + k) as f64) * span.step;
+                    pos.floor() as u64
+                };
+                if idx < oldest {
+                    return Err(Error::SourceUnavailable);
+                }
+                if idx >= self.next_frame {
+                    break 'bounds;
+                }
+                if !unity
+                    && !(pad_tail && self.finished)
+                    && idx.saturating_add(SINC_HALF_WIDTH as u64) >= self.next_frame
+                {
+                    return Err(Error::SourceUnavailable);
+                }
+                if unity {
+                    min_tap = min_tap.min(idx);
+                    max_tap = max_tap.max(idx);
+                } else {
+                    min_tap = min_tap.min(idx.saturating_sub((SINC_HALF_WIDTH - 1) as u64));
+                    max_tap = max_tap.max(
+                        idx.saturating_add(SINC_HALF_WIDTH as u64)
+                            .min(max_valid_frame),
+                    );
+                }
+                valid_frames += 1;
             }
-            if !(pad_tail && self.finished)
-                && idx.saturating_add(SINC_HALF_WIDTH as u64) >= self.next_frame
-            {
-                return Err(Error::SourceUnavailable);
-            }
-            valid_frames += 1;
         }
-        if valid_frames == 0 || (!(pad_tail && self.finished) && valid_frames < frames) {
+        if valid_frames == 0 || (!(pad_tail && self.finished) && valid_frames < total_frames) {
             return Err(Error::SourceUnavailable);
         }
         // Validate every source and history tap before touching the destination.
-        let last_pos = start_pos + ((valid_frames - 1) as f64) * step;
-        let last_idx = (last_pos.floor() as u64)
-            .saturating_add(SINC_HALF_WIDTH as u64)
-            .min(max_valid_frame);
-        let tap_start = first_idx.saturating_sub((SINC_HALF_WIDTH - 1) as u64);
-        if tap_start < oldest {
-            for frame in tap_start..oldest {
+        if min_tap < oldest {
+            for frame in min_tap..oldest {
                 if let Some(hist_frame) = self.history_frame(frame) {
                     for &channel in mapping.iter().flatten() {
                         if !hist_frame[channel].is_finite() {
@@ -520,9 +612,9 @@ impl Source {
                 }
             }
         }
-        let check_start = tap_start.max(oldest);
+        let check_start = min_tap.max(oldest);
         let mut hint = 0usize;
-        for frame in check_start..=last_idx {
+        for frame in check_start..=max_tap {
             let (b, offset) = self.find_hint(frame, &mut hint)?;
             for &channel in mapping.iter().flatten() {
                 if !b.data[offset * self.channels + channel].is_finite() {
@@ -536,53 +628,111 @@ impl Source {
         let mut output = 0;
         let mut block_hint = 0usize;
         let history_start = self.reclaimed_end.saturating_sub(self.reclaimed_len as u64);
-        for k in 0..valid_frames {
-            let pos = start_pos + (k as f64) * step;
-            let i = pos.floor() as u64;
-            let t = pos - (i as f64);
+        let mut remaining_valid = valid_frames;
+        for &span in spans {
+            if remaining_valid == 0 {
+                break;
+            }
+            let span_valid = span.frames.min(remaining_valid);
+            remaining_valid -= span_valid;
+            if is_unity_integer_span(span) {
+                let base_frame = span.base_pos as u64;
+                for k in 0..span_valid {
+                    let frame = base_frame + ((span.base_offset + k) as u64);
+                    if block_hint >= self.blocks.len() || self.blocks[block_hint].first > frame {
+                        block_hint = 0;
+                    }
+                    let (block, offset) = self.find_hint(frame, &mut block_hint)?;
+                    for &channel in mapping {
+                        let sample =
+                            channel.map_or(0.0, |c| block.data[offset * self.channels + c]);
+                        payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
+                        output += 3;
+                    }
+                }
+                continue;
+            }
+            for k in 0..span_valid {
+                let pos = span.base_pos + ((span.base_offset + k) as f64) * span.step;
+                let i = pos.floor() as u64;
+                let t = pos - (i as f64);
 
-            let phase_pos = t * (SINC_PHASES as f64);
-            let p_idx = phase_pos as usize;
-            let (row0, row1, alpha) = if p_idx >= SINC_PHASES {
-                (&table[SINC_PHASES], None, 0.0f32)
-            } else {
-                let a = phase_pos - (p_idx as f64);
-                if a <= 1e-7 {
-                    (&table[p_idx], None, 0.0f32)
-                } else if a >= 1.0 - 1e-7 {
-                    (&table[p_idx + 1], None, 0.0f32)
+                let phase_pos = t * (SINC_PHASES as f64);
+                let p_idx = phase_pos as usize;
+                let (row0, row1, alpha) = if p_idx >= SINC_PHASES {
+                    (&table[SINC_PHASES], None, 0.0f32)
                 } else {
-                    (&table[p_idx], Some(&table[p_idx + 1]), a as f32)
-                }
-            };
+                    let a = phase_pos - (p_idx as f64);
+                    if a <= 1e-7 {
+                        (&table[p_idx], None, 0.0f32)
+                    } else if a >= 1.0 - 1e-7 {
+                        (&table[p_idx + 1], None, 0.0f32)
+                    } else {
+                        (&table[p_idx], Some(&table[p_idx + 1]), a as f32)
+                    }
+                };
 
-            let mut acc = [0.0f32; MAX_CHANNELS_PER_FLOW];
-            let first_frame = i.saturating_sub((SINC_HALF_WIDTH - 1) as u64);
-            let mut tap = if i < (SINC_HALF_WIDTH - 1) as u64 {
-                ((SINC_HALF_WIDTH - 1) as u64 - i) as usize
-            } else {
-                0
-            };
-            let end_frame = i
-                .saturating_add(SINC_HALF_WIDTH as u64 + 1)
-                .min(self.next_frame);
-            let mut frame = first_frame;
+                let mut acc = [0.0f32; MAX_CHANNELS_PER_FLOW];
+                let first_frame = i.saturating_sub((SINC_HALF_WIDTH - 1) as u64);
+                let mut tap = if i < (SINC_HALF_WIDTH - 1) as u64 {
+                    ((SINC_HALF_WIDTH - 1) as u64 - i) as usize
+                } else {
+                    0
+                };
+                let end_frame = i
+                    .saturating_add(SINC_HALF_WIDTH as u64 + 1)
+                    .min(self.next_frame);
+                let mut frame = first_frame;
 
-            if frame < oldest {
-                let hist_limit = end_frame.min(oldest);
-                if frame < history_start {
-                    let skip = (hist_limit.min(history_start) - frame) as usize;
-                    frame += skip as u64;
-                    tap += skip;
+                if frame < oldest {
+                    let hist_limit = end_frame.min(oldest);
+                    if frame < history_start {
+                        let skip = (hist_limit.min(history_start) - frame) as usize;
+                        frame += skip as u64;
+                        tap += skip;
+                    }
+                    let avail_end = hist_limit.min(self.reclaimed_end);
+                    while frame < avail_end {
+                        let slot = (frame as usize) % SINC_HALF_WIDTH;
+                        let contiguous = ((avail_end - frame) as usize).min(SINC_HALF_WIDTH - slot);
+                        let data_start = slot * self.channels;
+                        let data_end = (slot + contiguous) * self.channels;
+                        accumulate_span(
+                            &self.reclaimed_history[data_start..data_end],
+                            self.channels,
+                            &plan,
+                            row0,
+                            row1,
+                            alpha,
+                            tap,
+                            contiguous,
+                            &mut acc,
+                        );
+                        frame += contiguous as u64;
+                        tap += contiguous;
+                    }
+                    if frame < hist_limit {
+                        let skip = (hist_limit - frame) as usize;
+                        frame += skip as u64;
+                        tap += skip;
+                    }
                 }
-                let avail_end = hist_limit.min(self.reclaimed_end);
-                while frame < avail_end {
-                    let slot = (frame as usize) % SINC_HALF_WIDTH;
-                    let contiguous = ((avail_end - frame) as usize).min(SINC_HALF_WIDTH - slot);
-                    let data_start = slot * self.channels;
-                    let data_end = (slot + contiguous) * self.channels;
+
+                if block_hint >= self.blocks.len() || self.blocks[block_hint].first > frame {
+                    block_hint = 0;
+                }
+                while block_hint < self.blocks.len() && self.blocks[block_hint].end <= frame {
+                    block_hint += 1;
+                }
+                let mut b_idx = block_hint;
+                while frame < end_frame {
+                    let stored = self.blocks.get(b_idx).ok_or(Error::SourceUnavailable)?;
+                    let offset = (frame - stored.first) as usize;
+                    let contiguous = (end_frame.min(stored.end) - frame) as usize;
+                    let data_start = offset * self.channels;
+                    let data_end = (offset + contiguous) * self.channels;
                     accumulate_span(
-                        &self.reclaimed_history[data_start..data_end],
+                        &stored.block.data[data_start..data_end],
                         self.channels,
                         &plan,
                         row0,
@@ -594,50 +744,19 @@ impl Source {
                     );
                     frame += contiguous as u64;
                     tap += contiguous;
+                    b_idx += 1;
                 }
-                if frame < hist_limit {
-                    let skip = (hist_limit - frame) as usize;
-                    frame += skip as u64;
-                    tap += skip;
+
+                for &sample in acc.iter().take(mapping.len()) {
+                    payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
+                    output += 3;
                 }
-            }
-
-            while block_hint < self.blocks.len() && self.blocks[block_hint].end <= frame {
-                block_hint += 1;
-            }
-            let mut b_idx = block_hint;
-            while frame < end_frame {
-                let stored = self.blocks.get(b_idx).ok_or(Error::SourceUnavailable)?;
-                let offset = (frame - stored.first) as usize;
-                let contiguous = (end_frame.min(stored.end) - frame) as usize;
-                let data_start = offset * self.channels;
-                let data_end = (offset + contiguous) * self.channels;
-                accumulate_span(
-                    &stored.block.data[data_start..data_end],
-                    self.channels,
-                    &plan,
-                    row0,
-                    row1,
-                    alpha,
-                    tap,
-                    contiguous,
-                    &mut acc,
-                );
-                frame += contiguous as u64;
-                tap += contiguous;
-                b_idx += 1;
-            }
-
-            for &sample in acc.iter().take(mapping.len()) {
-                let value = ((sample as f64).clamp(-1.0, 1.0) * 8_388_608.0)
-                    .round()
-                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
-                payload[output..output + 3].copy_from_slice(&value.to_be_bytes()[1..]);
-                output += 3;
             }
         }
         payload[output..bytes].fill(0);
-        let next_pos = start_pos + (frames as f64) * step;
+        let last_span = spans[spans.len() - 1];
+        let next_pos = last_span.base_pos
+            + ((last_span.base_offset + last_span.frames) as f64) * last_span.step;
         let end = if pad_tail && self.finished && next_pos >= self.next_frame as f64 {
             self.next_frame
         } else {
@@ -1448,5 +1567,122 @@ mod tests {
             SINC_TABLE.get().is_some(),
             "polyphase sinc table must be initialized in Source::new before streaming"
         );
+    }
+
+    #[test]
+    fn resampled_spans_match_per_span_calls_across_slope_and_unity_transitions() {
+        let (tx, _rx) = sync_channel(8);
+        let mut s = Source::new(2, 4).unwrap();
+        let f_multi = s.add_flow(0).unwrap();
+        let f_single = s.add_flow(0).unwrap();
+        let mut data = vec![0.0f32; 256 * 2];
+        for i in 0..256 {
+            let v =
+                (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / 48_000.0).sin() as f32 * 0.5;
+            data[i * 2] = v;
+            data[i * 2 + 1] = -v;
+        }
+        s.push(
+            0,
+            256,
+            false,
+            Box::new(Block {
+                channels: 2,
+                data,
+                recycle: tx,
+            }),
+        )
+        .ok()
+        .unwrap();
+
+        let step1 = 1.0 + 75e-6;
+        let step2 = 1.0 - 50e-6;
+        let pos2 = 16.0 + 16.0 * step1;
+        let spans = [
+            ResampleSpan {
+                base_pos: 0.0,
+                base_offset: 0,
+                step: 1.0,
+                frames: 16,
+            },
+            ResampleSpan {
+                base_pos: 16.0,
+                base_offset: 0,
+                step: step1,
+                frames: 16,
+            },
+            ResampleSpan {
+                base_pos: pos2,
+                base_offset: 0,
+                step: step2,
+                frames: 16,
+            },
+        ];
+
+        // Multi-span call (retried twice before commit to verify retry safety).
+        let mut multi_out_1 = [0u8; 48 * 2 * 3];
+        let mut multi_out_2 = [0u8; 48 * 2 * 3];
+        let _p_retry = s
+            .prepare_s24_resampled_spans(
+                f_multi,
+                &spans,
+                &[Some(0), Some(1)],
+                &mut multi_out_1,
+                false,
+            )
+            .unwrap();
+        let p_multi = s
+            .prepare_s24_resampled_spans(
+                f_multi,
+                &spans,
+                &[Some(0), Some(1)],
+                &mut multi_out_2,
+                false,
+            )
+            .unwrap();
+        assert_eq!(multi_out_1, multi_out_2);
+
+        // Separate single-span calls on f_single must produce bit-identical bytes.
+        let mut single_out = [0u8; 48 * 2 * 3];
+        let p0 = s
+            .prepare_s24_resampled(
+                f_single,
+                0.0,
+                1.0,
+                16,
+                &[Some(0), Some(1)],
+                &mut single_out[0..16 * 6],
+                false,
+            )
+            .unwrap();
+        s.commit(p0).unwrap();
+        let p1 = s
+            .prepare_s24_resampled(
+                f_single,
+                16.0,
+                step1,
+                16,
+                &[Some(0), Some(1)],
+                &mut single_out[16 * 6..32 * 6],
+                false,
+            )
+            .unwrap();
+        s.commit(p1).unwrap();
+        let p2 = s
+            .prepare_s24_resampled(
+                f_single,
+                pos2,
+                step2,
+                16,
+                &[Some(0), Some(1)],
+                &mut single_out[32 * 6..48 * 6],
+                false,
+            )
+            .unwrap();
+        s.commit(p2).unwrap();
+        s.commit(p_multi).unwrap();
+
+        assert_eq!(multi_out_2, single_out);
+        assert_eq!(s.cursor(f_multi).unwrap(), s.cursor(f_single).unwrap());
     }
 }
