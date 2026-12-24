@@ -2,7 +2,6 @@
 #include "native_scene.h"
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <numbers>
 #include <stdexcept>
 
@@ -13,44 +12,8 @@ void ValidateNativeHeader(const NativePacketHeader& h) {
         h.bytes != h.objects * (32 + h.frames * 4 + ((h.flags&NativeStateCheckpoint)?32:0)) || !h.captureNs)
         throw std::runtime_error("Invalid NSP1 header; only 48 kHz float32 basic objects are supported");
 }
-NativePacket DecodeNativePacket(const NativePacketHeader& h, std::span<const std::uint8_t> data) {
-    ValidateNativeHeader(h);
-    if (data.size() != h.bytes) throw std::runtime_error("Truncated NSP1 payload");
-    NativePacket p{h};
-    p.properties.resize(h.objects);
-    p.planar.resize(static_cast<std::size_t>(h.objects) * h.frames);
-    std::memcpy(p.properties.data(), data.data(), h.objects * 32);
-    std::memcpy(p.planar.data(), data.data() + h.objects * 32, p.planar.size() * 4);
-    if(h.flags&NativeStateCheckpoint){
-        p.checkpoint.resize(h.objects);
-        std::memcpy(p.checkpoint.data(),data.data()+h.objects*(32+h.frames*4),h.objects*32);
-        for(std::size_t i=0;i<p.checkpoint.size();++i){
-            const auto& s=p.checkpoint[i];const auto& v=p.properties[i];
-            if(s.candidateId!=v.candidateId||s.type!=v.type||s.frames!=h.frames||(s.flags&~6U)||
-                !std::isfinite(s.x)||!std::isfinite(s.y)||!std::isfinite(s.z)||!std::isfinite(s.gain)||s.gain<0)
-                throw std::runtime_error("Invalid native metadata checkpoint");
-        }
-    }
-    for (const auto& v : p.properties) {
-        if (v.frames != h.frames || !std::isfinite(v.x) || !std::isfinite(v.y) ||
-            !std::isfinite(v.z) || !std::isfinite(v.gain) || v.gain < 0)
-            throw std::runtime_error("Invalid native object property");
-    }
-    if (std::any_of(p.planar.begin(), p.planar.end(), [](float v) { return !std::isfinite(v); }))
-        throw std::runtime_error("Nonfinite native object PCM");
-    return p;
-}
 NativeSpatialScene::NativeSpatialScene(const SpeakerLayout& layout) : layout_(layout) {
 
-}
-void NativeSpatialScene::RetireStream(std::uint64_t stream) {
-    if (auto it = streams_.find(stream); it != streams_.end()) {
-        stats_.retires += it->second.slotCount; streams_.erase(it);
-    }
-}
-void NativeSpatialScene::Reset() {
-    for (const auto& [id,s] : streams_) stats_.retires += s.slotCount;
-    streams_.clear();
 }
 std::vector<float> NativeSpatialScene::Render(const NativePacket& p) {
     ValidateNativeHeader(p.header);

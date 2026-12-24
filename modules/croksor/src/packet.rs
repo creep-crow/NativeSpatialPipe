@@ -4400,4 +4400,117 @@ mod source_lease_tests {
 
         unsafe { nsp_pipeline_destroy(pipeline) };
     }
+
+    #[test]
+    fn lsac_backend_and_output_limiter_cap_full_scale_center_lfe_with_lr_balance() {
+        let taps = 64usize;
+        let peak_tap = 16usize;
+        let filter_path = std::env::temp_dir().join(format!(
+            "nsp_croksor_lsac_limiter_{}.nbf",
+            std::process::id()
+        ));
+        let mut nbf = Vec::with_capacity(24 + 24 * taps * 4);
+        nbf.extend_from_slice(b"NSPNBF01");
+        nbf.extend_from_slice(&48000u32.to_le_bytes());
+        nbf.extend_from_slice(&12u32.to_le_bytes());
+        nbf.extend_from_slice(&(taps as u32).to_le_bytes());
+        nbf.extend_from_slice(&0u32.to_le_bytes());
+        for k in 0..24 {
+            for t in 0..taps {
+                // Symmetric 12-to-2 filter: FL->L (k=0), FR->R (k=13),
+                // Center->L/R (k=2,14) and LFE->L/R (k=3,15) at unity gain.
+                let sample = if t == peak_tap && matches!(k, 0 | 2 | 3 | 13 | 14 | 15) {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                nbf.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        std::fs::write(&filter_path, nbf).unwrap();
+
+        let make_center_lfe_packet = |block: usize| {
+            let types = [BED_TYPES[2], BED_TYPES[3]];
+            let freqs = [200.0_f64, 60.0_f64];
+            let mut bytes = Vec::with_capacity(types.len() * (32 + 480 * 4));
+            for (ident, &typ) in types.iter().enumerate() {
+                for field in [ident as u32 + 1, 480, typ, 5] {
+                    bytes.extend(field.to_le_bytes());
+                }
+                for field in [0.0f32, 0.0, 0.0, 1.0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            for freq in freqs {
+                for i in 0..480 {
+                    let s = (2.0 * std::f64::consts::PI * freq * (block * 480 + i) as f64
+                        / 48_000.0)
+                        .sin() as f32;
+                    bytes.extend(s.to_le_bytes());
+                }
+            }
+            bytes
+        };
+
+        for highpass in [0.0, 130.0] {
+            let engine =
+                Engine::new_layout_with_storage(480, 48000, false, false, false, 1.0, 714, true)
+                    .unwrap();
+            let mut backend = lsac_backend(
+                Backend::Roar(RoarMode::Olr(engine)),
+                filter_path.to_str().unwrap(),
+                480,
+                true,
+                0.5,
+                highpass,
+            )
+            .unwrap();
+            let mut processor =
+                crate::output_processing::Processor::new(crate::output_processing::Config {
+                    channels: 2,
+                    ..Default::default()
+                })
+                .unwrap();
+            let control = telemetry::Control::objects(false);
+            let mut producer = control.producer();
+            let mut stereo = vec![0.0_f32; 480 * 2];
+            let mut pre_limiter_peak = 0.0_f32;
+            let mut post_limiter_peak = 0.0_f32;
+            let mut max_lr_diff = 0.0_f32;
+
+            for block in 0..40 {
+                let packet = make_center_lfe_packet(block);
+                backend
+                    .process_into(block as u64, 2, &packet, &mut producer, &mut stereo)
+                    .unwrap();
+                for &v in &stereo {
+                    assert!(v.is_finite());
+                    pre_limiter_peak = pre_limiter_peak.max(v.abs());
+                }
+                processor.process(&mut stereo).unwrap();
+                for frame in 0..480 {
+                    let l = stereo[frame * 2];
+                    let r = stereo[frame * 2 + 1];
+                    assert!(l.is_finite() && r.is_finite());
+                    post_limiter_peak = post_limiter_peak.max(l.abs()).max(r.abs());
+                    max_lr_diff = max_lr_diff.max((l - r).abs());
+                }
+            }
+
+            assert!(
+                pre_limiter_peak > 0.99,
+                "expected unclamped LSAC headroom > 0.99 before output limiter (highpass={highpass}), got {pre_limiter_peak}"
+            );
+            assert!(
+                post_limiter_peak <= 0.99 + 1e-4,
+                "output limiter failed to cap full-scale Center+LFE within ceiling 0.99 (highpass={highpass}): got {post_limiter_peak}"
+            );
+            assert!(
+                max_lr_diff < 1e-6,
+                "inter-channel L/R balance skewed (highpass={highpass}): max |L-R| = {max_lr_diff}"
+            );
+        }
+
+        let _ = std::fs::remove_file(filter_path);
+    }
 }
