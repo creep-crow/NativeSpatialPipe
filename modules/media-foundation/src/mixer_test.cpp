@@ -3187,6 +3187,92 @@ static void deferredOamdPrepareTest() {
     assert(allocations.load() == before);
   }
 
+  // Case 3: With drcEnabled = true, the NeedMoreData path must not advance or
+  // mutate DRC state while waiting for OAMD labels (both at startup and across
+  // a mid-stream NEW_SEGMENT with an active DRC ramp). Once labels arrive and
+  // prepare() returns Ready, render() applies the DRC state cleanly.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    mix->drcEnabled = true;
+    auto resolve = makeResolve(*mix, buffers);
+    uint64_t before = allocations.load();
+
+    // 3a. Startup NeedMoreData leaves DRC state completely untouched.
+    mix->beginCycle();
+    assert(mix->prepare(unknownStartup, 0, noFuture, resolve, fixed) ==
+           SpatialMixer::PrepareResult::NeedMoreData);
+    assert(mix->drcAppliedStart == UINT64_MAX);
+    assert(mix->drcFromGain == 1.0 && mix->drcGain == 1.0);
+    assert(mix->drcAt == 0 && mix->drcRamp == 0 && mix->drcEventCursor == 0);
+    mix->finishCycle();
+
+    // Render frame 0 with an active DRC ramp (1.0 -> 0.25 over 640 samples).
+    auto oamdFuture = [&](size_t i, NspFrame &out) {
+      if (i == 0) {
+        out = oamdDecl;
+        return true;
+      }
+      return false;
+    };
+    NspDrcEvent rampEv{0u, 0.25f, 640u};
+    NspFrameLoudness rampLoud{0.25f, 640u, NSP_DIALOGUE_LEVEL_NONE, 0};
+    mix->beginCycle();
+    assert(mix->prepare(unknownStartup, 0, oamdFuture, resolve, fixed) ==
+           SpatialMixer::PrepareResult::Ready);
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    assert(mix->render(unknownStartup, 0, ev, 0, samples, 0, nonzero, &rampLoud,
+                       &rampEv, 1));
+    mix->finishCycle();
+    assert(mix->drcAppliedStart == 0);
+    assert(mix->drcFromGain == 1.0 && mix->drcGain == 0.25);
+    assert(mix->drcAt == 0 && mix->drcRamp == 640u && mix->drcEventCursor == 1);
+
+    // 3b. Mid-stream NEW_SEGMENT + Unknown labels returning NeedMoreData across
+    // multiple cycles must not reset or advance the in-progress DRC ramp.
+    const uint64_t frame24Start = uint64_t(24) * samples;
+    for (int waitCycle = 0; waitCycle < 3; waitCycle++) {
+      mix->beginCycle();
+      for (uint32_t i = 0; i < mix->slotCount; i++)
+        if (mix->slots[i].inUse) {
+          mix->slots[i].buffer = buffers.data.data() + size_t(i) * 4096;
+          memset(mix->slots[i].buffer, 0, samples * 4);
+        }
+      assert(mix->prepare(unknownNewSeg, frame24Start, noFuture, resolve,
+                          fixed) == SpatialMixer::PrepareResult::NeedMoreData);
+      mix->finishCycle();
+      assert(mix->drcAppliedStart == 0);
+      assert(mix->drcFromGain == 1.0 && mix->drcGain == 0.25);
+      assert(mix->drcAt == 0 && mix->drcRamp == 640u &&
+             mix->drcEventCursor == 1);
+    }
+
+    // Once the declaring OAMD frame arrives, prepare() returns Ready and
+    // render() resets DRC for NEW_SEGMENT and applies the new segment's event.
+    NspDrcEvent newSegEv{frame24Start, 0.5f, 160u};
+    NspFrameLoudness newSegLoud{0.5f, 160u, NSP_DIALOGUE_LEVEL_NONE, 0};
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse) {
+        mix->slots[i].buffer = buffers.data.data() + size_t(i) * 4096;
+        memset(mix->slots[i].buffer, 0, samples * 4);
+      }
+    assert(mix->prepare(unknownNewSeg, frame24Start, oamdFuture, resolve,
+                        fixed) == SpatialMixer::PrepareResult::Ready);
+    ev = 0;
+    nonzero = 0;
+    assert(mix->render(unknownNewSeg, frame24Start, ev, 0, samples, 0, nonzero,
+                       &newSegLoud, &newSegEv, 1));
+    mix->finishCycle();
+    assert(mix->drcAppliedStart == frame24Start);
+    assert(mix->drcFromGain == 1.0 && mix->drcGain == 0.5);
+    assert(mix->drcAt == int64_t(frame24Start) && mix->drcRamp == 160u &&
+           mix->drcEventCursor == 1);
+    // First sample of new segment starts at reset unity (1.0) * 0.5 PCM = 0.5.
+    assert(std::fabs(mix->routes[0].slot->buffer[0] - 0.5f) < 1e-6f);
+    assert(allocations.load() == before);
+  }
+
   puts("{\"case\":\"deferred-oamd-prepare\",\"kernelHeapAllocations\":0,"
        "\"passed\":true}");
 }
