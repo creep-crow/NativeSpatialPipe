@@ -47,12 +47,33 @@ pub use crate::common::{Clock, ClockDiff, Sample};
 pub use crate::media_clock::{MediaClock, RealTimeClockReceiver};
 pub use crate::ring_buffer::{new_owned, ExternalBufferParameters, PositionReportDestination, RBInput};
 pub use settings::Settings;
+#[doc(hidden)]
+pub use flows_tx::{LoopbackTransmitterHarness, KEEPALIVE_TIMEOUT_SECONDS};
+/// Error returned by [`PacketSource::prepare`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PacketSourceError {
+  /// Recoverable source/input fault: keep the flow attached and retry on subsequent cycles.
+  Recoverable(String),
+  /// Permanent/invalid flow configuration or channel mapping: detach and expire only this flow.
+  InvalidConfiguration(String),
+}
+
+impl std::fmt::Display for PacketSourceError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Recoverable(msg) | Self::InvalidConfiguration(msg) => f.write_str(msg),
+    }
+  }
+}
+
+impl std::error::Error for PacketSourceError {}
+
 /// Owned, interleaved datagram payload source; invoked only on the TX thread.
 /// prepare must not consume samples. commit follows a complete successful send.
 pub trait PacketSource: Send + 'static {
   fn poll(&mut self) {}
   fn prepare(&mut self, flow: usize, timestamp: u64, frames: usize, channels: &[Option<usize>],
-             bytes_per_sample: usize, payload: &mut [u8]) -> Result<bool, String>;
+             bytes_per_sample: usize, payload: &mut [u8]) -> Result<bool, PacketSourceError>;
   fn commit(&mut self, flow: usize);
   fn remove(&mut self, flow: usize);
 }
