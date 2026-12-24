@@ -6,7 +6,7 @@ As of 0.2.7-preview.14, this project is distributed according to the following s
 |---|---|
 | This project has its own original code, documentation, testing, build and installation scripts (except for the following exceptions) | Apache-2.0, for the full text, see LICENSE-APACHE-2.0 (reference outside this source tree) |
 | ASIO access implementation: `src/asio_backend.cpp`, `src/asio_backend.h`, `src/asio_format.cpp`, `src/asio_format.h` | GPL-3.0-only, see LICENSE (reference outside this source tree) for the full text |
-| The DEV16 module extracts the newly added ASIO configuration and adapts it to the old layout: `src/asio_device_config.h`, `src/asio_layout_adapter.cpp` | Follow the GPL-3.0-only implementation of ASIO access; do not expand the license scope of other independent original parts |
+| The DEV16 module extracts the newly added ASIO configuration: `src/asio_device_config.h` | Follow the GPL-3.0-only implementation of ASIO access; do not expand the license scope of other independent original parts |
 | DEV16 ASIO Device C ABI: `src/asio_output_c.h`, `src/asio_output_c.cpp` | GPL-3.0-only; derived interface for device access, does not change the declaration of the independent NSP core |
 | `third_party/asio/` | Retain Steinberg's original statement; this release selects its GPLv3 licensed branch, see [SDK License](third_party/asio/LICENSE.txt) |
 | Complete combined program including the above GPLv3 parts | Distributed in its entirety under GPL-3.0-only, while retaining Apache-2.0 and other components' Notice, License and NOTICE |
