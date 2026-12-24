@@ -508,7 +508,7 @@
       "path": "modules/audio-backends/src/asio_backend.cpp",
       "sourcePath": "modules/audio-backends/src/asio_backend.cpp",
       "sourceSha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76",
-      "sha256": "999627976cee3c5a2629a43fcc83836f8287faea5c6202cc718ccd4e7957bbea"
+      "sha256": "e73f2cd3d5218306785fcc7c51b59524b13b7ad1a8a749a92cd2bbbf34d541f4"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -556,7 +556,7 @@
       "path": "modules/audio-backends/src/audio_gap_ramp.h",
       "sourcePath": "modules/audio-backends/src/audio_gap_ramp.h",
       "sourceSha256": "8860e92322fc15958ffaddc3074a28afa9987fecbf21de6968b550323c3cbcfa",
-      "sha256": "e068849098c6ab7717c7b3631e9d5ae929093e4bda825f8ecfa45776eaab25eb"
+      "sha256": "837ee7fc5d91dc985b2f933e0a9229bc14840503bd0e557ee6914db961c09d81"
     },
     {
       "path": "modules/audio-backends/src/audio_platform.h",
@@ -743,7 +743,7 @@
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourceSha256": "55961a7d424aa69943ace8613d6b2466511590f3f3de02eca11036b6449340e0",
-      "sha256": "f40a0421c24c91c4076f46f7d7c2460b0c5d53ba459a50f414564ecc30c0a3dd"
+      "sha256": "27a838687df69300befc1c12c12d298cec43994a40696b5df0a97e5146c33452"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
@@ -1090,7 +1090,7 @@
       "path": "modules/croksor/src/dsp/joint.rs",
       "sourcePath": "modules/croksor/src/dsp/joint.rs",
       "sourceSha256": "701c0a0b4da2c7a42cbc97e09ddd6185170dbbdec7ae980050a3498ca04aad6b",
-      "sha256": "1c06c5bbee1864e7c9ca9c8d19e9f96321488e1bccba13b9f27e4abfee8552d9"
+      "sha256": "5dce4bd7d98514591a00d9a55fd4eaecc2632843ff0f3dcf085b925082b9a841"
     },
     {
       "path": "modules/croksor/src/dsp/limiter_control.rs",
@@ -1132,7 +1132,7 @@
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "b6abaf66fed1d9876bc7d5e8613d1d75a944deb92000ba09d99348cefba76087"
+      "sha256": "e4fe7f0c0d09e20b8551cfca40207a1195088a2667b1711c6f035f8e6b35d34f"
     },
     {
       "path": "modules/croksor/src/lib.rs",
