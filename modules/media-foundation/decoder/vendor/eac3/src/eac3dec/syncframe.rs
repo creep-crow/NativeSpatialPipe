@@ -5386,9 +5386,12 @@ mod tests {
     #[test]
     fn dithflag_injects_expected_a52_rms_and_respects_flag_and_default() {
         // 48 kHz mono E-AC-3 with bap == 0 and exp == 4 across 151 bins (chbwcod = 26).
-        // Expected ATSC A/52 §7.3.4 steady-state dither RMS = sqrt(2 * 151 / 512) = 0.768013 (-2.29 dBFS).
-        const BLOCKS: usize = 8;
-        const EXPECTED_RMS: f64 = 0.768_012_857_965_281_7;
+        // Per ATSC A/52 §7.3.4 (bipolar uniform in [-1/sqrt(2), +1/sqrt(2)) * 2^-exp,
+        // per-bin variance 1/6 * 2^-8 = 1/1536), expected steady-state post-IMDCT RMS is
+        // sqrt(2 * 151 / (3 * 512)) = 0.443412 (-7.064 dBFS), matching FFmpeg libavcodec60
+        // (0.443142 / -7.069 dBFS across 30,720 samples on an equivalent AC-3 fixture).
+        const BLOCKS: usize = 32;
+        const EXPECTED_RMS: f64 = 0.443_412_459_558_224_66;
 
         let decode_mono = |dithering_enabled: bool, dithflag: Option<bool>| -> Vec<f32> {
             let payload = build_mono_bap0_block_payload(dithflag, 26, 4, false);
@@ -5422,7 +5425,7 @@ mod tests {
             out
         };
 
-        // 1. dithflage = 1, dithflag[0] = 1 -> steady-state RMS within ±1.0 dB of expected.
+        // 1. dithflage = 1, dithflag[0] = 1 -> steady-state RMS within ±0.5 dB of A/52 / FFmpeg reference.
         let dithered = decode_mono(true, Some(true));
         let steady = &dithered[256..];
         let rms = (steady.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
@@ -5430,7 +5433,7 @@ mod tests {
             .sqrt();
         let db_error = 20.0 * (rms / EXPECTED_RMS).log10();
         assert!(
-            db_error.abs() <= 1.0,
+            db_error.abs() <= 0.5,
             "expected RMS ~{EXPECTED_RMS:.6}, got {rms:.6} (error {db_error:+.3} dB)"
         );
 
