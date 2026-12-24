@@ -3,20 +3,12 @@
 
 const SAMPLE_RATE: f64 = 48_000.0;
 const ENV_FLOOR: f64 = 1e-7;
-/// Matches the harmonic filterbank group delay near the 200 Hz overlap region (~5.58 ms < 7 ms).
-const DRY_DELAY_FRAMES: usize = 268;
+/// Matches the harmonic filterbank group delay near the 200 Hz overlap region (~3.65 ms < 7 ms).
+const DRY_DELAY_FRAMES: usize = 175;
 const LFE_HARMONIC_GAIN: f64 = 2.0;
-const LIMITER_KNEE: f64 = 0.90;
-
-fn soft_limit(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax <= LIMITER_KNEE {
-        return x;
-    }
-    let headroom = 1.0 - LIMITER_KNEE;
-    let limited = (LIMITER_KNEE + headroom * ((ax - LIMITER_KNEE) / headroom).tanh()).min(1.0);
-    limited.copysign(x)
-}
+/// Shared 4th-order Linkwitz-Riley pre-lowpass feeding the subband bank so
+/// midrange tones (>= 300 Hz) stay below 0.1% THD without ducking sub-bass.
+const PRE_LP_HZ: f64 = 88.0;
 
 #[derive(Clone, Copy, Default)]
 struct Biquad {
@@ -51,7 +43,7 @@ impl Biquad {
 
 struct Band {
     hp: Biquad,
-    lp: Biquad,
+    lp: [Biquad; 2],
     envelope: f64,
     dc: Biquad,
 }
@@ -59,13 +51,15 @@ impl Band {
     fn new(lo: f64, hi: f64, dc_hz: f64) -> Self {
         Self {
             hp: Biquad::new(lo, true),
-            lp: Biquad::new(hi, false),
+            lp: [Biquad::new(hi, false); 2],
             envelope: 0.,
             dc: Biquad::new(dc_hz, true),
         }
     }
     fn harmonic(&mut self, x: f64) -> f64 {
-        let x = self.lp.run(self.hp.run(x));
+        let x = self.hp.run(x);
+        let x = self.lp[0].run(x);
+        let x = self.lp[1].run(x);
         self.envelope = x
             .abs()
             .max(self.envelope * (-1f64 / (0.080 * SAMPLE_RATE)).exp());
@@ -82,6 +76,7 @@ impl Band {
 }
 
 struct Channel {
+    pre_lp: [Biquad; 2],
     bands: [Band; 4],
     hp: [Biquad; 2],
     shape: Biquad,
@@ -103,6 +98,15 @@ impl Channel {
     }
 }
 
+/// 12-channel subband virtual bass generator executed ahead of spatial FIR convolution.
+///
+/// # Headroom contract
+/// `VirtualBass` does not apply an internal 0 dBFS ceiling or per-channel limiter.
+/// Dry signals and synthesized harmonics pass linearly in 32-bit float into `Filters::process`,
+/// relying on a downstream channel-linked limiter (such as `croksor::output_processing::Processor`)
+/// to enforce the final stereo ceiling while preserving inter-channel balance. Callers running
+/// `VirtualBass` or `Stage` standalone, or with downstream limiting disabled/bypassed, must manage
+/// output headroom externally.
 pub struct VirtualBass {
     channels: Vec<Channel>,
     amount: f64,
@@ -129,6 +133,7 @@ impl VirtualBass {
             latency,
             channels: (0..12)
                 .map(|_| Channel {
+                    pre_lp: [Biquad::new(PRE_LP_HZ, false); 2],
                     bands: [
                         Band::new(30., 55., dc_hz),
                         Band::new(55., 85., dc_hz),
@@ -162,10 +167,15 @@ impl VirtualBass {
                 let h = if self.amount == 0. {
                     0.
                 } else {
-                    channel
-                        .shape
-                        .run(channel.bands.iter_mut().map(|b| b.harmonic(x)).sum::<f64>())
-                        * self.amount
+                    let pre = channel.pre_lp[0].run(x);
+                    let pre = channel.pre_lp[1].run(pre);
+                    channel.shape.run(
+                        channel
+                            .bands
+                            .iter_mut()
+                            .map(|b| b.harmonic(pre))
+                            .sum::<f64>(),
+                    ) * self.amount
                 };
                 let dry = if self.protect {
                     let protected = channel.hp[0].run(x);
@@ -176,11 +186,7 @@ impl VirtualBass {
                 let dry = channel.delay_dry(dry);
                 if c == 3 {
                     self.lfe_harmonics[i] = h * LFE_HARMONIC_GAIN;
-                    pcm[c * n + i] = if self.amount == 0. {
-                        dry as f32
-                    } else {
-                        soft_limit(dry) as f32
-                    };
+                    pcm[c * n + i] = dry as f32;
                 } else if c == 2 {
                     if self.amount == 0. {
                         pcm[c * n + i] = dry as f32;
@@ -188,11 +194,7 @@ impl VirtualBass {
                         self.center_sum[i] = dry + h;
                     }
                 } else {
-                    pcm[c * n + i] = if self.amount == 0. {
-                        dry as f32
-                    } else {
-                        soft_limit(dry + h) as f32
-                    };
+                    pcm[c * n + i] = (dry + h) as f32;
                 }
             }
         }
@@ -200,7 +202,7 @@ impl VirtualBass {
         // the virtual CENTER before spatial convolution, not after it.
         if self.amount != 0. {
             for i in 0..n {
-                pcm[2 * n + i] = soft_limit(self.center_sum[i] + self.lfe_harmonics[i]) as f32;
+                pcm[2 * n + i] = (self.center_sum[i] + self.lfe_harmonics[i]) as f32;
             }
         }
     }
@@ -363,15 +365,31 @@ mod tests {
         }
     }
 
+    fn thd_percent(x: &[f32], freq: f64) -> f64 {
+        let fundamental = component(x, freq);
+        assert!(
+            fundamental > 1e-6,
+            "fundamental at {freq} Hz unexpectedly tiny: {fundamental}"
+        );
+        let mut harmonic_sq = 0.0;
+        let mut k = 2;
+        while (k as f64) * freq < SAMPLE_RATE * 0.5 {
+            let hk = component(x, (k as f64) * freq);
+            harmonic_sq += hk * hk;
+            k += 1;
+        }
+        100.0 * harmonic_sq.sqrt() / fundamental
+    }
+
     #[test]
-    fn full_scale_center_and_lfe_stay_within_0_dbfs() {
+    fn full_scale_center_and_lfe_preserve_finite_headroom() {
         for (amount, highpass) in [(0.5, 130.0), (0.5, 0.0), (0.25, 130.0)] {
             let mut vb = VirtualBass::new(480, amount, highpass).unwrap();
             let mut peak = 0.0_f32;
             for block in 0..30 {
                 let mut x = vec![0f32; 12 * 480];
                 for i in 0..480 {
-                    let s = (2. * std::f64::consts::PI * 200. * (block * 480 + i) as f64
+                    let s = (2. * std::f64::consts::PI * 60. * (block * 480 + i) as f64
                         / SAMPLE_RATE)
                         .sin() as f32;
                     x[2 * 480 + i] = s;
@@ -383,9 +401,104 @@ mod tests {
                     peak = peak.max(v.abs());
                 }
             }
+            // Without internal soft_limit, full-scale Center + LFE harmonics pass
+            // linearly in float headroom for downstream channel-linked limiting.
             assert!(
-                peak <= 1.0,
-                "Full-scale Center+LFE peak {peak} exceeded 1.0 (amount={amount}, highpass={highpass})"
+                peak.is_finite() && peak > 0.0 && peak < 4.0,
+                "Full-scale Center+LFE peak {peak} out of expected finite headroom (amount={amount}, highpass={highpass})"
+            );
+        }
+    }
+
+    #[test]
+    fn full_scale_lfe_and_1khz_fl_stay_clean_without_soft_limit() {
+        // 0 dBFS 60 Hz LFE tone (c == 3): dry LFE passes unmodified.
+        {
+            let mut vb = VirtualBass::new(480, 0.25, 0.0).unwrap();
+            let mut steady = Vec::new();
+            for block in 0..200 {
+                let mut x = vec![0f32; 12 * 480];
+                for i in 0..480 {
+                    x[3 * 480 + i] = (2. * std::f64::consts::PI * 60. * (block * 480 + i) as f64
+                        / SAMPLE_RATE)
+                        .sin() as f32;
+                }
+                vb.process(&mut x, 480);
+                if block >= 100 {
+                    steady.extend_from_slice(&x[3 * 480..4 * 480]);
+                }
+            }
+            let thd = thd_percent(&steady, 60.0);
+            let gain_db = 20.0 * component(&steady, 60.0).log10();
+            assert!(
+                thd < 0.001,
+                "0 dBFS 60 Hz LFE THD {thd:.6}% exceeded 0.001%"
+            );
+            assert!(
+                gain_db.abs() < 0.01,
+                "0 dBFS 60 Hz LFE gain error {gain_db:.4} dB exceeded 0.01 dB"
+            );
+        }
+
+        // 0 dBFS 1 kHz FL tone (c == 0) with highpass = 0.0 and highpass = 130.0.
+        for highpass in [0.0, 130.0] {
+            let mut vb = VirtualBass::new(480, 0.25, highpass).unwrap();
+            let mut bypass = VirtualBass::new(480, 0.0, highpass).unwrap();
+            let mut steady = Vec::new();
+            let mut steady_ref = Vec::new();
+            for block in 0..200 {
+                let mut x = vec![0f32; 12 * 480];
+                for (i, sample) in x.iter_mut().enumerate().take(480) {
+                    *sample = (2. * std::f64::consts::PI * 1000. * (block * 480 + i) as f64
+                        / SAMPLE_RATE)
+                        .sin() as f32;
+                }
+                let mut x_ref = x.clone();
+                vb.process(&mut x, 480);
+                bypass.process(&mut x_ref, 480);
+                if block >= 100 {
+                    steady.extend_from_slice(&x[..480]);
+                    steady_ref.extend_from_slice(&x_ref[..480]);
+                }
+            }
+            let thd = thd_percent(&steady, 1000.0);
+            let gain_err_db = (20.0
+                * (component(&steady, 1000.0) / component(&steady_ref, 1000.0)).log10())
+            .abs();
+            assert!(
+                thd < 0.05,
+                "0 dBFS 1 kHz FL (highpass={highpass}) THD {thd:.6}% exceeded 0.05%"
+            );
+            assert!(
+                gain_err_db < 0.01,
+                "0 dBFS 1 kHz FL (highpass={highpass}) gain error {gain_err_db:.4} dB exceeded 0.01 dB"
+            );
+        }
+    }
+
+    #[test]
+    fn midrange_tones_stay_below_0_1_percent_thd() {
+        let amp = 0.1_f64; // -20 dBFS
+        for freq in [300.0, 400.0, 500.0, 750.0, 1000.0] {
+            let mut vb = VirtualBass::new(480, 0.25, 0.0).unwrap();
+            let mut steady = Vec::new();
+            for block in 0..200 {
+                let mut x = vec![0f32; 12 * 480];
+                for (i, sample) in x.iter_mut().enumerate().take(480) {
+                    *sample = (amp
+                        * (2. * std::f64::consts::PI * freq * (block * 480 + i) as f64
+                            / SAMPLE_RATE)
+                            .sin()) as f32;
+                }
+                vb.process(&mut x, 480);
+                if block >= 100 {
+                    steady.extend_from_slice(&x[..480]);
+                }
+            }
+            let thd = thd_percent(&steady, freq);
+            assert!(
+                thd < 0.1,
+                "-20 dBFS {freq} Hz FL THD {thd:.5}% exceeded 0.1%"
             );
         }
     }

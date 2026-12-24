@@ -2,6 +2,13 @@
 use rustfft::{Fft, FftPlanner, num_complex::Complex32 as C};
 use std::sync::Arc;
 /// Identical post-render stage shared by ROAR and LIRA virtual 7.1.4 output.
+///
+/// # Headroom contract
+/// Both `VirtualBass::process` and `Filters::process` operate linearly in 32-bit float
+/// without an internal 0 dBFS clamp. In `NativeSpatialPipe`, the downstream channel-linked
+/// lookahead limiter in `croksor::output_processing::Processor` manages final stereo headroom.
+/// Callers running `Stage` standalone or with output limiting disabled/bypassed will see
+/// unclamped float peaks above 0 dBFS and must manage headroom externally.
 pub struct Stage {
     filters: Filters,
     bass: Option<crate::virtual_bass::VirtualBass>,
@@ -339,5 +346,160 @@ mod tests {
     fn filters_process_preserves_history_when_block_shorter_than_keep() {
         // taps = 64 => keep = 63; n = 16 < keep exercises the shift + append branch.
         assert_overlap_save_delay_continuity(64, 50, 16, 8);
+    }
+
+    fn write_channel_routing_filter(taps: usize, peak_tap: usize) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "nsp_lsac_thd_test_{}_{}_{}.nbf",
+            std::process::id(),
+            taps,
+            peak_tap
+        ));
+        let mut bytes = Vec::with_capacity(24 + 24 * taps * 4);
+        bytes.extend_from_slice(b"NSPNBF01");
+        bytes.extend_from_slice(&48000u32.to_le_bytes());
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+        bytes.extend_from_slice(&(taps as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for k in 0..24 {
+            for t in 0..taps {
+                // FL (c=0) -> Left (k=0), LFE (c=3) -> Left (k=3), FR (c=1) -> Right (k=13),
+                // Center (c=2) -> Right (k=14) so dry LFE on Left is isolated from Center harmonics.
+                let sample = if (k == 0 || k == 3 || k == 13 || k == 14) && t == peak_tap {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn dft_component(x: &[f32], f: f64) -> f64 {
+        let n = x.len();
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        for (i, &v) in x.iter().enumerate() {
+            let w = 2.0 * std::f64::consts::PI * f * i as f64 / 48_000.0;
+            re += v as f64 * w.cos();
+            im += v as f64 * w.sin();
+        }
+        2.0 * re.hypot(im) / n as f64
+    }
+
+    fn thd_percent(x: &[f32], freq: f64) -> f64 {
+        let f1 = dft_component(x, freq);
+        assert!(f1 > 1e-6, "fundamental at {freq} Hz too small: {f1}");
+        let mut h_sq = 0.0;
+        let mut k = 2;
+        while (k as f64) * freq < 24_000.0 {
+            let hk = dft_component(x, (k as f64) * freq);
+            h_sq += hk * hk;
+            k += 1;
+        }
+        100.0 * h_sq.sqrt() / f1
+    }
+
+    #[test]
+    fn stage_process_preserves_full_scale_lfe_and_1khz_fl_fidelity() {
+        let path = write_channel_routing_filter(64, 16);
+        let path_str = path.to_str().unwrap();
+
+        // 0 dBFS 60 Hz LFE tone (amount = 0.25, highpass = 0.0)
+        {
+            let mut active = Stage::new(path_str, 480, true, 0.25, 0.0).unwrap();
+            let mut bypass = Stage::new(path_str, 480, false, 0.0, 0.0).unwrap();
+            let mut out_active = Vec::new();
+            let mut out_bypass = Vec::new();
+            for block in 0..200 {
+                let mut x_active = vec![0.0_f32; 12 * 480];
+                for i in 0..480 {
+                    x_active[3 * 480 + i] =
+                        (2.0 * std::f64::consts::PI * 60.0 * (block * 480 + i) as f64 / 48_000.0)
+                            .sin() as f32;
+                }
+                let mut x_bypass = x_active.clone();
+                let y_active = active.process(&mut x_active);
+                let y_bypass = bypass.process(&mut x_bypass);
+                if block >= 100 {
+                    out_active.extend_from_slice(&y_active[..480]);
+                    out_bypass.extend_from_slice(&y_bypass[..480]);
+                }
+            }
+            let thd = thd_percent(&out_active, 60.0);
+            let gain_err_db = (20.0
+                * (dft_component(&out_active, 60.0) / dft_component(&out_bypass, 60.0)).log10())
+            .abs();
+            assert!(
+                thd < 0.001,
+                "Stage::process 0 dBFS 60 Hz LFE THD {thd:.6}% >= 0.001%"
+            );
+            assert!(
+                gain_err_db < 0.01,
+                "Stage::process 0 dBFS 60 Hz LFE gain error {gain_err_db:.4} dB >= 0.01 dB"
+            );
+        }
+
+        // 0 dBFS 1 kHz FL tone (amount = 0.25, highpass = 0.0 and highpass = 130.0)
+        for highpass in [0.0, 130.0] {
+            let mut active = Stage::new(path_str, 480, true, 0.25, highpass).unwrap();
+            let mut bypass = Stage::new(path_str, 480, true, 0.0, highpass).unwrap();
+            let mut out_active = Vec::new();
+            let mut out_bypass = Vec::new();
+            for block in 0..200 {
+                let mut x_active = vec![0.0_f32; 12 * 480];
+                for (i, sample) in x_active.iter_mut().enumerate().take(480) {
+                    *sample = (2.0 * std::f64::consts::PI * 1000.0 * (block * 480 + i) as f64
+                        / 48_000.0)
+                        .sin() as f32;
+                }
+                let mut x_bypass = x_active.clone();
+                let y_active = active.process(&mut x_active);
+                let y_bypass = bypass.process(&mut x_bypass);
+                if block >= 100 {
+                    out_active.extend_from_slice(&y_active[..480]);
+                    out_bypass.extend_from_slice(&y_bypass[..480]);
+                }
+            }
+            let thd = thd_percent(&out_active, 1000.0);
+            let gain_err_db = (20.0
+                * (dft_component(&out_active, 1000.0) / dft_component(&out_bypass, 1000.0))
+                    .log10())
+            .abs();
+            assert!(
+                thd < 0.05,
+                "Stage::process 0 dBFS 1 kHz FL (highpass={highpass}) THD {thd:.6}% >= 0.05%"
+            );
+            assert!(
+                gain_err_db < 0.01,
+                "Stage::process 0 dBFS 1 kHz FL (highpass={highpass}) gain error {gain_err_db:.4} dB >= 0.01 dB"
+            );
+        }
+
+        // -20 dBFS FL midrange tones (300, 400, 500, 750, 1000 Hz)
+        for freq in [300.0, 400.0, 500.0, 750.0, 1000.0] {
+            let mut active = Stage::new(path_str, 480, true, 0.25, 0.0).unwrap();
+            let mut out_active = Vec::new();
+            for block in 0..200 {
+                let mut x_active = vec![0.0_f32; 12 * 480];
+                for (i, sample) in x_active.iter_mut().enumerate().take(480) {
+                    *sample = (0.1
+                        * (2.0 * std::f64::consts::PI * freq * (block * 480 + i) as f64 / 48_000.0)
+                            .sin()) as f32;
+                }
+                let y_active = active.process(&mut x_active);
+                if block >= 100 {
+                    out_active.extend_from_slice(&y_active[..480]);
+                }
+            }
+            let thd = thd_percent(&out_active, freq);
+            assert!(
+                thd < 0.1,
+                "Stage::process -20 dBFS {freq} Hz FL THD {thd:.5}% >= 0.1%"
+            );
+        }
+
+        let _ = std::fs::remove_file(path);
     }
 }
