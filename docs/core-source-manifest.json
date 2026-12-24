@@ -356,7 +356,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "9a14ed0f6f31bbfb08893973c5e919444629478f85f61d01333842d384b3aeb1",
+      "sha256": "7bf53b3098770a450f734aac724cf473ae437f588355c2f9b3d3b11eb8c04e75",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -3461,7 +3461,7 @@
       "path": "modules/media-foundation/Build.ps1",
       "sourcePath": "modules/media-foundation/Build.ps1",
       "sourceSha256": "24fcda961ff01027f23e7223366a1e45245b2fca2fe735b15db3a6644076a02e",
-      "sha256": "0f7ea496a43a0a49b036ebbf93dcc0dbd330791e59f92b0d1bc991ef6366c4dc"
+      "sha256": "35e7114df63ae73a318cebb51001adc3f169461fe2c8a1058e8cc656c2f29928"
     },
     {
       "path": "modules/media-foundation/LICENSING.md",

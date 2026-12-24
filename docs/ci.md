@@ -27,17 +27,15 @@ every CI check are documented in [AGENTS.md](../AGENTS.md).
 The job builds the core product, MFT, PCM, browser backend and WASAPI, then
 FreeSurround 480/240. During `tools/Build-Product.ps1`, it executes the offline
 Rust unit tests for `modules/native-receiver` and `modules/croksor` (skipping the
-`#[ignore]` external-model test), the 67 offline Rust unit tests for
-`modules/media-foundation/decoder` (`nsp-mf-decoder` and `bridge-family-dolby`,
-without `--features upstream-fixtures`), the FSA build-time tests including
-headless `popup-test.exe` (leaving hardware-dependent `profile-test.exe`
-unexecuted), and the synthetic Media Foundation binaries `NspMixerTest.exe`,
-`NspQueueTest.exe`, and `NspRecoveryTest.exe` (leaving hardware-dependent
-`NspMftTest.exe` and `NspSpatialTest.exe` unexecuted). During
-`tools/ci/Test-Candidate.ps1`, it runs Zig units, scheduler and web contracts,
-the isolated `MediaFoundationDecoder` offline Rust suite (the 67
-`nsp-mf-decoder` and `bridge-family-dolby` unit tests), Python `unittest` suites
-across `modules/pipeline-init`, `modules/telemetry`, `modules/croksor`,
+`#[ignore]` external-model test), the FSA build-time tests including headless
+`popup-test.exe` (leaving hardware-dependent `profile-test.exe` unexecuted), and
+the synthetic Media Foundation binaries `NspMixerTest.exe`, `NspQueueTest.exe`,
+and `NspRecoveryTest.exe` (leaving hardware-dependent `NspMftTest.exe` and
+`NspSpatialTest.exe` unexecuted). During `tools/ci/Test-Candidate.ps1`, it runs
+Zig units, scheduler and web contracts, the isolated `MediaFoundationDecoder`
+offline Rust suite (`nsp-mf-decoder` and `bridge-family-dolby` unit tests,
+without `--features upstream-fixtures`), Python `unittest` suites across
+`modules/pipeline-init`, `modules/telemetry`, `modules/croksor`,
 `tools/edid-probe`, and `modules/visualization-contract`, synthetic profile
 extraction, `test-contrast.js`, all 22 offline frontend JavaScript tests via
 `npm run test:offline` (excluding `test-navigation-fixture.js` and
