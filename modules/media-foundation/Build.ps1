@@ -35,6 +35,10 @@ try {
  & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/route_control.cpp -o "$out/NspMftRouteControl.exe" -ladvapi32 -lole32
  if($LASTEXITCODE){throw 'Route controller build failed'}
  if($Tests){
+  & "$rust/cargo.exe" test --lib --locked --offline --target $RustTarget --manifest-path modules/media-foundation/decoder/Cargo.toml --target-dir $decoder
+  if($LASTEXITCODE){throw 'Source decoder unit tests failed'}
+  & "$rust/cargo.exe" test --lib --locked --offline --target $RustTarget --manifest-path modules/media-foundation/decoder/Cargo.toml --target-dir $decoder -p bridge-family-dolby
+  if($LASTEXITCODE){throw 'Dolby bridge unit tests failed'}
   & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/test_host.cpp -o "$out/NspMftTest.exe" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
   if($LASTEXITCODE){throw 'MFT test host build failed'}
   & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/spatial_test.cpp -o "$out/NspSpatialTest.exe" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt

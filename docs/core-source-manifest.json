@@ -46,7 +46,7 @@
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
       "bytes": 10985,
-      "sha256": "55699cad2aa3efc27fc18ca81b3d361736ab89b604ee9d98a27a7f4c522679a7"
+      "sha256": "cd12a8ee035dcfe7a0a08284447c4b1ad50fc8373cd64ba1539738b321a426df"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -356,7 +356,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "268885392bd9c0c86fc21784abddea539b31a3cfa5117fff24a207d26b3ecebe",
+      "sha256": "9a14ed0f6f31bbfb08893973c5e919444629478f85f61d01333842d384b3aeb1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -3461,7 +3461,7 @@
       "path": "modules/media-foundation/Build.ps1",
       "sourcePath": "modules/media-foundation/Build.ps1",
       "sourceSha256": "24fcda961ff01027f23e7223366a1e45245b2fca2fe735b15db3a6644076a02e",
-      "sha256": "35e7114df63ae73a318cebb51001adc3f169461fe2c8a1058e8cc656c2f29928"
+      "sha256": "0f7ea496a43a0a49b036ebbf93dcc0dbd330791e59f92b0d1bc991ef6366c4dc"
     },
     {
       "path": "modules/media-foundation/LICENSING.md",
@@ -5688,7 +5688,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "7f6ea729ce3d9ecdadb9e815421b50c85ee72390b36f3f697a74af5e722c3b30",
+      "sha256": "c82a5adfc69245e9963fe78bbe440ed9b7b7f862eacd5818361f7351ba18e285",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 12571
