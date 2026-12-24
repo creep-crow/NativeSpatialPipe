@@ -1584,6 +1584,129 @@ mod tests {
         );
         assert_eq!(p.bypass_mix, 0.0);
     }
+
+    #[test]
+    fn live_lookahead_crossfade_clamps_old_tap_to_ceiling_on_hot_transients() {
+        let ceiling = 0.99_f64;
+        let max_allowed = ceiling as f32 + 1e-6;
+        let transitions = [(0, 48), (48, 96), (48, 240), (48, 480), (48, 0)];
+        // +6 dBFS (~2.0) and +12 dBFS (~4.0)
+        let amplitudes = [2.0_f32, 4.0_f32];
+
+        for &(from_la, to_la) in &transitions {
+            for &amp in &amplitudes {
+                // Case A: transient arrives right after the live lookahead switch
+                // while the 256-frame lookahead crossfade is active.
+                let cfg = Config {
+                    channels: 2,
+                    bypass: 0,
+                    master: 1.0,
+                    limiter: 1,
+                    ceiling,
+                    release_ms: 50.0,
+                    lookahead_frames: from_la,
+                    ..Config::default()
+                };
+                let mut p = Processor::new(cfg).unwrap();
+                let live = p.attach_live_control();
+
+                // Warm enough frames so pending_valid_frames >= max(from_la, to_la)
+                // and la_xfade_active starts immediately upon switch.
+                let mut warmup = vec![0.1_f32; 600 * 2];
+                p.process(&mut warmup).unwrap();
+
+                let mut next = cfg;
+                next.lookahead_frames = to_la;
+                live.publish(next).unwrap();
+
+                let mut burst = vec![0.0_f32; 512 * 2];
+                for f in 16..272 {
+                    burst[f * 2] = amp;
+                    burst[f * 2 + 1] = -amp;
+                }
+                p.process(&mut burst).unwrap();
+
+                let peak_a = burst.iter().copied().fold(0.0_f32, |m, s| {
+                    assert!(
+                        s.is_finite(),
+                        "non-finite sample on {from_la}->{to_la} amp={amp}"
+                    );
+                    m.max(s.abs())
+                });
+                assert!(
+                    peak_a <= max_allowed,
+                    "Case A ceiling overshoot on {from_la}->{to_la} amp={amp}: peak={peak_a} > ceiling={ceiling}"
+                );
+
+                // Case B: transient is already in the pending ring before the switch,
+                // followed by silence so the new tap sees silence while the old tap outputs the transient.
+                let mut p2 = Processor::new(cfg).unwrap();
+                let live2 = p2.attach_live_control();
+
+                let mut pre = vec![0.0_f32; 600 * 2];
+                for f in 560..584 {
+                    pre[f * 2] = amp;
+                    pre[f * 2 + 1] = -amp;
+                }
+                p2.process(&mut pre).unwrap();
+
+                live2.publish(next).unwrap();
+
+                let mut post = vec![0.0_f32; 512 * 2];
+                p2.process(&mut post).unwrap();
+
+                let peak_b = post.iter().copied().fold(0.0_f32, |m, s| {
+                    assert!(
+                        s.is_finite(),
+                        "non-finite sample on {from_la}->{to_la} amp={amp}"
+                    );
+                    m.max(s.abs())
+                });
+                assert!(
+                    peak_b <= max_allowed,
+                    "Case B ceiling overshoot on {from_la}->{to_la} amp={amp}: peak={peak_b} > ceiling={ceiling}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_lookahead_decrease_with_unprimed_old_tap_stays_within_ceiling() {
+        let ceiling = 0.99_f64;
+        let max_allowed = ceiling as f32 + 1e-6;
+        let cfg = Config {
+            channels: 2,
+            bypass: 0,
+            master: 1.0,
+            limiter: 1,
+            ceiling,
+            release_ms: 50.0,
+            lookahead_frames: 480,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        // Only 100 valid frames: new lookahead (48) is primed, old lookahead (480) is not.
+        let mut warmup = vec![0.5_f32; 100 * 2];
+        p.process(&mut warmup).unwrap();
+        assert_eq!(p.pending_valid_frames, 100);
+
+        let mut next = cfg;
+        next.lookahead_frames = 48;
+        live.publish(next).unwrap();
+
+        let mut burst = vec![4.0_f32; 512 * 2];
+        p.process(&mut burst).unwrap();
+        let peak = burst.iter().copied().fold(0.0_f32, |m, s| {
+            assert!(s.is_finite());
+            m.max(s.abs())
+        });
+        assert!(
+            peak <= max_allowed,
+            "unprimed old-tap decrease exceeded ceiling: peak={peak} > ceiling={ceiling}"
+        );
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -2732,6 +2855,29 @@ impl Processor {
                         self.envelope = self
                             .envelope
                             .min(self.config.ceiling / delayed_peak.max(self.config.ceiling));
+                        let old_tap = if la_xfade_active {
+                            let slice = if self.prev_lookahead == 0 {
+                                Some(&aligned[..channels])
+                            } else if self.pending_valid_frames >= self.prev_lookahead as u64 {
+                                let old_read = ((self.frame - self.prev_lookahead as u64)
+                                    % pending_len as u64)
+                                    as usize
+                                    * channels;
+                                Some(&self.pending[old_read..old_read + channels])
+                            } else {
+                                None
+                            };
+                            slice.map(|s| {
+                                let old_peak =
+                                    s.iter().map(|x| (*x as f64).abs()).fold(0f64, f64::max);
+                                let old_env = self
+                                    .envelope
+                                    .min(self.config.ceiling / old_peak.max(self.config.ceiling));
+                                (s, old_env)
+                            })
+                        } else {
+                            None
+                        };
                         for (ch, (out, &pending_sample)) in output
                             .iter_mut()
                             .zip(&self.pending[read..read + channels])
@@ -2739,16 +2885,9 @@ impl Processor {
                         {
                             let new_s = pending_sample as f64 * self.envelope;
                             if la_xfade_active {
-                                let old_s = if self.prev_lookahead == 0 {
-                                    aligned[ch] as f64 * self.envelope
-                                } else if self.pending_valid_frames >= self.prev_lookahead as u64 {
-                                    let old_read = ((self.frame - self.prev_lookahead as u64)
-                                        % pending_len as u64)
-                                        as usize
-                                        * channels;
-                                    self.pending[old_read + ch] as f64 * self.envelope
-                                } else {
-                                    0.0
+                                let old_s = match old_tap {
+                                    Some((slice, old_env)) => slice[ch] as f64 * old_env,
+                                    None => 0.0,
                                 };
                                 *out = (old_s * (1.0 - la_t) + new_s * la_t) as f32;
                             } else {
@@ -2757,17 +2896,29 @@ impl Processor {
                         }
                     }
                 } else {
+                    let xfade_from_pending =
+                        la_xfade_active && use_pending_ring && self.prev_lookahead > 0;
+                    let old_tap = if xfade_from_pending
+                        && self.pending_valid_frames >= self.prev_lookahead as u64
+                    {
+                        let old_read = ((self.frame - self.prev_lookahead as u64)
+                            % pending_len as u64) as usize
+                            * channels;
+                        let slice = &self.pending[old_read..old_read + channels];
+                        let old_peak = slice.iter().map(|x| (*x as f64).abs()).fold(0f64, f64::max);
+                        let old_env = self
+                            .envelope
+                            .min(self.config.ceiling / old_peak.max(self.config.ceiling));
+                        Some((slice, old_env))
+                    } else {
+                        None
+                    };
                     for ch in 0..channels {
                         let new_s = aligned[ch] as f64 * self.envelope;
-                        if la_xfade_active && use_pending_ring && self.prev_lookahead > 0 {
-                            let old_s = if self.pending_valid_frames >= self.prev_lookahead as u64 {
-                                let old_read = ((self.frame - self.prev_lookahead as u64)
-                                    % pending_len as u64)
-                                    as usize
-                                    * channels;
-                                self.pending[old_read + ch] as f64 * self.envelope
-                            } else {
-                                0.0
+                        if xfade_from_pending {
+                            let old_s = match old_tap {
+                                Some((slice, old_env)) => slice[ch] as f64 * old_env,
+                                None => 0.0,
                             };
                             output[ch] = (old_s * (1.0 - la_t) + new_s * la_t) as f32;
                         } else {
