@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <array>
-#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 namespace spatial {
 enum class SpatialRenderMode { Native, HomeTheaterSource };
-inline const char* RenderModeName(SpatialRenderMode mode) { return mode==SpatialRenderMode::HomeTheaterSource ? "home-theater-source" : "native"; }
 // Stable internal identities also accept the public L/R/C, LW/RW, LS/RS,
 // LRS/RRS and LTF/RTF/LTM/RTM/LTR/RTR notation.
 std::wstring SpeakerKey(std::wstring_view name);
@@ -29,7 +27,6 @@ struct SpeakerLayout {
     std::size_t masterOutput{};
     std::optional<std::size_t> FindSpeaker(std::wstring_view name) const;
 };
-SpeakerLayout LoadSpeakerLayout(const std::filesystem::path& path);
 std::size_t PanAdmOarPointInto(const SpeakerLayout&,double x,double y,double z,
                                std::array<float,16>& out,double anchorTolerance=0);
 std::vector<double> PanAdmOarPoint(const SpeakerLayout&,double x,double y,double z,double anchorTolerance=0);

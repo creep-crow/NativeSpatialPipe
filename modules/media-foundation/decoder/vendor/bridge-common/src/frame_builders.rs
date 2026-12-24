@@ -76,6 +76,8 @@ mod tests {
             metadata: RVec::new(),
             drc_gain: 1.0,
             drc_ramp_duration: 0,
+            drc_events: RVec::new(),
+            drc_hold: false,
             dialogue_level: None.into(),
             is_new_segment: false,
         }

@@ -3,11 +3,11 @@
   "files": [
     {
       "path": "src\\asio_backend.cpp",
-      "sha256": "fcc58ff5ec187043c090c07ecb5726b0dafa268d81716cf9804c234172f2117c"
+      "sha256": "3a8bc716d29062e5c2c98a349006400e547b112803ae7b6396414e8cacd91b43"
     },
     {
       "path": "src\\asio_backend.h",
-      "sha256": "f80a414e64892311347a6688e898b9bb4da4eeed9cdf1099ac1cd652cacb3bfb"
+      "sha256": "523276af1969cddf014566aae638806267844766865dbf4053b1b1805c49e8bd"
     },
     {
       "path": "src\\asio_device_config.h",
@@ -20,10 +20,6 @@
     {
       "path": "src\\asio_format.h",
       "sha256": "fe6def2c207c408eaf4e274e9f3fa735e8c645956e9770ff414a4a2b187873c5"
-    },
-    {
-      "path": "src\\asio_layout_adapter.cpp",
-      "sha256": "c520e539c25594614c29e48930acd7f8f324a714010666ad499e4c5cde082b7e"
     },
     {
       "path": "src\\asio_output_c.cpp",
@@ -43,7 +39,7 @@
     },
     {
       "path": "src\\audio_queue.h",
-      "sha256": "cab2fd38eee9349dd809c53b44f1a9c298802b814f8d7a0d3269e295d20b66a1"
+      "sha256": "8c13e2e4b41fb8acc5a420732a174f3d1d8e803407fc9cc2d0101fffa176d78c"
     },
     {
       "path": "src\\audio_scheduling.h",
@@ -114,12 +110,8 @@
       "sha256": "4661fb100afc14bd41f797b51b0dca1de9544e2ecb11e2c57b2e7a1a2fd1e508"
     },
     {
-      "path": "src\\speaker_layout.cpp",
-      "sha256": "5474b8c8e9a6779e86041808630f36002719dbe6594f321c575c04687340914d"
-    },
-    {
       "path": "src\\speaker_layout.h",
-      "sha256": "98025e8fcab1e89c9e49b860062c17e24a0b1da57b6ce4f03f25b550b430764f"
+      "sha256": "dcd130226a63a864a091c9b7d2d6eef668c4de6e2f0c5f4bcedbb04f7c56b3f9"
     },
     {
       "path": "tests\\asio_c_api_tests.cpp",
@@ -143,7 +135,7 @@
     },
     {
       "path": "tests\\asio_runtime_tests.cpp",
-      "sha256": "f40a0421c24c91c4076f46f7d7c2460b0c5d53ba459a50f414564ecc30c0a3dd"
+      "sha256": "c92a26cfb41980780bb2df1b733b2f6d7fbee4413ca715156b6f4d77be5d8190"
     },
     {
       "path": "tests\\asio_test_driver.h",
@@ -187,7 +179,7 @@
     },
     {
       "path": "UPSTREAM-LICENSING.md",
-      "sha256": "e90e82963b79d97809c1ef21d070d2ce38e92de0407b9a9b1df46da4e51fff4c"
+      "sha256": "814a73ba893eb4c1e144c0262636a7e9421d9655ca212ea4d346106ee1ae0f3b"
     },
     {
       "path": "UPSTREAM-NOTICE",

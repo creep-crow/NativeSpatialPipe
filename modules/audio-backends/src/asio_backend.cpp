@@ -148,12 +148,11 @@ void ShowAsioControlPanel(const std::wstring& id) { Driver driver(id); Check(dri
 
 struct AsioRenderer::Impl {
     AsioDeviceConfig config;
-    double gain, targetGain, rate = 48000, source = 0;
+    double rate = 48000, source = 0;
     std::unique_ptr<Driver> driver;
     std::vector<ASIOBufferInfo> buffers;
     std::vector<long> types;
     std::vector<int> bytes;
-    std::vector<double> gains;
     std::vector<std::uint64_t> ditherStates;
     std::vector<float> producerFrame, callbackFrame;
     std::array<float,32> sincFrame{};
@@ -186,11 +185,9 @@ struct AsioRenderer::Impl {
     // ASIO callbacks have no context argument. Exactly one driver per process.
     static inline std::atomic<Impl*> instance{nullptr};
 
-    Impl(const AsioDeviceConfig& value, const LegacyProcessing& processing)
-        : config(value), gain(processing.gain), targetGain(processing.gain) {
+    explicit Impl(const AsioDeviceConfig& value) : config(value) {
         if (!IsAsioEndpoint(config.endpointFilter))
             throw std::runtime_error("所有输出声道必须使用同一个 ASIO 驱动。");
-        if (!std::isfinite(gain) || gain < 0 || gain > 1) throw std::runtime_error("ASIO：输出增益无效。");
         if (!config.sourceChannels || config.sourceChannels > 32 ||
             config.sourceChannelIndices.empty() || config.sourceChannelIndices.size() > 32 ||
             (!config.physicalChannels.empty() && config.physicalChannels.size() != config.sourceChannelIndices.size()) ||
@@ -198,9 +195,6 @@ struct AsioRenderer::Impl {
                 [&](auto index) { return index >= config.sourceChannels; })) {
             throw std::invalid_argument("Invalid ASIO PCM channel configuration");
         }
-        gains = processing.channelGains.empty() ? std::vector<double>(config.sourceChannelIndices.size(), 1.0) : processing.channelGains;
-        source = -processing.delayMilliseconds * 48;
-        consumed.store(source);
         Impl* expected = nullptr;
         if (!instance.compare_exchange_strong(expected, this)) throw std::runtime_error("ASIO：当前进程已打开一个驱动。");
         try { Open(); } catch (...) { Close(); instance.store(nullptr); throw; }
@@ -215,7 +209,7 @@ struct AsioRenderer::Impl {
         const std::size_t channels = route.sourceChannelIndices.size();
         if (channels == 0 || channels > 32 || channels > static_cast<std::size_t>(outputs))
             throw std::runtime_error("ASIO：驱动输出声道数不足以容纳此布局。");
-        buffers.assign(channels, {}); types.resize(channels); bytes.resize(channels); gains.resize(channels);
+        buffers.assign(channels, {}); types.resize(channels); bytes.resize(channels);
         ditherStates.resize(channels);
         producerFrame.resize(channels); callbackFrame.resize(channels);
         std::set<long> unique;
@@ -440,7 +434,6 @@ struct AsioRenderer::Impl {
             if (source >= static_cast<double>(queue.EndFrame())) break;
             const bool useSinc = UsesSinc();
             if (useSinc && !inputComplete && source + HighQualitySinc::Radius(step) >= double(queue.EndFrame())) break;
-            gain += std::clamp(targetGain-gain,-1.0/(rate*.01),1.0/(rate*.01));
             if (useSinc) HighQualitySinc::SampleContiguous(source,step,queue.Channels(),queue.Data(),static_cast<std::int64_t>(queue.BaseFrame()),queue.FrameCount(),{sincFrame.data(),queue.Channels()});
             for (std::size_t c = 0; c < route.sourceChannelIndices.size(); ++c) {
                 double sample = 0;
@@ -448,9 +441,8 @@ struct AsioRenderer::Impl {
                 else if (source >= 0) {
                     sample = queue.Sample(static_cast<std::uint64_t>(source), route.sourceChannelIndices[c]);
                 }
-                const auto value=sample*gains[c]*gain;
-                if(config.legacyOutputClamp&&std::abs(value)>1)++clippedOutputSamples;
-                producerFrame[c] = static_cast<float>(config.legacyOutputClamp?std::clamp(value, -1.0, 1.0):value);
+                if(config.legacyOutputClamp&&std::abs(sample)>1)++clippedOutputSamples;
+                producerFrame[c] = static_cast<float>(config.legacyOutputClamp?std::clamp(sample, -1.0, 1.0):sample);
             }
             const double next = source + step;
             if (!ring->Push(producerFrame.data(), next)) break;
@@ -471,9 +463,7 @@ struct AsioRenderer::Impl {
     }
 };
 AsioRenderer::AsioRenderer(const AsioDeviceConfig& config)
-    : AsioRenderer(config, LegacyProcessing{}) {}
-AsioRenderer::AsioRenderer(const AsioDeviceConfig& config, const LegacyProcessing& processing)
-    : impl_(std::make_unique<Impl>(config, processing)) {}
+    : impl_(std::make_unique<Impl>(config)) {}
 AsioRenderer::~AsioRenderer() = default;
 void AsioRenderer::Prime(const InterleavedPcmQueue& queue) {
     // Start may have been called with an empty ring to finish a blocking
@@ -498,10 +488,6 @@ void AsioRenderer::EnableClockSync(bool enabled) {
     impl_->clockSync=enabled;
 }
 void AsioRenderer::SetInputComplete(){impl_->inputComplete=true;}
-void AsioRenderer::SetGain(double gain) {
-    if(!std::isfinite(gain) || gain<0 || gain>1) throw std::invalid_argument("Invalid output gain");
-    impl_->targetGain=gain;
-}
 void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD timeout,HANDLE captureWake) {
     auto& p = *impl_;
     MSG message{};

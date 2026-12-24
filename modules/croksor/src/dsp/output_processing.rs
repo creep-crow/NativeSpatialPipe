@@ -1,5 +1,71 @@
 //! Shared in-place output DSP, owned and executed by the Rust pool writer.
 //! Port of the validated N06 algorithm; no device timing or SRC here.
+pub const MAX_EQ_BANDS: usize = 16;
+pub const MAX_EQ_STAGES_PER_CHANNEL: usize = MAX_EQ_BANDS * 2;
+pub const MAX_EQ_TAIL_FRAMES: u32 = 4800;
+pub const CONFIG_ABI_VERSION: u32 = 2;
+
+pub const EQ_FILTER_PK: u32 = 0;
+pub const EQ_FILTER_LS: u32 = 1;
+pub const EQ_FILTER_HS: u32 = 2;
+pub const EQ_FILTER_LP: u32 = 3;
+pub const EQ_FILTER_HP: u32 = 4;
+pub const EQ_FILTER_NO: u32 = 5;
+pub const EQ_FILTER_AP: u32 = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+pub struct EqBand {
+    pub enabled: u32,
+    pub filter_type: u32,
+    pub frequency_hz: f64,
+    pub gain_db: f64,
+    pub q: f64,
+}
+
+impl Default for EqBand {
+    fn default() -> Self {
+        Self {
+            enabled: 0,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 0.0,
+            gain_db: 0.0,
+            q: 0.0,
+        }
+    }
+}
+
+impl EqBand {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.enabled > 1
+            || self.filter_type > EQ_FILTER_AP
+            || !self.frequency_hz.is_finite()
+            || !(10.0..=23900.0).contains(&self.frequency_hz)
+            || !self.gain_db.is_finite()
+            || !(-24.0..=24.0).contains(&self.gain_db)
+            || !self.q.is_finite()
+            || !(0.1..=30.0).contains(&self.q)
+        {
+            return Err("Invalid EQ band config".into());
+        }
+        Ok(())
+    }
+
+    pub fn tail_frames(&self, sample_rate: u32) -> u32 {
+        if self.enabled == 0 {
+            return 0;
+        }
+        if self.filter_type <= EQ_FILTER_HS && self.gain_db == 0.0 {
+            return 0;
+        }
+        let sr = sample_rate as f64;
+        let f_eff = self.frequency_hz.min(sr * 0.5 - self.frequency_hz).max(1.0);
+        let q_eff = self.q.max(0.5 / self.q) * (1.0 + self.gain_db.abs() / 8.0);
+        let raw = ((14.0 * q_eff * sr) / (std::f64::consts::PI * f_eff)).ceil();
+        raw.clamp(16.0, MAX_EQ_TAIL_FRAMES as f64) as u32
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -16,6 +82,12 @@ pub struct Config {
     pub release_ms: f64,
     pub trim: [f64; 32],
     pub delay_frames: [u32; 32],
+    pub eq_enabled: u32,
+    pub eq_global_count: u32,
+    pub eq_preamp_db: f64,
+    pub eq_global_bands: [EqBand; MAX_EQ_BANDS],
+    pub eq_channel_counts: [u32; 32],
+    pub eq_channel_bands: [[EqBand; MAX_EQ_BANDS]; 32],
 }
 
 #[cfg(test)]
@@ -122,9 +194,17 @@ mod tests {
     }
     #[test]
     fn configuration_rejected_before_large_allocations() {
+        assert_eq!(std::mem::size_of::<Config>(), 17480);
         assert!(
             Processor::new(Config {
-                version: 2,
+                version: 1,
+                ..Config::default()
+            })
+            .is_err()
+        );
+        assert!(
+            Processor::new(Config {
+                version: 3,
                 ..Config::default()
             })
             .is_err()
@@ -1585,6 +1665,738 @@ mod tests {
         assert_eq!(p.bypass_mix, 0.0);
     }
 
+    fn analytical_biquad_mag_db(band: &EqBand, probe_hz: f64, sr: f64) -> f64 {
+        let stage = BiquadStage::from_band(band, sr);
+        let w = std::f64::consts::TAU * probe_hz / sr;
+        let cos_w = w.cos();
+        let sin_w = w.sin();
+        let cos_2w = (2.0 * w).cos();
+        let sin_2w = (2.0 * w).sin();
+        let num_re = stage.b0 + stage.b1 * cos_w + stage.b2 * cos_2w;
+        let num_im = -(stage.b1 * sin_w + stage.b2 * sin_2w);
+        let den_re = 1.0 + stage.a1 * cos_w + stage.a2 * cos_2w;
+        let den_im = -(stage.a1 * sin_w + stage.a2 * sin_2w);
+        let num_mag = (num_re * num_re + num_im * num_im).sqrt();
+        let den_mag = (den_re * den_re + den_im * den_im).sqrt();
+        20.0 * (num_mag / den_mag).max(1e-12).log10()
+    }
+
+    fn measure_steady_state_gain_db(band: EqBand, probe_hz: f64) -> f64 {
+        let mut cfg = Config {
+            channels: 1,
+            limiter: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = band;
+        let mut proc = Processor::new(cfg).unwrap();
+        let frames = 24000usize;
+        let mut pcm: Vec<f32> = (0..frames)
+            .map(|i| (0.25 * (std::f64::consts::TAU * probe_hz * i as f64 / 48000.0).sin()) as f32)
+            .collect();
+        proc.process(&mut pcm).unwrap();
+        let tail = &pcm[frames / 2..];
+        let rms_out =
+            (tail.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / tail.len() as f64).sqrt();
+        let rms_in = 0.25 / std::f64::consts::SQRT_2;
+        20.0 * (rms_out / rms_in).max(1e-12).log10()
+    }
+
+    #[test]
+    fn parametric_eq_all_seven_filter_types_match_analytical_response() {
+        let cases: &[(&str, EqBand, &[f64])] = &[
+            (
+                "PK",
+                EqBand {
+                    enabled: 1,
+                    filter_type: EQ_FILTER_PK,
+                    frequency_hz: 1000.0,
+                    gain_db: 6.0,
+                    q: 2.0,
+                },
+                &[200.0, 1000.0, 4000.0],
+            ),
+            (
+                "LS",
+                EqBand {
+                    enabled: 1,
+                    filter_type: EQ_FILTER_LS,
+                    frequency_hz: 200.0,
+                    gain_db: -6.0,
+                    q: 0.707,
+                },
+                &[40.0, 200.0, 4000.0],
+            ),
+            (
+                "HS",
+                EqBand {
+                    enabled: 1,
+                    filter_type: EQ_FILTER_HS,
+                    frequency_hz: 4000.0,
+                    gain_db: 4.5,
+                    q: 0.707,
+                },
+                &[200.0, 4000.0, 12000.0],
+            ),
+            (
+                "LP",
+                EqBand {
+                    enabled: 1,
+                    filter_type: EQ_FILTER_LP,
+                    frequency_hz: 1000.0,
+                    gain_db: 0.0,
+                    q: 0.707,
+                },
+                &[200.0, 1000.0, 4000.0],
+            ),
+            (
+                "HP",
+                EqBand {
+                    enabled: 1,
+                    filter_type: EQ_FILTER_HP,
+                    frequency_hz: 1000.0,
+                    gain_db: 0.0,
+                    q: 0.707,
+                },
+                &[250.0, 1000.0, 4000.0],
+            ),
+            (
+                "NO",
+                EqBand {
+                    enabled: 1,
+                    filter_type: EQ_FILTER_NO,
+                    frequency_hz: 1000.0,
+                    gain_db: 0.0,
+                    q: 2.0,
+                },
+                &[200.0, 800.0, 4000.0],
+            ),
+            (
+                "AP",
+                EqBand {
+                    enabled: 1,
+                    filter_type: EQ_FILTER_AP,
+                    frequency_hz: 1000.0,
+                    gain_db: 0.0,
+                    q: 1.0,
+                },
+                &[200.0, 1000.0, 4000.0],
+            ),
+        ];
+
+        for &(name, band, freqs) in cases {
+            for &hz in freqs {
+                let expected = analytical_biquad_mag_db(&band, hz, 48000.0);
+                let measured = measure_steady_state_gain_db(band, hz);
+                assert!(
+                    (measured - expected).abs() < 0.05,
+                    "{name} at {hz} Hz: measured={measured:.4} dB expected={expected:.4} dB"
+                );
+            }
+        }
+        // Verify Notch rejects center frequency deeply.
+        let notch = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_NO,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 4.0,
+        };
+        let notch_center = measure_steady_state_gain_db(notch, 1000.0);
+        assert!(
+            notch_center < -40.0,
+            "Notch center attenuation too weak: {notch_center:.2} dB"
+        );
+    }
+
+    #[test]
+    fn parametric_eq_per_channel_preamp_neutral_and_limiter_ceiling() {
+        // 1. Neutral EQ config preserves bit-exact passthrough.
+        let mut neutral_cfg = Config {
+            channels: 2,
+            limiter: 0,
+            eq_enabled: 1,
+            eq_preamp_db: 0.0,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        neutral_cfg.eq_global_bands[0] = EqBand {
+            enabled: 0,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 1000.0,
+            gain_db: 12.0,
+            q: 1.0,
+        };
+        assert!(neutral_cfg.neutral());
+        let mut p_neutral = Processor::new(neutral_cfg).unwrap();
+        let mut samples = [0.1234567_f32, -0.7654321, 0.0, -0.0];
+        let before = samples.map(f32::to_bits);
+        p_neutral.process(&mut samples).unwrap();
+        assert_eq!(samples.map(f32::to_bits), before);
+
+        // 2. Per-channel isolation: channel 0 gets +6 dB PK at 1 kHz, channel 1 stays flat.
+        let mut ch_cfg = Config {
+            channels: 2,
+            limiter: 0,
+            eq_enabled: 1,
+            eq_preamp_db: -3.0,
+            ..Config::default()
+        };
+        ch_cfg.eq_channel_counts[0] = 1;
+        ch_cfg.eq_channel_bands[0][0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 1000.0,
+            gain_db: 6.0,
+            q: 1.41,
+        };
+        let mut p_ch = Processor::new(ch_cfg).unwrap();
+        let frames = 16000usize;
+        let mut stereo = vec![0.0_f32; frames * 2];
+        for i in 0..frames {
+            let s = (0.2 * (std::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin()) as f32;
+            stereo[i * 2] = s;
+            stereo[i * 2 + 1] = s;
+        }
+        p_ch.process(&mut stereo).unwrap();
+        let tail = &stereo[frames..];
+        let rms0 = (tail
+            .chunks_exact(2)
+            .map(|f| (f[0] as f64).powi(2))
+            .sum::<f64>()
+            / (tail.len() / 2) as f64)
+            .sqrt();
+        let rms1 = (tail
+            .chunks_exact(2)
+            .map(|f| (f[1] as f64).powi(2))
+            .sum::<f64>()
+            / (tail.len() / 2) as f64)
+            .sqrt();
+        let rms_in = 0.2 / std::f64::consts::SQRT_2;
+        let db0 = 20.0 * (rms0 / rms_in).log10();
+        let db1 = 20.0 * (rms1 / rms_in).log10();
+        assert!((db0 - 3.0).abs() < 0.05, "ch0 expected +3 dB, got {db0:.4}");
+        assert!(
+            (db1 - (-3.0)).abs() < 0.05,
+            "ch1 expected -3 dB, got {db1:.4}"
+        );
+
+        // 3. Extreme +24 dB EQ boost stays finite and strictly within limiter ceiling.
+        let mut hot_cfg = Config {
+            channels: 2,
+            limiter: 1,
+            ceiling: 0.9,
+            lookahead_frames: 48,
+            eq_enabled: 1,
+            eq_preamp_db: 12.0,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        hot_cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 1000.0,
+            gain_db: 24.0,
+            q: 1.0,
+        };
+        let mut p_hot = Processor::new(hot_cfg).unwrap();
+        let mut hot_pcm = vec![0.0_f32; 8000 * 2];
+        for i in 0..8000 {
+            let s = (0.8 * (std::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin()) as f32;
+            hot_pcm[i * 2] = s;
+            hot_pcm[i * 2 + 1] = s;
+        }
+        p_hot.process(&mut hot_pcm).unwrap();
+        assert!(
+            hot_pcm.iter().all(|&s| s.is_finite() && s.abs() <= 0.90001),
+            "Limiter ceiling violated under +24 dB EQ boost"
+        );
+    }
+
+    #[test]
+    fn parametric_eq_validation_rejects_out_of_range_values() {
+        let mut cfg = Config {
+            channels: 2,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 1.41,
+        };
+        assert!(cfg.validate().is_ok());
+
+        for bad_freq in [9.9, 23901.0, f64::NAN, f64::INFINITY] {
+            let mut bad = cfg;
+            bad.eq_global_bands[0].frequency_hz = bad_freq;
+            assert!(bad.validate().is_err());
+        }
+        for bad_gain in [-24.1, 24.1, f64::NAN] {
+            let mut bad = cfg;
+            bad.eq_global_bands[0].gain_db = bad_gain;
+            assert!(bad.validate().is_err());
+        }
+        for bad_q in [0.09, 30.1, f64::NAN] {
+            let mut bad = cfg;
+            bad.eq_global_bands[0].q = bad_q;
+            assert!(bad.validate().is_err());
+        }
+        let mut bad_preamp = cfg;
+        bad_preamp.eq_preamp_db = 25.0;
+        assert!(bad_preamp.validate().is_err());
+        let mut bad_type = cfg;
+        bad_type.eq_global_bands[0].filter_type = 7;
+        assert!(bad_type.validate().is_err());
+    }
+
+    #[test]
+    fn live_eq_updates_and_bypass_toggle_are_click_free_and_bounded() {
+        let initial = Config {
+            channels: 2,
+            limiter: 1,
+            ceiling: 0.95,
+            lookahead_frames: 48,
+            eq_enabled: 0,
+            ..Config::default()
+        };
+        let mut p = Processor::new(initial).unwrap();
+        let live = p.attach_live_control();
+
+        let make_block = |start_frame: usize, frames: usize| -> Vec<f32> {
+            let mut buf = vec![0.0_f32; frames * 2];
+            for i in 0..frames {
+                let s = (0.3
+                    * (std::f64::consts::TAU * 440.0 * (start_frame + i) as f64 / 48000.0).sin())
+                    as f32;
+                buf[i * 2] = s;
+                buf[i * 2 + 1] = s;
+            }
+            buf
+        };
+
+        let mut b0 = make_block(0, 1024);
+        p.process(&mut b0).unwrap();
+
+        // Publish live EQ boost + shelf
+        let mut eq_on = initial;
+        eq_on.eq_enabled = 1;
+        eq_on.eq_preamp_db = -2.0;
+        eq_on.eq_global_count = 1;
+        eq_on.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 440.0,
+            gain_db: 6.0,
+            q: 1.5,
+        };
+        live.publish(eq_on).unwrap();
+
+        let mut b1 = make_block(1024, 1024);
+        p.process(&mut b1).unwrap();
+        assert!(b1.iter().all(|&s| s.is_finite() && s.abs() <= 0.95001));
+        let max_step_on = b1
+            .chunks_exact(2)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[1][0] - w[0][0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step_on < 0.08,
+            "Click detected on live EQ enable: max_step={max_step_on}"
+        );
+
+        // Toggle EQ off live
+        let mut eq_off = eq_on;
+        eq_off.eq_enabled = 0;
+        live.publish(eq_off).unwrap();
+
+        let mut b2 = make_block(2048, 1024);
+        p.process(&mut b2).unwrap();
+        assert!(b2.iter().all(|&s| s.is_finite() && s.abs() <= 0.95001));
+        let max_step_off = b2
+            .chunks_exact(2)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[1][0] - w[0][0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step_off < 0.08,
+            "Click detected on live EQ disable: max_step={max_step_off}"
+        );
+    }
+
+    fn hot_sine_block(
+        start_frame: usize,
+        frames: usize,
+        channels: usize,
+        freq_hz: f64,
+        amp: f64,
+        phase_rad: f64,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0_f32; frames * channels];
+        for f in 0..frames {
+            let t = (start_frame + f) as f64 / 48_000.0;
+            let s = (amp * (2.0 * std::f64::consts::PI * freq_hz * t + phase_rad).sin()) as f32;
+            for ch in 0..channels {
+                out[f * channels + ch] = s;
+            }
+        }
+        out
+    }
+
+    fn max_abs_d2_ch0(samples: &[f32], channels: usize) -> f64 {
+        let frames = samples.len() / channels;
+        let mut max_d2 = 0.0_f64;
+        for f in 2..frames {
+            let x0 = samples[(f - 2) * channels] as f64;
+            let x1 = samples[(f - 1) * channels] as f64;
+            let x2 = samples[f * channels] as f64;
+            max_d2 = max_d2.max((x2 - 2.0 * x1 + x0).abs());
+        }
+        max_d2
+    }
+
+    #[test]
+    fn live_limiter_enable_primes_state_and_isolates_crossfade_on_hot_1khz_and_750hz() {
+        let amp = 10f64.powf(3.0 / 20.0); // +3 dBFS (~1.412538)
+        let ceiling = 0.99_f64;
+        let channels = 2_usize;
+
+        // 1 kHz peak phase (phase = pi/2 so frame 0 of transition is a peak) and
+        // zero-crossing phase (phase = 0.0 so frame 0 of transition is a zero-crossing).
+        for (label, phase_rad) in [
+            ("1khz_peak", std::f64::consts::FRAC_PI_2),
+            ("1khz_zero", 0.0_f64),
+        ] {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: 0,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 480; // exact 10 cycles of 1 kHz
+            let mut warm = hot_sine_block(0, warm_frames, channels, 1000.0, amp, phase_rad);
+            p.process(&mut warm).unwrap();
+            let pre_last = warm[(warm_frames - 1) * channels] as f64;
+
+            let mut next = cfg;
+            next.limiter = 1;
+            live.publish(next).unwrap();
+
+            let post_frames = 512;
+            let mut post =
+                hot_sine_block(warm_frames, post_frames, channels, 1000.0, amp, phase_rad);
+            p.process(&mut post).unwrap();
+
+            // Check frame-0 step against natural sine step (~0.185 at zero crossing, ~0.012 at peak).
+            let expected_natural_step = (amp
+                * (2.0 * std::f64::consts::PI * 1000.0 * warm_frames as f64 / 48_000.0
+                    + phase_rad)
+                    .sin()
+                - pre_last)
+                .abs();
+            let frame0_step = (post[0] as f64 - pre_last).abs();
+            assert!(
+                (frame0_step - expected_natural_step).abs() < 0.01,
+                "{label}: frame-0 snap too large: step={frame0_step:.6}, natural={expected_natural_step:.6}"
+            );
+
+            // Stitch last 2 warmup frames + post frames to measure curvature across boundary.
+            let mut stitched = Vec::with_capacity((2 + post_frames) * channels);
+            stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+            stitched.extend_from_slice(&post);
+            let d2 = max_abs_d2_ch0(&stitched, channels);
+            assert!(
+                d2 < 0.035,
+                "{label}: excessive curvature across limiter enable (max |d2|={d2:.6})"
+            );
+
+            // Post-crossfade output must strictly obey ceiling.
+            let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                post_xfade_peak <= ceiling + 1e-4,
+                "{label}: post-crossfade peak {post_xfade_peak:.6} exceeded ceiling {ceiling}"
+            );
+            assert_eq!(p.lookahead_xfade_left, 0);
+        }
+
+        // 750 Hz quadrature sine: period = 64 frames, lookahead = 48 frames (270 deg quadrature).
+        {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: 0,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 512; // exact 8 cycles of 750 Hz
+            let mut warm = hot_sine_block(0, warm_frames, channels, 750.0, amp, 0.0);
+            p.process(&mut warm).unwrap();
+
+            let mut next = cfg;
+            next.limiter = 1;
+            live.publish(next).unwrap();
+
+            let post_frames = 512;
+            let mut post = hot_sine_block(warm_frames, post_frames, channels, 750.0, amp, 0.0);
+            p.process(&mut post).unwrap();
+
+            let mut stitched = Vec::with_capacity((2 + post_frames) * channels);
+            stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+            stitched.extend_from_slice(&post);
+            let d2 = max_abs_d2_ch0(&stitched, channels);
+            assert!(
+                d2 < 0.025,
+                "750hz_quadrature: excessive curvature across limiter enable (max |d2|={d2:.6})"
+            );
+
+            let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                post_xfade_peak <= ceiling + 1e-4,
+                "750hz_quadrature: post-crossfade peak {post_xfade_peak:.6} exceeded ceiling {ceiling}"
+            );
+        }
+
+        // Zero-lookahead limiter: 0 -> 1 must still crossfade smoothly over XFADE_FRAMES.
+        {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: 0,
+                ceiling,
+                lookahead_frames: 0,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 480;
+            let mut warm = hot_sine_block(
+                0,
+                warm_frames,
+                channels,
+                1000.0,
+                amp,
+                std::f64::consts::FRAC_PI_2,
+            );
+            p.process(&mut warm).unwrap();
+            let pre_last = warm[(warm_frames - 1) * channels] as f64;
+
+            let mut next = cfg;
+            next.limiter = 1;
+            live.publish(next).unwrap();
+
+            let post_frames = 512;
+            let mut post = hot_sine_block(
+                warm_frames,
+                post_frames,
+                channels,
+                1000.0,
+                amp,
+                std::f64::consts::FRAC_PI_2,
+            );
+            p.process(&mut post).unwrap();
+
+            let frame0_step = (post[0] as f64 - pre_last).abs();
+            assert!(
+                frame0_step < 0.025,
+                "lookahead0_enable: frame-0 snap too large: {frame0_step:.6}"
+            );
+            let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                post_xfade_peak <= ceiling + 1e-4,
+                "lookahead0_enable: post-crossfade peak {post_xfade_peak:.6} exceeded ceiling {ceiling}"
+            );
+            assert_eq!(p.lookahead_xfade_left, 0);
+        }
+    }
+
+    #[test]
+    fn live_bypass_exit_and_mid_crossfade_toggle_stay_smooth_and_ceiling_compliant_on_hot_1khz() {
+        let amp = 10f64.powf(3.0 / 20.0); // +3 dBFS
+        let ceiling = 0.99_f64;
+        let channels = 2_usize;
+
+        // Full bypass: 1 -> 0 on +3 dBFS 1 kHz (peak and zero-crossing phases).
+        for (label, phase_rad) in [
+            ("bypass_exit_peak", std::f64::consts::FRAC_PI_2),
+            ("bypass_exit_zero", 0.0_f64),
+        ] {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 1,
+                master: 1.0,
+                limiter: 1,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 480;
+            let mut warm = hot_sine_block(0, warm_frames, channels, 1000.0, amp, phase_rad);
+            let expected_dry = warm.clone();
+            p.process(&mut warm).unwrap();
+            assert_eq!(
+                warm, expected_dry,
+                "{label}: full bypass must stay bit-exact"
+            );
+            let pre_last = warm[(warm_frames - 1) * channels] as f64;
+
+            let mut active = cfg;
+            active.bypass = 0;
+            live.publish(active).unwrap();
+
+            let post_frames = 512;
+            let mut post =
+                hot_sine_block(warm_frames, post_frames, channels, 1000.0, amp, phase_rad);
+            p.process(&mut post).unwrap();
+
+            let expected_natural_step = (amp
+                * (2.0 * std::f64::consts::PI * 1000.0 * warm_frames as f64 / 48_000.0
+                    + phase_rad)
+                    .sin()
+                - pre_last)
+                .abs();
+            let frame0_step = (post[0] as f64 - pre_last).abs();
+            assert!(
+                (frame0_step - expected_natural_step).abs() < 0.01,
+                "{label}: frame-0 snap too large: step={frame0_step:.6}, natural={expected_natural_step:.6}"
+            );
+
+            let mut stitched = Vec::with_capacity((2 + post_frames) * channels);
+            stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+            stitched.extend_from_slice(&post);
+            let d2 = max_abs_d2_ch0(&stitched, channels);
+            assert!(
+                d2 < 0.035,
+                "{label}: excessive curvature across full bypass exit (max |d2|={d2:.6})"
+            );
+
+            let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                post_xfade_peak <= ceiling + 1e-4,
+                "{label}: post-crossfade peak {post_xfade_peak:.6} exceeded ceiling {ceiling}"
+            );
+            assert_eq!(p.bypass_mix, 0.0);
+        }
+
+        // Mid-crossfade bypass: 0 -> 1 -> 0 toggle on +3 dBFS 1 kHz.
+        {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: 1,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 480;
+            let mut warm = hot_sine_block(
+                0,
+                warm_frames,
+                channels,
+                1000.0,
+                amp,
+                std::f64::consts::FRAC_PI_2,
+            );
+            p.process(&mut warm).unwrap();
+
+            // Enter bypass for half of XFADE_FRAMES (128 frames), then toggle back to active.
+            let mut bypassed = cfg;
+            bypassed.bypass = 1;
+            live.publish(bypassed).unwrap();
+
+            let half_xfade = (XFADE_FRAMES / 2) as usize;
+            let mut mid = hot_sine_block(
+                warm_frames,
+                half_xfade,
+                channels,
+                1000.0,
+                amp,
+                std::f64::consts::FRAC_PI_2,
+            );
+            p.process(&mut mid).unwrap();
+            assert!(
+                p.bypass_mix > 0.0 && p.bypass_mix < 1.0,
+                "expected mid-crossfade bypass_mix, got {}",
+                p.bypass_mix
+            );
+
+            live.publish(cfg).unwrap();
+            let recover_frames = 512;
+            let mut recover = hot_sine_block(
+                warm_frames + half_xfade,
+                recover_frames,
+                channels,
+                1000.0,
+                amp,
+                std::f64::consts::FRAC_PI_2,
+            );
+            p.process(&mut recover).unwrap();
+
+            let mut stitched = Vec::with_capacity((2 + half_xfade + recover_frames) * channels);
+            stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+            stitched.extend_from_slice(&mid);
+            stitched.extend_from_slice(&recover);
+            let d2 = max_abs_d2_ch0(&stitched, channels);
+            assert!(
+                d2 < 0.035,
+                "mid_crossfade_bypass_toggle: excessive curvature (max |d2|={d2:.6})"
+            );
+
+            let settled_peak = recover[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                settled_peak <= ceiling + 1e-4,
+                "mid_crossfade_bypass_toggle: settled peak {settled_peak:.6} exceeded ceiling {ceiling}"
+            );
+            assert_eq!(p.bypass_mix, 0.0);
+            assert_eq!(p.lookahead_xfade_left, 0);
+        }
+    }
+
     #[test]
     fn live_lookahead_crossfade_clamps_old_tap_to_ceiling_on_hot_transients() {
         let ceiling = 0.99_f64;
@@ -1707,12 +2519,327 @@ mod tests {
             "unprimed old-tap decrease exceeded ceiling: peak={peak} > ceiling={ceiling}"
         );
     }
+
+    #[test]
+    fn live_eq_update_during_unfinished_crossfade_coalesces_without_step_jump() {
+        let mut cfg = Config {
+            channels: 2,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_preamp_db: 0.0,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut warmup = vec![0.5_f32; 64 * 2];
+        p.process(&mut warmup).unwrap();
+        assert!(warmup.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+        // Change preamp from 0 dB to -24 dB, then reverse back to 0 dB after 64 frames
+        // (while the 256-frame crossfade is still in progress).
+        cfg.eq_preamp_db = -24.0;
+        live.publish(cfg).unwrap();
+        let mut part1 = vec![0.5_f32; 64 * 2];
+        p.process(&mut part1).unwrap();
+
+        cfg.eq_preamp_db = 0.0;
+        live.publish(cfg).unwrap();
+        let mut part2 = vec![0.5_f32; 512 * 2];
+        p.process(&mut part2).unwrap();
+
+        let mut combined = Vec::with_capacity((64 + 512) * 2);
+        combined.extend_from_slice(&part1);
+        combined.extend_from_slice(&part2);
+
+        let mut max_step = 0.0_f32;
+        for f in 1..(64 + 512) {
+            for ch in 0..2 {
+                max_step = max_step.max((combined[f * 2 + ch] - combined[(f - 1) * 2 + ch]).abs());
+            }
+        }
+        // Previously jumped from ~0.382887 to ~0.033378 (step ~0.3495) in a single sample.
+        // Coalescing bounds single-sample step to <= (0.5 - 0.0315) / 256 (~0.00183).
+        assert!(
+            max_step < 0.0025,
+            "mid-crossfade EQ update produced a discontinuity: max_step={max_step}"
+        );
+        assert!((part2[511 * 2] - 0.5).abs() < 1e-5, "{}", part2[511 * 2]);
+        assert!(
+            (part2[511 * 2 + 1] - 0.5).abs() < 1e-5,
+            "{}",
+            part2[511 * 2 + 1]
+        );
+        assert!(p.is_settled());
+    }
+
+    #[test]
+    fn eq_filter_tail_drains_bounded_impulse_response_with_zero_delay_and_lookahead() {
+        let mut cfg = Config {
+            channels: 2,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+        assert_eq!(cfg.eq_tail_frames(), 152);
+
+        let mut p = Processor::new(cfg).unwrap();
+        // Last-frame impulse on channel 0.
+        let mut input = vec![0.0_f32; 16 * 2];
+        input[15 * 2] = 1.0;
+        p.process(&mut input).unwrap();
+        assert!(
+            (input[15 * 2] - 0.003916).abs() < 1e-4,
+            "unexpected last-frame LP impulse output: {}",
+            input[15 * 2]
+        );
+
+        p.finish();
+        let mut tail = vec![0.0_f32; 256 * 2];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, 152);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
+
+        let peak_64 = (0..64).fold(0.0_f32, |m, f| m.max(tail[f * 2].abs()));
+        assert!(
+            (peak_64 - 0.059527).abs() < 1e-4,
+            "expected ~0.059527 peak over first 64 tail frames, got {peak_64}"
+        );
+        // Impulse tail decays well below -100 dB by the end of the 152-frame drain.
+        assert!(
+            tail[(drained - 1) * 2].abs() < 1e-5,
+            "tail did not decay: {}",
+            tail[(drained - 1) * 2]
+        );
+
+        // Extreme low-frequency high-Q filter is bounded to MAX_EQ_TAIL_FRAMES (4800).
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 20.0,
+            gain_db: 0.0,
+            q: 30.0,
+        };
+        assert_eq!(cfg.eq_tail_frames(), MAX_EQ_TAIL_FRAMES);
+
+        // Bypassed config has zero EQ tail.
+        cfg.bypass = 1;
+        assert_eq!(cfg.eq_tail_frames(), 0);
+    }
+
+    #[test]
+    fn eq_live_crossfade_to_off_drains_outgoing_bank_tail() {
+        let mut cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut warmup = vec![0.0_f32; 512];
+        p.process(&mut warmup).unwrap();
+
+        let mut off_cfg = cfg;
+        off_cfg.eq_enabled = 0;
+        live.publish(off_cfg).unwrap();
+
+        let mut one_zero = [0.0_f32; 1];
+        p.process(&mut one_zero).unwrap();
+        let mut impulse = [1.0_f32; 1];
+        p.process(&mut impulse).unwrap();
+
+        p.finish();
+        let mut tail = vec![0.0_f32; 512];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, 152);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
+
+        let peak_64 = (0..64).fold(0.0_f32, |m, f| m.max(tail[f].abs()));
+        assert!(
+            (peak_64 - 0.057171836).abs() < 1e-4,
+            "expected ~0.057171836 peak over first 64 drained frames, got {peak_64}"
+        );
+        assert!(
+            tail[drained - 1].abs() < 1e-5,
+            "crossfade tail did not decay: {}",
+            tail[drained - 1]
+        );
+    }
+
+    #[test]
+    fn eq_queued_off_during_live_crossfade_drains_contributing_banks_bounded() {
+        let mut cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut warmup = vec![0.0_f32; 512];
+        p.process(&mut warmup).unwrap();
+
+        let mut lp2k = cfg;
+        lp2k.eq_global_bands[0].frequency_hz = 2000.0;
+        live.publish(lp2k).unwrap();
+        let mut mid = vec![0.0_f32; 64];
+        p.process(&mut mid).unwrap();
+
+        let mut off_cfg = lp2k;
+        off_cfg.eq_enabled = 0;
+        live.publish(off_cfg).unwrap();
+
+        let mut one_zero = [0.0_f32; 1];
+        p.process(&mut one_zero).unwrap();
+        let mut impulse = [1.0_f32; 1];
+        p.process(&mut impulse).unwrap();
+
+        p.finish();
+        let mut tail = vec![0.0_f32; 512];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, 152);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
+
+        let peak_64 = (0..64).fold(0.0_f32, |m, f| m.max(tail[f].abs()));
+        assert!(
+            (peak_64 - 0.07096669).abs() < 1e-4,
+            "expected ~0.07096669 peak over first 64 drained frames, got {peak_64}"
+        );
+        assert!(
+            tail[drained - 1].abs() < 1e-5,
+            "queued crossfade tail did not decay: {}",
+            tail[drained - 1]
+        );
+
+        // Verify transition drain remains bounded by MAX_EQ_TAIL_FRAMES for long-tail filters.
+        let mut long_cfg = cfg;
+        long_cfg.eq_global_bands[0].frequency_hz = 20.0;
+        long_cfg.eq_global_bands[0].q = 30.0;
+        let mut p_long = Processor::new(long_cfg).unwrap();
+        let live_long = p_long.attach_live_control();
+        let mut w = vec![0.0_f32; 16];
+        p_long.process(&mut w).unwrap();
+        let mut long_off = long_cfg;
+        long_off.eq_enabled = 0;
+        live_long.publish(long_off).unwrap();
+        let mut imp = [0.0_f32, 1.0_f32];
+        p_long.process(&mut imp).unwrap();
+        p_long.finish();
+        let mut drain_buf = vec![0.0_f32; MAX_EQ_TAIL_FRAMES as usize + 64];
+        let long_drained = p_long.drain(&mut drain_buf).unwrap();
+        assert!(long_drained > 0 && long_drained <= MAX_EQ_TAIL_FRAMES as usize);
+        assert_eq!(long_drained, (XFADE_FRAMES - 2 - 1) as usize);
+    }
+
+    #[test]
+    fn ffi_boundary_rejects_legacy_v1_440_byte_config_before_copy() {
+        #[repr(C)]
+        struct LegacyConfigV1 {
+            size: u32,
+            version: u32,
+            channels: u32,
+            sample_rate: u32,
+            bypass: u32,
+            limiter: u32,
+            lookahead_frames: u32,
+            reserved: u32,
+            master: f64,
+            ceiling: f64,
+            release_ms: f64,
+            trim: [f64; 32],
+            delay_frames: [u32; 32],
+        }
+        assert_eq!(std::mem::size_of::<LegacyConfigV1>(), 440);
+
+        let v1 = LegacyConfigV1 {
+            size: std::mem::size_of::<LegacyConfigV1>() as u32,
+            version: 1,
+            channels: 2,
+            sample_rate: 48000,
+            bypass: 0,
+            limiter: 1,
+            lookahead_frames: 48,
+            reserved: 0,
+            master: 1.0,
+            ceiling: 0.99,
+            release_ms: 50.0,
+            trim: [1.0; 32],
+            delay_frames: [0; 32],
+        };
+        let v1_ptr = (&v1 as *const LegacyConfigV1).cast::<Config>();
+        assert!(unsafe { read_config_checked(v1_ptr) }.is_err());
+        assert!(unsafe { nsp_output_dsp_create(v1_ptr) }.is_null());
+
+        // Even an 8-byte header with v1 size/version or mismatched size must be rejected safely.
+        let tiny_v1_header: [u32; 2] = [440, 1];
+        let tiny_ptr = tiny_v1_header.as_ptr().cast::<Config>();
+        assert!(unsafe { read_config_checked(tiny_ptr) }.is_err());
+        assert!(unsafe { nsp_output_dsp_create(tiny_ptr) }.is_null());
+
+        let wrong_size_v2_header: [u32; 2] = [440, CONFIG_ABI_VERSION];
+        let wrong_size_ptr = wrong_size_v2_header.as_ptr().cast::<Config>();
+        assert!(unsafe { read_config_checked(wrong_size_ptr) }.is_err());
+        assert!(unsafe { nsp_output_dsp_create(wrong_size_ptr) }.is_null());
+
+        let wrong_ver_header: [u32; 2] = [std::mem::size_of::<Config>() as u32, 1];
+        let wrong_ver_ptr = wrong_ver_header.as_ptr().cast::<Config>();
+        assert!(unsafe { read_config_checked(wrong_ver_ptr) }.is_err());
+        assert!(unsafe { nsp_output_dsp_create(wrong_ver_ptr) }.is_null());
+
+        assert!(unsafe { read_config_checked(std::ptr::null()) }.is_err());
+
+        // Valid v2 Config is accepted and constructs a working processor.
+        let valid = Config::default();
+        assert!(unsafe { read_config_checked(&valid) }.is_ok());
+        let handle = unsafe { nsp_output_dsp_create(&valid) };
+        assert!(!handle.is_null());
+        unsafe { nsp_output_dsp_destroy(handle) };
+    }
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             size: std::mem::size_of::<Self>() as u32,
-            version: 1,
+            version: CONFIG_ABI_VERSION,
             channels: 12,
             sample_rate: 48000,
             bypass: 0,
@@ -1724,13 +2851,19 @@ impl Default for Config {
             release_ms: 50.,
             trim: [1.; 32],
             delay_frames: [0; 32],
+            eq_enabled: 0,
+            eq_global_count: 0,
+            eq_preamp_db: 0.0,
+            eq_global_bands: [EqBand::default(); MAX_EQ_BANDS],
+            eq_channel_counts: [0; 32],
+            eq_channel_bands: [[EqBand::default(); MAX_EQ_BANDS]; 32],
         }
     }
 }
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
         if self.size as usize != std::mem::size_of::<Self>()
-            || self.version != 1
+            || self.version != CONFIG_ABI_VERSION
             || self.reserved != 0
             || !(1..=32).contains(&self.channels)
             || self.sample_rate != 48000
@@ -1744,23 +2877,413 @@ impl Config {
             || !self.release_ms.is_finite()
             || !(0.0..=10000.0).contains(&self.release_ms)
             || self.lookahead_frames > 4800
+            || self.eq_enabled > 1
+            || self.eq_global_count as usize > MAX_EQ_BANDS
+            || !self.eq_preamp_db.is_finite()
+            || !(-24.0..=24.0).contains(&self.eq_preamp_db)
         {
             return Err("Invalid output DSP config".into());
+        }
+        for band in self
+            .eq_global_bands
+            .iter()
+            .take(self.eq_global_count as usize)
+        {
+            band.validate()?;
         }
         for ch in 0..self.channels as usize {
             if !self.trim[ch].is_finite()
                 || !(0.0..=16.0).contains(&self.trim[ch])
                 || self.delay_frames[ch] > 48000
+                || self.eq_channel_counts[ch] as usize > MAX_EQ_BANDS
             {
                 return Err("Invalid channel DSP config".into());
+            }
+            for band in self.eq_channel_bands[ch]
+                .iter()
+                .take(self.eq_channel_counts[ch] as usize)
+            {
+                band.validate()?;
             }
         }
         Ok(())
     }
+    pub fn eq_active(&self) -> bool {
+        if self.eq_enabled == 0 {
+            return false;
+        }
+        if self.eq_preamp_db != 0.0 {
+            return true;
+        }
+        if self.eq_global_bands[..(self.eq_global_count as usize).min(MAX_EQ_BANDS)]
+            .iter()
+            .any(|b| b.enabled != 0)
+        {
+            return true;
+        }
+        let channels = (self.channels as usize).min(32);
+        for ch in 0..channels {
+            let count = (self.eq_channel_counts[ch] as usize).min(MAX_EQ_BANDS);
+            if self.eq_channel_bands[ch][..count]
+                .iter()
+                .any(|b| b.enabled != 0)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    fn eq_config_equal(&self, other: &Self) -> bool {
+        if self.eq_enabled != other.eq_enabled
+            || self.eq_preamp_db.to_bits() != other.eq_preamp_db.to_bits()
+            || self.eq_global_count != other.eq_global_count
+        {
+            return false;
+        }
+        let gcount = (self.eq_global_count as usize).min(MAX_EQ_BANDS);
+        if self.eq_global_bands[..gcount] != other.eq_global_bands[..gcount] {
+            return false;
+        }
+        let channels = (self.channels as usize).min(32);
+        for ch in 0..channels {
+            if self.eq_channel_counts[ch] != other.eq_channel_counts[ch] {
+                return false;
+            }
+            let ccount = (self.eq_channel_counts[ch] as usize).min(MAX_EQ_BANDS);
+            if self.eq_channel_bands[ch][..ccount] != other.eq_channel_bands[ch][..ccount] {
+                return false;
+            }
+        }
+        true
+    }
+    fn eq_bank_tail_frames(&self) -> u32 {
+        if self.eq_enabled == 0 {
+            return 0;
+        }
+        let mut global_tail = 0u32;
+        let gcount = (self.eq_global_count as usize).min(MAX_EQ_BANDS);
+        for band in &self.eq_global_bands[..gcount] {
+            global_tail = global_tail
+                .saturating_add(band.tail_frames(self.sample_rate))
+                .min(MAX_EQ_TAIL_FRAMES);
+        }
+        let mut max_ch_tail = 0u32;
+        let channels = (self.channels as usize).min(32);
+        for ch in 0..channels {
+            let mut ch_tail = 0u32;
+            let ccount = (self.eq_channel_counts[ch] as usize).min(MAX_EQ_BANDS);
+            for band in &self.eq_channel_bands[ch][..ccount] {
+                ch_tail = ch_tail
+                    .saturating_add(band.tail_frames(self.sample_rate))
+                    .min(MAX_EQ_TAIL_FRAMES);
+            }
+            max_ch_tail = max_ch_tail.max(ch_tail);
+        }
+        global_tail
+            .saturating_add(max_ch_tail)
+            .min(MAX_EQ_TAIL_FRAMES)
+    }
+    pub fn eq_tail_frames(&self) -> u32 {
+        if self.bypass != 0 {
+            return 0;
+        }
+        self.eq_bank_tail_frames()
+    }
     pub fn neutral(&self) -> bool {
         self.master == 1.
             && self.limiter == 0
+            && !self.eq_active()
             && (0..self.channels as usize).all(|c| self.trim[c] == 1. && self.delay_frames[c] == 0)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ConfigHeader {
+    size: u32,
+    version: u32,
+}
+
+/// Validates the fixed 8-byte `(size, version)` ABI header before copying a v2
+/// `Config` across a C FFI boundary.
+pub(crate) unsafe fn read_config_checked(config: *const Config) -> Result<Config, String> {
+    if config.is_null() {
+        return Err("Null output DSP config".into());
+    }
+    let header = unsafe { std::ptr::read_unaligned(config.cast::<ConfigHeader>()) };
+    if header.size as usize != std::mem::size_of::<Config>() || header.version != CONFIG_ABI_VERSION
+    {
+        return Err("Unsupported output DSP config ABI".into());
+    }
+    Ok(unsafe { std::ptr::read_unaligned(config) })
+}
+
+#[derive(Clone, Copy, Default)]
+struct BiquadStage {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl BiquadStage {
+    fn from_band(band: &EqBand, sample_rate: f64) -> Self {
+        let omega = std::f64::consts::TAU * band.frequency_hz / sample_rate;
+        let sin_w = omega.sin();
+        let cos_w = omega.cos();
+        let alpha = sin_w / (2.0 * band.q);
+        let a_lin = 10.0_f64.powf(band.gain_db / 40.0);
+        let two_sqrt_a_alpha = 2.0 * a_lin.sqrt() * alpha;
+
+        let (b0, b1, b2, a0, a1, a2) = match band.filter_type {
+            EQ_FILTER_PK => (
+                1.0 + alpha * a_lin,
+                -2.0 * cos_w,
+                1.0 - alpha * a_lin,
+                1.0 + alpha / a_lin,
+                -2.0 * cos_w,
+                1.0 - alpha / a_lin,
+            ),
+            EQ_FILTER_LS => (
+                a_lin * ((a_lin + 1.0) - (a_lin - 1.0) * cos_w + two_sqrt_a_alpha),
+                2.0 * a_lin * ((a_lin - 1.0) - (a_lin + 1.0) * cos_w),
+                a_lin * ((a_lin + 1.0) - (a_lin - 1.0) * cos_w - two_sqrt_a_alpha),
+                (a_lin + 1.0) + (a_lin - 1.0) * cos_w + two_sqrt_a_alpha,
+                -2.0 * ((a_lin - 1.0) + (a_lin + 1.0) * cos_w),
+                (a_lin + 1.0) + (a_lin - 1.0) * cos_w - two_sqrt_a_alpha,
+            ),
+            EQ_FILTER_HS => (
+                a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_w + two_sqrt_a_alpha),
+                -2.0 * a_lin * ((a_lin - 1.0) + (a_lin + 1.0) * cos_w),
+                a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_w - two_sqrt_a_alpha),
+                (a_lin + 1.0) - (a_lin - 1.0) * cos_w + two_sqrt_a_alpha,
+                2.0 * ((a_lin - 1.0) - (a_lin + 1.0) * cos_w),
+                (a_lin + 1.0) - (a_lin - 1.0) * cos_w - two_sqrt_a_alpha,
+            ),
+            EQ_FILTER_LP => (
+                (1.0 - cos_w) * 0.5,
+                1.0 - cos_w,
+                (1.0 - cos_w) * 0.5,
+                1.0 + alpha,
+                -2.0 * cos_w,
+                1.0 - alpha,
+            ),
+            EQ_FILTER_HP => (
+                (1.0 + cos_w) * 0.5,
+                -(1.0 + cos_w),
+                (1.0 + cos_w) * 0.5,
+                1.0 + alpha,
+                -2.0 * cos_w,
+                1.0 - alpha,
+            ),
+            EQ_FILTER_NO => (
+                1.0,
+                -2.0 * cos_w,
+                1.0,
+                1.0 + alpha,
+                -2.0 * cos_w,
+                1.0 - alpha,
+            ),
+            EQ_FILTER_AP => (
+                1.0 - alpha,
+                -2.0 * cos_w,
+                1.0 + alpha,
+                1.0 + alpha,
+                -2.0 * cos_w,
+                1.0 - alpha,
+            ),
+            _ => (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+        };
+        let inv_a0 = 1.0 / a0;
+        Self {
+            b0: b0 * inv_a0,
+            b1: b1 * inv_a0,
+            b2: b2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        let next_z1 = self.b1 * x - self.a1 * y + self.z2;
+        let next_z2 = self.b2 * x - self.a2 * y;
+        self.z1 = if next_z1.abs() < 1e-30 { 0.0 } else { next_z1 };
+        self.z2 = if next_z2.abs() < 1e-30 { 0.0 } else { next_z2 };
+        y
+    }
+}
+
+struct EqBank {
+    active: bool,
+    tail_frames: u32,
+    preamp_linear: f64,
+    stage_counts: [usize; 32],
+    stages: Box<[BiquadStage]>,
+}
+
+impl EqBank {
+    fn new_empty() -> Self {
+        Self {
+            active: false,
+            tail_frames: 0,
+            preamp_linear: 1.0,
+            stage_counts: [0; 32],
+            stages: vec![BiquadStage::default(); 32 * MAX_EQ_STAGES_PER_CHANNEL].into_boxed_slice(),
+        }
+    }
+
+    fn configure_from(&mut self, config: &Config) {
+        self.active = config.eq_active();
+        if !self.active {
+            self.tail_frames = 0;
+            self.preamp_linear = 1.0;
+            self.stage_counts = [0; 32];
+            return;
+        }
+        self.tail_frames = config.eq_bank_tail_frames();
+        self.preamp_linear = if config.eq_preamp_db == 0.0 {
+            1.0
+        } else {
+            10.0_f64.powf(config.eq_preamp_db / 20.0)
+        };
+        let sr = config.sample_rate as f64;
+        let channels = (config.channels as usize).min(32);
+        let gcount = (config.eq_global_count as usize).min(MAX_EQ_BANDS);
+        for ch in 0..channels {
+            let base = ch * MAX_EQ_STAGES_PER_CHANNEL;
+            let mut idx = 0usize;
+            for band in config.eq_global_bands[..gcount].iter() {
+                if band.enabled != 0 && idx < MAX_EQ_STAGES_PER_CHANNEL {
+                    self.stages[base + idx] = BiquadStage::from_band(band, sr);
+                    idx += 1;
+                }
+            }
+            let ccount = (config.eq_channel_counts[ch] as usize).min(MAX_EQ_BANDS);
+            for band in config.eq_channel_bands[ch][..ccount].iter() {
+                if band.enabled != 0 && idx < MAX_EQ_STAGES_PER_CHANNEL {
+                    self.stages[base + idx] = BiquadStage::from_band(band, sr);
+                    idx += 1;
+                }
+            }
+            self.stage_counts[ch] = idx;
+        }
+    }
+
+    #[inline]
+    fn process_sample(&mut self, ch: usize, x: f64) -> f64 {
+        if !self.active {
+            return x;
+        }
+        let mut y = x * self.preamp_linear;
+        let count = self.stage_counts[ch];
+        let base = ch * MAX_EQ_STAGES_PER_CHANNEL;
+        for stage in &mut self.stages[base..base + count] {
+            y = stage.process(y);
+        }
+        y
+    }
+}
+
+struct EqState {
+    banks: [EqBank; 2],
+    active_bank: usize,
+    xfade_left: u32,
+    pending_config: Config,
+    has_pending: bool,
+}
+
+impl EqState {
+    fn new(config: &Config) -> Box<Self> {
+        let mut state = Box::new(Self {
+            banks: [EqBank::new_empty(), EqBank::new_empty()],
+            active_bank: 0,
+            xfade_left: 0,
+            pending_config: *config,
+            has_pending: false,
+        });
+        state.banks[0].configure_from(config);
+        state
+    }
+
+    fn update(&mut self, config: &Config, crossfade: bool) {
+        if !crossfade {
+            self.banks[self.active_bank].configure_from(config);
+            self.xfade_left = 0;
+            self.has_pending = false;
+        } else if self.xfade_left > 0 {
+            // Coalesce updates arriving during an in-flight crossfade instead of
+            // overwriting the outgoing bank while it still contributes to output.
+            self.pending_config = *config;
+            self.has_pending = true;
+        } else {
+            let next_bank = 1 - self.active_bank;
+            self.banks[next_bank].configure_from(config);
+            self.active_bank = next_bank;
+            self.xfade_left = XFADE_FRAMES;
+            self.has_pending = false;
+        }
+    }
+
+    #[inline]
+    fn needs_processing(&self) -> bool {
+        self.xfade_left > 0 || self.has_pending || self.banks[self.active_bank].active
+    }
+
+    fn active_tail_frames(&self) -> u32 {
+        let active_tail = self.banks[self.active_bank].tail_frames;
+        if self.xfade_left == 0 {
+            return active_tail.min(MAX_EQ_TAIL_FRAMES);
+        }
+        let prev_idx = 1 - self.active_bank;
+        // Outgoing bank contributes with non-zero weight while xfade_left > 1
+        // (on the final crossfade frame xfade_left == 1, eq_xfade_t == 1.0).
+        let prev_contrib = self.banks[prev_idx]
+            .tail_frames
+            .min(self.xfade_left.saturating_sub(1));
+        let active_contrib = if self.has_pending {
+            // Active bank contributes through the remainder of the current crossfade
+            // and then as the outgoing bank during the queued XFADE_FRAMES crossfade.
+            let pending_active_window = self
+                .xfade_left
+                .saturating_add(XFADE_FRAMES.saturating_sub(1));
+            active_tail.min(pending_active_window)
+        } else {
+            active_tail
+        };
+        active_contrib.max(prev_contrib).min(MAX_EQ_TAIL_FRAMES)
+    }
+
+    #[inline]
+    fn process_sample(&mut self, ch: usize, x: f64, xfade_t: f64) -> f64 {
+        if self.xfade_left > 0 {
+            let prev_idx = 1 - self.active_bank;
+            let y_prev = self.banks[prev_idx].process_sample(ch, x);
+            let y_new = self.banks[self.active_bank].process_sample(ch, x);
+            y_prev * (1.0 - xfade_t) + y_new * xfade_t
+        } else {
+            self.banks[self.active_bank].process_sample(ch, x)
+        }
+    }
+
+    #[inline]
+    fn finish_frame(&mut self) {
+        if self.xfade_left > 0 {
+            self.xfade_left -= 1;
+            if self.xfade_left == 0 && self.has_pending {
+                let next_bank = 1 - self.active_bank;
+                self.banks[next_bank].configure_from(&self.pending_config);
+                self.active_bank = next_bank;
+                self.xfade_left = XFADE_FRAMES;
+                self.has_pending = false;
+            }
+        }
     }
 }
 pub(crate) const TRUE_PEAK_GROUP_DELAY: u32 = 6;
@@ -2005,6 +3528,7 @@ pub struct Processor {
     delay_xfade_left: u32,
     delay_valid_frames: u64,
     prev_lookahead: u32,
+    prev_limiter_active: bool,
     lookahead_xfade_left: u32,
     pending_valid_frames: u64,
     serial_pending_valid_frames: u64,
@@ -2018,6 +3542,7 @@ pub struct Processor {
     limited_frames: u64,
     window_min_envelope: f64,
     config: Config,
+    eq: Box<EqState>,
     delay: Vec<f32>,
     pending: Vec<f32>,
     peaks: Vec<Peak>,
@@ -2063,6 +3588,7 @@ impl Processor {
             delay_xfade_left: 0,
             delay_valid_frames: 0,
             prev_lookahead: derived.lookahead,
+            prev_limiter_active: derived.limiter_active,
             lookahead_xfade_left: 0,
             pending_valid_frames: 0,
             serial_pending_valid_frames: 0,
@@ -2075,6 +3601,7 @@ impl Processor {
             window_frames: 0,
             limited_frames: 0,
             window_min_envelope: 1.,
+            eq: EqState::new(&config),
             config,
             delay: vec![
                 0.;
@@ -2164,6 +3691,8 @@ impl Processor {
             || self.bypass_mix != self.target_bypass_mix
             || self.delay_xfade_left != 0
             || self.lookahead_xfade_left != 0
+            || self.eq.xfade_left != 0
+            || self.eq.has_pending
         {
             return false;
         }
@@ -2186,7 +3715,13 @@ impl Processor {
         self.apply_live_config(next);
     }
 
-    fn reset_limiter_state(&mut self, smooth_len: usize, preserve_release_gain: bool) {
+    fn prime_limiter_state_from_pending(
+        &mut self,
+        derived: DerivedOutputParams,
+        ceiling: f64,
+        holding_full_bypass: bool,
+        preserve_release_gain: bool,
+    ) {
         self.peak_head = 0;
         self.peak_count = 0;
         self.tp_history.fill(0.0);
@@ -2197,9 +3732,102 @@ impl Processor {
             self.envelope = 1.0;
             1.0
         };
+        let smooth_len = derived.smooth_len;
         self.smooth_buf[..smooth_len].fill(smooth_seed);
         self.smooth_pos = 0;
         self.smooth_sum = smooth_seed * smooth_len as f64;
+        self.envelope = if smooth_len == 0 {
+            self.release_gain.clamp(0.0, 1.0)
+        } else {
+            smooth_seed
+        };
+
+        if !derived.limiter_active || derived.lookahead == 0 {
+            return;
+        }
+        let channels = self.channels();
+        if self.pending.is_empty() || self.peaks.is_empty() {
+            return;
+        }
+        let pending_len = self.pending.len() / channels;
+        if pending_len == 0 {
+            return;
+        }
+        let valid_frames = if holding_full_bypass {
+            self.serial_pending_valid_frames
+        } else {
+            self.pending_valid_frames
+        };
+        let max_avail = (valid_frames.min(self.frame) as usize).min(pending_len);
+        if max_avail == 0 {
+            return;
+        }
+        let tp_warm = if derived.use_true_peak {
+            TRUE_PEAK_TAPS_PER_PHASE
+        } else {
+            0
+        };
+        let replay_frames =
+            max_avail.min(derived.peak_window as usize + smooth_len.max(1) + tp_warm);
+        let start_frame = self.frame - replay_frames as u64;
+        for f in start_frame..self.frame {
+            let read = (f % pending_len as u64) as usize * channels;
+            let peak = if derived.use_true_peak {
+                let mut tp = 0.0_f64;
+                for ch in 0..channels {
+                    let sample = self.pending[read + ch] as f64;
+                    let base = ch * TRUE_PEAK_TAPS_PER_PHASE;
+                    let hist = &mut self.tp_history[base..base + TRUE_PEAK_TAPS_PER_PHASE];
+                    tp = tp.max(true_peak_4x_sample(hist, sample));
+                }
+                tp
+            } else {
+                self.pending[read..read + channels]
+                    .iter()
+                    .map(|&x| (x as f64).abs())
+                    .fold(0.0_f64, f64::max)
+            };
+            let oldest = f.saturating_sub(derived.peak_window as u64);
+            while self.peak_count > 0 && self.peaks[self.peak_head].index < oldest {
+                self.peak_head = (self.peak_head + 1) % self.peaks.len();
+                self.peak_count -= 1;
+            }
+            while self.peak_count > 0 {
+                let back = (self.peak_head + self.peak_count - 1) % self.peaks.len();
+                if self.peaks[back].value > peak {
+                    break;
+                }
+                self.peak_count -= 1;
+            }
+            let next = (self.peak_head + self.peak_count) % self.peaks.len();
+            self.peaks[next] = Peak {
+                index: f,
+                value: peak,
+            };
+            self.peak_count += 1;
+            let maximum = self.peaks[self.peak_head].value;
+            let target = if maximum > ceiling {
+                ceiling / maximum
+            } else {
+                1.0
+            };
+            self.release_gain =
+                target.min(derived.release * self.release_gain + (1.0 - derived.release));
+            if smooth_len > 0 {
+                let old = self.smooth_buf[self.smooth_pos];
+                self.smooth_buf[self.smooth_pos] = self.release_gain;
+                self.smooth_pos += 1;
+                if self.smooth_pos == smooth_len {
+                    self.smooth_pos = 0;
+                    self.smooth_sum = self.smooth_buf[..smooth_len].iter().sum();
+                } else {
+                    self.smooth_sum += self.release_gain - old;
+                }
+                self.envelope = (self.smooth_sum / smooth_len as f64).clamp(0.0, 1.0);
+            } else {
+                self.envelope = self.release_gain;
+            }
+        }
     }
 
     fn apply_live_config(&mut self, mut next: Config) {
@@ -2223,6 +3851,7 @@ impl Processor {
         let now_bypassed = next.bypass != 0;
         let was_limiter_active = self.config.limiter != 0 && !was_bypassed;
         let holding_full_bypass = self.bypass_mix == 1.0;
+        let wet_limiter_was_running = self.config.limiter != 0 && !holding_full_bypass;
         let derived = DerivedOutputParams::from_config(
             &next,
             Some(LiveBufferLimits {
@@ -2233,10 +3862,6 @@ impl Processor {
         );
         if was_bypassed != now_bypassed {
             self.target_bypass_mix = if now_bypassed { 1.0 } else { 0.0 };
-            if was_bypassed && !now_bypassed {
-                // Entering active DSP from bypass: preserve warm ring history, reset limiter state.
-                self.reset_limiter_state(derived.smooth_len, false);
-            }
         }
 
         if next.master != self.current_master {
@@ -2298,6 +3923,7 @@ impl Processor {
 
         if derived.lookahead != self.lookahead
             || next.limiter != self.config.limiter
+            || derived.limiter_active != was_limiter_active
             || derived.use_true_peak != self.use_true_peak
             || derived.peak_window != self.peak_window
             || derived.smooth_len != self.smooth_len
@@ -2306,19 +3932,27 @@ impl Processor {
                 // Exiting full bypass: bypass_mix holds dry until delay and pending are primed,
                 // then crossfades directly to the primed wet tap without a redundant lookahead xfade.
                 self.prev_lookahead = derived.lookahead;
+                self.prev_limiter_active = derived.limiter_active;
                 self.lookahead_xfade_left = 0;
             } else {
                 let still_deferring_la = self.lookahead_xfade_left == XFADE_FRAMES
                     && self.pending_valid_frames < self.lookahead as u64;
                 if !still_deferring_la {
                     self.prev_lookahead = self.lookahead;
+                    self.prev_limiter_active = wet_limiter_was_running;
                 }
                 self.lookahead_xfade_left = XFADE_FRAMES;
             }
-            self.reset_limiter_state(
-                derived.smooth_len,
-                derived.limiter_active && was_limiter_active,
+            self.prime_limiter_state_from_pending(
+                derived,
+                next.ceiling,
+                holding_full_bypass,
+                wet_limiter_was_running && next.limiter != 0,
             );
+        }
+
+        if !self.config.eq_config_equal(&next) {
+            self.eq.update(&next, !holding_full_bypass);
         }
 
         self.max_delay = derived.max_delay;
@@ -2427,6 +4061,12 @@ impl Processor {
                         }
                     }
                     let boost = self.boost_linear;
+                    let eq_active = self.eq.needs_processing();
+                    let eq_xfade_t = if self.eq.xfade_left > 0 {
+                        (XFADE_FRAMES - self.eq.xfade_left + 1) as f64 / XFADE_FRAMES as f64
+                    } else {
+                        1.0
+                    };
                     let mut aligned = [0f32; 32];
                     let delay_ready;
                     if use_delay_ring {
@@ -2444,12 +4084,17 @@ impl Processor {
                             }
                             let dry_s = if s.is_finite() { s } else { 0.0 };
                             let gain = self.current_master * self.current_trim[ch] * boost;
-                            let value = if gain == 1. {
+                            let value = if gain == 1. && !eq_active {
                                 dry_s
                             } else {
                                 let scaled = dry_s as f64 * gain;
-                                if scaled.is_finite() && scaled.abs() <= f32::MAX as f64 {
-                                    scaled as f32
+                                let eq_out = if eq_active {
+                                    self.eq.process_sample(ch, scaled, eq_xfade_t)
+                                } else {
+                                    scaled
+                                };
+                                if eq_out.is_finite() && eq_out.abs() <= f32::MAX as f64 {
+                                    eq_out as f32
                                 } else {
                                     0.0
                                 }
@@ -2484,18 +4129,24 @@ impl Processor {
                             }
                             let dry_s = if s.is_finite() { s } else { 0.0 };
                             let gain = self.current_master * self.current_trim[ch] * boost;
-                            aligned[ch] = if gain == 1. {
+                            aligned[ch] = if gain == 1. && !eq_active {
                                 dry_s
                             } else {
                                 let scaled = dry_s as f64 * gain;
-                                if scaled.is_finite() && scaled.abs() <= f32::MAX as f64 {
-                                    scaled as f32
+                                let eq_out = if eq_active {
+                                    self.eq.process_sample(ch, scaled, eq_xfade_t)
+                                } else {
+                                    scaled
+                                };
+                                if eq_out.is_finite() && eq_out.abs() <= f32::MAX as f64 {
+                                    eq_out as f32
                                 } else {
                                     0.0
                                 }
                             };
                         }
                     }
+                    self.eq.finish_frame();
                     if use_pending_ring {
                         let base = pending_write * channels;
                         self.pending[base..base + channels].copy_from_slice(&aligned[..channels]);
@@ -2610,6 +4261,12 @@ impl Processor {
                 || !use_pending_ring
                 || self.serial_pending_valid_frames >= self.lookahead as u64;
             let boost = self.boost_linear;
+            let eq_active = self.eq.needs_processing();
+            let eq_xfade_t = if self.eq.xfade_left > 0 {
+                (XFADE_FRAMES - self.eq.xfade_left + 1) as f64 / XFADE_FRAMES as f64
+            } else {
+                1.0
+            };
             let mut aligned = [0f32; 32];
             let mut aligned_valid = true;
             let mut peak = 0f64;
@@ -2625,10 +4282,20 @@ impl Processor {
                         }
                     }
                     let gain = self.current_master * self.current_trim[ch] * boost;
-                    let value = if gain == 1. {
+                    let value = if gain == 1. && !eq_active {
                         output[ch]
                     } else {
-                        (output[ch] as f64 * gain) as f32
+                        let gained = output[ch] as f64 * gain;
+                        let eq_out = if eq_active {
+                            self.eq.process_sample(ch, gained, eq_xfade_t)
+                        } else {
+                            gained
+                        };
+                        if eq_out.is_finite() {
+                            eq_out.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+                        } else {
+                            0.0
+                        }
                     };
                     aligned[ch] = value;
                     peak = peak.max((value as f64).abs());
@@ -2653,10 +4320,20 @@ impl Processor {
                         }
                     }
                     let gain = self.current_master * self.current_trim[ch] * boost;
-                    let value = if gain == 1. {
+                    let value = if gain == 1. && !eq_active {
                         output[ch]
                     } else {
-                        (output[ch] as f64 * gain) as f32
+                        let gained = output[ch] as f64 * gain;
+                        let eq_out = if eq_active {
+                            self.eq.process_sample(ch, gained, eq_xfade_t)
+                        } else {
+                            gained
+                        };
+                        if eq_out.is_finite() {
+                            eq_out.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+                        } else {
+                            0.0
+                        }
                     };
                     self.delay[write_base + ch] = value;
                     let delay = self.config.delay_frames[ch] as usize;
@@ -2723,6 +4400,7 @@ impl Processor {
                     delay_write = 0;
                 }
             }
+            self.eq.finish_frame();
             if use_pending_ring
                 && (self.lookahead > 0 || self.lookahead_xfade_left > 0 || self.live.is_some())
             {
@@ -2810,33 +4488,43 @@ impl Processor {
                         if la_xfade_active {
                             defer_la_xfade = true;
                             if self.prev_lookahead == 0 {
-                                let tap_peak = aligned[..channels]
-                                    .iter()
-                                    .map(|x| (*x as f64).abs())
-                                    .fold(0f64, f64::max);
-                                let tap_env = self
-                                    .envelope
-                                    .min(self.config.ceiling / tap_peak.max(self.config.ceiling));
-                                for ch in 0..channels {
-                                    output[ch] = (aligned[ch] as f64 * tap_env) as f32;
+                                if self.prev_limiter_active {
+                                    let tap_peak = aligned[..channels]
+                                        .iter()
+                                        .map(|x| (*x as f64).abs())
+                                        .fold(0f64, f64::max);
+                                    let tap_env = self.envelope.min(
+                                        self.config.ceiling / tap_peak.max(self.config.ceiling),
+                                    );
+                                    for ch in 0..channels {
+                                        output[ch] = (aligned[ch] as f64 * tap_env) as f32;
+                                    }
+                                } else {
+                                    output.copy_from_slice(&aligned[..channels]);
                                 }
                             } else if self.pending_valid_frames >= self.prev_lookahead as u64 {
                                 let old_read = ((self.frame - self.prev_lookahead as u64)
                                     % pending_len as u64)
                                     as usize
                                     * channels;
-                                let tap_peak = self.pending[old_read..old_read + channels]
-                                    .iter()
-                                    .map(|x| (*x as f64).abs())
-                                    .fold(0f64, f64::max);
-                                let tap_env = self
-                                    .envelope
-                                    .min(self.config.ceiling / tap_peak.max(self.config.ceiling));
-                                for (out, &prev_sample) in output
-                                    .iter_mut()
-                                    .zip(&self.pending[old_read..old_read + channels])
-                                {
-                                    *out = (prev_sample as f64 * tap_env) as f32;
+                                if self.prev_limiter_active {
+                                    let tap_peak = self.pending[old_read..old_read + channels]
+                                        .iter()
+                                        .map(|x| (*x as f64).abs())
+                                        .fold(0f64, f64::max);
+                                    let tap_env = self.envelope.min(
+                                        self.config.ceiling / tap_peak.max(self.config.ceiling),
+                                    );
+                                    for (out, &prev_sample) in output
+                                        .iter_mut()
+                                        .zip(&self.pending[old_read..old_read + channels])
+                                    {
+                                        *out = (prev_sample as f64 * tap_env) as f32;
+                                    }
+                                } else {
+                                    output.copy_from_slice(
+                                        &self.pending[old_read..old_read + channels],
+                                    );
                                 }
                             } else {
                                 output.fill(0.);
@@ -2868,11 +4556,15 @@ impl Processor {
                                 None
                             };
                             slice.map(|s| {
-                                let old_peak =
-                                    s.iter().map(|x| (*x as f64).abs()).fold(0f64, f64::max);
-                                let old_env = self
-                                    .envelope
-                                    .min(self.config.ceiling / old_peak.max(self.config.ceiling));
+                                let old_env = if self.prev_limiter_active {
+                                    let old_peak =
+                                        s.iter().map(|x| (*x as f64).abs()).fold(0f64, f64::max);
+                                    self.envelope.min(
+                                        self.config.ceiling / old_peak.max(self.config.ceiling),
+                                    )
+                                } else {
+                                    1.0
+                                };
                                 (s, old_env)
                             })
                         } else {
@@ -2896,26 +4588,37 @@ impl Processor {
                         }
                     }
                 } else {
-                    let xfade_from_pending =
-                        la_xfade_active && use_pending_ring && self.prev_lookahead > 0;
-                    let old_tap = if xfade_from_pending
-                        && self.pending_valid_frames >= self.prev_lookahead as u64
-                    {
-                        let old_read = ((self.frame - self.prev_lookahead as u64)
-                            % pending_len as u64) as usize
-                            * channels;
-                        let slice = &self.pending[old_read..old_read + channels];
-                        let old_peak = slice.iter().map(|x| (*x as f64).abs()).fold(0f64, f64::max);
-                        let old_env = self
-                            .envelope
-                            .min(self.config.ceiling / old_peak.max(self.config.ceiling));
-                        Some((slice, old_env))
+                    let old_tap = if la_xfade_active {
+                        let slice = if self.prev_lookahead == 0 {
+                            Some(&aligned[..channels])
+                        } else if use_pending_ring
+                            && self.pending_valid_frames >= self.prev_lookahead as u64
+                        {
+                            let old_read = ((self.frame - self.prev_lookahead as u64)
+                                % pending_len as u64)
+                                as usize
+                                * channels;
+                            Some(&self.pending[old_read..old_read + channels])
+                        } else {
+                            None
+                        };
+                        slice.map(|s| {
+                            let old_env = if self.prev_limiter_active {
+                                let old_peak =
+                                    s.iter().map(|x| (*x as f64).abs()).fold(0f64, f64::max);
+                                self.envelope
+                                    .min(self.config.ceiling / old_peak.max(self.config.ceiling))
+                            } else {
+                                1.0
+                            };
+                            (s, old_env)
+                        })
                     } else {
                         None
                     };
                     for ch in 0..channels {
                         let new_s = aligned[ch] as f64 * self.envelope;
-                        if xfade_from_pending {
+                        if la_xfade_active {
                             let old_s = match old_tap {
                                 Some((slice, old_env)) => slice[ch] as f64 * old_env,
                                 None => 0.0,
@@ -2965,6 +4668,7 @@ impl Processor {
                     self.prev_delay_frames = self.config.delay_frames;
                     self.lookahead_xfade_left = 0;
                     self.prev_lookahead = self.lookahead;
+                    self.prev_limiter_active = false;
                     self.reprime_pending_on_dry = false;
                 }
             }
@@ -3016,7 +4720,18 @@ impl Processor {
         if !self.finishing {
             self.finishing = true;
             self.tail_left = if self.has_input {
-                self.max_delay + self.lookahead
+                let eq_tail = if self.target_bypass_mix == 1.0 {
+                    if self.bypass_mix == 1.0 {
+                        0
+                    } else {
+                        let wet_frames_left =
+                            ((1.0 - self.bypass_mix) * XFADE_FRAMES as f64).ceil() as u32;
+                        self.eq.active_tail_frames().min(wet_frames_left)
+                    }
+                } else {
+                    self.eq.active_tail_frames()
+                };
+                self.max_delay + self.lookahead + eq_tail
             } else {
                 0
             };
@@ -3047,10 +4762,10 @@ impl Processor {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_output_dsp_create(config: *const Config) -> *mut std::ffi::c_void {
     std::panic::catch_unwind(|| {
-        if config.is_null() {
+        let Ok(cfg) = (unsafe { read_config_checked(config) }) else {
             return std::ptr::null_mut();
-        }
-        Processor::new(unsafe { *config })
+        };
+        Processor::new(cfg)
             .map(|p| Box::into_raw(Box::new(p)).cast())
             .unwrap_or(std::ptr::null_mut())
     })

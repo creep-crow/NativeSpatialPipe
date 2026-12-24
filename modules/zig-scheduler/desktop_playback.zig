@@ -25,6 +25,98 @@ pub const Loudness = struct {
             return error.InvalidLoudnessProfile;
     }
 };
+pub const EqBand = struct {
+    enabled: bool = true,
+    type: []const u8 = "PK",
+    frequencyHz: f64 = 1000,
+    gainDb: f64 = 0,
+    q: f64 = 1.41,
+
+    pub fn toNative(self: EqBand) !processing.EqBand {
+        const filter_type = processing.EqFilterType.fromName(self.type) orelse return error.InvalidOutputConfig;
+        const band = processing.EqBand{
+            .enabled = @intFromBool(self.enabled),
+            .filter_type = @intFromEnum(filter_type),
+            .frequency_hz = self.frequencyHz,
+            .gain_db = self.gainDb,
+            .q = self.q,
+        };
+        try band.validate();
+        return band;
+    }
+};
+
+pub const EqChannelBands = struct {
+    L: ?[]const EqBand = null,
+    R: ?[]const EqBand = null,
+    C: ?[]const EqBand = null,
+    LFE: ?[]const EqBand = null,
+    Ls: ?[]const EqBand = null,
+    Rs: ?[]const EqBand = null,
+    Lrs: ?[]const EqBand = null,
+    Rrs: ?[]const EqBand = null,
+    Ltf: ?[]const EqBand = null,
+    Rtf: ?[]const EqBand = null,
+    Ltr: ?[]const EqBand = null,
+    Rtr: ?[]const EqBand = null,
+    Lw: ?[]const EqBand = null,
+    Rw: ?[]const EqBand = null,
+    Ltm: ?[]const EqBand = null,
+    Rtm: ?[]const EqBand = null,
+
+    pub fn get(self: EqChannelBands, label: []const u8) ?[]const EqBand {
+        if (std.mem.eql(u8, label, "L")) return self.L;
+        if (std.mem.eql(u8, label, "R")) return self.R;
+        if (std.mem.eql(u8, label, "C")) return self.C;
+        if (std.mem.eql(u8, label, "LFE")) return self.LFE;
+        if (std.mem.eql(u8, label, "Ls")) return self.Ls;
+        if (std.mem.eql(u8, label, "Rs")) return self.Rs;
+        if (std.mem.eql(u8, label, "Lrs")) return self.Lrs;
+        if (std.mem.eql(u8, label, "Rrs")) return self.Rrs;
+        if (std.mem.eql(u8, label, "Ltf")) return self.Ltf;
+        if (std.mem.eql(u8, label, "Rtf")) return self.Rtf;
+        if (std.mem.eql(u8, label, "Ltr")) return self.Ltr;
+        if (std.mem.eql(u8, label, "Rtr")) return self.Rtr;
+        if (std.mem.eql(u8, label, "Lw")) return self.Lw;
+        if (std.mem.eql(u8, label, "Rw")) return self.Rw;
+        if (std.mem.eql(u8, label, "Ltm")) return self.Ltm;
+        if (std.mem.eql(u8, label, "Rtm")) return self.Rtm;
+        return null;
+    }
+
+    pub fn validate(self: EqChannelBands) !void {
+        const all = [_]?[]const EqBand{
+            self.L,   self.R,   self.C,   self.LFE,
+            self.Ls,  self.Rs,  self.Lrs, self.Rrs,
+            self.Ltf, self.Rtf, self.Ltr, self.Rtr,
+            self.Lw,  self.Rw,  self.Ltm, self.Rtm,
+        };
+        for (all) |maybe_bands| {
+            if (maybe_bands) |bands| {
+                if (bands.len > processing.max_eq_bands) return error.InvalidOutputConfig;
+                for (bands) |band| _ = try band.toNative();
+            }
+        }
+    }
+};
+
+pub const EqConfig = struct {
+    enabled: bool = false,
+    preampDb: f64 = 0,
+    globalBands: ?[]const EqBand = null,
+    channelBands: ?EqChannelBands = null,
+
+    pub fn validate(self: EqConfig) !void {
+        if (!std.math.isFinite(self.preampDb) or self.preampDb < -24 or self.preampDb > 24)
+            return error.InvalidOutputConfig;
+        if (self.globalBands) |bands| {
+            if (bands.len > processing.max_eq_bands) return error.InvalidOutputConfig;
+            for (bands) |band| _ = try band.toNative();
+        }
+        if (self.channelBands) |channels| try channels.validate();
+    }
+};
+
 pub const OutputProcessing = struct {
     bypass: bool = false,
     // Always renderer-standard order, before device routing; source is 48 kHz.
@@ -32,6 +124,7 @@ pub const OutputProcessing = struct {
     delayFrames: ?[]const u32 = null,
     limiter: Limiter = .{},
     loudness: ?Loudness = null,
+    eq: ?EqConfig = null,
 };
 pub const PositionMapping = struct { mode: []const u8 = "scaled", reference: f64 = 1 };
 pub const Routing = struct { sourceChannelIndices: ?[]const u32 = null, physicalChannels: ?[]const u32 = null };
@@ -166,6 +259,42 @@ pub const Config = struct {
         } else {
             if (supplied.trim) |values| @memcpy(result.trim[0..count], values);
             if (supplied.delayFrames) |values| @memcpy(result.delay_frames[0..count], values);
+        }
+        if (supplied.eq) |eq| {
+            result.eq_enabled = eq.enabled;
+            result.eq_preamp_db = eq.preampDb;
+            if (eq.globalBands) |bands| {
+                const n = @min(bands.len, processing.max_eq_bands);
+                result.eq_global_count = @intCast(n);
+                for (bands[0..n], 0..) |band, i| {
+                    result.eq_global_bands[i] = band.toNative() catch .{
+                        .enabled = @intFromBool(band.enabled),
+                        .filter_type = @intFromEnum(processing.EqFilterType.fromName(band.type) orelse .pk),
+                        .frequency_hz = band.frequencyHz,
+                        .gain_db = band.gainDb,
+                        .q = band.q,
+                    };
+                }
+            }
+            if (eq.channelBands) |channel_bands| {
+                const stereo = [_][]const u8{ "L", "R" };
+                const device_labels = if (lsac_enabled) &stereo else (self.preset() catch unreachable).labels;
+                for (0..count) |ch| {
+                    if (channel_bands.get(device_labels[ch])) |bands| {
+                        const n = @min(bands.len, processing.max_eq_bands);
+                        result.eq_channel_counts[ch] = @intCast(n);
+                        for (bands[0..n], 0..) |band, i| {
+                            result.eq_channel_bands[ch][i] = band.toNative() catch .{
+                                .enabled = @intFromBool(band.enabled),
+                                .filter_type = @intFromEnum(processing.EqFilterType.fromName(band.type) orelse .pk),
+                                .frequency_hz = band.frequencyHz,
+                                .gain_db = band.gainDb,
+                                .q = band.q,
+                            };
+                        }
+                    }
+                }
+            }
         }
         return result;
     }
@@ -378,6 +507,9 @@ pub const Config = struct {
         if (std.mem.eql(u8, self.renderer, "lira")) try absolute(self.rendererDll);
         _ = try self.sources();
         _ = try self.physical();
+        if (self.outputProcessing) |dsp| {
+            if (dsp.eq) |eq| try eq.validate();
+        }
         try self.processingConfig().validate();
         if (self.positionMapping) |mapping| {
             if (std.mem.eql(u8, self.renderer, "lira")) return error.OlrOptionsWithLiraBackend;
