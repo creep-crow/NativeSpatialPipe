@@ -20,6 +20,7 @@ const PI_LPF_TAU_SEC: f64 = 0.5;
 const PI_KP: f64 = 2.0 * PI_ZETA * PI_OMEGA_N / SAMPLE_RATE_HZ;
 const PI_KI: f64 = PI_OMEGA_N * PI_OMEGA_N / SAMPLE_RATE_HZ;
 const ASRC_SKEW_HEADROOM: usize = 64;
+const MAX_CATCHUP_LAG_FRAMES: u64 = 256;
 
 pub enum Message {
     Block {
@@ -277,6 +278,7 @@ pub struct Adapter {
     flows: [Option<Flow>; MAX_FLOWS],
     prepared: [Option<PreparedSlot>; MAX_FLOWS],
     round_ts: Option<u64>,
+    round_high_ts: u64,
     round_pending: u32,
     eviction_deferred: bool,
     anchor: Option<(u64, u64)>,
@@ -315,6 +317,7 @@ impl Adapter {
             flows: std::array::from_fn(|_| None),
             prepared: [None; MAX_FLOWS],
             round_ts: None,
+            round_high_ts: 0,
             round_pending: 0,
             eviction_deferred: false,
             anchor: None,
@@ -378,9 +381,54 @@ impl Adapter {
     fn is_round_active(&self) -> bool {
         self.round_ts.is_some() && self.round_pending != 0
     }
-    fn begin_or_join_round(&mut self, flow: usize, timestamp: u64) {
-        if self.round_ts == Some(timestamp) {
+    fn clear_round(&mut self) {
+        self.round_ts = None;
+        self.round_high_ts = 0;
+        self.round_pending = 0;
+    }
+    fn refresh_round_ts(&mut self) {
+        if self.round_pending == 0 {
+            self.clear_round();
+            return;
+        }
+        let mut min_ts: Option<u64> = None;
+        for (i, flow) in self.flows.iter().enumerate() {
+            if (self.round_pending & (1u32 << i)) == 0 {
+                continue;
+            }
+            if let Some(f) = flow
+                && let Some(nt) = f.next_ts
+            {
+                min_ts = Some(min_ts.map_or(nt, |cur| cur.min(nt)));
+            } else {
+                return;
+            }
+        }
+        if let Some(min_ts) = min_ts {
+            self.round_ts = Some(min_ts);
+        }
+    }
+    fn begin_or_join_round(&mut self, flow: usize, timestamp: u64, frames: usize) {
+        let end_ts = timestamp.saturating_add(frames as u64);
+        if let Some(rts) = self.round_ts
+            && self.round_pending != 0
+        {
+            self.round_ts = Some(rts.min(timestamp));
+            self.round_high_ts = self.round_high_ts.max(end_ts);
             self.round_pending |= 1u32 << flow;
+            for (i, other) in self.flows.iter().enumerate() {
+                if i == flow {
+                    continue;
+                }
+                if let Some(other) = other
+                    && (other.next_ts.is_none()
+                        || other
+                            .next_ts
+                            .is_some_and(|nt| nt >= rts && nt < self.round_high_ts))
+                {
+                    self.round_pending |= 1u32 << i;
+                }
+            }
             return;
         }
         let mut mask = 1u32 << flow;
@@ -395,15 +443,19 @@ impl Adapter {
             }
         }
         self.round_ts = Some(timestamp);
+        self.round_high_ts = end_ts;
         self.round_pending = mask;
     }
     fn expire_stale_round_for_prepare(&mut self, flow: usize, timestamp: u64) {
-        let advanced = self.round_ts.is_some_and(|rts| timestamp > rts);
-        let retry_under_pressure =
-            self.eviction_deferred && flow < MAX_FLOWS && self.prepared[flow].is_some();
-        if advanced || retry_under_pressure {
-            self.round_ts = None;
-            self.round_pending = 0;
+        let stale_lag = self
+            .round_ts
+            .is_some_and(|rts| timestamp.saturating_sub(rts) > MAX_CATCHUP_LAG_FRAMES);
+        let retry_under_pressure = self.eviction_deferred
+            && flow < MAX_FLOWS
+            && self.prepared[flow].is_some()
+            && self.round_pending == (1u32 << flow);
+        if stale_lag || retry_under_pressure {
+            self.clear_round();
         }
     }
     fn sync_timeline_to_oldest(&mut self, oldest: u64) {
@@ -614,8 +666,7 @@ impl Adapter {
     fn reset(&mut self) {
         self.source.reset_in_place();
         self.prepared.fill(None);
-        self.round_ts = None;
-        self.round_pending = 0;
+        self.clear_round();
         self.eviction_deferred = false;
         self.anchor = None;
         self.block_frames = 0;
@@ -761,7 +812,7 @@ impl Adapter {
             next_ts: timestamp + frames as u64,
             silence: false,
         });
-        self.begin_or_join_round(flow, timestamp);
+        self.begin_or_join_round(flow, timestamp, frames);
         Ok(true)
     }
     fn silence(
@@ -792,8 +843,7 @@ impl Adapter {
             f.started = false;
         }
         self.prepared.fill(None);
-        self.round_ts = None;
-        self.round_pending = 0;
+        self.clear_round();
         self.anchor = None;
         self.reset_asrc_state();
     }
@@ -817,10 +867,14 @@ impl Adapter {
             }
         }
         if flow < MAX_FLOWS {
-            self.round_pending &= !(1u32 << flow);
-            if self.round_pending == 0 {
-                self.round_ts = None;
+            let caught_up = self.flows[flow]
+                .as_ref()
+                .and_then(|f| f.next_ts)
+                .is_none_or(|nt| nt >= self.round_high_ts);
+            if caught_up {
+                self.round_pending &= !(1u32 << flow);
             }
+            self.refresh_round_ts();
         }
         if self.eviction_deferred && !self.is_round_active() {
             self.eviction_deferred = false;
@@ -834,12 +888,10 @@ impl Adapter {
         }
         self.prepared[flow] = None;
         self.round_pending &= !(1u32 << flow);
-        if self.round_pending == 0 {
-            self.round_ts = None;
-        }
         if let Some(f) = self.flows[flow].take() {
             let _ = self.source.remove_flow(f.index);
         }
+        self.refresh_round_ts();
         if self.flows.iter().all(Option::is_none) {
             self.anchor = None;
         }
@@ -2386,7 +2438,140 @@ mod tests {
     }
 
     #[test]
-    fn stalled_or_removed_flow_releases_round_protection_within_one_packet_period() {
+    fn catchup_burst_a48_a96_b48_preserves_alignment_without_premature_eviction() {
+        // Multi-flow catch-up ordering: A48 -> overflow -> A96 -> B48 -> B96.
+        const CHANNELS: usize = 12;
+        const BLOCK_FRAMES: usize = 480;
+        const FPP: usize = 48;
+        const CAPACITY: usize = 2;
+        const PREBUFFER: usize = 96;
+        const POOL_SIZE: usize = 8;
+
+        let (tx, rx) = sync_channel(8);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        for i in 0..POOL_SIZE {
+            free_tx
+                .send(make_frame_indexed_block(
+                    (i * BLOCK_FRAMES) as u64,
+                    BLOCK_FRAMES,
+                    CHANNELS,
+                    &free_tx,
+                ))
+                .unwrap();
+        }
+
+        let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+        let mut payload_a48 = vec![0u8; FPP * 8 * 3];
+        let mut payload_a96 = vec![0u8; FPP * 8 * 3];
+        let mut payload_b48 = vec![0u8; FPP * 4 * 3];
+        let mut payload_b96 = vec![0u8; FPP * 4 * 3];
+
+        // Register both flows at ts=0.
+        adapter
+            .prepare(0, 0, FPP, &map_a, 3, &mut payload_a48)
+            .unwrap();
+        adapter.commit(0);
+        adapter
+            .prepare(1, 0, FPP, &map_b, 3, &mut payload_b48)
+            .unwrap();
+        adapter.commit(1);
+        let initial_silence = metrics.silence_packets.load(Ordering::Relaxed);
+
+        // Enqueue two 480-frame blocks (fills Source to capacity=2).
+        publisher
+            .publish(0, BLOCK_FRAMES, false, free_rx.try_recv().unwrap())
+            .unwrap();
+        publisher
+            .publish(
+                BLOCK_FRAMES as u64,
+                BLOCK_FRAMES,
+                false,
+                free_rx.try_recv().unwrap(),
+            )
+            .unwrap();
+        adapter.poll();
+        assert!(adapter.source.is_full());
+
+        // Commit A48.
+        adapter
+            .prepare(0, 48, FPP, &map_a, 3, &mut payload_a48)
+            .unwrap();
+        assert!(payload_a48.iter().any(|&b| b != 0));
+        adapter.commit(0);
+
+        // Enqueue a third block while Flow 1 has not yet run B48.
+        publisher
+            .publish(
+                (2 * BLOCK_FRAMES) as u64,
+                BLOCK_FRAMES,
+                false,
+                free_rx.try_recv().unwrap(),
+            )
+            .unwrap();
+
+        // Run A96 before B48: block 0 must remain preserved (no premature eviction).
+        adapter
+            .prepare(0, 96, FPP, &map_a, 3, &mut payload_a96)
+            .unwrap();
+        assert!(payload_a96.iter().any(|&b| b != 0));
+        adapter.commit(0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+
+        // Run B48: must see exact same audio frames as A48 (not silence) and keep block 0 for B96.
+        adapter
+            .prepare(1, 48, FPP, &map_b, 3, &mut payload_b48)
+            .unwrap();
+        assert!(payload_b48.iter().any(|&b| b != 0));
+        assert_flows_aligned(&payload_a48, 8, &payload_b48, 4, FPP);
+        adapter.commit(1);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+
+        // Run B96: must see exact same audio frames as A96, then flush deferred eviction on commit.
+        adapter
+            .prepare(1, 96, FPP, &map_b, 3, &mut payload_b96)
+            .unwrap();
+        assert!(payload_b96.iter().any(|&b| b != 0));
+        assert_flows_aligned(&payload_a96, 8, &payload_b96, 4, FPP);
+        adapter.commit(1);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 1);
+
+        // Subsequent round at ts=144 stays aligned with zero clock jumps or extra silence.
+        adapter
+            .prepare(0, 144, FPP, &map_a, 3, &mut payload_a48)
+            .unwrap();
+        adapter.commit(0);
+        adapter
+            .prepare(1, 144, FPP, &map_b, 3, &mut payload_b48)
+            .unwrap();
+        assert!(payload_b48.iter().any(|&b| b != 0));
+        assert_flows_aligned(&payload_a48, 8, &payload_b48, 4, FPP);
+        adapter.commit(1);
+
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
+        assert_eq!(
+            metrics.silence_packets.load(Ordering::Relaxed),
+            initial_silence
+        );
+
+        adapter.remove(0);
+        adapter.remove(1);
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, POOL_SIZE);
+    }
+
+    #[test]
+    fn stalled_or_removed_flow_releases_round_protection_within_catchup_window() {
         const CHANNELS: usize = 12;
         const BLOCK_FRAMES: usize = 480;
         const FPP: usize = 48;
@@ -2463,27 +2648,40 @@ mod tests {
         adapter.poll();
         assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
 
-        // One packet period later, Flow 1 advances to ts=96: stale round 48 releases and eviction runs.
+        // Advancing Flow 1 within MAX_CATCHUP_LAG_FRAMES keeps round 48 protected.
+        let mut ts = 96u64;
+        while ts - 48 <= MAX_CATCHUP_LAG_FRAMES {
+            adapter
+                .prepare(1, ts, FPP, &map_b, 3, &mut payload_b)
+                .unwrap();
+            assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+            adapter.commit(1);
+            ts += FPP as u64;
+        }
+
+        // Once Flow 1 advances past MAX_CATCHUP_LAG_FRAMES, stale round 48 releases and eviction runs.
         adapter
-            .prepare(1, 96, FPP, &map_b, 3, &mut payload_b)
+            .prepare(1, ts, FPP, &map_b, 3, &mut payload_b)
             .unwrap();
         assert_eq!(metrics.overflows.load(Ordering::Acquire), 1);
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
         adapter.commit(1);
+        ts += FPP as u64;
 
         // Now verify remove() immediately releases round protection when Flow 0 is removed mid-round.
-        // Re-sync Flow 0 at ts=144, start round 144 on Flow 1, inject overflow, then remove Flow 0.
+        // Re-sync Flow 0 at `ts`, start the next round on Flow 1, inject overflow, then remove Flow 0.
         adapter
-            .prepare(0, 144, FPP, &map_a, 3, &mut payload_a)
+            .prepare(0, ts, FPP, &map_a, 3, &mut payload_a)
             .unwrap();
         adapter.commit(0);
         adapter
-            .prepare(1, 144, FPP, &map_b, 3, &mut payload_b)
+            .prepare(1, ts, FPP, &map_b, 3, &mut payload_b)
             .unwrap();
         adapter.commit(1);
-        // Both flows are now aligned at next_ts=192. Start round 192 on Flow 1 only.
+        ts += FPP as u64;
+        // Both flows are now aligned at `ts`. Start that round on Flow 1 only.
         adapter
-            .prepare(1, 192, FPP, &map_b, 3, &mut payload_b)
+            .prepare(1, ts, FPP, &map_b, 3, &mut payload_b)
             .unwrap();
         adapter.commit(1);
         publisher
@@ -2497,7 +2695,7 @@ mod tests {
         adapter.poll();
         assert_eq!(metrics.overflows.load(Ordering::Acquire), 1);
 
-        // Removing lagging Flow 0 immediately releases round 192 and drains deferred eviction.
+        // Removing lagging Flow 0 immediately releases the active round and drains deferred eviction.
         adapter.remove(0);
         assert_eq!(metrics.overflows.load(Ordering::Acquire), 2);
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
@@ -2543,7 +2741,7 @@ mod tests {
         let mut payload_a = vec![0u8; FPP * 8 * 3];
         let mut payload_b = vec![0u8; FPP * 4 * 3];
 
-        // Register Flow 0 at ts=0 and staggered Flow 1 at ts=0 (Flow 1 is behind by 1 packet).
+        // Register Flow 0 at ts=0 and Flow 1 at ts=0.
         adapter
             .prepare(0, 0, FPP, &map_a, 3, &mut payload_a)
             .unwrap();
@@ -2571,7 +2769,7 @@ mod tests {
         adapter.commit(0);
         assert_eq!(adapter.anchor, Some((48, 0)));
 
-        // Advance Flow 0 past round 48 to ts=96 after Flow 1 missed ts=48, forcing round-boundary eviction.
+        // Advance Flow 0 past MAX_CATCHUP_LAG_FRAMES while Flow 1 is absent, forcing eviction.
         publisher
             .publish(
                 (2 * BLOCK_FRAMES) as u64,
@@ -2580,28 +2778,42 @@ mod tests {
                 free_rx.try_recv().unwrap(),
             )
             .unwrap();
+        let mut evict_ts = 96u64;
+        while evict_ts - 48 <= MAX_CATCHUP_LAG_FRAMES {
+            adapter
+                .prepare(0, evict_ts, FPP, &map_a, 3, &mut payload_a)
+                .unwrap();
+            adapter.commit(0);
+            evict_ts += FPP as u64;
+        }
         adapter
-            .prepare(0, 96, FPP, &map_a, 3, &mut payload_a)
+            .prepare(0, evict_ts, FPP, &map_a, 3, &mut payload_a)
             .unwrap();
-        assert_eq!(adapter.anchor, Some((96, BLOCK_FRAMES as u64)));
+        assert_eq!(adapter.anchor, Some((evict_ts, BLOCK_FRAMES as u64)));
         adapter.commit(0);
 
-        // Unstarted Flow 1 arrives at ts=48 (< post-eviction anchor 96): must emit silence, not seek < oldest.
-        payload_b.fill(0xff);
-        adapter
-            .prepare(1, 48, FPP, &map_b, 3, &mut payload_b)
-            .unwrap();
-        assert!(payload_b.iter().all(|&b| b == 0));
-        adapter.commit(1);
+        // Unstarted Flow 1 steps sequentially from ts=48 up to `evict_ts` (< post-eviction anchor):
+        // every packet before `evict_ts` must emit silence, not seek < oldest.
+        let mut late_ts = 48u64;
+        while late_ts < evict_ts {
+            payload_b.fill(0xff);
+            adapter
+                .prepare(1, late_ts, FPP, &map_b, 3, &mut payload_b)
+                .unwrap();
+            assert!(payload_b.iter().all(|&b| b == 0));
+            adapter.commit(1);
+            late_ts += FPP as u64;
+        }
 
-        // Unstarted Flow 1 arrives at ts=96 (== post-eviction anchor 96): must lock onto (96, oldest)
-        // and match Flow 0's ts=96 payload bit-for-bit.
+        // Unstarted Flow 1 arrives at `evict_ts` (== post-eviction anchor): must lock onto (evict_ts, oldest)
+        // and match Flow 0's `evict_ts` payload bit-for-bit.
         adapter
-            .prepare(1, 96, FPP, &map_b, 3, &mut payload_b)
+            .prepare(1, evict_ts, FPP, &map_b, 3, &mut payload_b)
             .unwrap();
         assert!(payload_b.iter().any(|&b| b != 0));
         assert_flows_aligned(&payload_a, 8, &payload_b, 4, FPP);
         adapter.commit(1);
+        assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
 
         adapter.remove(0);
