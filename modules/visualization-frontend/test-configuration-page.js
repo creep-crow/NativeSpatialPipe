@@ -228,16 +228,45 @@ try{
  assert.equal(unitReadout('outputProcessing.trim.3').textContent,'0× linear (mute)');
  input('outputProcessing.delayFrames.2').value='1.5';input('outputProcessing.delayFrames.2').listeners.input();
  assert.equal(unitReadout('outputProcessing.delayFrames.2').textContent,'72 frames');
- // Out-of-range dB value (+30 dB > +24.08 dB) is rejected with inline field error.
+ // Out-of-range dB value (+30 dB > +24.08 dB) is rejected on save AND blocks switching to Linear.
  input('master').value='30';input('master').listeners.input();
  const savesBeforeInvalidDb=saves;
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(saves,savesBeforeInvalidDb);
  assert.equal(input('master').attrs['aria-invalid'],'true');
  assert.ok(input('master').parentElement.querySelector('.field-error'));
- // Restore valid master in dB (0 dB -> 1 linear) and verify JSON sync + save round-trip.
+ unitToggle('gain','linear').onclick();
+ assert.equal(unitToggle('gain','db').attrs['aria-pressed'],'true');
+ assert.equal(unitToggle('gain','linear').attrs['aria-pressed'],'false');
+ assert.equal(storageMap.get('nsp.config.gainUnit'),undefined);
+ assert.equal(input('master').value,'30');
+ assert.equal(input('master').attrs['aria-invalid'],'true');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(saves,savesBeforeInvalidDb);
+ // Restore valid master in dB (0 dB -> 1 linear).
  input('master').value='0';input('master').listeners.input();
  assert.equal(input('master').attrs['aria-invalid'],undefined);
+ // Out-of-range delay (1100 ms > 1000 ms) is rejected on save AND blocks switching to Frames so 1100 cannot become 1100 frames.
+ input('outputProcessing.delayFrames.2').value='1100';input('outputProcessing.delayFrames.2').listeners.input();
+ const savesBeforeInvalidDelay=saves;
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(saves,savesBeforeInvalidDelay);
+ assert.equal(input('outputProcessing.delayFrames.2').attrs['aria-invalid'],'true');
+ assert.ok(input('outputProcessing.delayFrames.2').parentElement.querySelector('.field-error'));
+ unitToggle('delay','frames').onclick();
+ assert.equal(unitToggle('delay','ms').attrs['aria-pressed'],'true');
+ assert.equal(unitToggle('delay','frames').attrs['aria-pressed'],'false');
+ assert.equal(storageMap.get('nsp.config.delayUnit'),undefined);
+ assert.equal(input('outputProcessing.delayFrames.2').value,'1100');
+ assert.equal(input('outputProcessing.delayFrames.2').attrs['aria-invalid'],'true');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(saves,savesBeforeInvalidDelay);
+ // Restore valid delay (1.5 ms -> 72 frames) and verify JSON sync + save round-trip.
+ input('outputProcessing.delayFrames.2').value='1.5';input('outputProcessing.delayFrames.2').listeners.input();
+ assert.equal(input('outputProcessing.delayFrames.2').attrs['aria-invalid'],undefined);
+ const calDisclosure=element('fields').children.find(c=>c.tag==='details'&&c.dataset.section==='calibration');
+ assert.equal(calDisclosure.open,true,'Invalid calibration delay auto-expands calibration disclosure');
+ calDisclosure.open=false;calDisclosure.listeners.toggle();
  element('toJson').onclick();
  const syncedJson=JSON.parse(element('rawConfig').value);
  assert.equal(syncedJson.master,1);
@@ -262,7 +291,26 @@ try{
  assert.equal(input('outputProcessing.delayFrames.1').value,'48');
  assert.equal(unitReadout('outputProcessing.delayFrames.1').textContent,'1 ms');
  assert.equal(input('outputProcessing.delayFrames.2').value,'72');
+ // Entering linear master 0.731234 then switching to dB (-2.72) before saving must preserve canonical 0.731234 until edited.
+ input('master').value='0.731234';input('master').listeners.input();
+ unitToggle('gain','db').onclick();
+ assert.equal(input('master').value,'-2.72');
+ assert.equal(unitReadout('master').textContent,'≈ 0.731× linear');
+ element('toJson').onclick();
+ assert.equal(JSON.parse(element('rawConfig').value).master,0.731234,'Switching linear->dB must preserve canonical value before save');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.731234,'Saving after linear->dB conversion must not round canonical master');
+ unitToggle('gain','linear').onclick();
+ assert.equal(input('master').value,'0.731234');
+ // Editing after a unit switch uses the newly edited value rather than the prior canonical value.
+ unitToggle('gain','db').onclick();
+ input('master').value='-6';input('master').listeners.input();
+ element('toJson').onclick();
+ assert.ok(Math.abs(JSON.parse(element('rawConfig').value).master-10**(-6/20))<1e-12);
+ unitToggle('gain','linear').onclick();
  // Reset fixture back to clean initial state in Linear/Frames mode for existing regression checks.
+ playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
+ saves=0;
  await element('reload').onclick();
  assert.ok(input('outputProcessing.bypass'));
  assert.equal(input('pcmCapture.captureDll').value,formDefaults.pcmCapture.captureDll);

@@ -4809,7 +4809,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "e1e3257ca0cee5f05be6f7585394d7de865cf53caa4e67942364ac000d4d07dd"
+      "sha256": "11ab59c15d9f45d01293335b06f302b8b02f0a44ffa68e3d85400ad05a70afb3"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4968,7 +4968,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "373c5e9f57198a23c9a7d664dd123b39289f7587d81e38ad47457fb84fb10227",
+      "sha256": "db37b194358fd69d73c8b5e2bb6c65a8dbfa2e9a8496d0070fa278941913b3e1",
       "bytes": 65691
     },
     {

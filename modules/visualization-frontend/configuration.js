@@ -681,17 +681,14 @@ function setDisplayUnit(unitKind,nextUnit){
  if(!allowed.includes(nextUnit)||nextUnit===prevUnit)return;
  const converted=new Map();
  for(const binding of unitFieldBindings){
-  if(binding.unitKind!==unitKind)continue;
+  if(binding.unitKind!==unitKind||binding.input.disabled)continue;
   const {input}=binding;
-  if(!input._edited&&input.value===input._renderedValue&&Number.isFinite(input._rawValue)){
-   converted.set(binding,{raw:input._rawValue,edited:false});
-  }else{
-   try{
-    const parsed=isGain?parseGainInput(input.value,prevUnit):parseDelayInput(input.value,prevUnit);
-    converted.set(binding,{raw:parsed,edited:true});
-   }catch{
-    converted.set(binding,null);
-   }
+  try{
+   converted.set(binding,resolveUnitRawValue(input,unitKind,prevUnit));
+  }catch(error){
+   if(error&&typeof error==='object'&&!error.field)error.field=input.dataset.path;
+   applyValidationError(error);
+   return;
   }
  }
  if(isGain){
@@ -710,11 +707,12 @@ function setDisplayUnit(unitKind,nextUnit){
   if(binding.unitKind!==unitKind)continue;
   const {input}=binding;
   configureUnitInputElement(input,unitKind);
-  const state=converted.get(binding);
-  if(state){
-   input._rawValue=state.raw;
-   input._edited=state.edited;
-   input.value=formatUnitValue(unitKind,state.raw);
+  clearFieldError(input);
+  if(converted.has(binding)){
+   const raw=converted.get(binding);
+   input._rawValue=raw;
+   input._edited=false;
+   input.value=formatUnitValue(unitKind,raw);
    input._renderedValue=input.value;
   }
   updateUnitReadout(binding);
