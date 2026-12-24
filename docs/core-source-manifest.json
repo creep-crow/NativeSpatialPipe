@@ -3743,7 +3743,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourceSha256": "17a979b91db249e687e97d22ca47659358cc5c090cdb76b7194a503a174991c1",
-      "sha256": "a66cbfafac72de1936029c4264964b98d241acfaa998c1b3f889b8af379602c4"
+      "sha256": "8c62e8e3bde5106606e1f3bd8ebd8eff3f7f9b3e61d27a7b88b29d7b8e1a69ff"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/extract.rs",
