@@ -4791,7 +4791,7 @@
       "path": "modules/visualization-frontend/assets/toilet-wire.js",
       "sourcePath": "modules/visualization-frontend/assets/toilet-wire.js",
       "sourceSha256": "dad83d76bf6f81cfe6cccb2c41f8a7b8543835a616c9e57104168bde063f761d",
-      "sha256": "d790967fd3331d8dd2d80486a511854d30151857f31f87bfe85847702aecb653"
+      "sha256": "c38d8b235abccc6d5fef77e6ffbb60e278ff56fa6f850919e4d94a27802f5a22"
     },
     {
       "path": "modules/visualization-frontend/cloud-field.js",
@@ -5065,13 +5065,13 @@
       "path": "modules/visualization-frontend/test-toilet-follow.js",
       "sourcePath": "modules/visualization-frontend/test-toilet-follow.js",
       "sourceSha256": "367fd7e933f646aae8ed293fabb21a59234b5d3a09bb5406d6cfa0da4dc077cb",
-      "sha256": "367fd7e933f646aae8ed293fabb21a59234b5d3a09bb5406d6cfa0da4dc077cb"
+      "sha256": "5d661f561ddcb90929c0dae49f5a7f258dda52cb961284d5dc2bbefa90341493"
     },
     {
       "path": "modules/visualization-frontend/test-toilet-occlusion.js",
       "sourcePath": "modules/visualization-frontend/test-toilet-occlusion.js",
       "sourceSha256": "cdec9f63f07e1cb2f1a326bf88a51dbebea98e0fcfbdd187d88dc6d8b22782b5",
-      "sha256": "cdec9f63f07e1cb2f1a326bf88a51dbebea98e0fcfbdd187d88dc6d8b22782b5"
+      "sha256": "1b265b9037895c54b141aa04357910efaa045c5f8d5dd1f4abd92816f220d5b1"
     },
     {
       "path": "modules/visualization-frontend/test-transient-visual.js",
@@ -5114,18 +5114,6 @@
       "sourcePath": "modules/visualization-frontend/test-weak-field.js",
       "sourceSha256": "5cc3a0f683df8c80131bff249755d34bd6c8c4f1e82436dcbd44360284356119",
       "sha256": "5cc3a0f683df8c80131bff249755d34bd6c8c4f1e82436dcbd44360284356119"
-    },
-    {
-      "path": "modules/visualization-frontend/toilet-follow.js",
-      "sourcePath": "modules/visualization-frontend/toilet-follow.js",
-      "sourceSha256": "4d45bf9c4461f04e9918e7d3c5c004f8c0225eb2deb26f96d3d7782ef05a2034",
-      "sha256": "519a856550816203e3e75c4eb3003ebae8d55efa5d76fc6377245e3e7b6d3640"
-    },
-    {
-      "path": "modules/visualization-frontend/toilet-occlusion.js",
-      "sourcePath": "modules/visualization-frontend/toilet-occlusion.js",
-      "sourceSha256": "ed28192302385b4f608152af885a72bc35cc324c8aeaf9cb1e9d15ad5e9a0a94",
-      "sha256": "f02d670d30594d6d37c4a8807df064264f477543b61ee0c03345bd65ac63c386"
     },
     {
       "path": "modules/visualization-frontend/transient-visual.js",
