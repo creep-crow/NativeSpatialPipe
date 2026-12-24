@@ -1,6 +1,7 @@
 //! DSP configuration only. Runtime PCM processing belongs to Rust.
 const std = @import("std");
 pub const max_eq_bands: usize = 16;
+pub const max_eq_tail_frames: u32 = 4800;
 
 pub const EqFilterType = enum(u32) {
     pk = 0,
@@ -36,6 +37,17 @@ pub const EqBand = extern struct {
             !std.math.isFinite(self.gain_db) or self.gain_db < -24 or self.gain_db > 24 or
             !std.math.isFinite(self.q) or self.q < 0.1 or self.q > 30)
             return error.InvalidOutputConfig;
+    }
+
+    pub fn tailFrames(self: EqBand, sample_rate: u32) u32 {
+        if (self.enabled == 0) return 0;
+        if (self.filter_type <= @intFromEnum(EqFilterType.hs) and self.gain_db == 0) return 0;
+        const sr: f64 = @floatFromInt(sample_rate);
+        const f_eff = @max(@min(self.frequency_hz, sr * 0.5 - self.frequency_hz), 1.0);
+        const q_eff = @max(self.q, 0.5 / self.q) * (1.0 + @abs(self.gain_db) / 8.0);
+        const raw = @ceil((14.0 * q_eff * sr) / (std.math.pi * f_eff));
+        const bounded = std.math.clamp(raw, 16.0, @as(f64, @floatFromInt(max_eq_tail_frames)));
+        return @intFromFloat(bounded);
     }
 };
 
@@ -101,16 +113,36 @@ pub const Config = struct {
             }
         }
     }
+    pub fn eqTailFrames(config: Config) u32 {
+        if (config.bypass or !config.eq_enabled) return 0;
+        var global_tail: u32 = 0;
+        const gcount = @min(@as(usize, config.eq_global_count), max_eq_bands);
+        for (config.eq_global_bands[0..gcount]) |band| {
+            global_tail = @min(global_tail +| band.tailFrames(config.sample_rate), max_eq_tail_frames);
+        }
+        var max_ch_tail: u32 = 0;
+        const ch_count = @min(@as(usize, config.channels), 32);
+        for (0..ch_count) |ch| {
+            var ch_tail: u32 = 0;
+            const ccount = @min(@as(usize, config.eq_channel_counts[ch]), max_eq_bands);
+            for (config.eq_channel_bands[ch][0..ccount]) |band| {
+                ch_tail = @min(ch_tail +| band.tailFrames(config.sample_rate), max_eq_tail_frames);
+            }
+            max_ch_tail = @max(max_ch_tail, ch_tail);
+        }
+        return @min(global_tail +| max_ch_tail, max_eq_tail_frames);
+    }
     pub fn timing(config: Config) Timing {
         var delay: u32 = 0;
         if (!config.bypass) for (config.delay_frames[0..config.channels]) |value| {
             delay = @max(delay, value);
         };
         const ahead = if (config.limiter and !config.bypass) config.lookahead_frames else 0;
-        return .{ .calibration_max_frames = delay, .lookahead_frames = ahead, .tail_frames = delay + ahead };
+        const eq_tail = if (!config.bypass) config.eqTailFrames() else 0;
+        return .{ .calibration_max_frames = delay, .lookahead_frames = ahead, .eq_tail_frames = eq_tail, .tail_frames = delay + ahead + eq_tail };
     }
 };
-pub const Timing = struct { calibration_max_frames: u32, lookahead_frames: u32, tail_frames: u32 };
+pub const Timing = struct { calibration_max_frames: u32, lookahead_frames: u32, eq_tail_frames: u32 = 0, tail_frames: u32 };
 
 pub const NativeConfig = extern struct {
     size: u32 = @sizeOf(NativeConfig),

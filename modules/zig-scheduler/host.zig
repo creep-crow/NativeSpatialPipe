@@ -322,7 +322,7 @@ const Bridge = struct {
         const enabled_val = u.field(v, "enabled");
         const enabled: u32 = switch (enabled_val) {
             .bool => |b| @intFromBool(b),
-            .integer => |n| if (n == 0 or n == 1) @intCast(n) else return error.InvalidOutputConfig,
+            .integer => |enabled_int| if (enabled_int == 0 or enabled_int == 1) @intCast(enabled_int) else return error.InvalidOutputConfig,
             else => return error.InvalidOutputConfig,
         };
         const filter_type: u32 = blk: {

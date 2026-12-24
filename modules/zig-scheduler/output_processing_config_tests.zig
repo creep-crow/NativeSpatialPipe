@@ -106,3 +106,54 @@ test "default output config enables peak limiter below 0 dBFS and allows explici
     try std.testing.expectEqual(@as(u32, 0), bypassed.timing().lookahead_frames);
     try std.testing.expectEqualStrings("bypassed", bypassed.limiterDetector());
 }
+
+test "bounded EQ filter tail timing in Zig matches Rust DSP contract" {
+    var config = p.Config{ .channels = 2, .limiter = false, .lookahead_frames = 0, .eq_enabled = true };
+
+    // Preamp-only EQ is memoryless and adds zero filter tail.
+    config.eq_preamp_db = -6.0;
+    try config.validate();
+    try std.testing.expectEqual(@as(u32, 0), config.timing().eq_tail_frames);
+    try std.testing.expectEqual(@as(u32, 0), config.timing().tail_frames);
+
+    // 1 kHz LP Q=0.707 with zero delay and lookahead produces a deterministic non-zero tail (152 frames).
+    config.eq_preamp_db = 0.0;
+    config.eq_global_count = 1;
+    config.eq_global_bands[0] = .{
+        .enabled = 1,
+        .filter_type = @intFromEnum(p.EqFilterType.lp),
+        .frequency_hz = 1000.0,
+        .gain_db = 0.0,
+        .q = 0.707,
+    };
+    try config.validate();
+    try std.testing.expectEqual(@as(u32, 152), config.timing().eq_tail_frames);
+    try std.testing.expectEqual(@as(u32, 152), config.timing().tail_frames);
+
+    // Tail sums with delay and lookahead.
+    config.delay_frames[0] = 32;
+    config.limiter = true;
+    config.lookahead_frames = 48;
+    try std.testing.expectEqual(@as(u32, 32 + 48 + 152), config.timing().tail_frames);
+
+    // Bypass suppresses EQ tail.
+    config.bypass = true;
+    try std.testing.expectEqual(@as(u32, 0), config.timing().eq_tail_frames);
+    try std.testing.expectEqual(@as(u32, 0), config.timing().tail_frames);
+    config.bypass = false;
+
+    // Extreme low-frequency high-Q filter is bounded to max_eq_tail_frames (4800).
+    config.delay_frames[0] = 0;
+    config.limiter = false;
+    config.lookahead_frames = 0;
+    config.eq_global_bands[0] = .{
+        .enabled = 1,
+        .filter_type = @intFromEnum(p.EqFilterType.lp),
+        .frequency_hz = 20.0,
+        .gain_db = 0.0,
+        .q = 30.0,
+    };
+    try config.validate();
+    try std.testing.expectEqual(p.max_eq_tail_frames, config.timing().eq_tail_frames);
+    try std.testing.expectEqual(p.max_eq_tail_frames, config.timing().tail_frames);
+}

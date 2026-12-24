@@ -2,6 +2,8 @@
 //! Port of the validated N06 algorithm; no device timing or SRC here.
 pub const MAX_EQ_BANDS: usize = 16;
 pub const MAX_EQ_STAGES_PER_CHANNEL: usize = MAX_EQ_BANDS * 2;
+pub const MAX_EQ_TAIL_FRAMES: u32 = 4800;
+pub const CONFIG_ABI_VERSION: u32 = 2;
 
 pub const EQ_FILTER_PK: u32 = 0;
 pub const EQ_FILTER_LS: u32 = 1;
@@ -47,6 +49,20 @@ impl EqBand {
             return Err("Invalid EQ band config".into());
         }
         Ok(())
+    }
+
+    pub fn tail_frames(&self, sample_rate: u32) -> u32 {
+        if self.enabled == 0 {
+            return 0;
+        }
+        if self.filter_type <= EQ_FILTER_HS && self.gain_db == 0.0 {
+            return 0;
+        }
+        let sr = sample_rate as f64;
+        let f_eff = self.frequency_hz.min(sr * 0.5 - self.frequency_hz).max(1.0);
+        let q_eff = self.q.max(0.5 / self.q) * (1.0 + self.gain_db.abs() / 8.0);
+        let raw = ((14.0 * q_eff * sr) / (std::f64::consts::PI * f_eff)).ceil();
+        raw.clamp(16.0, MAX_EQ_TAIL_FRAMES as f64) as u32
     }
 }
 
@@ -2136,12 +2152,196 @@ mod tests {
             "unprimed old-tap decrease exceeded ceiling: peak={peak} > ceiling={ceiling}"
         );
     }
+
+    #[test]
+    fn live_eq_update_during_unfinished_crossfade_coalesces_without_step_jump() {
+        let mut cfg = Config {
+            channels: 2,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_preamp_db: 0.0,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut warmup = vec![0.5_f32; 64 * 2];
+        p.process(&mut warmup).unwrap();
+        assert!(warmup.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+        // Change preamp from 0 dB to -24 dB, then reverse back to 0 dB after 64 frames
+        // (while the 256-frame crossfade is still in progress).
+        cfg.eq_preamp_db = -24.0;
+        live.publish(cfg).unwrap();
+        let mut part1 = vec![0.5_f32; 64 * 2];
+        p.process(&mut part1).unwrap();
+
+        cfg.eq_preamp_db = 0.0;
+        live.publish(cfg).unwrap();
+        let mut part2 = vec![0.5_f32; 512 * 2];
+        p.process(&mut part2).unwrap();
+
+        let mut combined = Vec::with_capacity((64 + 512) * 2);
+        combined.extend_from_slice(&part1);
+        combined.extend_from_slice(&part2);
+
+        let mut max_step = 0.0_f32;
+        for f in 1..(64 + 512) {
+            for ch in 0..2 {
+                max_step = max_step.max((combined[f * 2 + ch] - combined[(f - 1) * 2 + ch]).abs());
+            }
+        }
+        // Previously jumped from ~0.382887 to ~0.033378 (step ~0.3495) in a single sample.
+        // Coalescing bounds single-sample step to <= (0.5 - 0.0315) / 256 (~0.00183).
+        assert!(
+            max_step < 0.0025,
+            "mid-crossfade EQ update produced a discontinuity: max_step={max_step}"
+        );
+        assert!((part2[511 * 2] - 0.5).abs() < 1e-5, "{}", part2[511 * 2]);
+        assert!(
+            (part2[511 * 2 + 1] - 0.5).abs() < 1e-5,
+            "{}",
+            part2[511 * 2 + 1]
+        );
+        assert!(p.is_settled());
+    }
+
+    #[test]
+    fn eq_filter_tail_drains_bounded_impulse_response_with_zero_delay_and_lookahead() {
+        let mut cfg = Config {
+            channels: 2,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+        assert_eq!(cfg.eq_tail_frames(), 152);
+
+        let mut p = Processor::new(cfg).unwrap();
+        // Last-frame impulse on channel 0.
+        let mut input = vec![0.0_f32; 16 * 2];
+        input[15 * 2] = 1.0;
+        p.process(&mut input).unwrap();
+        assert!(
+            (input[15 * 2] - 0.003916).abs() < 1e-4,
+            "unexpected last-frame LP impulse output: {}",
+            input[15 * 2]
+        );
+
+        p.finish();
+        let mut tail = vec![0.0_f32; 256 * 2];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, 152);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
+
+        let peak_64 = (0..64).fold(0.0_f32, |m, f| m.max(tail[f * 2].abs()));
+        assert!(
+            (peak_64 - 0.059527).abs() < 1e-4,
+            "expected ~0.059527 peak over first 64 tail frames, got {peak_64}"
+        );
+        // Impulse tail decays well below -100 dB by the end of the 152-frame drain.
+        assert!(
+            tail[(drained - 1) * 2].abs() < 1e-5,
+            "tail did not decay: {}",
+            tail[(drained - 1) * 2]
+        );
+
+        // Extreme low-frequency high-Q filter is bounded to MAX_EQ_TAIL_FRAMES (4800).
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 20.0,
+            gain_db: 0.0,
+            q: 30.0,
+        };
+        assert_eq!(cfg.eq_tail_frames(), MAX_EQ_TAIL_FRAMES);
+
+        // Bypassed config has zero EQ tail.
+        cfg.bypass = 1;
+        assert_eq!(cfg.eq_tail_frames(), 0);
+    }
+
+    #[test]
+    fn ffi_boundary_rejects_legacy_v1_440_byte_config_before_copy() {
+        #[repr(C)]
+        struct LegacyConfigV1 {
+            size: u32,
+            version: u32,
+            channels: u32,
+            sample_rate: u32,
+            bypass: u32,
+            limiter: u32,
+            lookahead_frames: u32,
+            reserved: u32,
+            master: f64,
+            ceiling: f64,
+            release_ms: f64,
+            trim: [f64; 32],
+            delay_frames: [u32; 32],
+        }
+        assert_eq!(std::mem::size_of::<LegacyConfigV1>(), 440);
+
+        let v1 = LegacyConfigV1 {
+            size: std::mem::size_of::<LegacyConfigV1>() as u32,
+            version: 1,
+            channels: 2,
+            sample_rate: 48000,
+            bypass: 0,
+            limiter: 1,
+            lookahead_frames: 48,
+            reserved: 0,
+            master: 1.0,
+            ceiling: 0.99,
+            release_ms: 50.0,
+            trim: [1.0; 32],
+            delay_frames: [0; 32],
+        };
+        let v1_ptr = (&v1 as *const LegacyConfigV1).cast::<Config>();
+        assert!(unsafe { read_config_checked(v1_ptr) }.is_err());
+        assert!(unsafe { nsp_output_dsp_create(v1_ptr) }.is_null());
+
+        // Even an 8-byte header with v1 size/version or mismatched size must be rejected safely.
+        let tiny_v1_header: [u32; 2] = [440, 1];
+        let tiny_ptr = tiny_v1_header.as_ptr().cast::<Config>();
+        assert!(unsafe { read_config_checked(tiny_ptr) }.is_err());
+        assert!(unsafe { nsp_output_dsp_create(tiny_ptr) }.is_null());
+
+        let wrong_size_v2_header: [u32; 2] = [440, CONFIG_ABI_VERSION];
+        let wrong_size_ptr = wrong_size_v2_header.as_ptr().cast::<Config>();
+        assert!(unsafe { read_config_checked(wrong_size_ptr) }.is_err());
+        assert!(unsafe { nsp_output_dsp_create(wrong_size_ptr) }.is_null());
+
+        let wrong_ver_header: [u32; 2] = [std::mem::size_of::<Config>() as u32, 1];
+        let wrong_ver_ptr = wrong_ver_header.as_ptr().cast::<Config>();
+        assert!(unsafe { read_config_checked(wrong_ver_ptr) }.is_err());
+        assert!(unsafe { nsp_output_dsp_create(wrong_ver_ptr) }.is_null());
+
+        assert!(unsafe { read_config_checked(std::ptr::null()) }.is_err());
+
+        // Valid v2 Config is accepted and constructs a working processor.
+        let valid = Config::default();
+        assert!(unsafe { read_config_checked(&valid) }.is_ok());
+        let handle = unsafe { nsp_output_dsp_create(&valid) };
+        assert!(!handle.is_null());
+        unsafe { nsp_output_dsp_destroy(handle) };
+    }
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             size: std::mem::size_of::<Self>() as u32,
-            version: 2,
+            version: CONFIG_ABI_VERSION,
             channels: 12,
             sample_rate: 48000,
             bypass: 0,
@@ -2165,7 +2365,7 @@ impl Default for Config {
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
         if self.size as usize != std::mem::size_of::<Self>()
-            || self.version != 2
+            || self.version != CONFIG_ABI_VERSION
             || self.reserved != 0
             || !(1..=32).contains(&self.channels)
             || self.sample_rate != 48000
@@ -2258,12 +2458,60 @@ impl Config {
         }
         true
     }
+    pub fn eq_tail_frames(&self) -> u32 {
+        if self.bypass != 0 || self.eq_enabled == 0 {
+            return 0;
+        }
+        let mut global_tail = 0u32;
+        let gcount = (self.eq_global_count as usize).min(MAX_EQ_BANDS);
+        for band in &self.eq_global_bands[..gcount] {
+            global_tail = global_tail
+                .saturating_add(band.tail_frames(self.sample_rate))
+                .min(MAX_EQ_TAIL_FRAMES);
+        }
+        let mut max_ch_tail = 0u32;
+        let channels = (self.channels as usize).min(32);
+        for ch in 0..channels {
+            let mut ch_tail = 0u32;
+            let ccount = (self.eq_channel_counts[ch] as usize).min(MAX_EQ_BANDS);
+            for band in &self.eq_channel_bands[ch][..ccount] {
+                ch_tail = ch_tail
+                    .saturating_add(band.tail_frames(self.sample_rate))
+                    .min(MAX_EQ_TAIL_FRAMES);
+            }
+            max_ch_tail = max_ch_tail.max(ch_tail);
+        }
+        global_tail
+            .saturating_add(max_ch_tail)
+            .min(MAX_EQ_TAIL_FRAMES)
+    }
     pub fn neutral(&self) -> bool {
         self.master == 1.
             && self.limiter == 0
             && !self.eq_active()
             && (0..self.channels as usize).all(|c| self.trim[c] == 1. && self.delay_frames[c] == 0)
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ConfigHeader {
+    size: u32,
+    version: u32,
+}
+
+/// Validates the fixed 8-byte `(size, version)` ABI header before copying a v2
+/// `Config` across a C FFI boundary.
+pub(crate) unsafe fn read_config_checked(config: *const Config) -> Result<Config, String> {
+    if config.is_null() {
+        return Err("Null output DSP config".into());
+    }
+    let header = unsafe { std::ptr::read_unaligned(config.cast::<ConfigHeader>()) };
+    if header.size as usize != std::mem::size_of::<Config>() || header.version != CONFIG_ABI_VERSION
+    {
+        return Err("Unsupported output DSP config ABI".into());
+    }
+    Ok(unsafe { std::ptr::read_unaligned(config) })
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2439,6 +2687,8 @@ struct EqState {
     banks: [EqBank; 2],
     active_bank: usize,
     xfade_left: u32,
+    pending_config: Config,
+    has_pending: bool,
 }
 
 impl EqState {
@@ -2447,26 +2697,35 @@ impl EqState {
             banks: [EqBank::new_empty(), EqBank::new_empty()],
             active_bank: 0,
             xfade_left: 0,
+            pending_config: *config,
+            has_pending: false,
         });
         state.banks[0].configure_from(config);
         state
     }
 
     fn update(&mut self, config: &Config, crossfade: bool) {
-        if crossfade {
+        if !crossfade {
+            self.banks[self.active_bank].configure_from(config);
+            self.xfade_left = 0;
+            self.has_pending = false;
+        } else if self.xfade_left > 0 {
+            // Coalesce updates arriving during an in-flight crossfade instead of
+            // overwriting the outgoing bank while it still contributes to output.
+            self.pending_config = *config;
+            self.has_pending = true;
+        } else {
             let next_bank = 1 - self.active_bank;
             self.banks[next_bank].configure_from(config);
             self.active_bank = next_bank;
             self.xfade_left = XFADE_FRAMES;
-        } else {
-            self.banks[self.active_bank].configure_from(config);
-            self.xfade_left = 0;
+            self.has_pending = false;
         }
     }
 
     #[inline]
     fn needs_processing(&self) -> bool {
-        self.xfade_left > 0 || self.banks[self.active_bank].active
+        self.xfade_left > 0 || self.has_pending || self.banks[self.active_bank].active
     }
 
     #[inline]
@@ -2485,6 +2744,13 @@ impl EqState {
     fn finish_frame(&mut self) {
         if self.xfade_left > 0 {
             self.xfade_left -= 1;
+            if self.xfade_left == 0 && self.has_pending {
+                let next_bank = 1 - self.active_bank;
+                self.banks[next_bank].configure_from(&self.pending_config);
+                self.active_bank = next_bank;
+                self.xfade_left = XFADE_FRAMES;
+                self.has_pending = false;
+            }
         }
     }
 }
@@ -2645,6 +2911,7 @@ struct DerivedOutputParams {
     max_delay: u32,
     limiter_active: bool,
     lookahead: u32,
+    eq_tail_frames: u32,
     use_true_peak: bool,
     peak_window: u32,
     smooth_len: usize,
@@ -2702,10 +2969,12 @@ impl DerivedOutputParams {
         } else {
             (-1.0 / (config.release_ms * 0.001 * 48000.)).exp()
         };
+        let eq_tail_frames = if bypassed { 0 } else { config.eq_tail_frames() };
         Self {
             max_delay,
             limiter_active,
             lookahead,
+            eq_tail_frames,
             use_true_peak,
             peak_window,
             smooth_len,
@@ -2756,6 +3025,7 @@ pub struct Processor {
     peak_window: u32,
     max_delay: u32,
     lookahead: u32,
+    eq_tail_frames: u32,
     frame: u64,
     peak_head: usize,
     peak_count: usize,
@@ -2843,6 +3113,7 @@ impl Processor {
             peak_window: derived.peak_window,
             max_delay: derived.max_delay,
             lookahead: derived.lookahead,
+            eq_tail_frames: derived.eq_tail_frames,
             frame: 0,
             peak_head: 0,
             peak_count: 0,
@@ -2892,6 +3163,7 @@ impl Processor {
             || self.delay_xfade_left != 0
             || self.lookahead_xfade_left != 0
             || self.eq.xfade_left != 0
+            || self.eq.has_pending
         {
             return false;
         }
@@ -3055,6 +3327,7 @@ impl Processor {
 
         self.max_delay = derived.max_delay;
         self.lookahead = derived.lookahead;
+        self.eq_tail_frames = derived.eq_tail_frames;
         self.use_true_peak = derived.use_true_peak;
         self.peak_window = derived.peak_window;
         self.smooth_len = derived.smooth_len;
@@ -3792,7 +4065,7 @@ impl Processor {
         if !self.finishing {
             self.finishing = true;
             self.tail_left = if self.has_input {
-                self.max_delay + self.lookahead
+                self.max_delay + self.lookahead + self.eq_tail_frames
             } else {
                 0
             };
@@ -3823,10 +4096,10 @@ impl Processor {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_output_dsp_create(config: *const Config) -> *mut std::ffi::c_void {
     std::panic::catch_unwind(|| {
-        if config.is_null() {
+        let Ok(cfg) = (unsafe { read_config_checked(config) }) else {
             return std::ptr::null_mut();
-        }
-        Processor::new(unsafe { *config })
+        };
+        Processor::new(cfg)
             .map(|p| Box::into_raw(Box::new(p)).cast())
             .unwrap_or(std::ptr::null_mut())
     })
