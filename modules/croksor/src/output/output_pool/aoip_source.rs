@@ -636,16 +636,26 @@ impl Adapter {
     }
     fn min_start_frames(&self, frames: usize, asrc_active: bool) -> u64 {
         let max_fpp = self.max_flow_fpp().max(frames);
-        if self.prebuffer <= frames && max_fpp == frames && self.block_frames <= 128 && !asrc_active
-        {
-            return self.prebuffer as u64;
+        let single_block = self.block_frames.max(1);
+        if self.prebuffer <= max_fpp && self.block_frames <= 128 && !asrc_active {
+            return self.prebuffer.max(frames) as u64;
         }
         let block = self.block_frames.max(max_fpp);
         let cadence_required = block.saturating_add(Self::min_sinc_trough(max_fpp));
-        let queue_budget = self.capacity.saturating_sub(1).max(1).saturating_mul(block);
-        let effective = self.prebuffer.max(cadence_required.min(queue_budget));
+        let queue_budget = self
+            .capacity
+            .saturating_sub(1)
+            .max(1)
+            .saturating_mul(single_block);
+        let producer_budget = self
+            .prebuffer
+            .div_ceil(single_block)
+            .saturating_add(2)
+            .saturating_mul(single_block);
+        let budget = queue_budget.min(producer_budget);
+        let effective = self.prebuffer.max(cadence_required.min(budget)).max(frames);
         if asrc_active {
-            effective.max(max_fpp + SINC_HALF_WIDTH + 1) as u64
+            effective.max(frames + SINC_HALF_WIDTH + 1) as u64
         } else {
             effective as u64
         }
@@ -907,19 +917,11 @@ impl Adapter {
             return self.silence(flow, timestamp, frames, payload);
         }
         if !f.started {
-            let available = self.source.available(index).map_err(|e| format!("{e:?}"))?;
             let asrc_active = (self.asrc_ratio - 1.0).abs() != 0.0
                 || self.anchor.is_some()
                     && self
                         .lookup_or_extrapolate_src_pos(timestamp)
                         .is_some_and(|p| p.fract() != 0.0);
-            let min_start = self.min_start_frames(frames, asrc_active);
-            if available < min_start && !self.source.is_finished() {
-                return self.silence(flow, timestamp, frames, payload);
-            }
-            if available == 0 {
-                return self.silence(flow, timestamp, frames, payload);
-            }
             if let Some((network, _source)) = self.anchor {
                 if timestamp < network {
                     return self.silence(flow, timestamp, frames, payload);
@@ -928,10 +930,30 @@ impl Adapter {
                     return self.silence(flow, timestamp, frames, payload);
                 };
                 let target = pos.floor() as u64;
+                let available = self.source.next_frame().saturating_sub(target);
+                let join_required = if asrc_active {
+                    (frames + SINC_HALF_WIDTH + 1) as u64
+                } else {
+                    frames as u64
+                };
+                if available == 0 || (available < join_required && !self.source.is_finished()) {
+                    let _ = self
+                        .source
+                        .seek(index, target.min(self.source.next_frame()));
+                    return self.silence(flow, timestamp, frames, payload);
+                }
                 if self.source.seek(index, target).is_err() {
                     return self.silence(flow, timestamp, frames, payload);
                 }
             } else {
+                let available = self.source.available(index).map_err(|e| format!("{e:?}"))?;
+                let min_start = self.min_start_frames(frames, asrc_active);
+                if available < min_start && !self.source.is_finished() {
+                    return self.silence(flow, timestamp, frames, payload);
+                }
+                if available == 0 {
+                    return self.silence(flow, timestamp, frames, payload);
+                }
                 let cursor = self.source.cursor(index).unwrap();
                 self.anchor = Some((timestamp, cursor));
                 self.anchor_timeline(timestamp, cursor);
@@ -3672,10 +3694,144 @@ mod tests {
 
     #[test]
     fn finish_at_queue_head_with_full_source_delivers_final_partial_packet_without_underflow() {
-        // 12ch, capacity=2, prebuffer=48; A(ts48, FPP48) and B(ts0, FPP96) -> both next at ts96.
-        // Publish 144 frames + 12-frame tail (satisfies max-FPP=96 start headroom), commit A96,
-        // B96, A144, then commit A192, send only Finish, then B192 and A240.
-        // B192 must deliver 60 valid frames + 36 zero-padded frames with 0 underflows and 0 evictions.
+        // Short-start tail regression (48 + 12 frames) under both tight queue (capacity=2)
+        // and production adapter depth (capacity=32): A(ts48, FPP48) and B(ts0, FPP96) ->
+        // both next at ts96. Commit A96 (48 valid frames), send Finish, then B96 (60 valid
+        // + 36 zero-padded frames) and A144 (12 valid + 36 zero-padded frames).
+        // A must NOT lose the first 48 frames (60 valid frames on both A and B).
+        const CHANNELS: usize = 12;
+        const PREBUFFER: usize = 48;
+        const FPP_A: usize = 48;
+        const FPP_B: usize = 96;
+
+        for &capacity in &[2usize, 32usize] {
+            let (tx, rx) = sync_channel(8);
+            let metrics = Arc::new(Metrics::default());
+            let publisher = Publisher {
+                tx,
+                metrics: metrics.clone(),
+            };
+            let mut adapter =
+                Adapter::new(CHANNELS, capacity, PREBUFFER, rx, metrics.clone()).unwrap();
+            let (free_tx, free_rx) = sync_channel(4);
+
+            let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
+            let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+            let mut payload_a = vec![0u8; FPP_A * 8 * 3];
+            let mut payload_b = vec![0u8; FPP_B * 4 * 3];
+
+            // Register A(ts=48, FPP=48) and B(ts=0, FPP=96) so both have next_ts=96.
+            adapter
+                .prepare(0, 48, FPP_A, &map_a, 3, &mut payload_a)
+                .unwrap();
+            adapter.commit(0);
+            adapter
+                .prepare(1, 0, FPP_B, &map_b, 3, &mut payload_b)
+                .unwrap();
+            adapter.commit(1);
+            let initial_silence = metrics.silence_packets.load(Ordering::Relaxed);
+
+            // Publish 48 frames + 12-frame tail (fills capacity=2).
+            publisher
+                .publish(
+                    0,
+                    48,
+                    false,
+                    make_frame_indexed_block(0, 48, CHANNELS, &free_tx),
+                )
+                .unwrap();
+            publisher
+                .publish(
+                    48,
+                    12,
+                    true,
+                    make_frame_indexed_block(48, 12, CHANNELS, &free_tx),
+                )
+                .unwrap();
+
+            // Commit A96: must start and deliver frames 0..48 (not emit silence).
+            adapter
+                .prepare(0, 96, FPP_A, &map_a, 3, &mut payload_a)
+                .unwrap();
+            for frame_idx in 0..FPP_A {
+                let sample = decode_s24(&payload_a[frame_idx * 8 * 3..]);
+                assert!(
+                    sample > 0,
+                    "capacity={capacity}: expected non-zero audio in A96 at frame {frame_idx}, got {sample}"
+                );
+            }
+            adapter.commit(0);
+            if capacity == 2 {
+                assert!(adapter.source.is_full());
+            }
+
+            // Send only Finish (no overflowing data block ahead of it).
+            publisher.tx.send(Message::Finish).unwrap();
+
+            // B96 must see Finish immediately and deliver 60 valid frames + 36 zero-padded frames.
+            payload_b.fill(0xff);
+            adapter
+                .prepare(1, 96, FPP_B, &map_b, 3, &mut payload_b)
+                .unwrap();
+            assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+            assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+            assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+            assert_flows_aligned(&payload_a, 8, &payload_b, 4, FPP_A);
+            for frame_idx in 48..60 {
+                let sample = decode_s24(&payload_b[frame_idx * 4 * 3..]);
+                assert!(
+                    sample > 0,
+                    "capacity={capacity}: expected non-zero tail audio in B96 at frame {frame_idx}, got {sample}"
+                );
+            }
+            assert!(
+                payload_b[60 * 4 * 3..].iter().all(|&b| b == 0),
+                "capacity={capacity}: expected zero padding after frame 60"
+            );
+            adapter.commit(1);
+            assert_eq!(
+                metrics.silence_packets.load(Ordering::Relaxed),
+                initial_silence
+            );
+
+            // A144 delivers the remaining 12-frame tail + 36 zero-padded frames (60 total valid).
+            let mut payload_a144 = vec![0xffu8; FPP_A * 8 * 3];
+            adapter
+                .prepare(0, 144, FPP_A, &map_a, 3, &mut payload_a144)
+                .unwrap();
+            for frame_idx in 0..12 {
+                let sa = decode_s24(&payload_a144[frame_idx * 8 * 3..]);
+                let sb = decode_s24(&payload_b[(48 + frame_idx) * 4 * 3..]);
+                assert_eq!(
+                    sa,
+                    sb,
+                    "capacity={capacity}: tail mismatch at frame {}",
+                    48 + frame_idx
+                );
+            }
+            assert!(payload_a144[12 * 8 * 3..].iter().all(|&b| b == 0));
+            adapter.commit(0);
+
+            assert!(metrics.drained.load(Ordering::Acquire));
+            assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+            assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+            let mut returned = 0usize;
+            while free_rx.try_recv().is_ok() {
+                returned += 1;
+            }
+            assert_eq!(returned, 2);
+        }
+    }
+
+    #[test]
+    fn finish_at_queue_head_steady_state_with_full_source_delivers_final_partial_packet_without_underflow()
+     {
+        // Steady-state tail regression (144 + 12 frames, capacity=2, prebuffer=48):
+        // A(ts48, FPP48) and B(ts0, FPP96) -> both next at ts96. Commit A96, B96, A144,
+        // then A192, Finish, B192, A240; B192 must deliver 60 valid + 36 zero-padded frames
+        // with 0 underflows, 0 evictions, and clean 2-block reclamation.
         const CHANNELS: usize = 12;
         const CAPACITY: usize = 2;
         const PREBUFFER: usize = 48;
@@ -3803,6 +3959,292 @@ mod tests {
             returned += 1;
         }
         assert_eq!(returned, 2);
+    }
+
+    #[test]
+    fn continuous_small_pool_mixed_fpp_delivers_all_frames_without_underflow() {
+        // Production small-pool regression: n=48, prebuffer=48, source pool capacity=2 (3 blocks = 144 frames),
+        // actual adapter depth=32, flows A (FPP=48) and B (FPP=96). For 25 timestamp-ordered rounds,
+        // refill every recycled block. Both flows must deliver 2400/2400 frames with 0 underflows.
+        const CHANNELS: usize = 12;
+        const BLOCK_FRAMES: usize = 48;
+        const PREBUFFER: usize = 48;
+        const POOL_BLOCKS: usize = 3; // source pool capacity=2 -> capacity + 1 = 3 blocks (144 frames)
+        const ADAPTER_DEPTH: usize = 32;
+        const FPP_A: usize = 48;
+        const FPP_B: usize = 96;
+        const ROUNDS: usize = 25;
+
+        let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+
+        for &b_first in &[false, true] {
+            let (tx, rx) = sync_channel(ADAPTER_DEPTH);
+            let metrics = Arc::new(Metrics::default());
+            let publisher = Publisher {
+                tx,
+                metrics: metrics.clone(),
+            };
+            let mut adapter =
+                Adapter::new(CHANNELS, ADAPTER_DEPTH, PREBUFFER, rx, metrics.clone()).unwrap();
+            let (free_tx, free_rx) = sync_channel(POOL_BLOCKS);
+
+            let mut payload_a = vec![0u8; FPP_A * 8 * 3];
+            let mut payload_b = vec![0u8; FPP_B * 4 * 3];
+
+            // Register A(FPP=48) and B(FPP=96) before audio starts, aligned at next_ts=96.
+            adapter
+                .prepare(0, 48, FPP_A, &map_a, 3, &mut payload_a)
+                .unwrap();
+            adapter.commit(0);
+            adapter
+                .prepare(1, 0, FPP_B, &map_b, 3, &mut payload_b)
+                .unwrap();
+            adapter.commit(1);
+            let initial_silence = metrics.silence_packets.load(Ordering::Relaxed);
+
+            // Seed all 3 blocks in the small producer pool (144 frames total).
+            let mut next_in = 0u64;
+            for _ in 0..POOL_BLOCKS {
+                publisher
+                    .publish(
+                        next_in,
+                        BLOCK_FRAMES,
+                        false,
+                        make_frame_indexed_block(next_in, BLOCK_FRAMES, CHANNELS, &free_tx),
+                    )
+                    .unwrap();
+                next_in += BLOCK_FRAMES as u64;
+            }
+
+            let refill_recycled = |next_in: &mut u64| {
+                while let Ok(mut blk) = free_rx.try_recv() {
+                    let base = *next_in;
+                    for f in 0..BLOCK_FRAMES {
+                        let sample = ((((base as usize + f) % 1000) + 1) as f32) / 1024.0;
+                        for c in 0..CHANNELS {
+                            blk.data[f * CHANNELS + c] = sample;
+                        }
+                    }
+                    publisher.publish(base, BLOCK_FRAMES, false, blk).unwrap();
+                    *next_in += BLOCK_FRAMES as u64;
+                }
+            };
+
+            let mut delivered_a = 0usize;
+            let mut delivered_b = 0usize;
+            let mut ts = 96u64;
+            let mut payload_a_first = vec![0u8; FPP_A * 8 * 3];
+            let mut payload_a_second = vec![0u8; FPP_A * 8 * 3];
+
+            for round in 0..ROUNDS {
+                if b_first {
+                    adapter
+                        .prepare(1, ts, FPP_B, &map_b, 3, &mut payload_b)
+                        .unwrap();
+                    adapter.commit(1);
+                    refill_recycled(&mut next_in);
+
+                    adapter
+                        .prepare(0, ts, FPP_A, &map_a, 3, &mut payload_a_first)
+                        .unwrap();
+                    adapter.commit(0);
+                    refill_recycled(&mut next_in);
+
+                    adapter
+                        .prepare(
+                            0,
+                            ts + FPP_A as u64,
+                            FPP_A,
+                            &map_a,
+                            3,
+                            &mut payload_a_second,
+                        )
+                        .unwrap();
+                    adapter.commit(0);
+                    refill_recycled(&mut next_in);
+                } else {
+                    adapter
+                        .prepare(0, ts, FPP_A, &map_a, 3, &mut payload_a_first)
+                        .unwrap();
+                    adapter.commit(0);
+                    refill_recycled(&mut next_in);
+
+                    adapter
+                        .prepare(1, ts, FPP_B, &map_b, 3, &mut payload_b)
+                        .unwrap();
+                    adapter.commit(1);
+                    refill_recycled(&mut next_in);
+
+                    adapter
+                        .prepare(
+                            0,
+                            ts + FPP_A as u64,
+                            FPP_A,
+                            &map_a,
+                            3,
+                            &mut payload_a_second,
+                        )
+                        .unwrap();
+                    adapter.commit(0);
+                    refill_recycled(&mut next_in);
+                }
+
+                if payload_a_first.iter().any(|&b| b != 0) {
+                    delivered_a += FPP_A;
+                }
+                if payload_a_second.iter().any(|&b| b != 0) {
+                    delivered_a += FPP_A;
+                }
+                if payload_b.iter().any(|&b| b != 0) {
+                    delivered_b += FPP_B;
+                }
+
+                assert_flows_aligned(&payload_a_first, 8, &payload_b, 4, FPP_A);
+                assert_flows_aligned(&payload_a_second, 8, &payload_b[FPP_A * 4 * 3..], 4, FPP_A);
+                assert_eq!(
+                    metrics.underflows.load(Ordering::Acquire),
+                    0,
+                    "b_first={b_first} underflow at round {round}"
+                );
+                ts += FPP_B as u64;
+            }
+
+            assert_eq!(
+                delivered_a,
+                ROUNDS * FPP_B,
+                "b_first={b_first} flow A frames"
+            );
+            assert_eq!(
+                delivered_b,
+                ROUNDS * FPP_B,
+                "b_first={b_first} flow B frames"
+            );
+            assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+            assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+            assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+            assert_eq!(
+                metrics.silence_packets.load(Ordering::Relaxed),
+                initial_silence
+            );
+
+            adapter.remove(0);
+            adapter.remove(1);
+            adapter.poll();
+            let mut returned = 0usize;
+            while free_rx.try_recv().is_ok() {
+                returned += 1;
+            }
+            assert_eq!(returned, POOL_BLOCKS);
+        }
+    }
+
+    #[test]
+    fn continuous_small_pool_prebuffer_above_max_fpp_respects_producer_budget() {
+        // Even when prebuffer > max_fpp (e.g. n=48, prebuffer=48, pool=3 blocks=144 frames,
+        // adapter depth=32, A/B FPP=32), min_start_frames must not exceed the real producer
+        // pool budget (144 frames) and must start cleanly with 0 underflows.
+        const CHANNELS: usize = 12;
+        const BLOCK_FRAMES: usize = 48;
+        const PREBUFFER: usize = 48;
+        const POOL_BLOCKS: usize = 3;
+        const ADAPTER_DEPTH: usize = 32;
+        const FPP: usize = 32;
+        const PACKETS: usize = 60;
+
+        let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+
+        let (tx, rx) = sync_channel(ADAPTER_DEPTH);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter =
+            Adapter::new(CHANNELS, ADAPTER_DEPTH, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(POOL_BLOCKS);
+
+        let mut payload_a = vec![0u8; FPP * 8 * 3];
+        let mut payload_b = vec![0u8; FPP * 4 * 3];
+
+        adapter
+            .prepare(0, 0, FPP, &map_a, 3, &mut payload_a)
+            .unwrap();
+        adapter.commit(0);
+        adapter
+            .prepare(1, 0, FPP, &map_b, 3, &mut payload_b)
+            .unwrap();
+        adapter.commit(1);
+        let initial_silence = metrics.silence_packets.load(Ordering::Relaxed);
+
+        let mut next_in = 0u64;
+        for _ in 0..POOL_BLOCKS {
+            publisher
+                .publish(
+                    next_in,
+                    BLOCK_FRAMES,
+                    false,
+                    make_frame_indexed_block(next_in, BLOCK_FRAMES, CHANNELS, &free_tx),
+                )
+                .unwrap();
+            next_in += BLOCK_FRAMES as u64;
+        }
+
+        let mut delivered_a = 0usize;
+        let mut delivered_b = 0usize;
+        let mut ts = FPP as u64;
+        for _ in 0..PACKETS {
+            adapter
+                .prepare(0, ts, FPP, &map_a, 3, &mut payload_a)
+                .unwrap();
+            adapter.commit(0);
+            adapter
+                .prepare(1, ts, FPP, &map_b, 3, &mut payload_b)
+                .unwrap();
+            adapter.commit(1);
+
+            if payload_a.iter().any(|&b| b != 0) {
+                delivered_a += FPP;
+            }
+            if payload_b.iter().any(|&b| b != 0) {
+                delivered_b += FPP;
+            }
+            assert_flows_aligned(&payload_a, 8, &payload_b, 4, FPP);
+
+            while let Ok(mut blk) = free_rx.try_recv() {
+                let base = next_in;
+                for f in 0..BLOCK_FRAMES {
+                    let sample = ((((base as usize + f) % 1000) + 1) as f32) / 1024.0;
+                    for c in 0..CHANNELS {
+                        blk.data[f * CHANNELS + c] = sample;
+                    }
+                }
+                publisher.publish(base, BLOCK_FRAMES, false, blk).unwrap();
+                next_in += BLOCK_FRAMES as u64;
+            }
+            ts += FPP as u64;
+        }
+
+        assert_eq!(delivered_a, PACKETS * FPP);
+        assert_eq!(delivered_b, PACKETS * FPP);
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(
+            metrics.silence_packets.load(Ordering::Relaxed),
+            initial_silence
+        );
+
+        adapter.remove(0);
+        adapter.remove(1);
+        adapter.poll();
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, POOL_BLOCKS);
     }
 
     #[test]
