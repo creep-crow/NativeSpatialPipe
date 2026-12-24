@@ -757,7 +757,7 @@ mod tests {
 /// 4th, 8th... frame only.
 #[derive(Debug, Default)]
 pub(crate) struct OamdWarnings {
-    /// Frames skipped for a `num_obj_info_blocks` other than 1.
+    /// Frames skipped for having zero `num_obj_info_blocks` or empty `block_update_info`.
     pub(crate) unsupported_obj_info_blocks: RepeatCounter,
     /// Frames skipped for a bed assignment count other than 1.
     pub(crate) unsupported_bed_assignments: RepeatCounter,
@@ -773,60 +773,66 @@ pub(crate) struct OamdWarnings {
     pub(crate) missing_damf_positions: RepeatCounter,
 }
 
-/// Build an [`RMetadataFrame`] from a TrueHD OAMD payload.
+/// Build [`RMetadataFrame`]s from a TrueHD OAMD payload, one per sub-frame
+/// update block (`block_update_info` `0..N`).
 ///
 /// Fixed channels are described by the frame's channel labels; the metadata
 /// carries the dynamic-object events, the sparse object↔channel declaration
-/// and the OAMD bed-gain automation. Names are not emitted: the engine
-/// derives fixed-channel names from labels and falls back to `Obj_<id>`,
-/// matching the legacy generated names.
-pub(crate) fn build_metadata_frame_from_oamd(
+/// (on the first emitted block per payload only), and the OAMD bed-gain
+/// automation. Names are not emitted: the engine derives fixed-channel names
+/// from labels and falls back to `Obj_<id>`, matching the legacy generated
+/// names.
+pub(crate) fn build_metadata_frames_from_oamd(
     oamd: &ObjectAudioMetadataPayload,
     evo_base: u64,
     declared_object_channels: &mut Option<RVec<bridge_api::RObjectChannel>>,
     warnings: &mut OamdWarnings,
     #[cfg(feature = "bridge-perf")] perf: &mut crate::perf::PerfStats,
-) -> RMetadataFrame {
+) -> Vec<RMetadataFrame> {
     #[cfg(feature = "bridge-perf")]
     let events_started = Instant::now();
-    let extracted = extract_events(oamd, evo_base, warnings);
+    let extracted_blocks = extract_truehd_blocks(oamd, evo_base, warnings);
     #[cfg(feature = "bridge-perf")]
     perf.record_build_metadata_events(events_started.elapsed());
 
-    let current: RVec<bridge_api::RObjectChannel> = extracted
-        .objects
-        .iter()
-        .map(|&(id, channel)| bridge_api::RObjectChannel {
-            id,
-            channel: channel as u32,
-        })
-        .collect();
-    let object_channels = declare_object_channels(declared_object_channels, current);
+    let mut frames = Vec::with_capacity(extracted_blocks.len());
+    let mut declared_this_payload = false;
+    for block in extracted_blocks {
+        let object_channels = if declared_this_payload {
+            RVec::new()
+        } else {
+            declared_this_payload = true;
+            let current: RVec<bridge_api::RObjectChannel> = block
+                .objects
+                .iter()
+                .map(|&(id, channel)| bridge_api::RObjectChannel {
+                    id,
+                    channel: channel as u32,
+                })
+                .collect();
+            declare_object_channels(declared_object_channels, current)
+        };
 
-    let sample_offset = oamd
-        .object_element
-        .as_ref()
-        .map(|e| e.md_update_info.sample_offset as u64)
-        .unwrap_or(0);
-    let ramp_duration = oamd
-        .object_element
-        .as_ref()
-        .and_then(|e| e.md_update_info.block_update_info.first())
-        .map(|b| b.ramp_duration as u32)
-        .unwrap_or(0);
-
-    RMetadataFrame {
-        events: extracted.events,
-        object_channels,
-        channel_gains: extracted.channel_gains,
-        name_updates: RVec::new(),
-        sample_pos: evo_base + sample_offset,
-        ramp_duration,
+        frames.push(RMetadataFrame {
+            events: block.events,
+            object_channels,
+            channel_gains: block.channel_gains,
+            name_updates: RVec::new(),
+            sample_pos: block.sample_pos,
+            ramp_duration: block.ramp_duration,
+        });
     }
+
+    frames
 }
 
-/// Extract spatial events from a TrueHD OAMD frame.
-struct ExtractedTruehdMetadata {
+/// Spatial events extracted from a single TrueHD OAMD update block.
+struct ExtractedTruehdBlock {
+    /// Block presentation timestamp in samples
+    /// (`evo_base + sample_offset + 32 * block_offset_factor_bits`).
+    sample_pos: u64,
+    /// Block ramp duration in samples.
+    ramp_duration: u32,
     /// Dynamic-object events (ids match `objects`).
     events: RVec<bridge_api::REvent>,
     /// OAMD gain automation for the bed members, by PCM channel.
@@ -835,35 +841,27 @@ struct ExtractedTruehdMetadata {
     objects: Vec<(u32, usize)>,
 }
 
-impl ExtractedTruehdMetadata {
-    fn empty() -> Self {
-        Self {
-            events: RVec::new(),
-            channel_gains: RVec::new(),
-            objects: Vec::new(),
-        }
-    }
-}
-
-fn extract_events(
+fn extract_truehd_blocks(
     oamd: &ObjectAudioMetadataPayload,
     base_sample_pos: u64,
     warnings: &mut OamdWarnings,
-) -> ExtractedTruehdMetadata {
+) -> Vec<ExtractedTruehdBlock> {
     let object_count = oamd.object_count;
     let Some(object_element) = &oamd.object_element else {
-        return ExtractedTruehdMetadata::empty();
+        return Vec::new();
     };
 
-    if object_element.md_update_info.num_obj_info_blocks != 1 {
+    let md_update_info = &object_element.md_update_info;
+    if md_update_info.num_obj_info_blocks == 0 || md_update_info.block_update_info.is_empty() {
         if let Some(frames) = warnings.unsupported_obj_info_blocks.note() {
             bridge_log!(
                 log::Level::Warn,
-                "atmos-bridge: unsupported OAMD with num_obj_info_blocks={} (expected 1); skipping metadata frame ({frames} frame(s) so far)",
-                object_element.md_update_info.num_obj_info_blocks
+                "atmos-bridge: unsupported OAMD with num_obj_info_blocks={} and block_update_info.len()={}; skipping metadata frame ({frames} frame(s) so far)",
+                md_update_info.num_obj_info_blocks,
+                md_update_info.block_update_info.len()
             );
         }
-        return ExtractedTruehdMetadata::empty();
+        return Vec::new();
     }
     if oamd.program_assignment.bed_assignment.len() != 1 {
         if let Some(frames) = warnings.unsupported_bed_assignments.note() {
@@ -873,7 +871,7 @@ fn extract_events(
                 oamd.program_assignment.bed_assignment.len()
             );
         }
-        return ExtractedTruehdMetadata::empty();
+        return Vec::new();
     }
     if oamd.program_assignment.num_isf_objects != 0 {
         if let Some(frames) = warnings.unsupported_isf_objects.note() {
@@ -883,13 +881,10 @@ fn extract_events(
                 oamd.program_assignment.num_isf_objects
             );
         }
-        return ExtractedTruehdMetadata::empty();
+        return Vec::new();
     }
 
-    let sample_offset = object_element.md_update_info.sample_offset as u64;
-    let ramp_duration = object_element.md_update_info.block_update_info[0].ramp_duration as u32;
-    let sample_pos = base_sample_pos + sample_offset;
-
+    let sample_offset = md_update_info.sample_offset as u64;
     let pos_vec = oamd.get_damf_pos();
     let bed_index_vec = oamd
         .program_assignment
@@ -898,58 +893,85 @@ fn extract_events(
         .map(|b| b.to_index_vec())
         .unwrap_or_default();
 
-    let mut events: RVec<bridge_api::REvent> = RVec::with_capacity(object_count);
-    let mut channel_gains: RVec<bridge_api::RChannelGain> = RVec::new();
-    let mut objects: Vec<(u32, usize)> = Vec::new();
+    let block_count = md_update_info
+        .num_obj_info_blocks
+        .min(md_update_info.block_update_info.len());
+    let mut blocks = Vec::with_capacity(block_count);
     let mut missing_object_data = 0usize;
     let mut empty_object_blocks = 0usize;
     let mut bed_index_oob = 0usize;
     let mut missing_damf_pos = 0usize;
 
-    for i in 0..object_count {
-        let Some(object_blocks) = object_element.object_data.get(i) else {
-            missing_object_data += 1;
-            continue;
-        };
-        let Some(object_data) = object_blocks.first() else {
-            empty_object_blocks += 1;
-            continue;
-        };
+    for (block_idx, block_update) in md_update_info
+        .block_update_info
+        .iter()
+        .take(md_update_info.num_obj_info_blocks)
+        .enumerate()
+    {
+        let block_offset = 32u64 * (block_update.block_offset_factor_bits as u64);
+        let sample_pos = base_sample_pos + sample_offset + block_offset;
+        let ramp_duration = block_update.ramp_duration as u32;
 
-        if object_data.b_object_in_bed_or_isf {
-            // Bed member: its channel is fixed (described by the frame's
-            // labels); OAMD only contributes live gain automation.
-            if bed_index_vec.get(i).is_none() {
-                bed_index_oob += 1;
+        let mut events: RVec<bridge_api::REvent> = RVec::with_capacity(object_count);
+        let mut channel_gains: RVec<bridge_api::RChannelGain> = RVec::new();
+        let mut objects: Vec<(u32, usize)> = Vec::new();
+
+        for i in 0..object_count {
+            let Some(object_blocks) = object_element.object_data.get(i) else {
+                missing_object_data += 1;
+                continue;
+            };
+            let Some(object_data) = object_blocks.get(block_idx) else {
+                empty_object_blocks += 1;
+                continue;
+            };
+
+            if object_data.b_object_in_bed_or_isf {
+                // Bed member: its channel is fixed (described by the frame's
+                // labels); OAMD only contributes live gain automation.
+                if bed_index_vec.get(i).is_none() {
+                    bed_index_oob += 1;
+                    continue;
+                }
+                channel_gains.push(bridge_api::RChannelGain {
+                    channel: i as u32,
+                    gain_db: object_data.object_basic_info.object_gain,
+                });
                 continue;
             }
-            channel_gains.push(bridge_api::RChannelGain {
-                channel: i as u32,
+
+            let id = (i + 10 - bed_index_vec.len()) as u32;
+            let render = &object_data.object_render_info;
+            let (has_pos, pos, size) = match pos_vec
+                .get(i)
+                .and_then(|raw_blocks| raw_blocks.get(block_idx))
+            {
+                Some(raw) if raw.len() >= 3 => (true, [raw[0], raw[1], raw[2]], render.object_size),
+                Some(_) => (false, [0.0; 3], [0.0; 3]),
+                None => {
+                    missing_damf_pos += 1;
+                    (false, [0.0; 3], [0.0; 3])
+                }
+            };
+
+            objects.push((id, i));
+            events.push(bridge_api::REvent {
+                id,
+                sample_pos,
+                has_pos,
+                pos,
                 gain_db: object_data.object_basic_info.object_gain,
+                size,
+                ramp_duration,
             });
-            continue;
         }
 
-        let id = (i + 10 - bed_index_vec.len()) as u32;
-        let render = &object_data.object_render_info;
-        let (has_pos, pos, size) = match pos_vec.get(i).and_then(|raw_blocks| raw_blocks.first()) {
-            Some(raw) if raw.len() >= 3 => (true, [raw[0], raw[1], raw[2]], render.object_size),
-            Some(_) => (false, [0.0; 3], [0.0; 3]),
-            None => {
-                missing_damf_pos += 1;
-                (false, [0.0; 3], [0.0; 3])
-            }
-        };
-
-        objects.push((id, i));
-        events.push(bridge_api::REvent {
-            id,
+        blocks.push(ExtractedTruehdBlock {
             sample_pos,
-            has_pos,
-            pos,
-            gain_db: object_data.object_basic_info.object_gain,
-            size,
             ramp_duration,
+            events,
+            channel_gains,
+            objects,
         });
     }
 
@@ -992,17 +1014,13 @@ fn extract_events(
         );
     }
 
-    ExtractedTruehdMetadata {
-        events,
-        channel_gains,
-        objects,
-    }
+    blocks
 }
 
 /// TrueHD object metadata the bridge cannot use is counted once per frame.
 #[cfg(test)]
 mod truehd_oamd_warnings {
-    use super::{OamdWarnings, extract_events};
+    use super::{OamdWarnings, build_metadata_frames_from_oamd, extract_truehd_blocks};
     use truehd::structs::oamd::{
         BedAssignment, BlockUpdateInfo, MDUpdateInfo, ObjectAudioMetadataPayload, ObjectElement,
         ObjectInfoBlock, ProgramAssignment,
@@ -1060,7 +1078,7 @@ mod truehd_oamd_warnings {
     ) {
         let mut warnings = OamdWarnings::default();
         for frames in 1..=20 {
-            extract_events(oamd, 0, &mut warnings);
+            extract_truehd_blocks(oamd, 0, &mut warnings);
             assert_eq!(counter(&warnings), frames);
             assert_eq!(total(&warnings), frames, "{warnings:?}");
         }
@@ -1070,18 +1088,54 @@ mod truehd_oamd_warnings {
     fn a_usable_frame_counts_nothing() {
         let mut warnings = OamdWarnings::default();
         for _ in 0..3 {
-            let extracted = extract_events(&usable(), 0, &mut warnings);
-            assert_eq!(extracted.events.len(), 1);
-            assert_eq!(extracted.channel_gains.len(), 1);
+            let blocks = extract_truehd_blocks(&usable(), 0, &mut warnings);
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].events.len(), 1);
+            assert_eq!(blocks[0].channel_gains.len(), 1);
         }
         assert_eq!(total(&warnings), 0);
     }
 
     #[test]
-    fn several_obj_info_blocks_are_counted_per_frame() {
+    fn zero_obj_info_blocks_are_counted_per_frame() {
         let mut oamd = usable();
-        element(&mut oamd).md_update_info.num_obj_info_blocks = 2;
+        element(&mut oamd).md_update_info.num_obj_info_blocks = 0;
         assert_counted_per_frame(&oamd, |w| w.unsupported_obj_info_blocks.count());
+        let mut declared = None;
+        let mut warnings = OamdWarnings::default();
+        #[cfg(feature = "bridge-perf")]
+        let mut perf = crate::perf::PerfStats::default();
+        let frames = build_metadata_frames_from_oamd(
+            &oamd,
+            1000,
+            &mut declared,
+            &mut warnings,
+            #[cfg(feature = "bridge-perf")]
+            &mut perf,
+        );
+        assert!(frames.is_empty());
+        assert_eq!(warnings.unsupported_obj_info_blocks.count(), 1);
+    }
+
+    #[test]
+    fn empty_block_update_info_is_counted_per_frame() {
+        let mut oamd = usable();
+        element(&mut oamd).md_update_info.block_update_info.clear();
+        assert_counted_per_frame(&oamd, |w| w.unsupported_obj_info_blocks.count());
+        let mut declared = None;
+        let mut warnings = OamdWarnings::default();
+        #[cfg(feature = "bridge-perf")]
+        let mut perf = crate::perf::PerfStats::default();
+        let frames = build_metadata_frames_from_oamd(
+            &oamd,
+            1000,
+            &mut declared,
+            &mut warnings,
+            #[cfg(feature = "bridge-perf")]
+            &mut perf,
+        );
+        assert!(frames.is_empty());
+        assert_eq!(warnings.unsupported_obj_info_blocks.count(), 1);
     }
 
     #[test]
@@ -1135,7 +1189,7 @@ mod truehd_oamd_warnings {
         let mut warnings = OamdWarnings::default();
         #[cfg(feature = "bridge-perf")]
         let mut perf = crate::perf::PerfStats::default();
-        let meta = super::build_metadata_frame_from_oamd(
+        let frames = build_metadata_frames_from_oamd(
             &oamd,
             evo_base,
             &mut declared,
@@ -1144,6 +1198,8 @@ mod truehd_oamd_warnings {
             &mut perf,
         );
 
+        assert_eq!(frames.len(), 1);
+        let meta = &frames[0];
         assert_eq!(meta.sample_pos, 2048);
         assert_eq!(meta.ramp_duration, 128);
         assert_eq!(meta.channel_gains.len(), 1);
@@ -1153,5 +1209,228 @@ mod truehd_oamd_warnings {
         assert_eq!(meta.events[0].sample_pos, meta.sample_pos);
         assert_eq!(meta.events[0].ramp_duration, 128);
         assert_eq!(meta.events[0].gain_db, -3);
+    }
+
+    #[test]
+    fn block_offset_factor_bits_shifts_sample_pos_by_32_samples_per_unit() {
+        for (factor, expected_shift) in [(0u8, 0u64), (1, 32), (10, 320)] {
+            let mut oamd = usable();
+            oamd.evo_sample_offset = 8;
+            let elem = element(&mut oamd);
+            elem.md_update_info.sample_offset = 40;
+            elem.md_update_info.block_update_info[0].block_offset_factor_bits = factor;
+            elem.md_update_info.block_update_info[0].ramp_duration = 64;
+
+            let evo_base = 2000 + oamd.evo_sample_offset;
+            let mut declared = None;
+            let mut warnings = OamdWarnings::default();
+            #[cfg(feature = "bridge-perf")]
+            let mut perf = crate::perf::PerfStats::default();
+            let frames = build_metadata_frames_from_oamd(
+                &oamd,
+                evo_base,
+                &mut declared,
+                &mut warnings,
+                #[cfg(feature = "bridge-perf")]
+                &mut perf,
+            );
+
+            assert_eq!(frames.len(), 1);
+            let expected_pos = 2048 + expected_shift;
+            assert_eq!(frames[0].sample_pos, expected_pos);
+            assert_eq!(frames[0].events.len(), 1);
+            assert_eq!(frames[0].events[0].sample_pos, expected_pos);
+            assert_eq!(total(&warnings), 0);
+        }
+    }
+
+    #[test]
+    fn multi_block_truehd_oamd_emits_one_frame_per_block_with_single_shot_declaration() {
+        let mut bed_b0 = ObjectInfoBlock {
+            b_object_in_bed_or_isf: true,
+            ..Default::default()
+        };
+        bed_b0.object_basic_info.object_gain = -6;
+        let mut bed_b1 = ObjectInfoBlock {
+            b_object_in_bed_or_isf: true,
+            ..Default::default()
+        };
+        bed_b1.object_basic_info.object_gain = -2;
+        let mut bed_b2 = ObjectInfoBlock {
+            b_object_in_bed_or_isf: true,
+            ..Default::default()
+        };
+        bed_b2.object_basic_info.object_gain = 0;
+
+        let mut dyn_b0 = ObjectInfoBlock::default();
+        dyn_b0.object_basic_info.object_gain = -9;
+        dyn_b0.object_render_info.pos3d = [0.0, 0.0, 0.0];
+        let mut dyn_b1 = ObjectInfoBlock::default();
+        dyn_b1.object_basic_info.object_gain = -4;
+        dyn_b1.object_render_info.pos3d = [0.5, 0.5, 0.25];
+        let mut dyn_b2 = ObjectInfoBlock::default();
+        dyn_b2.object_basic_info.object_gain = -1;
+        dyn_b2.object_render_info.pos3d = [1.0, 1.0, 1.0];
+
+        let oamd = ObjectAudioMetadataPayload {
+            object_count: 2,
+            evo_sample_offset: 8,
+            program_assignment: ProgramAssignment {
+                bed_assignment: vec![BedAssignment::with_lfe_only()],
+                ..Default::default()
+            },
+            object_element: Some(ObjectElement {
+                md_update_info: MDUpdateInfo {
+                    sample_offset: 16,
+                    num_obj_info_blocks: 3,
+                    block_update_info: vec![
+                        BlockUpdateInfo {
+                            block_offset_factor_bits: 0,
+                            ramp_duration: 64,
+                            ..Default::default()
+                        },
+                        BlockUpdateInfo {
+                            block_offset_factor_bits: 4,
+                            ramp_duration: 128,
+                            ..Default::default()
+                        },
+                        BlockUpdateInfo {
+                            block_offset_factor_bits: 10,
+                            ramp_duration: 256,
+                            ..Default::default()
+                        },
+                    ],
+                },
+                object_data: vec![vec![bed_b0, bed_b1, bed_b2], vec![dyn_b0, dyn_b1, dyn_b2]],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let evo_base = 1000 + oamd.evo_sample_offset;
+        let mut declared = None;
+        let mut warnings = OamdWarnings::default();
+        #[cfg(feature = "bridge-perf")]
+        let mut perf = crate::perf::PerfStats::default();
+        let frames = build_metadata_frames_from_oamd(
+            &oamd,
+            evo_base,
+            &mut declared,
+            &mut warnings,
+            #[cfg(feature = "bridge-perf")]
+            &mut perf,
+        );
+
+        assert_eq!(total(&warnings), 0);
+        assert_eq!(frames.len(), 3);
+
+        // Single-shot object_channels declaration on block 0 only.
+        assert_eq!(frames[0].object_channels.len(), 1);
+        assert_eq!(frames[0].object_channels[0].id, 10);
+        assert_eq!(frames[0].object_channels[0].channel, 1);
+        assert!(frames[1].object_channels.is_empty());
+        assert!(frames[2].object_channels.is_empty());
+
+        // Block 0: base(1008) + sample_offset(16) + 32*0 = 1024
+        assert_eq!(frames[0].sample_pos, 1024);
+        assert_eq!(frames[0].ramp_duration, 64);
+        assert_eq!(frames[0].channel_gains[0].gain_db, -6);
+        assert_eq!(frames[0].events[0].sample_pos, 1024);
+        assert_eq!(frames[0].events[0].ramp_duration, 64);
+        assert_eq!(frames[0].events[0].gain_db, -9);
+        assert_eq!(frames[0].events[0].pos, [-1.0, 1.0, 0.0]);
+
+        // Block 1: base(1008) + sample_offset(16) + 32*4 = 1152
+        assert_eq!(frames[1].sample_pos, 1152);
+        assert_eq!(frames[1].ramp_duration, 128);
+        assert_eq!(frames[1].channel_gains[0].gain_db, -2);
+        assert_eq!(frames[1].events[0].sample_pos, 1152);
+        assert_eq!(frames[1].events[0].ramp_duration, 128);
+        assert_eq!(frames[1].events[0].gain_db, -4);
+        assert_eq!(frames[1].events[0].pos, [0.0, 0.0, 0.25]);
+
+        // Block 2: base(1008) + sample_offset(16) + 32*10 = 1344
+        assert_eq!(frames[2].sample_pos, 1344);
+        assert_eq!(frames[2].ramp_duration, 256);
+        assert_eq!(frames[2].channel_gains[0].gain_db, 0);
+        assert_eq!(frames[2].events[0].sample_pos, 1344);
+        assert_eq!(frames[2].events[0].ramp_duration, 256);
+        assert_eq!(frames[2].events[0].gain_db, -1);
+        assert_eq!(frames[2].events[0].pos, [1.0, -1.0, 1.0]);
+
+        // A second identical payload emits empty object_channels on every block.
+        let second = build_metadata_frames_from_oamd(
+            &oamd,
+            evo_base + 1536,
+            &mut declared,
+            &mut warnings,
+            #[cfg(feature = "bridge-perf")]
+            &mut perf,
+        );
+        assert_eq!(second.len(), 3);
+        assert!(second.iter().all(|f| f.object_channels.is_empty()));
+    }
+
+    #[test]
+    fn truncated_block_update_info_and_object_blocks_do_not_panic() {
+        // Case 1: num_obj_info_blocks = 2, but block_update_info has only 1 entry.
+        let mut oamd = usable();
+        let elem = element(&mut oamd);
+        elem.md_update_info.num_obj_info_blocks = 2;
+        elem.md_update_info.block_update_info[0].block_offset_factor_bits = 1;
+        elem.object_data[0].push(ObjectInfoBlock {
+            b_object_in_bed_or_isf: true,
+            ..Default::default()
+        });
+        elem.object_data[1].push(ObjectInfoBlock::default());
+
+        let mut declared = None;
+        let mut warnings = OamdWarnings::default();
+        #[cfg(feature = "bridge-perf")]
+        let mut perf = crate::perf::PerfStats::default();
+        let frames = build_metadata_frames_from_oamd(
+            &oamd,
+            500,
+            &mut declared,
+            &mut warnings,
+            #[cfg(feature = "bridge-perf")]
+            &mut perf,
+        );
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].sample_pos, 532);
+        assert_eq!(total(&warnings), 0);
+
+        // Case 2: 2 block_update_info entries, but dynamic object only has 1 block.
+        let mut oamd2 = usable();
+        let elem2 = element(&mut oamd2);
+        elem2.md_update_info.num_obj_info_blocks = 2;
+        elem2
+            .md_update_info
+            .block_update_info
+            .push(BlockUpdateInfo {
+                block_offset_factor_bits: 2,
+                ramp_duration: 64,
+                ..Default::default()
+            });
+        elem2.object_data[0].push(ObjectInfoBlock {
+            b_object_in_bed_or_isf: true,
+            ..Default::default()
+        });
+        // elem2.object_data[1] intentionally still has only 1 block.
+
+        let mut warnings2 = OamdWarnings::default();
+        let frames2 = build_metadata_frames_from_oamd(
+            &oamd2,
+            500,
+            &mut declared,
+            &mut warnings2,
+            #[cfg(feature = "bridge-perf")]
+            &mut perf,
+        );
+        assert_eq!(frames2.len(), 2);
+        assert_eq!(frames2[0].events.len(), 1);
+        assert!(frames2[1].events.is_empty());
+        assert_eq!(frames2[1].channel_gains.len(), 1);
+        assert_eq!(warnings2.empty_object_blocks.count(), 1);
     }
 }
