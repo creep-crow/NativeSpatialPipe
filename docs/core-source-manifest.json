@@ -3617,7 +3617,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/metadata.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/metadata.rs",
       "sourceSha256": "3b861040f7f962613a523bb1403d4c46a21c53db692de7183c555b3cb58bed5e",
-      "sha256": "c2ab0ec587eed791eb53a49ebce4d0a33a83eca2470cddaba74ebfe56d11fc7f"
+      "sha256": "9936647bab572d917746c0389c1742fcc8bc8da3d5783f46e9f3e2fe5421e3e6"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/perf.rs",
@@ -3719,7 +3719,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/metadata.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/metadata.rs",
       "sourceSha256": "0c7a3387c1736bed7a96ac9622fb1e0344524fce2b63d6b2386063f99a0503dc",
-      "sha256": "0c7a3387c1736bed7a96ac9622fb1e0344524fce2b63d6b2386063f99a0503dc"
+      "sha256": "54d1f21a19825d71534d6b77a26319432cba6ab33e9ac18c21774ed4323f1891"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/mod.rs",
