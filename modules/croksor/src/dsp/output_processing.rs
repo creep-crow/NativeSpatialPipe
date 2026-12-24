@@ -2104,6 +2104,7 @@ mod tests {
             let mut soa_hist = vec![0.0_f32; channels * TRUE_PEAK_RING_SLOTS];
             let mut write_pos = 0_usize;
             let mut silent_frames = TRUE_PEAK_TAPS_PER_PHASE;
+            let mut wide_frames = 0_usize;
             let mut frame = vec![0.0_f32; channels];
             let mut max_abs_diff = 0.0_f64;
 
@@ -2130,8 +2131,13 @@ mod tests {
                     ref_peak =
                         ref_peak.max(true_peak_4x_sample(&mut ref_hist[ch], frame[ch] as f64));
                 }
-                let soa_peak =
-                    true_peak_4x_frame(&mut soa_hist, &mut write_pos, &mut silent_frames, &frame);
+                let soa_peak = true_peak_4x_frame(
+                    &mut soa_hist,
+                    &mut write_pos,
+                    &mut silent_frames,
+                    &mut wide_frames,
+                    &frame,
+                );
                 max_abs_diff = max_abs_diff.max((soa_peak - ref_peak).abs());
             }
 
@@ -2149,6 +2155,7 @@ mod tests {
         let mut soa_hist = vec![0.0_f32; channels * TRUE_PEAK_RING_SLOTS];
         let mut write_pos = 0_usize;
         let mut silent_frames = TRUE_PEAK_TAPS_PER_PHASE;
+        let mut wide_frames = 0_usize;
         let mut frame = vec![0.0_f32; channels];
         let mut max_abs_diff = 0.0_f64;
 
@@ -2159,11 +2166,17 @@ mod tests {
             for hist in &mut ref_hist {
                 ref_peak = ref_peak.max(true_peak_4x_sample(hist, 0.0));
             }
-            let soa_peak =
-                true_peak_4x_frame(&mut soa_hist, &mut write_pos, &mut silent_frames, &frame);
+            let soa_peak = true_peak_4x_frame(
+                &mut soa_hist,
+                &mut write_pos,
+                &mut silent_frames,
+                &mut wide_frames,
+                &frame,
+            );
             assert_eq!(ref_peak, 0.0);
             assert_eq!(soa_peak, 0.0);
             assert_eq!(silent_frames, TRUE_PEAK_TAPS_PER_PHASE);
+            assert_eq!(wide_frames, 0);
         }
 
         // 2. Single-channel impulse after sustained silence, followed by silence tail and
@@ -2179,8 +2192,13 @@ mod tests {
             for (hist, &sample) in ref_hist.iter_mut().zip(&frame) {
                 ref_peak = ref_peak.max(true_peak_4x_sample(hist, sample as f64));
             }
-            let soa_peak =
-                true_peak_4x_frame(&mut soa_hist, &mut write_pos, &mut silent_frames, &frame);
+            let soa_peak = true_peak_4x_frame(
+                &mut soa_hist,
+                &mut write_pos,
+                &mut silent_frames,
+                &mut wide_frames,
+                &frame,
+            );
             max_abs_diff = max_abs_diff.max((soa_peak - ref_peak).abs());
 
             if n == 0 {
@@ -2244,6 +2262,7 @@ mod tests {
         p.process(&mut quiet).unwrap();
         assert_eq!(p.tp_write_pos, 0);
         assert_eq!(p.tp_silent_frames, TRUE_PEAK_TAPS_PER_PHASE);
+        assert_eq!(p.tp_wide_frames, 0);
         assert!(p.tp_history.iter().all(|&s| s == 0.0));
 
         // Re-enable limiter, let the 256-frame enable crossfade finish on silence, then send
@@ -2265,6 +2284,153 @@ mod tests {
             max_out > 0.1,
             "impulse after live reset was unexpectedly attenuated to {max_out}"
         );
+    }
+
+    #[test]
+    fn true_peak_4x_extreme_finite_inputs_avoid_f32_overflow_repro() {
+        let cfg = Config {
+            channels: 1,
+            bypass: 0,
+            master: 1.0,
+            limiter: 1,
+            lookahead_frames: 6,
+            ceiling: 0.99,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let mut samples = vec![0.0_f32; 1024];
+        let extreme = 0.75 * f32::MAX;
+        samples[64] = extreme;
+        samples[65] = extreme;
+
+        // Verify frame-by-frame true-peak detection matches the f64 reference across the block.
+        let mut ref_hist = [0.0_f64; TRUE_PEAK_TAPS_PER_PHASE];
+        let mut soa_hist = vec![0.0_f32; TRUE_PEAK_RING_SLOTS];
+        let mut write_pos = 0_usize;
+        let mut silent_frames = TRUE_PEAK_TAPS_PER_PHASE;
+        let mut wide_frames = 0_usize;
+        let mut peak_at_70 = 0.0_f64;
+        for (idx, &sample) in samples.iter().enumerate() {
+            let ref_peak = true_peak_4x_sample(&mut ref_hist, sample as f64);
+            let soa_peak = true_peak_4x_frame(
+                &mut soa_hist,
+                &mut write_pos,
+                &mut silent_frames,
+                &mut wide_frames,
+                &[sample],
+            );
+            assert!(
+                soa_peak.is_finite(),
+                "frame {idx}: true peak overflowed to {soa_peak}"
+            );
+            assert_eq!(
+                soa_peak, ref_peak,
+                "frame {idx}: guarded f64 path diverged from reference"
+            );
+            if idx == 70 {
+                peak_at_70 = soa_peak;
+            }
+        }
+        assert!(
+            peak_at_70.is_finite() && (peak_at_70 - 3.1854839e38).abs() < 1e33,
+            "unexpected finite peak at frame 70: {peak_at_70:e}"
+        );
+        assert_eq!(wide_frames, 0);
+
+        // Verify full Processor output matches the finite reference (~0.7931608 at output[70]).
+        p.process(&mut samples).unwrap();
+        assert!(samples.iter().all(|s| s.is_finite()));
+        assert!(
+            (samples[70] - 0.7931608_f32).abs() < 1e-6,
+            "output[70] expected ~0.7931608, got {}",
+            samples[70]
+        );
+        assert!(
+            (samples[71] - 0.99_f32).abs() < 1e-6,
+            "output[71] expected ~0.99, got {}",
+            samples[71]
+        );
+    }
+
+    #[test]
+    fn true_peak_4x_preserves_finite_f64_path_across_entire_delayed_history_window() {
+        // Test delayed history across all separations (1..=11 frames), including both
+        // trailing silence and trailing ordinary-magnitude samples, plus extreme alternating
+        // signs that would overflow f32 accumulators (> f32::MAX) or produce inf - inf = NaN.
+        let channels = 4_usize;
+        let mut ref_hist = vec![[0.0_f64; TRUE_PEAK_TAPS_PER_PHASE]; channels];
+        let mut soa_hist = vec![0.0_f32; channels * TRUE_PEAK_RING_SLOTS];
+        let mut write_pos = 0_usize;
+        let mut silent_frames = TRUE_PEAK_TAPS_PER_PHASE;
+        let mut wide_frames = 0_usize;
+        let mut frame = vec![0.0_f32; channels];
+
+        let total_frames = 128_usize;
+        for n in 0..total_frames {
+            frame.fill(0.0);
+            // Channel 0: two 0.75 * f32::MAX samples separated by 11 frames (window[0] & window[11]).
+            if n == 5 || n == 16 {
+                frame[0] = 0.75 * f32::MAX;
+            } else if (6..=15).contains(&n) {
+                // Ordinary-magnitude non-silent samples between the two extreme frames.
+                frame[0] = 0.25;
+            }
+            // Channel 1: full 12-frame burst of 0.9 * f32::MAX (f64 peak exceeds f32::MAX).
+            if (40..52).contains(&n) {
+                frame[1] = if n % 2 == 0 {
+                    0.9 * f32::MAX
+                } else {
+                    -0.9 * f32::MAX
+                };
+            }
+            // Channel 2: 0.75 * f32::MAX at k=4 and k=5 pairs (opposite tap signs -> inf - inf = NaN in f32).
+            if (70..=73).contains(&n) {
+                frame[2] = 0.75 * f32::MAX;
+            }
+            // Channel 3: ordinary signal after all extremes have aged out (frames >= 90).
+            if n >= 90 {
+                frame[3] = 0.5 * (n as f32 * 0.3).sin();
+            }
+
+            let mut ref_peak = 0.0_f64;
+            for ch in 0..channels {
+                ref_peak = ref_peak.max(true_peak_4x_sample(&mut ref_hist[ch], frame[ch] as f64));
+            }
+            let soa_peak = true_peak_4x_frame(
+                &mut soa_hist,
+                &mut write_pos,
+                &mut silent_frames,
+                &mut wide_frames,
+                &frame,
+            );
+
+            assert!(
+                soa_peak.is_finite(),
+                "frame {n}: true peak overflowed to {soa_peak} (ref={ref_peak:e})"
+            );
+            if n < 85 {
+                // Whenever any extreme sample is inside the 12-frame history window,
+                // the guarded f64 path must match the reference exactly.
+                if wide_frames > 0 {
+                    assert_eq!(
+                        soa_peak, ref_peak,
+                        "frame {n}: guarded f64 path diverged from reference"
+                    );
+                }
+            } else {
+                // Once all extreme samples have exited the 12-frame window, wide_frames returns to 0
+                // and ordinary inputs resume the f32 fast path within 1e-6.
+                assert_eq!(
+                    wide_frames, 0,
+                    "frame {n}: wide_frames should be 0 after extreme history aged out"
+                );
+                assert!(
+                    (soa_peak - ref_peak).abs() <= 1e-6,
+                    "frame {n}: f32 fast path diff {} exceeded 1e-6",
+                    (soa_peak - ref_peak).abs()
+                );
+            }
+        }
     }
 }
 impl Default for Config {
@@ -2392,6 +2558,13 @@ const TRUE_PEAK_TAPS_F32: [[f32; TRUE_PEAK_TAPS_PER_PHASE]; 3] = {
     out
 };
 
+/// Upper magnitude threshold for evaluating the 4x polyphase FIR in `f32`.
+/// When every sample in the 12-frame history window satisfies `|x| <= f32::MAX * 0.25`,
+/// both `(a + b)` (`<= 0.5 * f32::MAX`) and all phase accumulators (`< 0.5 * f32::MAX`)
+/// remain strictly finite in `f32`. Larger finite samples activate the guarded `f64` path
+/// for the full 12-frame lifetime of the sample in the ring buffer.
+const TRUE_PEAK_F32_SAFE_MAX_BITS: u32 = (f32::MAX * 0.25).to_bits();
+
 #[cfg(test)]
 #[inline]
 fn true_peak_4x_sample(hist: &mut [f64], sample: f64) -> f64 {
@@ -2408,18 +2581,40 @@ fn true_peak_4x_sample(hist: &mut [f64], sample: f64) -> f64 {
     peak
 }
 
+#[cold]
+#[inline(never)]
+fn true_peak_4x_frame_f64(window: &[f32], channels: usize) -> f64 {
+    let p0_row = &window[TRUE_PEAK_GROUP_DELAY as usize * channels
+        ..(TRUE_PEAK_GROUP_DELAY as usize + 1) * channels];
+    let mut peak = 0.0_f64;
+    for ch in 0..channels {
+        let mut ch_peak = (p0_row[ch] as f64).abs();
+        for taps in &TRUE_PEAK_TAPS {
+            let mut acc = 0.0_f64;
+            for (i, &tap) in taps.iter().enumerate() {
+                acc += tap * (window[i * channels + ch] as f64);
+            }
+            ch_peak = ch_peak.max(acc.abs());
+        }
+        peak = peak.max(ch_peak);
+    }
+    peak
+}
+
 /// Evaluates the 4x polyphase true-peak FIR across all channels for one frame using a
 /// channel-contiguous Structure-of-Arrays (SoA) doubled ring buffer of `2 * 12` slots
 /// (`history[slot * channels + ch]`).
 ///
 /// Exploits Phase 2 symmetry (`t2[i] == t2[11 - i]`) and Phase 1 / Phase 3 mirror symmetry
-/// (`t3[i] == t1[11 - i]`) so inner loops vectorize cleanly across channels, and skips FIR
-/// evaluation during sustained all-channel silence.
+/// (`t3[i] == t1[11 - i]`) so inner loops vectorize cleanly across channels, skips FIR
+/// evaluation during sustained all-channel silence, and falls back to `f64` whenever any
+/// sample in the 12-frame history window exceeds `f32::MAX * 0.25`.
 #[inline]
 fn true_peak_4x_frame(
     history: &mut [f32],
     write_pos: &mut usize,
     silent_frames: &mut usize,
+    wide_frames: &mut usize,
     frame: &[f32],
 ) -> f64 {
     let channels = frame.len();
@@ -2427,8 +2622,16 @@ fn true_peak_4x_frame(
         return 0.0;
     }
     debug_assert!(channels <= 32);
-    let is_silent = frame.iter().all(|&s| s == 0.0);
+    let mut or_abs_bits = 0_u32;
+    let mut needs_wide = false;
+    for &s in frame {
+        let abs_bits = s.to_bits() & 0x7fff_ffff;
+        or_abs_bits |= abs_bits;
+        needs_wide |= abs_bits > TRUE_PEAK_F32_SAFE_MAX_BITS;
+    }
+    let is_silent = or_abs_bits == 0;
     if is_silent && *silent_frames >= TRUE_PEAK_TAPS_PER_PHASE {
+        *wide_frames = 0;
         return 0.0;
     }
 
@@ -2445,6 +2648,7 @@ fn true_peak_4x_frame(
         history[slot_a..slot_a + channels].fill(0.0);
         history[slot_b..slot_b + channels].fill(0.0);
         *silent_frames += 1;
+        *wide_frames = wide_frames.saturating_sub(1);
         if *silent_frames >= TRUE_PEAK_TAPS_PER_PHASE {
             return 0.0;
         }
@@ -2452,9 +2656,17 @@ fn true_peak_4x_frame(
         history[slot_a..slot_a + channels].copy_from_slice(frame);
         history[slot_b..slot_b + channels].copy_from_slice(frame);
         *silent_frames = 0;
+        if needs_wide {
+            *wide_frames = TRUE_PEAK_TAPS_PER_PHASE;
+        } else {
+            *wide_frames = wide_frames.saturating_sub(1);
+        }
     }
 
     let window = &history[slot_a..slot_b];
+    if *wide_frames > 0 {
+        return true_peak_4x_frame_f64(window, channels);
+    }
     let mut p1_buf = [0.0_f32; 32];
     let mut p2_buf = [0.0_f32; 32];
     let mut p3_buf = [0.0_f32; 32];
@@ -2687,6 +2899,7 @@ pub struct Processor {
     tp_history: Vec<f32>,
     tp_write_pos: usize,
     tp_silent_frames: usize,
+    tp_wide_frames: usize,
     smooth_buf: Vec<f64>,
     smooth_len: usize,
     smooth_pos: usize,
@@ -2776,6 +2989,7 @@ impl Processor {
             ],
             tp_write_pos: 0,
             tp_silent_frames: TRUE_PEAK_TAPS_PER_PHASE,
+            tp_wide_frames: 0,
             smooth_buf: vec![1.; derived.smooth_len],
             smooth_len: derived.smooth_len,
             smooth_pos: 0,
@@ -2866,6 +3080,7 @@ impl Processor {
         self.tp_history.fill(0.0);
         self.tp_write_pos = 0;
         self.tp_silent_frames = TRUE_PEAK_TAPS_PER_PHASE;
+        self.tp_wide_frames = 0;
         let smooth_seed = if preserve_release_gain {
             self.release_gain.clamp(0.0, 1.0)
         } else {
@@ -2918,6 +3133,7 @@ impl Processor {
                     &mut self.tp_history,
                     &mut self.tp_write_pos,
                     &mut self.tp_silent_frames,
+                    &mut self.tp_wide_frames,
                     &self.pending[read..read + channels],
                 )
             } else {
@@ -3530,6 +3746,7 @@ impl Processor {
                         &mut self.tp_history,
                         &mut self.tp_write_pos,
                         &mut self.tp_silent_frames,
+                        &mut self.tp_wide_frames,
                         &aligned[..channels],
                     );
                 }
