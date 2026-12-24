@@ -311,6 +311,27 @@ struct SpatialMixer {
     for (uint32_t ch = 0; ch < maxSignals; ch++)
       routes[ch].pose = nullptr;
   }
+  void clearBedPose(uint32_t ch) {
+    if (auto *p = findPose(NSP_BED_EVENT_ID_FLAG | ch)) {
+      for (uint32_t i = 0; i < slotCount; i++)
+        if (slots[i].inUse && slots[i].pendingPose == p) {
+          if (slots[i].positionPending)
+            finishPosition(slots[i]);
+          slots[i].pendingPose = nullptr;
+          slots[i].positionPending = false;
+        }
+      *p = PoseEntry{};
+    }
+  }
+  void bindBedLabels(const std::array<uint8_t, maxSignals> &labels,
+                     uint32_t count) {
+    for (uint32_t ch = 0; ch < count; ch++) {
+      if (labels[ch] == 24)
+        continue;
+      if (auto *p = findPose(NSP_BED_EVENT_ID_FLAG | ch))
+        p->bedLabel = labels[ch];
+    }
+  }
   void resetForDeviceRecovery() {
     slots.fill(Slot{});
     slotCount = 0;
@@ -379,10 +400,11 @@ struct SpatialMixer {
     bool nextPendingSegmentBoundary = pendingSegmentBoundary;
     if (unrendered && newSegment)
       nextPendingSegmentBoundary = true;
+    bool completeLabels = hasCompleteLabels(f);
     bool updateLayout = false;
     std::array<uint8_t, maxSignals> nextLabels{};
     std::array<uint32_t, maxSignals> nextIds{};
-    if (hasCompleteLabels(f)) {
+    if (completeLabels) {
       if (f.object_count && !f.objects)
         return false;
       nextIds.fill(UINT32_MAX);
@@ -417,23 +439,26 @@ struct SpatialMixer {
                             knownLabels[ch] == nextLabels[ch];
         if (!unchangedBed) {
           if (auto *p = findPose(NSP_BED_EVENT_ID_FLAG | ch)) {
-            for (uint32_t i = 0; i < slotCount; i++)
-              if (slots[i].inUse && slots[i].pendingPose == p) {
-                if (slots[i].positionPending)
-                  finishPosition(slots[i]);
-                slots[i].pendingPose = nullptr;
-                slots[i].positionPending = false;
-              }
-            *p = PoseEntry{};
+            if (pendingSegmentBoundary && ch < f.channels &&
+                nextLabels[ch] != 24 && p->bedLabel == 255) {
+              p->bedLabel = nextLabels[ch];
+            } else {
+              clearBedPose(ch);
+            }
           }
         }
       }
     }
     if (updateLayout) {
+      uint32_t prevChannels = channels;
       channels = f.channels;
       for (uint32_t ch = 0; ch < channels; ch++) {
         knownLabels[ch] = nextLabels[ch];
         knownIds[ch] = nextIds[ch];
+      }
+      for (uint32_t ch = channels; ch < prevChannels; ch++) {
+        knownLabels[ch] = 0;
+        knownIds[ch] = UINT32_MAX;
       }
       routes.fill(Route{});
       mappedStart = UINT64_MAX;
@@ -441,6 +466,10 @@ struct SpatialMixer {
     }
     if (!apply(f, event, start + f.samples))
       return false;
+    if (completeLabels)
+      bindBedLabels(nextLabels, f.channels);
+    else if (!nextPendingSegmentBoundary && channels == f.channels)
+      bindBedLabels(knownLabels, channels);
     applyDrc(start, loudness);
     pendingSegmentBoundary = nextPendingSegmentBoundary;
     return true;
@@ -616,6 +645,7 @@ struct SpatialMixer {
             nextRoutes[ch].scale = 0.5f;
         }
       }
+      uint32_t prevChannels = channels;
       channels = nextChannels;
       for (uint32_t ch = 0; ch < channels; ch++) {
         knownLabels[ch] = nextLabels[ch];
@@ -627,6 +657,18 @@ struct SpatialMixer {
           else
             routes[ch].pose->bedLabel = knownLabels[ch];
           routes[ch].pose->lastActiveCycle = cycleIndex;
+        }
+      }
+      for (uint32_t ch = channels; ch < prevChannels; ch++) {
+        routes[ch] = Route{};
+        knownLabels[ch] = 0;
+        knownIds[ch] = UINT32_MAX;
+      }
+      if (!resetSegmentPoses) {
+        uint32_t maxCh = std::max(prevChannels, channels);
+        for (uint32_t ch = 0; ch < maxCh; ch++) {
+          if (ch >= channels || knownLabels[ch] == 24)
+            clearBedPose(ch);
         }
       }
       routesValid = true;
