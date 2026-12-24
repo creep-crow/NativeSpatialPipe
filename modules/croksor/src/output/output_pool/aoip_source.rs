@@ -280,7 +280,7 @@ pub struct Adapter {
     round_ts: Option<u64>,
     round_high_ts: u64,
     round_pending: u32,
-    eviction_deferred: bool,
+    pending_msg: Option<Message>,
     anchor: Option<(u64, u64)>,
     timeline: [Option<TimelineSegment>; TIMELINE_HISTORY],
     timeline_head: usize,
@@ -319,7 +319,7 @@ impl Adapter {
             round_ts: None,
             round_high_ts: 0,
             round_pending: 0,
-            eviction_deferred: false,
+            pending_msg: None,
             anchor: None,
             timeline: [None; TIMELINE_HISTORY],
             timeline_head: 0,
@@ -450,7 +450,7 @@ impl Adapter {
         let stale_lag = self
             .round_ts
             .is_some_and(|rts| timestamp.saturating_sub(rts) > MAX_CATCHUP_LAG_FRAMES);
-        let retry_under_pressure = self.eviction_deferred
+        let retry_under_pressure = self.pending_msg.is_some()
             && flow < MAX_FLOWS
             && self.prepared[flow].is_some()
             && self.round_pending == (1u32 << flow);
@@ -605,56 +605,75 @@ impl Adapter {
     }
     pub fn poll(&mut self) {
         for _ in 0..256 {
-            if !self.faulted
-                && self.metrics.fault.load(Ordering::Acquire) == 0
-                && self.source.is_full()
-                && self.is_round_active()
-            {
-                self.eviction_deferred = true;
-                break;
+            let msg = match self.pending_msg.take() {
+                Some(msg) => msg,
+                None => match self.rx.try_recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                },
+            };
+            let faulted = self.faulted || self.metrics.fault.load(Ordering::Acquire) != 0;
+            if faulted {
+                self.faulted = true;
             }
-            match self.rx.try_recv() {
-                Ok(Message::Block {
+            match msg {
+                Message::Block {
                     first,
                     frames,
                     tail,
                     drops,
                     block,
-                }) => {
-                    if self.faulted || self.metrics.fault.load(Ordering::Acquire) != 0 {
-                        self.faulted = true;
+                } => {
+                    if faulted {
                         recycle(block);
                         continue;
                     }
+                    if self.source.is_full() && self.is_round_active() {
+                        self.pending_msg = Some(Message::Block {
+                            first,
+                            frames,
+                            tail,
+                            drops,
+                            block,
+                        });
+                        break;
+                    }
                     self.push_block(first, frames, tail, drops, block);
                 }
-                Ok(Message::RoutedBlock {
+                Message::RoutedBlock {
                     epoch,
                     first,
                     frames,
                     tail,
                     drops,
                     block,
-                }) => {
-                    if self.metrics.fault.load(Ordering::Acquire) != 0 {
-                        self.faulted = true;
-                    }
-                    if epoch != self.epoch || self.faulted {
+                } => {
+                    if epoch != self.epoch || faulted {
                         recycle(block);
                         continue;
                     }
+                    if self.source.is_full() && self.is_round_active() {
+                        self.pending_msg = Some(Message::RoutedBlock {
+                            epoch,
+                            first,
+                            frames,
+                            tail,
+                            drops,
+                            block,
+                        });
+                        break;
+                    }
                     self.push_block(first, frames, tail, drops, block);
                 }
-                Ok(Message::Finish) => self.source.finish(),
-                Ok(Message::SelectEpoch { epoch }) => {
+                Message::Finish => self.source.finish(),
+                Message::SelectEpoch { epoch } => {
                     self.reset();
                     self.epoch = epoch;
                 }
-                Ok(Message::Reset) => {
+                Message::Reset => {
                     self.reset();
                     self.epoch = 0;
                 }
-                Err(_) => break,
             }
         }
         if self.metrics.fault.load(Ordering::Acquire) != 0 {
@@ -667,7 +686,11 @@ impl Adapter {
         self.source.reset_in_place();
         self.prepared.fill(None);
         self.clear_round();
-        self.eviction_deferred = false;
+        if let Some(Message::Block { block, .. } | Message::RoutedBlock { block, .. }) =
+            self.pending_msg.take()
+        {
+            recycle(block);
+        }
         self.anchor = None;
         self.block_frames = 0;
         self.reset_asrc_state();
@@ -876,8 +899,7 @@ impl Adapter {
             }
             self.refresh_round_ts();
         }
-        if self.eviction_deferred && !self.is_round_active() {
-            self.eviction_deferred = false;
+        if self.pending_msg.is_some() && !self.is_round_active() {
             self.poll();
         }
         self.update();
@@ -895,8 +917,7 @@ impl Adapter {
         if self.flows.iter().all(Option::is_none) {
             self.anchor = None;
         }
-        if self.eviction_deferred && !self.is_round_active() {
-            self.eviction_deferred = false;
+        if self.pending_msg.is_some() && !self.is_round_active() {
             self.poll();
         }
         self.update();
@@ -905,6 +926,11 @@ impl Adapter {
 impl Drop for Adapter {
     fn drop(&mut self) {
         self.source.abort();
+        if let Some(Message::Block { block, .. } | Message::RoutedBlock { block, .. }) =
+            self.pending_msg.take()
+        {
+            recycle(block);
+        }
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 Message::Block { block, .. } | Message::RoutedBlock { block, .. } => recycle(block),
@@ -2823,5 +2849,228 @@ mod tests {
             returned += 1;
         }
         assert_eq!(returned, POOL_SIZE);
+    }
+
+    #[test]
+    fn finish_at_queue_head_with_full_source_delivers_final_partial_packet_without_underflow() {
+        // 12ch, capacity=2, prebuffer=48; A(ts48, FPP48) and B(ts0, FPP96) -> both next at ts96.
+        // Publish 48 frames + 12-frame tail, commit A96, send only Finish, then B96.
+        // B96 must deliver 60 frames + 36 zero-padded frames with 0 underflows and 0 evictions.
+        const CHANNELS: usize = 12;
+        const CAPACITY: usize = 2;
+        const PREBUFFER: usize = 48;
+        const FPP_A: usize = 48;
+        const FPP_B: usize = 96;
+
+        let (tx, rx) = sync_channel(8);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(4);
+
+        let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+        let mut payload_a = vec![0u8; FPP_A * 8 * 3];
+        let mut payload_b = vec![0u8; FPP_B * 4 * 3];
+
+        // Register A(ts=48, FPP=48) and B(ts=0, FPP=96) so both have next_ts=96.
+        adapter
+            .prepare(0, 48, FPP_A, &map_a, 3, &mut payload_a)
+            .unwrap();
+        adapter.commit(0);
+        adapter
+            .prepare(1, 0, FPP_B, &map_b, 3, &mut payload_b)
+            .unwrap();
+        adapter.commit(1);
+        let initial_silence = metrics.silence_packets.load(Ordering::Relaxed);
+
+        // Publish 48 frames and a 12-frame tail (fills capacity=2).
+        publisher
+            .publish(
+                0,
+                48,
+                false,
+                make_frame_indexed_block(0, 48, CHANNELS, &free_tx),
+            )
+            .unwrap();
+        publisher
+            .publish(
+                48,
+                12,
+                true,
+                make_frame_indexed_block(48, 12, CHANNELS, &free_tx),
+            )
+            .unwrap();
+
+        // Commit A96: source is now full (2 blocks) and round 96 is active waiting for B96.
+        adapter
+            .prepare(0, 96, FPP_A, &map_a, 3, &mut payload_a)
+            .unwrap();
+        assert!(payload_a.iter().any(|&b| b != 0));
+        adapter.commit(0);
+        assert!(adapter.source.is_full());
+
+        // Send only Finish (no overflowing data block ahead of it).
+        publisher.tx.send(Message::Finish).unwrap();
+
+        // B96 must see Finish immediately and deliver 60 frames + 36 zero-padded frames with 0 underflows.
+        payload_b.fill(0xff);
+        adapter
+            .prepare(1, 96, FPP_B, &map_b, 3, &mut payload_b)
+            .unwrap();
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_flows_aligned(&payload_a, 8, &payload_b, 4, FPP_A);
+        for frame_idx in 48..60 {
+            let sample = decode_s24(&payload_b[frame_idx * 4 * 3..]);
+            assert!(
+                sample > 0,
+                "expected non-zero tail audio at frame {frame_idx}, got {sample}"
+            );
+        }
+        assert!(
+            payload_b[60 * 4 * 3..].iter().all(|&b| b == 0),
+            "expected zero padding after frame 60"
+        );
+        adapter.commit(1);
+        assert_eq!(
+            metrics.silence_packets.load(Ordering::Relaxed),
+            initial_silence
+        );
+
+        // A144 delivers the remaining 12-frame tail + 36 zero-padded frames and drains cleanly.
+        let mut payload_a144 = vec![0xffu8; FPP_A * 8 * 3];
+        adapter
+            .prepare(0, 144, FPP_A, &map_a, 3, &mut payload_a144)
+            .unwrap();
+        for frame_idx in 0..12 {
+            let sa = decode_s24(&payload_a144[frame_idx * 8 * 3..]);
+            let sb = decode_s24(&payload_b[(48 + frame_idx) * 4 * 3..]);
+            assert_eq!(sa, sb, "tail mismatch at frame {}", 48 + frame_idx);
+        }
+        assert!(payload_a144[12 * 8 * 3..].iter().all(|&b| b == 0));
+        adapter.commit(0);
+
+        assert!(metrics.drained.load(Ordering::Acquire));
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, 2);
+    }
+
+    #[test]
+    fn deferred_block_ahead_of_finish_preserves_fifo_order() {
+        const CHANNELS: usize = 12;
+        const CAPACITY: usize = 2;
+        const PREBUFFER: usize = 48;
+        const FPP: usize = 48;
+
+        let (tx, rx) = sync_channel(8);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(4);
+
+        let map_a: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_b: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+        let mut payload_a = vec![0u8; FPP * 8 * 3];
+        let mut payload_b = vec![0u8; FPP * 4 * 3];
+
+        // Register A and B at ts=0 so both are next at ts=48.
+        adapter
+            .prepare(0, 0, FPP, &map_a, 3, &mut payload_a)
+            .unwrap();
+        adapter.commit(0);
+        adapter
+            .prepare(1, 0, FPP, &map_b, 3, &mut payload_b)
+            .unwrap();
+        adapter.commit(1);
+
+        // Fill capacity=2 with two 48-frame blocks.
+        publisher
+            .publish(
+                0,
+                48,
+                false,
+                make_frame_indexed_block(0, 48, CHANNELS, &free_tx),
+            )
+            .unwrap();
+        publisher
+            .publish(
+                48,
+                48,
+                false,
+                make_frame_indexed_block(48, 48, CHANNELS, &free_tx),
+            )
+            .unwrap();
+
+        // Commit A48: source is full and round 48 is active waiting for B48.
+        adapter
+            .prepare(0, 48, FPP, &map_a, 3, &mut payload_a)
+            .unwrap();
+        adapter.commit(0);
+        assert!(adapter.source.is_full());
+
+        // Enqueue a 3rd block (12-frame tail) followed by Finish.
+        publisher
+            .publish(
+                96,
+                12,
+                true,
+                make_frame_indexed_block(96, 12, CHANNELS, &free_tx),
+            )
+            .unwrap();
+        publisher.tx.send(Message::Finish).unwrap();
+
+        // B48 prepares: the 3rd block must be deferred and Finish must NOT overtake it.
+        adapter
+            .prepare(1, 48, FPP, &map_b, 3, &mut payload_b)
+            .unwrap();
+        assert_flows_aligned(&payload_a, 8, &payload_b, 4, FPP);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+        assert!(
+            !adapter.source.is_finished(),
+            "Finish must not overtake a deferred data block"
+        );
+
+        // Commit B48: round completes, block 0 is reclaimed, deferred tail block is pushed, then Finish runs.
+        adapter.commit(1);
+        assert!(adapter.source.is_finished());
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+
+        // Drain the remaining 48 + 12 frames across ts=96 and ts=144.
+        for ts in [96u64, 144u64] {
+            adapter
+                .prepare(0, ts, FPP, &map_a, 3, &mut payload_a)
+                .unwrap();
+            adapter.commit(0);
+            adapter
+                .prepare(1, ts, FPP, &map_b, 3, &mut payload_b)
+                .unwrap();
+            assert_flows_aligned(&payload_a, 8, &payload_b, 4, FPP);
+            adapter.commit(1);
+        }
+
+        assert!(metrics.drained.load(Ordering::Acquire));
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, 3);
     }
 }
