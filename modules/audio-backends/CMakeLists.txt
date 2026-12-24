@@ -18,7 +18,3 @@ target_include_directories(NSP.SpatialRenderer PUBLIC src)
 add_library(NSP.WasapiOutput SHARED src/wasapi_pool.cpp src/sinc_resampler.cpp)
 target_include_directories(NSP.WasapiOutput PRIVATE src)
 target_link_libraries(NSP.WasapiOutput PRIVATE ole32 uuid avrt)
-# Compatibility helpers are not linked into either production DLL.
-add_library(NSP.LegacyLayoutAdapter STATIC EXCLUDE_FROM_ALL src/asio_layout_adapter.cpp src/speaker_layout.cpp)
-target_include_directories(NSP.LegacyLayoutAdapter PUBLIC src)
-target_link_libraries(NSP.LegacyLayoutAdapter PUBLIC NSP.AsioDevice)

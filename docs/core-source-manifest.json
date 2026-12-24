@@ -46,7 +46,7 @@
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
       "bytes": 10985,
-      "sha256": "55699cad2aa3efc27fc18ca81b3d361736ab89b604ee9d98a27a7f4c522679a7"
+      "sha256": "cd12a8ee035dcfe7a0a08284447c4b1ad50fc8373cd64ba1539738b321a426df"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -356,7 +356,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "268885392bd9c0c86fc21784abddea539b31a3cfa5117fff24a207d26b3ecebe",
+      "sha256": "7bf53b3098770a450f734aac724cf473ae437f588355c2f9b3d3b11eb8c04e75",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -454,7 +454,7 @@
       "path": "modules/audio-backends/CMakeLists.txt",
       "sourcePath": "modules/audio-backends/CMakeLists.txt",
       "sourceSha256": "ccef0410dd4c7afd22c50df8f6d140ff737155f086bb579117cb1a5979b5fe14",
-      "sha256": "92700fb9c447ce38e4b32463e8aa8c3f10d5cdd26dd05936ea9d501006314198"
+      "sha256": "34ede03a624307b49dc97c7c154c069dc740143cbf5cfbddec35b530acc2c991"
     },
     {
       "path": "modules/audio-backends/LICENSING.md",
@@ -482,7 +482,7 @@
     },
     {
       "path": "modules/audio-backends/UPSTREAM-LICENSING.md",
-      "sha256": "024087066a44ac119f703acf5d0d035a4b6b64325dfd5717745473f9e9b6aab4",
+      "sha256": "814a73ba893eb4c1e144c0262636a7e9421d9655ca212ea4d346106ee1ae0f3b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -502,19 +502,19 @@
       "path": "modules/audio-backends/source-manifest.json",
       "sourcePath": "modules/audio-backends/source-manifest.json",
       "sourceSha256": "9d72116e528c30070ba5ee754a402a6a953cf677cdaae99e0c39941310eb75fc",
-      "sha256": "c99c7fcd8601c7fa698de853c5289c6190efdb3322ffefb5ab78030655424b50"
+      "sha256": "874c69e511faa1665127365bda5c04d11a072daed2819ff6a576ce47b62279f0"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
       "sourcePath": "modules/audio-backends/src/asio_backend.cpp",
       "sourceSha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76",
-      "sha256": "e73f2cd3d5218306785fcc7c51b59524b13b7ad1a8a749a92cd2bbbf34d541f4"
+      "sha256": "3a8bc716d29062e5c2c98a349006400e547b112803ae7b6396414e8cacd91b43"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
       "sourcePath": "modules/audio-backends/src/asio_backend.h",
       "sourceSha256": "f80a414e64892311347a6688e898b9bb4da4eeed9cdf1099ac1cd652cacb3bfb",
-      "sha256": "f80a414e64892311347a6688e898b9bb4da4eeed9cdf1099ac1cd652cacb3bfb"
+      "sha256": "523276af1969cddf014566aae638806267844766865dbf4053b1b1805c49e8bd"
     },
     {
       "path": "modules/audio-backends/src/asio_device_config.h",
@@ -533,12 +533,6 @@
       "sourcePath": "modules/audio-backends/src/asio_format.h",
       "sourceSha256": "fe6def2c207c408eaf4e274e9f3fa735e8c645956e9770ff414a4a2b187873c5",
       "sha256": "6df2e0e5400f8f3a2a6151d4ed4f59a4ea81ccdbae8f07e76a4de0b02202bbe2"
-    },
-    {
-      "path": "modules/audio-backends/src/asio_layout_adapter.cpp",
-      "sourcePath": "modules/audio-backends/src/asio_layout_adapter.cpp",
-      "sourceSha256": "c520e539c25594614c29e48930acd7f8f324a714010666ad499e4c5cde082b7e",
-      "sha256": "c520e539c25594614c29e48930acd7f8f324a714010666ad499e4c5cde082b7e"
     },
     {
       "path": "modules/audio-backends/src/asio_output_c.cpp",
@@ -568,7 +562,7 @@
       "path": "modules/audio-backends/src/audio_queue.h",
       "sourcePath": "modules/audio-backends/src/audio_queue.h",
       "sourceSha256": "cab2fd38eee9349dd809c53b44f1a9c298802b814f8d7a0d3269e295d20b66a1",
-      "sha256": "777a7295d113741691de3a488c877e9399bbf4efcd89563c97bdcb1e5212dc51"
+      "sha256": "8c13e2e4b41fb8acc5a420732a174f3d1d8e803407fc9cc2d0101fffa176d78c"
     },
     {
       "path": "modules/audio-backends/src/audio_scheduling.h",
@@ -616,25 +610,25 @@
       "path": "modules/audio-backends/src/metadata_renderer.cpp",
       "sourcePath": "modules/audio-backends/src/metadata_renderer.cpp",
       "sourceSha256": "7d9ec2b6f481d297ac2ec8756d20d0a070d6449c8e7b0b7c226d2ffb9c54007a",
-      "sha256": "344bc51f32d969c161212731967ece13c0dcf829e89cb392d4af098c955f6529"
+      "sha256": "526f6e2750738f7cd2bc3c5a1ff3d8f58e1da1b1de5862cc440e39fbabea9fce"
     },
     {
       "path": "modules/audio-backends/src/metadata_renderer.h",
       "sourcePath": "modules/audio-backends/src/metadata_renderer.h",
       "sourceSha256": "2aa81c1f054408b99be1b12f0299257665f599ec22f01ef7c701921ccfa28858",
-      "sha256": "3d35cb9d56b5ed4c769da54f64d9566d80ca8c71edd2e47cf111346aeae7e63b"
+      "sha256": "090c8bb0a65916165eb373884e926e1dec94d95ce68879f7c6ebb80aaeaa3f43"
     },
     {
       "path": "modules/audio-backends/src/native_scene.cpp",
       "sourcePath": "modules/audio-backends/src/native_scene.cpp",
       "sourceSha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288",
-      "sha256": "3b83b74ce94f4c0f6ec7a93c9762f16639689e3a345b965eadfa14d2bca2d90c"
+      "sha256": "14815b750cb93a3b515ef5d817d9490a984533115a1d1cd9a398e97c73221d69"
     },
     {
       "path": "modules/audio-backends/src/native_scene.h",
       "sourcePath": "modules/audio-backends/src/native_scene.h",
       "sourceSha256": "ea96d07cd0db2f7a1d24184170ec1b0d99c67c070ea3538a7701af907eaa77e9",
-      "sha256": "d34f7ab7533dfbcc641d582060169b099e5bee4623e6691c1ce7ba651d9fe084"
+      "sha256": "bd81904275e11c256b655f0a91f0d42ec4e55bf0b4e02dd2b5a509e918642b54"
     },
     {
       "path": "modules/audio-backends/src/output_deadline.h",
@@ -664,7 +658,7 @@
       "path": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourcePath": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourceSha256": "9edbefb89a24b61837af7b33bc2c69207f7d2c28caaead18f6f968c83cbd7c9d",
-      "sha256": "79ca288c8bd59083d4d07dae6043e40f0d383bdfc5a7945d8d8acf1a1304f07b"
+      "sha256": "b6c8b7da863b1fad3c135f2e37d8e9028d5d3e7d6a0981cfc8f1c474eb9b676e"
     },
     {
       "path": "modules/audio-backends/src/spatial_renderer_c.h",
@@ -679,16 +673,10 @@
       "sha256": "968f0c01daee15c304d1d42be3479af87f7971f9fb1b2423f7c4c26c8c1ffc5c"
     },
     {
-      "path": "modules/audio-backends/src/speaker_layout.cpp",
-      "sourcePath": "modules/audio-backends/src/speaker_layout.cpp",
-      "sourceSha256": "564895353fdaceca2175a28492c6a885444e1458bd3870056c63aa07013d2005",
-      "sha256": "564895353fdaceca2175a28492c6a885444e1458bd3870056c63aa07013d2005"
-    },
-    {
       "path": "modules/audio-backends/src/speaker_layout.h",
       "sourcePath": "modules/audio-backends/src/speaker_layout.h",
       "sourceSha256": "98025e8fcab1e89c9e49b860062c17e24a0b1da57b6ce4f03f25b550b430764f",
-      "sha256": "472a80280e0a4c7484e5cb6bcdf3b3e809bc2cbbbeed3a07d9b73ebcad3fa60e"
+      "sha256": "dcd130226a63a864a091c9b7d2d6eef668c4de6e2f0c5f4bcedbb04f7c56b3f9"
     },
     {
       "path": "modules/audio-backends/src/tpdf_dither.h",
@@ -743,7 +731,7 @@
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourceSha256": "55961a7d424aa69943ace8613d6b2466511590f3f3de02eca11036b6449340e0",
-      "sha256": "27a838687df69300befc1c12c12d298cec43994a40696b5df0a97e5146c33452"
+      "sha256": "c92a26cfb41980780bb2df1b733b2f6d7fbee4413ca715156b6f4d77be5d8190"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
@@ -767,7 +755,7 @@
     {
       "path": "modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp",
       "origin": "public-maintained",
-      "sha256": "ddc9c09810619611299c5b91e0ce7c9510f3ab41291e721ea1d9ed240d4e7f66",
+      "sha256": "5fdc1e9a294878272b48d27c2e9dc0dee515a30c44f056eec8fad9a2cb83dd92",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
@@ -1102,7 +1090,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "1705952d1c130779af5b9af62ec587e29c70815e271d1a303618bc61e2f9fad4"
+      "sha256": "b978eb49607bfd6bd24cfc043caf6efdc11d89d0af6cc125a5191a535ef2704f"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -1132,7 +1120,7 @@
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "e4fe7f0c0d09e20b8551cfca40207a1195088a2667b1711c6f035f8e6b35d34f"
+      "sha256": "8b0be3ae3cd66b445351c9871fd182808561c35e0afacfe4ad284145ffb20be7"
     },
     {
       "path": "modules/croksor/src/lib.rs",
@@ -1168,13 +1156,13 @@
       "path": "modules/croksor/src/output/output_pool/aoip_source.rs",
       "sourcePath": "modules/croksor/src/output/output_pool/aoip_source.rs",
       "sourceSha256": "fe295c73fb30ea3d96450aa7fa31787affee072e0b5ddc729c6fcf41fe73f2fb",
-      "sha256": "60b40cef1bc528f784da5b9e941b2445709a62ec57a988567a0d325742bf620e"
+      "sha256": "21be78ef61a0cb3a0536e17eb64ff1eb874f267fe10a6576959df205c952e288"
     },
     {
       "path": "modules/croksor/src/output/output_pool/network.rs",
       "sourcePath": "modules/croksor/src/output/output_pool/network.rs",
       "sourceSha256": "a61dc8b453daa8ca0727f5b0f5e3a2ebb93f1dd5daeab8ab572b47429262276f",
-      "sha256": "6439614d51aecfa84d9ff02e7036b9474346137a705bc254176ec4a48592093e"
+      "sha256": "e2bd59ae5c7cc78d7901a4ffcbb2f2dd418456005de08384431334f43425f508"
     },
     {
       "path": "modules/croksor/src/output/output_pool/output_route.rs",
@@ -1210,7 +1198,7 @@
       "path": "modules/croksor/src/render/spatial_input.rs",
       "sourcePath": "modules/croksor/src/render/spatial_input.rs",
       "sourceSha256": "998f84b234a01aa3c2a29377f8ba2c780064cfd1c8cd054df885b05630e53edc",
-      "sha256": "521c91de94405640d5d792396fbf0b4bc09106d83a2d92824eac9f158cbb1d14"
+      "sha256": "3fd983ea637e6bfff4a1cede2018fd6d6641f5772e383672486bdc92754bfc84"
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
@@ -2129,7 +2117,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/flows_tx.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/device_server/flows_tx.rs",
       "sourceSha256": "bf6f9e58164b02413e1d5014c828177bc5624c4b3cbfaea1c2af568a32b39b4b",
-      "sha256": "bf6f9e58164b02413e1d5014c828177bc5624c4b3cbfaea1c2af568a32b39b4b"
+      "sha256": "fe14f43eee643b2ac90e8eebce630e674c284229541aad5c7fce36e9cd0672c5"
     },
     {
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/info_mcast_server.rs",
@@ -3491,7 +3479,7 @@
       "path": "modules/media-foundation/decoder/src/lib.rs",
       "sourcePath": "modules/media-foundation/decoder/src/lib.rs",
       "sourceSha256": "859583640cf709dfbf69a814968998dac90cbb02b279c2db30861cc8a42440da",
-      "sha256": "74a64fbc6bde15146b9ea3c2e1e6ce3231e5d7c03d12b70e4bc00a491d0076e5"
+      "sha256": "b9e6a15c66f26a2ba1b5647b85cdbaf232f7df5cd34329540caf258b9319620f"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/ORIGINS.json",
@@ -3515,13 +3503,13 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-common/src/family.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-common/src/family.rs",
       "sourceSha256": "e7b85228c174d55e2dcd6e5e7d41be942d0d309cb4207372d80da7f9c74a6b16",
-      "sha256": "e7b85228c174d55e2dcd6e5e7d41be942d0d309cb4207372d80da7f9c74a6b16"
+      "sha256": "fe883735fbf7e3c8f69fee0b36fb1d4d17c2e9d29b999fd8abce8e04bd37acfd"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-common/src/frame_builders.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-common/src/frame_builders.rs",
       "sourceSha256": "282841cc9e734bc9be5a1de7c62163f488db9c987a6bf7b32f3afc845349a4e1",
-      "sha256": "282841cc9e734bc9be5a1de7c62163f488db9c987a6bf7b32f3afc845349a4e1"
+      "sha256": "93db9aa9744fbc1408e855d0858d8f87bc8fb4a055e24cfc04fc0839c9f162a4"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-common/src/lib.rs",
@@ -3575,19 +3563,19 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/ac3_native.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/ac3_native.rs",
       "sourceSha256": "86228b5d7c327971ccb599dfa91c76f35e6a9e87a3383dd2a499091fdd5bc656",
-      "sha256": "86228b5d7c327971ccb599dfa91c76f35e6a9e87a3383dd2a499091fdd5bc656"
+      "sha256": "c9712dbc6a9b4a810c0b0fbf9cd691514814cdef48f08496aa6c4f6bd33e8d59"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/dolby.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/dolby.rs",
       "sourceSha256": "39ab0c32e42b4f82fed97684112f0bd3e71dcb9276248de7ae2e432bda7129db",
-      "sha256": "39ab0c32e42b4f82fed97684112f0bd3e71dcb9276248de7ae2e432bda7129db"
+      "sha256": "d39914032d2efafb43f212b54abad994d4e0d05a24e47c790e33eb6716080414"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourceSha256": "773e6834e20360f2be031b3d5ee61ccb5612214b9fa3eec7950284344e19136c",
-      "sha256": "35986af4a8e436742eb5533dd26ea7e0d6e2deb24bac384d660e7e1929b6d6d9"
+      "sha256": "bcbe5b31efc0079c60b717abf925261f10851dd0210d12df210e69e89f5a1485"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_spdif.rs",
@@ -3635,7 +3623,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/truehd_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/truehd_pipeline.rs",
       "sourceSha256": "df2e73197caae3319b73f1c95cdea3c7b624ef357aa925a4d273857e82f162a2",
-      "sha256": "5f08eca9d409cef0cbf5d592f0b3cfe9e2ed6c7611b06fc960233dedb7f5992c"
+      "sha256": "55177abba4314221bdf1ccca94e48554c37b77390b9c80011db2b504fe34e4f0"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge_api/Cargo.toml",
@@ -3659,7 +3647,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge_api/src/lib.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge_api/src/lib.rs",
       "sourceSha256": "9debdc0f19cd9ff5c6bf0e9ef8872d52b8396dc9e387414de4675a4451d6f213",
-      "sha256": "9debdc0f19cd9ff5c6bf0e9ef8872d52b8396dc9e387414de4675a4451d6f213"
+      "sha256": "8267dd7442703686ceb885b76f167819b89cda25b04b30ea94365bbd89f8fc08"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/Cargo.toml",
@@ -3731,7 +3719,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/pcm.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/pcm.rs",
       "sourceSha256": "d7b673ed844c6ef52a03d80b120769e29d0f0a96d1926e6a1b31bc1049e5eb42",
-      "sha256": "d7b673ed844c6ef52a03d80b120769e29d0f0a96d1926e6a1b31bc1049e5eb42"
+      "sha256": "5df0f82e2f40da473d9cea65f984535427d541627180a053380ed3f95502de9b"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/qmf.rs",
@@ -3743,7 +3731,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourceSha256": "17a979b91db249e687e97d22ca47659358cc5c090cdb76b7194a503a174991c1",
-      "sha256": "8c62e8e3bde5106606e1f3bd8ebd8eff3f7f9b3e61d27a7b88b29d7b8e1a69ff"
+      "sha256": "d0f1b253c048618525acd2cb5fe9a123e6d467263a857a7c82670ce77bb296f4"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/extract.rs",
@@ -3965,7 +3953,7 @@
       "path": "modules/media-foundation/include/nsp_decoder.h",
       "sourcePath": "modules/media-foundation/include/nsp_decoder.h",
       "sourceSha256": "abc9224c8136f78436cb2b7f2966bb12133d7b9c103f38217ef90e637d5b88a0",
-      "sha256": "d68002949eb87aa8ac468668779dbe5cfba9cfd1a8bf3f8ba2c6d7ff3fc7415e"
+      "sha256": "388ad5d8d0a1e6161ac8c2e41018cc954ad9a4fd796ad2b36220a45d1b7253dc"
     },
     {
       "path": "modules/media-foundation/include/nsp_spatial_control.h",
@@ -3989,7 +3977,7 @@
       "path": "modules/media-foundation/src/decoder.h",
       "sourcePath": "modules/media-foundation/src/decoder.h",
       "sourceSha256": "ecdb3a791bc7a6722b6d11c1474566f119f738e9d094790afa0734a0c541d587",
-      "sha256": "5c718979af020c815ddb30eb2cc9c350944f9eaee0bcc17ed34097af837d1b2f"
+      "sha256": "c59e7b014ed90b5b6ad7654cf34a27107853c430b73fab8de67da02dbc5be140"
     },
     {
       "path": "modules/media-foundation/src/drc_config.h",
@@ -4013,7 +4001,7 @@
       "path": "modules/media-foundation/src/mixer_test.cpp",
       "sourcePath": "modules/media-foundation/src/mixer_test.cpp",
       "sourceSha256": "40f4a6a7ff4bc76cd71eb4944342ecb134ddf40272c106637f023d91666a67e6",
-      "sha256": "4463c0cd2331ab1334a8323bc15dedc122d9f929350564b0a751216d78c16612"
+      "sha256": "be494f4e6e2753f2eb899b48080e973a80dde8ea8c515b24d8f4fbe56d8035d6"
     },
     {
       "path": "modules/media-foundation/src/progress_signal.h",
@@ -4061,19 +4049,19 @@
       "path": "modules/media-foundation/src/spatial_mixer.h",
       "sourcePath": "modules/media-foundation/src/spatial_mixer.h",
       "sourceSha256": "c061fdaa42fb9c931b266ddc020f619ac87e49e97c2abfab41542d10ce6dba0c",
-      "sha256": "c3a6762937280cc1cf34a761aa33c90f4971e20622486a55ba3b7f3e3b893ae3"
+      "sha256": "4bdf1687f3da950615c98070a84a487a60f692c6a6c110553c7251c759d72a69"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit.h",
       "sourceSha256": "f0c9afb330353ae31a3d505b4363a6cbba02ac08ecaaa31db550cd5c7915e82c",
-      "sha256": "cb411ee900aef40b648a419408f7b2be43418178bd9a778c3078291cbb2a78e8"
+      "sha256": "801826b1abc219a26f77d5083f4133ef3f2bbe99f323f7585a655f6cf73b5529"
     },
     {
       "path": "modules/media-foundation/src/spatial_submit_run.h",
       "sourcePath": "modules/media-foundation/src/spatial_submit_run.h",
       "sourceSha256": "6d0d6ee8724c4145e8ccfc7cb2e7ac82d372528b16c77f99500a860cbdd4f9fa",
-      "sha256": "b462b8823f179e36b1442cd25f002ef5c7ac9dfc6dcbf55f34d3addbceafff7f"
+      "sha256": "2b931148e99a636619dce52fe48a2922075cae841d4b5c3fc0a8a4c2d7114224"
     },
     {
       "path": "modules/media-foundation/src/spatial_test.cpp",
@@ -4797,19 +4785,19 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "42f9c4d6619e229df234c005f3c8649079691fbb8a7ed9f039b2c075583b1f82"
+      "sha256": "bd31a72fa3564827b42e421628f36fabbc2b66825d947d7cca770d0e9b17cf49"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
       "sourcePath": "modules/visualization-frontend/configuration.html",
       "sourceSha256": "d5e7eda51e6737fbb52919c5bec0daf76c4467eb6e7ff74f86b1126794548cf7",
-      "sha256": "b029af4e90d10d8351bc17ba2a8f99b68a280665685e9091641891ba614a27d1"
+      "sha256": "73d7b150f90ea1ebacd242e6d2d1adac48185bbb393271514e6568eda5f7a8e5"
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "de850c515ec1e50e2bb769a35307927e285ebcb6d8ae369d875f43929e736d20"
+      "sha256": "ee56d12c7f4bca75e691ba3936df3862614ef21554e74f823fc14b70528ddbba"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4833,7 +4821,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "a597b66e8e88bc95fa313c03a0395e059ca8f8b532883e616dba17c99849c2f3"
+      "sha256": "2498ad765a478a9abe98db5ffb706f063bd030cf7f8590789082b2d48da82f41"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4968,7 +4956,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "a4efab495a1bcee8c5c2cbd5f8d7559fe2cc2ca65bfc78611b9942b330614e74",
+      "sha256": "55a4a5985ac03594f228639625be62efc90504ec06ed77fd47d2d396529896fa",
       "bytes": 65691
     },
     {
@@ -4991,7 +4979,7 @@
       "path": "modules/visualization-frontend/test-i18n.js",
       "sourcePath": "modules/visualization-frontend/test-i18n.js",
       "sourceSha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370",
-      "sha256": "bf3cfd5a991df611f215392b68cb038dd4561e47aedd2a05231981bfc478a3e3",
+      "sha256": "4141c368488a06c8b5db4729a862056f4c41b2f55f921d37f53b2eb0b361b194",
       "bytes": 13988
     },
     {
@@ -5575,7 +5563,7 @@
       "path": "tools/asio-output/Test-DeviceModule.py",
       "sourcePath": "tools/asio-output/Test-DeviceModule.py",
       "sourceSha256": "13e1c58aac9e746fa0a88be261a9ce472e55e5fe60e44a7492c597e16f9c1d77",
-      "sha256": "f31641d88700a30bc28f62c4624ce2e8b03f7fa76bf8e2afea1b1e9cbf793269"
+      "sha256": "8438aa589e39bd705c4746e0a7a7d074e228a8f1a46e6592066a20bb3b41004a"
     },
     {
       "path": "tools/asio-output/Test-HostAbi.zig",
@@ -5688,7 +5676,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "7f6ea729ce3d9ecdadb9e815421b50c85ee72390b36f3f697a74af5e722c3b30",
+      "sha256": "c82a5adfc69245e9963fe78bbe440ed9b7b7f862eacd5818361f7351ba18e285",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 12571

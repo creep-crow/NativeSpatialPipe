@@ -5,7 +5,6 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -27,7 +26,6 @@ struct Renderer {
     unsigned channels;
     spatial::NativeSpatialScene scene;
     explicit Renderer(unsigned code):channels(static_cast<unsigned>(NspLayoutIndices(code).size())),scene(Layout(code)){}
-    std::optional<uint64_t> last;
     std::array<spatial::NativeProperty,160> propScratch{};
     std::vector<float> planarScratch;
     bool sealed{},failed{};
@@ -76,7 +74,6 @@ int nsp_spatial_process(void* handle,uint64_t sequence,uint32_t objects,uint32_t
             planarSpan={r->planarScratch.data(),sampleCount};
         }
         r->scene.RenderInto(h,propSpan,planarSpan,{},std::span<float>(output,outCount));
-        r->last=sequence;
         return 0;
     }catch(const std::exception& e){if(r)r->failed=true;error=e.what();return -1;}
     catch(...){if(r)r->failed=true;error="Spatial renderer failed";return -1;}
