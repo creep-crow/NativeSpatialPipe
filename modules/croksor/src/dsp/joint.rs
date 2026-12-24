@@ -342,6 +342,54 @@ impl Joint {
 }
 
 #[cfg(test)]
+impl Joint {
+    pub(crate) fn mock_for_test() -> Self {
+        unsafe extern "C" fn submit(
+            _handle: *mut c_void,
+            _input: *const f32,
+            _frames: u32,
+            epoch: u32,
+        ) -> u64 {
+            u64::from(epoch)
+        }
+        unsafe extern "C" fn read(
+            _handle: *mut c_void,
+            _ticket: u64,
+            _epoch: u32,
+            _output: *mut f32,
+            _frames: u32,
+        ) -> i32 {
+            0
+        }
+        unsafe extern "C" fn stats(_handle: *mut c_void, _out: *mut c_char, _cap: u32) {}
+        unsafe extern "C" fn close(_handle: *mut c_void) {}
+
+        let session = Arc::new(Session {
+            backend: "test",
+            libraries: Vec::new(),
+            handle: std::ptr::null_mut(),
+            split: (submit, read),
+            readiness: None,
+            faulted: None,
+            stats,
+            close,
+        });
+        Self {
+            session,
+            fallback: None,
+            using_fallback: Arc::new(AtomicBool::new(false)),
+            epoch: 1,
+            input: vec![0.; 480 * 2],
+            output: vec![0.; 480 * 12],
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> u32 {
+        self.epoch
+    }
+}
+
+#[cfg(test)]
 mod runtime_selection_tests {
     use super::*;
     #[test]
