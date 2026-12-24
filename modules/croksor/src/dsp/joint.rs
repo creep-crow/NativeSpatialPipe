@@ -343,26 +343,39 @@ impl Joint {
 
 #[cfg(test)]
 impl Joint {
-    pub(crate) fn test_stub() -> Self {
-        unsafe extern "C" fn submit(_: *mut c_void, _: *const f32, _: u32, _: u32) -> u64 {
-            1
+    pub(crate) fn mock_for_test() -> Self {
+        unsafe extern "C" fn submit(
+            _handle: *mut c_void,
+            _input: *const f32,
+            _frames: u32,
+            epoch: u32,
+        ) -> u64 {
+            u64::from(epoch)
         }
-        unsafe extern "C" fn read(_: *mut c_void, _: u64, _: u32, _: *mut f32, _: u32) -> i32 {
-            1
+        unsafe extern "C" fn read(
+            _handle: *mut c_void,
+            _ticket: u64,
+            _epoch: u32,
+            _output: *mut f32,
+            _frames: u32,
+        ) -> i32 {
+            0
         }
-        unsafe extern "C" fn stats(_: *mut c_void, _: *mut c_char, _: u32) {}
-        unsafe extern "C" fn close(_: *mut c_void) {}
+        unsafe extern "C" fn stats(_handle: *mut c_void, _out: *mut c_char, _cap: u32) {}
+        unsafe extern "C" fn close(_handle: *mut c_void) {}
+
+        let session = Arc::new(Session {
+            backend: "test",
+            libraries: Vec::new(),
+            handle: std::ptr::null_mut(),
+            split: (submit, read),
+            readiness: None,
+            faulted: None,
+            stats,
+            close,
+        });
         Self {
-            session: Arc::new(Session {
-                backend: "test",
-                libraries: Vec::new(),
-                handle: std::ptr::null_mut(),
-                split: (submit, read),
-                readiness: None,
-                faulted: None,
-                stats,
-                close,
-            }),
+            session,
             fallback: None,
             using_fallback: Arc::new(AtomicBool::new(false)),
             epoch: 1,
