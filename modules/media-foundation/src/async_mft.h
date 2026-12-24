@@ -2,6 +2,7 @@
 #pragma once
 #include "progress_signal.h"
 #include <atomic>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -17,6 +18,9 @@ struct AsyncMftState {
   std::thread worker;
   std::shared_ptr<ProgressSignal> progress = std::make_shared<ProgressSignal>();
   std::atomic<bool> stopping{false}, shutdown{false}, completed{false};
+  std::atomic<uint64_t> pumpCount{0}, errorEventAttempts{0};
+  std::atomic<DWORD> lastWaitResult{WAIT_OBJECT_0};
+  std::atomic<HRESULT> lastEventResult{S_OK}, lastErrorEventResult{S_OK};
   std::mutex stopLock;
   bool streaming = false, needInput = false, haveOutput = false,
        drainSent = false, errorSent = false;
@@ -43,9 +47,14 @@ struct AsyncMftState {
       worker = std::thread([this] {
         HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         while (!stopping) {
-          WaitForSingleObject(progress->event, INFINITE);
-          if (!stopping)
+          DWORD wait = WaitForSingleObject(progress->event, INFINITE);
+          lastWaitResult.store(wait, std::memory_order_relaxed);
+          if (wait != WAIT_OBJECT_0)
+            break;
+          if (!stopping) {
+            pumpCount.fetch_add(1, std::memory_order_relaxed);
             pumpCallback();
+          }
         }
         if (SUCCEEDED(co))
           CoUninitialize();
@@ -70,18 +79,26 @@ struct AsyncMftState {
       events->Release();
   }
   HRESULT event(MediaEventType kind, HRESULT status = S_OK) {
+    auto record = [&](HRESULT hr) {
+      lastEventResult.store(hr, std::memory_order_relaxed);
+      if (kind == MEError) {
+        errorEventAttempts.fetch_add(1, std::memory_order_relaxed);
+        lastErrorEventResult.store(hr, std::memory_order_relaxed);
+      }
+      return hr;
+    };
     if (!events)
-      return E_OUTOFMEMORY;
+      return record(E_OUTOFMEMORY);
     IMFMediaEvent *notification = nullptr;
     HRESULT hr =
         MFCreateMediaEvent(kind, GUID_NULL, status, nullptr, &notification);
     if (FAILED(hr))
-      return hr;
+      return record(hr);
     if (kind == METransformNeedInput || kind == METransformDrainComplete)
       hr = notification->SetUINT32(MF_EVENT_MFT_INPUT_STREAM_ID, 0);
     if (SUCCEEDED(hr))
       hr = events->QueueEvent(notification);
     notification->Release();
-    return hr;
+    return record(hr);
   }
 };

@@ -3983,7 +3983,8 @@
       "path": "modules/media-foundation/src/async_mft.h",
       "sourcePath": "modules/media-foundation/src/async_mft.h",
       "sourceSha256": "36eabb2797f3cdf18d713e36b213f8874e9b019d49e79c86767a87991ab5c62c",
-      "sha256": "36eabb2797f3cdf18d713e36b213f8874e9b019d49e79c86767a87991ab5c62c"
+      "sha256": "6d0dfdb1f57f0023e0eaf465af32a4ecd10d26ed97cff5f1507f96922528fef7",
+      "bytes": 3209
     },
     {
       "path": "modules/media-foundation/src/decoder.h",
@@ -4019,7 +4020,8 @@
       "path": "modules/media-foundation/src/progress_signal.h",
       "sourcePath": "modules/media-foundation/src/progress_signal.h",
       "sourceSha256": "1d849f452f221f2f0e5905016fd57db2c215d1c71cc73e0efd7b7298697b2d43",
-      "sha256": "aa73056070d0ea5ee79da569d4f92780eecd790609e80c63d9f821cfd6d53540"
+      "sha256": "065b34768f85f29f8e4daa1709bb2e7eddd1b04dc7566cc2c47dc7f189010342",
+      "bytes": 775
     },
     {
       "path": "modules/media-foundation/src/queue_test.cpp",
@@ -4031,7 +4033,8 @@
       "path": "modules/media-foundation/src/recovery_test.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "89bf6d712b3efa2bae3f042504b16a9f35705dd872b11df4e6f8881923c52132"
+      "sha256": "1b519c5c19b18838df86ec4a82d8374a728eeb12a2dcfbc6f9f3b3a0de1c1ad6",
+      "bytes": 90540
     },
     {
       "path": "modules/media-foundation/src/registration.h",
@@ -4097,7 +4100,8 @@
       "path": "modules/media-foundation/src/transform.h",
       "sourcePath": "modules/media-foundation/src/transform.h",
       "sourceSha256": "208d8253dd0c19997dfee6523f11623c5136d6ba58e43833625417e574db8d99",
-      "sha256": "f29666cfdc2c3cd07213db1efe3ab2472f6d4d15377fff5d0543b1480c0c2417"
+      "sha256": "f646ba7d0c712a52abcb80f734f115f32ad6ad55054b8bf8253a55726aff5094",
+      "bytes": 20908
     },
     {
       "path": "modules/native-capture/Build-CaptureScheduler.ps1",

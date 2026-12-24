@@ -2171,8 +2171,10 @@ static void testDeferredOamdLabelWaitAndBounds() {
   }
 
   // Part C: Wait bound expiration sets error = MF_E_INVALIDMEDIATYPE and emits
-  // MEError via TransformBase::pumpLocked.
-  {
+  // MEError via TransformBase::pumpLocked. Exercise repeatedly to cover
+  // asynchronous progress-signal wakeup and QueueEvent/GetEvent handoff.
+  constexpr UINT32 kPartCIterations = 16;
+  for (UINT32 iter = 0; iter < kPartCIterations; iter++) {
     TransformBase mft;
     mft.spatialEnabled = true;
     mft.asynchronous = true;
@@ -2212,38 +2214,138 @@ static void testDeferredOamdLabelWaitAndBounds() {
       assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
     }
 
-    auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto errorStart = std::chrono::steady_clock::now();
+    auto errorDeadline = errorStart + std::chrono::seconds(2);
     while (mft.spatial->error.load() == S_OK) {
-      assert(std::chrono::steady_clock::now() < deadline);
+      assert(std::chrono::steady_clock::now() < errorDeadline);
       Sleep(1);
     }
+    auto errorWaitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - errorStart)
+                           .count();
     assert(mft.spatial->error.load() == MF_E_INVALIDMEDIATYPE);
 
     // Verify TransformBase::pumpLocked emits MEError with
-    // MF_E_INVALIDMEDIATYPE.
+    // MF_E_INVALIDMEDIATYPE using its own bounded wait for async delivery.
+    auto eventStart = std::chrono::steady_clock::now();
+    auto eventDeadline = eventStart + std::chrono::seconds(5);
     bool sawError = false;
-    while (!sawError && std::chrono::steady_clock::now() < deadline) {
+    UINT32 drainedEvents = 0;
+    MediaEventType lastEventKind = MEUnknown;
+    HRESULT lastEventStatus = S_OK;
+    HRESULT lastGetEventHr = S_OK;
+    while (!sawError && std::chrono::steady_clock::now() < eventDeadline) {
       IMFMediaEvent *ev = nullptr;
-      if (SUCCEEDED(mft.async->events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev))) {
+      HRESULT getHr = mft.async->events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+      lastGetEventHr = getHr;
+      if (SUCCEEDED(getHr)) {
         MediaEventType kind = MEUnknown;
         HRESULT status = S_OK;
-        ev->GetType(&kind);
-        ev->GetStatus(&status);
+        assert(SUCCEEDED(ev->GetType(&kind)));
+        assert(SUCCEEDED(ev->GetStatus(&status)));
         ev->Release();
+        drainedEvents++;
+        lastEventKind = kind;
+        lastEventStatus = status;
         if (kind == MEError) {
           assert(status == MF_E_INVALIDMEDIATYPE);
           sawError = true;
         }
-      } else {
+      } else if (getHr == MF_E_NO_EVENTS_AVAILABLE) {
         Sleep(1);
+      } else {
+        break;
       }
     }
+    if (!sawError) {
+      auto eventWaitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - eventStart)
+                             .count();
+      bool errorSent = false;
+      {
+        std::lock_guard guard(mft.mutex);
+        errorSent = mft.async->errorSent;
+      }
+      fprintf(stderr,
+              "deferredOamdLabelWaitAndBounds Part C missing MEError "
+              "(iter=%u errorWaitMs=%lld eventWaitMs=%lld spatialError=0x%08lx "
+              "progressSignals=%llu progressSignalFailures=%llu "
+              "pumpCount=%llu lastWait=%lu errorEventAttempts=%llu "
+              "lastErrorEventHr=0x%08lx errorSent=%d drainedEvents=%u "
+              "lastEventKind=%lu lastEventStatus=0x%08lx "
+              "lastGetEventHr=0x%08lx)\n",
+              iter, (long long)errorWaitMs, (long long)eventWaitMs,
+              (unsigned long)mft.spatial->error.load(),
+              (unsigned long long)mft.async->progress->signals.load(),
+              (unsigned long long)mft.async->progress->signalFailures.load(),
+              (unsigned long long)mft.async->pumpCount.load(),
+              (unsigned long)mft.async->lastWaitResult.load(),
+              (unsigned long long)mft.async->errorEventAttempts.load(),
+              (unsigned long)mft.async->lastErrorEventResult.load(),
+              errorSent ? 1 : 0, drainedEvents, (unsigned long)lastEventKind,
+              (unsigned long)lastEventStatus, (unsigned long)lastGetEventHr);
+    }
     assert(sawError);
+    assert(mft.async->progress->signals.load() >= 1);
+    assert(mft.async->progress->signalFailures.load() == 0);
+    assert(mft.async->errorEventAttempts.load() >= 1);
+    assert(SUCCEEDED(mft.async->lastErrorEventResult.load()));
 
     assert(SUCCEEDED(mft.shutdownMft()));
     clock->Release();
     assert(harness.liveObjects.load() == 0);
+  }
+
+  // Part C2: Failed QueueEvent during pumpLocked() must not latch errorSent.
+  {
+    TransformBase mft;
+    mft.spatialEnabled = true;
+    mft.asynchronous = true;
+    mft.async = std::make_unique<AsyncMftState>();
+    assert(SUCCEEDED(mft.async->init([&] {
+      std::lock_guard guard(mft.mutex);
+      mft.pumpLocked();
+    })));
+    assert(SUCCEEDED(MFCreateMediaType(&mft.input)));
+    assert(SUCCEEDED(MFCreateMediaType(&mft.output)));
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(mft.decoder, decCtx);
+    mft.spatial = std::make_unique<SpatialSubmitter>(mft.decoder,
+                                                     mft.async->progress);
+    mft.spatial->error.store(MF_E_INVALIDMEDIATYPE);
+
+    // Shut down the event queue so QueueEvent fails with MF_E_SHUTDOWN.
+    assert(SUCCEEDED(mft.async->events->Shutdown()));
+    {
+      std::lock_guard guard(mft.mutex);
+      mft.pumpLocked();
+      assert(!mft.async->errorSent);
+    }
+    assert(mft.async->errorEventAttempts.load() == 1);
+    assert(FAILED(mft.async->lastErrorEventResult.load()));
+
+    // Replacing with a live event queue allows retry and latches errorSent.
+    mft.async->events->Release();
+    mft.async->events = nullptr;
+    assert(SUCCEEDED(MFCreateEventQueue(&mft.async->events)));
+    {
+      std::lock_guard guard(mft.mutex);
+      mft.pumpLocked();
+      assert(mft.async->errorSent);
+    }
+    assert(mft.async->errorEventAttempts.load() == 2);
+    assert(SUCCEEDED(mft.async->lastErrorEventResult.load()));
+
+    IMFMediaEvent *ev = nullptr;
+    assert(SUCCEEDED(mft.async->events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev)));
+    MediaEventType kind = MEUnknown;
+    HRESULT status = S_OK;
+    assert(SUCCEEDED(ev->GetType(&kind)));
+    assert(SUCCEEDED(ev->GetStatus(&status)));
+    ev->Release();
+    assert(kind == MEError);
+    assert(status == MF_E_INVALIDMEDIATYPE);
+    assert(SUCCEEDED(mft.shutdownMft()));
   }
 
   // Part D: Queue full (maxSamples = 96000) without declaring frame fails
