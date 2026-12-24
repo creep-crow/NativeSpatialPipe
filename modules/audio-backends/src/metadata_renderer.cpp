@@ -54,7 +54,7 @@ MetadataRenderer::MetadataRenderer(const SpeakerLayout& layout, unsigned rate, u
     }
 }
 void MetadataRenderer::Reset() {
-    position_=0; fill_=0; finished_=false;
+    position_=0; fill_=0; finished_=false; postResetFade_=true;
     std::fill(ready_.begin(),ready_.end(),0.f);
     liveMask_.fill(0);
     touchedMask_.fill(0);
@@ -371,6 +371,15 @@ void MetadataRenderer::RenderPeriod(unsigned frames) {
             }
             lane.segments.clear();
         }
+    }
+    if (postResetFade_) {
+        const unsigned fadeLen=std::min(frames,64u);
+        for (unsigned f=0;f<fadeLen;++f) {
+            const float gain=static_cast<float>(f)/64.f;
+            float* out=ready_.data()+static_cast<std::size_t>(f)*channels_;
+            for (unsigned c=0;c<channels_;++c) out[c]*=gain;
+        }
+        postResetFade_=false;
     }
     for(float sample:ready_) if(!std::isfinite(sample)) throw std::runtime_error("Metadata render overflow");
 }

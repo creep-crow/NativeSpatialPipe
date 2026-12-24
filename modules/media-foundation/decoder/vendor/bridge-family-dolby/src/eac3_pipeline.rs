@@ -236,7 +236,7 @@ fn build_object_frame(
     let sample_count = result.pcm.samples_per_channel();
     let base_sample_pos = bridge.eac3_total_samples;
     bridge.eac3_total_samples += sample_count as u64;
-    let rf = build_eac3_frame_from_object(result, base_sample_pos, bridge, shared);
+    let rf = build_eac3_frame_from_object(result, None, base_sample_pos, bridge, shared);
     bridge.perf.maybe_report(bridge.eac3_frame_count);
     maybe_dump_ok_frame(frame, "obj");
     rf
@@ -379,6 +379,7 @@ pub(crate) fn resolve_eac3_presentation(
     bridge: &mut DolbyPipeline,
     shared: &mut SharedState,
     core: CorePcmFrame,
+    core_info: Option<&AccessUnitInfo>,
     dependents: &[PendingEac3Dependent],
 ) -> Result<RDecodedFrame, String> {
     let mut bed = core;
@@ -409,15 +410,20 @@ pub(crate) fn resolve_eac3_presentation(
         return Err("presentation resolved with no dependents".to_owned());
     };
     let dep_info = last.info.clone();
+    let metadata_info = core_info.unwrap_or(&dep_info);
     let last = last.access_unit.as_slice();
-    update_eac3_dialogue_level(bridge, &dep_info);
+    update_eac3_dialogue_level(bridge, metadata_info);
 
     if dep_info.joc_payload_count() == 0 {
         let sample_count = bed.samples_per_channel();
         bridge.eac3_total_samples += sample_count as u64;
         bridge.eac3_diag_stats.dependent_pair_channel_beds += 1;
         bridge.perf.maybe_report(bridge.eac3_frame_count);
-        return Ok(build_eac3_channel_bed_frame(&bed, Some(&dep_info), bridge));
+        return Ok(build_eac3_channel_bed_frame(
+            &bed,
+            Some(metadata_info),
+            bridge,
+        ));
     }
 
     // The reconstruction is only valid against the downmix the encoder wrote
@@ -449,7 +455,11 @@ pub(crate) fn resolve_eac3_presentation(
         bridge.eac3_object_decoder.note_non_joc_presentation();
         let sample_count = bed.samples_per_channel();
         bridge.eac3_total_samples += sample_count as u64;
-        return Ok(build_eac3_channel_bed_frame(&bed, Some(&dep_info), bridge));
+        return Ok(build_eac3_channel_bed_frame(
+            &bed,
+            Some(metadata_info),
+            bridge,
+        ));
     }
 
     match bridge
@@ -457,7 +467,7 @@ pub(crate) fn resolve_eac3_presentation(
         .push_access_unit_with_core(last, bed.clone())
     {
         Ok(Some(result)) => {
-            update_eac3_dialogue_level(bridge, &result.info);
+            update_eac3_dialogue_level(bridge, core_info.unwrap_or(&result.info));
             let sample_count = result.pcm.samples_per_channel();
             let base_sample_pos = bridge.eac3_total_samples;
             bridge.eac3_total_samples += sample_count as u64;
@@ -466,6 +476,7 @@ pub(crate) fn resolve_eac3_presentation(
             maybe_dump_ok_frame(last, "depobj");
             Ok(build_eac3_frame_from_object(
                 result,
+                core_info,
                 base_sample_pos,
                 bridge,
                 shared,
@@ -481,7 +492,11 @@ pub(crate) fn resolve_eac3_presentation(
             bridge.eac3_object_decoder.note_non_joc_presentation();
             let sample_count = bed.samples_per_channel();
             bridge.eac3_total_samples += sample_count as u64;
-            Ok(build_eac3_channel_bed_frame(&bed, Some(&dep_info), bridge))
+            Ok(build_eac3_channel_bed_frame(
+                &bed,
+                Some(metadata_info),
+                bridge,
+            ))
         }
         Err(err) => {
             let diag = eac3_frame_reject_diag(last);
@@ -499,7 +514,11 @@ pub(crate) fn resolve_eac3_presentation(
             bridge.eac3_object_decoder.reset();
             let sample_count = bed.samples_per_channel();
             bridge.eac3_total_samples += sample_count as u64;
-            Ok(build_eac3_channel_bed_frame(&bed, Some(&dep_info), bridge))
+            Ok(build_eac3_channel_bed_frame(
+                &bed,
+                Some(metadata_info),
+                bridge,
+            ))
         }
     }
 }
@@ -889,12 +908,13 @@ fn build_silence_frame(
 /// Build an [`RDecodedFrame`] from an E-AC3 object decode result.
 fn build_eac3_frame_from_object(
     result: ObjectPcmPushResult,
+    drc_info: Option<&AccessUnitInfo>,
     base_sample_pos: u64,
     bridge: &mut DolbyPipeline,
     shared: &mut SharedState,
 ) -> RDecodedFrame {
     let pcm_frame = &result.pcm;
-    let info = &result.info;
+    let drc_info = drc_info.unwrap_or(&result.info);
     let core = &pcm_frame.core;
     let sample_count = pcm_frame.samples_per_channel();
     let sampling_frequency = core.sample_rate;
@@ -949,7 +969,7 @@ fn build_eac3_frame_from_object(
             .note_built_frame(metadata.len(), metadata_events);
     }
 
-    let (drc_gain, drc_ramp_duration) = eac3_drc_params(bridge, info, sample_count as u32);
+    let (drc_gain, drc_ramp_duration) = eac3_drc_params(bridge, drc_info, sample_count as u32);
 
     RDecodedFrame {
         sampling_frequency,
@@ -1156,21 +1176,18 @@ pub(crate) fn build_eac3_frame_from_core(
 /// channel bed, so the renderer's channel-render modes can spatialise it. Plain
 /// AC-3 streams never deliver a dependent, so without this the buffered core
 /// would sit unpaired forever and the track would be silent. DRC/dialnorm come
-/// from the AC-3 frame itself (`frame`).
+/// from the decoded legacy AC-3 `AccessUnitInfo`.
 pub(crate) fn build_standalone_ac3_core_frame(
     bridge: &mut DolbyPipeline,
     core: &CorePcmFrame,
-    frame: &[u8],
+    info: &AccessUnitInfo,
 ) -> RDecodedFrame {
-    let info = inspect_access_unit(frame).ok();
-    if let Some(info) = info.as_ref() {
-        update_eac3_dialogue_level(bridge, info);
-    }
+    update_eac3_dialogue_level(bridge, info);
     let sample_count = core.samples_per_channel();
     bridge.eac3_total_samples += sample_count as u64;
     bridge.eac3_diag_stats.standalone_ac3_core_beds += 1;
     bridge.perf.maybe_report(bridge.eac3_frame_count);
-    build_eac3_channel_bed_frame(core, info.as_ref(), bridge)
+    build_eac3_channel_bed_frame(core, Some(info), bridge)
 }
 
 fn build_eac3_channel_bed_frame(
@@ -1634,7 +1651,7 @@ mod tests {
         };
 
         let decoded =
-            build_eac3_frame_from_object(result, 1000, &mut bridge.dolby, &mut bridge.shared);
+            build_eac3_frame_from_object(result, None, 1000, &mut bridge.dolby, &mut bridge.shared);
         assert_eq!(decoded.channel_count, 12);
         assert_eq!(decoded.channel_labels[0], RChannelLabel::LFE);
         assert_eq!(decoded.metadata.len(), 1);
@@ -1831,6 +1848,501 @@ mod tests {
         }];
         let (fallback_gain, _) = eac3_drc_params(&bridge.dolby, &fallback_info, 1536);
         assert!((fallback_gain - decode_ac3_dynamic_range_word(0x40)).abs() < 1e-6);
+    }
+
+    fn info_with_drc_and_dialnorm(
+        frame_type: FrameType,
+        dialnorm: i8,
+        std_word: Option<u8>,
+        heavy_word: Option<u8>,
+    ) -> AccessUnitInfo {
+        let mut info = minimal_access_unit_info();
+        info.frame_type = frame_type;
+        info.dialogue_normalization = [dialnorm, -31];
+        if let Some(word) = std_word {
+            info.block_drc = vec![BlockDrcInfo {
+                dynamic_range_exists: [true, false],
+                dynamic_range_word: [word, 0x00],
+            }];
+        }
+        if let Some(word) = heavy_word {
+            info.heavy_compression_exists = [true, false];
+            info.heavy_compression_word = [word, 0x00];
+        }
+        info
+    }
+
+    fn make_51_core_pcm(samples: usize) -> CorePcmFrame {
+        CorePcmFrame {
+            sample_rate: 48_000,
+            fullband_channel_order: vec![
+                BedChannel::FrontLeft,
+                BedChannel::Center,
+                BedChannel::FrontRight,
+                BedChannel::SurroundLeft,
+                BedChannel::SurroundRight,
+            ],
+            fullband_channels: vec![vec![0.1; samples]; 5],
+            lfe_channel: Some(vec![0.05; samples]),
+        }
+    }
+
+    fn make_71_dependent(mut dep_info: AccessUnitInfo, samples: usize) -> PendingEac3Dependent {
+        dep_info.frame_type = FrameType::Dependent;
+        dep_info.channel_mode = 2;
+        dep_info.channels = 2;
+        dep_info.fullband_channels = 2;
+        dep_info.lfe_on = false;
+        dep_info.dependent_channel_map = Some(1 << 9); // Lrs/Rrs (RearLeft, RearRight)
+        let dep_pcm = CorePcmFrame {
+            sample_rate: 48_000,
+            fullband_channel_order: vec![BedChannel::FrontLeft, BedChannel::FrontRight],
+            fullband_channels: vec![vec![0.2; samples]; 2],
+            lfe_channel: None,
+        };
+        PendingEac3Dependent {
+            access_unit: Vec::new(),
+            info: dep_info,
+            decoded: DecodedDependent::Channels(dep_pcm),
+        }
+    }
+
+    #[test]
+    fn paired_71_independent_bed_applies_core_drc_and_dialnorm_across_modes() {
+        use crate::dolby::{DrcMode, PendingEac3Core, PendingEac3Presentation};
+        use abi_stable::std_types::{ROption, RString};
+        use bridge_api::RPushResult;
+        use eac3::PcmPushResult;
+
+        let samples = 1536usize;
+        // 0xC0 -> 0.25 (-12.04 dB) in Standard; 0xD0 -> 0.125 (-18.06 dB) in Heavy.
+        let core_std = decode_ac3_dynamic_range_word(0xC0);
+        let core_heavy = decode_ac3_heavy_range_word(0xD0);
+
+        for (mode, expected_gain, expected_ramp) in [
+            (DrcMode::Off, 1.0f32, 0u32),
+            (DrcMode::Standard, core_std, samples as u32),
+            (DrcMode::Heavy, core_heavy, samples as u32),
+        ] {
+            let mut bridge = TestBridge::new(false);
+            bridge.dolby.drc_mode = mode;
+
+            let core_info =
+                info_with_drc_and_dialnorm(FrameType::Independent, -27, Some(0xC0), Some(0xD0));
+            let dep_info = info_with_drc_and_dialnorm(FrameType::Dependent, -31, None, None);
+
+            // Include two dependents to confirm core metadata governs across
+            // multi-dependent presentations as well.
+            bridge.dolby.pending_eac3_core = Some(PendingEac3Presentation {
+                core: PendingEac3Core::Independent(Box::new(PcmPushResult {
+                    frames_seen: 1,
+                    info: core_info,
+                    pcm: make_51_core_pcm(samples),
+                })),
+                dependents: vec![
+                    make_71_dependent(dep_info.clone(), samples),
+                    make_71_dependent(dep_info, samples),
+                ],
+            });
+
+            let mut out = RPushResult {
+                frames: RVec::new(),
+                error_message: RString::new(),
+                did_reset: false,
+            };
+            bridge
+                .dolby
+                .resolve_pending_presentation(&mut bridge.shared, &mut out)
+                .expect("paired 7.1 presentation resolves");
+
+            assert_eq!(out.frames.len(), 1);
+            let frame = &out.frames[0];
+            assert_eq!(frame.channel_count, 8, "7.1 merged bed");
+            assert!(
+                (frame.drc_gain - expected_gain).abs() < 1e-6,
+                "mode {mode:?}: expected gain {expected_gain}, got {}",
+                frame.drc_gain
+            );
+            assert_eq!(frame.drc_ramp_duration, expected_ramp, "mode {mode:?}");
+            assert_eq!(
+                frame.dialogue_level,
+                ROption::RSome(-27),
+                "mode {mode:?}: dialnorm must come from core"
+            );
+        }
+    }
+
+    fn push_test_bits(bits: &mut Vec<bool>, value: u32, width: usize) {
+        for bit in (0..width).rev() {
+            bits.push(((value >> bit) & 1) != 0);
+        }
+    }
+
+    /// Build a minimal decodable legacy AC-3 5.1 syncframe (bsid=8, 48 kHz,
+    /// 384 kbps / 1536 bytes, acmod=7, lfeon=1) carrying explicit dialnorm,
+    /// optional heavy compression word, and 6 per-block dynamic range words.
+    fn build_decodable_legacy_ac3_51_frame(
+        dialnorm_code: u8,
+        heavy_word: Option<u8>,
+        block_dynrng: [Option<u8>; 6],
+    ) -> Vec<u8> {
+        let frame_size = 1536usize; // fscod=0 (48 kHz), frmsizecod=28 (384 kbps)
+        let mut bits = Vec::new();
+
+        // Syncinfo (40 bits)
+        push_test_bits(&mut bits, 0x0B77, 16); // syncword
+        push_test_bits(&mut bits, 0, 16); // crc1
+        push_test_bits(&mut bits, 0, 2); // fscod = 48 kHz
+        push_test_bits(&mut bits, 28, 6); // frmsizecod = 28 -> 1536 bytes
+
+        // BSI (bit 40+)
+        push_test_bits(&mut bits, 8, 5); // bsid = 8 (legacy AC-3, <= 10)
+        push_test_bits(&mut bits, 0, 3); // bsmod
+        push_test_bits(&mut bits, 7, 3); // acmod = 7 (3/2, 5 fullband channels)
+        push_test_bits(&mut bits, 0, 2); // cmixlev
+        push_test_bits(&mut bits, 0, 2); // surmixlev
+        push_test_bits(&mut bits, 1, 1); // lfeon = 1
+        push_test_bits(&mut bits, u32::from(dialnorm_code & 0x1F), 5); // dialnorm
+        if let Some(word) = heavy_word {
+            push_test_bits(&mut bits, 1, 1); // compre
+            push_test_bits(&mut bits, u32::from(word), 8); // compr
+        } else {
+            push_test_bits(&mut bits, 0, 1); // compre
+        }
+        push_test_bits(&mut bits, 0, 1); // langcode
+        push_test_bits(&mut bits, 0, 1); // audprodie
+        push_test_bits(&mut bits, 0, 1); // copyrightb
+        push_test_bits(&mut bits, 0, 1); // origbs
+        push_test_bits(&mut bits, 0, 1); // timecod1e
+        push_test_bits(&mut bits, 0, 1); // timecod2e
+        push_test_bits(&mut bits, 0, 1); // addbsie
+
+        // 6 audio blocks
+        for (block, dynrng) in block_dynrng.iter().enumerate() {
+            push_test_bits(&mut bits, 0, 5); // blksw[0..5]
+            push_test_bits(&mut bits, 0, 5); // dithflag[0..5]
+            if let Some(word) = dynrng {
+                push_test_bits(&mut bits, 1, 1); // dynrnge
+                push_test_bits(&mut bits, u32::from(*word), 8); // dynrng
+            } else {
+                push_test_bits(&mut bits, 0, 1); // dynrnge
+            }
+
+            if block == 0 {
+                push_test_bits(&mut bits, 1, 1); // cplstre = 1
+                push_test_bits(&mut bits, 0, 1); // cplinu = 0
+                // chexpstr[0..5] = D45 (3)
+                for _ in 0..5 {
+                    push_test_bits(&mut bits, 3, 2);
+                }
+                push_test_bits(&mut bits, 1, 1); // lfeexpstr = D15 (1)
+                // chbwcod[0..5] = 0 -> endmant = 73 -> (73 + 8) / 12 = 6 D45 exponent groups
+                for _ in 0..5 {
+                    push_test_bits(&mut bits, 0, 6);
+                }
+                // Fullband channel exponents (5 channels): abs_exp = 15, delta = (0,0,0) -> 62
+                // so all bins stay at exponent 15 and allocate zero mantissa bits (bap = 0).
+                for _ in 0..5 {
+                    push_test_bits(&mut bits, 15, 4); // abs exp
+                    for _ in 0..6 {
+                        push_test_bits(&mut bits, 62, 7);
+                    }
+                    push_test_bits(&mut bits, 0, 2); // gainrng
+                }
+                // LFE exponents (7 bins -> (7 - 1) / 3 = 2 D15 groups)
+                push_test_bits(&mut bits, 15, 4); // abs exp
+                for _ in 0..2 {
+                    push_test_bits(&mut bits, 62, 7);
+                }
+                // Bit allocation params: baie = 1 + 11 zero bits
+                push_test_bits(&mut bits, 1, 1);
+                push_test_bits(&mut bits, 0, 11);
+                // SNR offsets: snroffste = 1, csnroffst = 0 (6b), 6 * (fsnroffst 4b + fgaincod 3b)
+                // With csnroffst = 0 and fsnroffst = 0, all bins have bap = 0 (zero mantissa bits).
+                push_test_bits(&mut bits, 1, 1);
+                push_test_bits(&mut bits, 0, 6);
+                for _ in 0..6 {
+                    push_test_bits(&mut bits, 0, 4);
+                    push_test_bits(&mut bits, 0, 3);
+                }
+            } else {
+                push_test_bits(&mut bits, 0, 1); // cplstre = 0
+                // chexpstr[0..5] = Reuse (0)
+                for _ in 0..5 {
+                    push_test_bits(&mut bits, 0, 2);
+                }
+                push_test_bits(&mut bits, 0, 1); // lfeexpstr = Reuse (0)
+                push_test_bits(&mut bits, 0, 1); // baie = 0
+                push_test_bits(&mut bits, 0, 1); // snroffste = 0
+            }
+
+            push_test_bits(&mut bits, 0, 1); // deltbaie = 0
+            push_test_bits(&mut bits, 0, 1); // skiple = 0
+        }
+
+        assert!(
+            bits.len() <= frame_size * 8,
+            "synthetic legacy AC-3 frame overflowed {frame_size} bytes"
+        );
+        let mut bytes = vec![0u8; frame_size];
+        for (index, bit) in bits.into_iter().enumerate() {
+            if bit {
+                bytes[index >> 3] |= 1 << (7 - (index & 7));
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn paired_legacy_ac3_bed_applies_core_drc_and_dialnorm_from_actual_bitstream() {
+        use crate::dolby::{DrcMode, PendingEac3Core};
+        use abi_stable::std_types::{ROption, RString};
+        use bridge_api::RPushResult;
+
+        let samples = 1536usize;
+        let block_words = [
+            Some(0x80u8),
+            Some(0xA0),
+            None,
+            Some(0xE0),
+            Some(0x20),
+            Some(0xC0),
+        ];
+        let legacy_frame = build_decodable_legacy_ac3_51_frame(27, Some(0xD0), block_words);
+        assert!(is_legacy_ac3_frame(&legacy_frame));
+        assert!(
+            matches!(
+                inspect_eac3_frame(&legacy_frame),
+                Err(AccessUnitParseError::NotEac3)
+            ),
+            "legacy AC-3 bsid <= 10 must be rejected by inspect_eac3_frame"
+        );
+
+        let core_std = decode_ac3_dynamic_range_word(0xC0);
+        let core_heavy = decode_ac3_heavy_range_word(0xD0);
+
+        for (mode, expected_gain, expected_ramp) in [
+            (DrcMode::Off, 1.0f32, 0u32),
+            (DrcMode::Standard, core_std, samples as u32),
+            (DrcMode::Heavy, core_heavy, samples as u32),
+        ] {
+            let mut bridge = TestBridge::new(false);
+            bridge.dolby.drc_mode = mode;
+
+            let mut out = RPushResult {
+                frames: RVec::new(),
+                error_message: RString::new(),
+                did_reset: false,
+            };
+            let mut temp_silence = false;
+
+            // Exercise the real header -> ac3_decoder.decode_frame -> pending_eac3_core path.
+            bridge
+                .dolby
+                .process_eac3_access_unit(
+                    &mut bridge.shared,
+                    &legacy_frame,
+                    &mut out,
+                    &mut temp_silence,
+                )
+                .expect("legacy AC-3 frame decodes and queues as pending core");
+            assert!(out.frames.is_empty());
+
+            // Verify all 6 per-block DRC entries and header metadata survived legacy decoding.
+            {
+                let pending = bridge
+                    .dolby
+                    .pending_eac3_core
+                    .as_mut()
+                    .expect("pending legacy AC-3 core queued");
+                match &pending.core {
+                    PendingEac3Core::LegacyAc3(push) => {
+                        assert_eq!(push.info.frame_type, FrameType::LegacyAc3);
+                        assert_eq!(push.info.dialogue_normalization[0], -27);
+                        assert!(push.info.heavy_compression_exists[0]);
+                        assert_eq!(push.info.heavy_compression_word[0], 0xD0);
+                        assert_eq!(push.info.block_drc.len(), 6);
+                        for (idx, expected_word) in block_words.iter().enumerate() {
+                            assert_eq!(
+                                push.info.block_drc[idx].dynamic_range_exists[0],
+                                expected_word.is_some(),
+                                "block {idx} exists mismatch"
+                            );
+                            if let Some(word) = expected_word {
+                                assert_eq!(
+                                    push.info.block_drc[idx].dynamic_range_word[0], *word,
+                                    "block {idx} word mismatch"
+                                );
+                            }
+                        }
+                    }
+                    other => panic!(
+                        "expected PendingEac3Core::LegacyAc3, got {:?}",
+                        matches!(other, PendingEac3Core::Independent(_))
+                    ),
+                }
+
+                let dep_info = info_with_drc_and_dialnorm(FrameType::Dependent, -31, None, None);
+                pending
+                    .dependents
+                    .push(make_71_dependent(dep_info, samples));
+            }
+
+            bridge
+                .dolby
+                .resolve_pending_presentation(&mut bridge.shared, &mut out)
+                .expect("legacy AC-3 + dependent presentation resolves");
+
+            assert_eq!(out.frames.len(), 1);
+            let frame = &out.frames[0];
+            assert_eq!(frame.channel_count, 8, "7.1 merged bed");
+            assert!(
+                (frame.drc_gain - expected_gain).abs() < 1e-6,
+                "mode {mode:?}: expected gain {expected_gain}, got {}",
+                frame.drc_gain
+            );
+            assert_eq!(frame.drc_ramp_duration, expected_ramp, "mode {mode:?}");
+            assert_eq!(
+                frame.dialogue_level,
+                ROption::RSome(-27),
+                "mode {mode:?}: dialnorm must come from legacy AC-3 core, not dependent -31"
+            );
+        }
+
+        // Standalone legacy AC-3 (no dependent attached) also preserves core DRC and dialnorm.
+        let mut bridge = TestBridge::new(false);
+        bridge.dolby.drc_mode = DrcMode::Standard;
+        let mut out = RPushResult {
+            frames: RVec::new(),
+            error_message: RString::new(),
+            did_reset: false,
+        };
+        let mut temp_silence = false;
+        bridge
+            .dolby
+            .process_eac3_access_unit(
+                &mut bridge.shared,
+                &legacy_frame,
+                &mut out,
+                &mut temp_silence,
+            )
+            .expect("standalone legacy AC-3 decodes");
+        bridge
+            .dolby
+            .resolve_pending_presentation(&mut bridge.shared, &mut out)
+            .expect("standalone legacy AC-3 flushes");
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(out.frames[0].channel_count, 6);
+        assert!((out.frames[0].drc_gain - core_std).abs() < 1e-6);
+        assert_eq!(out.frames[0].drc_ramp_duration, samples as u32);
+        assert_eq!(out.frames[0].dialogue_level, ROption::RSome(-27));
+    }
+
+    #[test]
+    fn paired_71_joc_object_frame_applies_core_drc_and_dialnorm_across_modes() {
+        use crate::dolby::DrcMode;
+        use abi_stable::std_types::ROption;
+
+        let samples = 1536usize;
+        let core_std = decode_ac3_dynamic_range_word(0xC0);
+        let core_heavy = decode_ac3_heavy_range_word(0xD0);
+
+        for (mode, expected_gain, expected_ramp) in [
+            (DrcMode::Off, 1.0f32, 0u32),
+            (DrcMode::Standard, core_std, samples as u32),
+            (DrcMode::Heavy, core_heavy, samples as u32),
+        ] {
+            let mut bridge = TestBridge::new(false);
+            bridge.dolby.drc_mode = mode;
+
+            let core_info =
+                info_with_drc_and_dialnorm(FrameType::Independent, -27, Some(0xC0), Some(0xD0));
+            let dep_info = info_with_drc_and_dialnorm(FrameType::Dependent, -31, None, None);
+
+            // Simulate the paired 7.1+JOC path in resolve_eac3_presentation:
+            // dialnorm updated from core_info.unwrap_or(&result.info), and
+            // build_eac3_frame_from_object receives Some(&core_info).
+            let pcm = object_pcm_frame(make_51_core_pcm(samples), vec![vec![0.0; samples]; 11]);
+            let result = ObjectPcmPushResult {
+                frames_seen: 1,
+                info: dep_info,
+                pcm,
+            };
+            update_eac3_dialogue_level(&mut bridge.dolby, Some(&core_info).unwrap_or(&result.info));
+            let decoded = build_eac3_frame_from_object(
+                result,
+                Some(&core_info),
+                0,
+                &mut bridge.dolby,
+                &mut bridge.shared,
+            );
+
+            assert!(
+                (decoded.drc_gain - expected_gain).abs() < 1e-6,
+                "mode {mode:?}: expected gain {expected_gain}, got {}",
+                decoded.drc_gain
+            );
+            assert_eq!(decoded.drc_ramp_duration, expected_ramp, "mode {mode:?}");
+            assert_eq!(decoded.dialogue_level, ROption::RSome(-27), "mode {mode:?}");
+        }
+
+        // Standalone / fallback object path (drc_info = None) uses result.info.
+        let mut bridge = TestBridge::new(false);
+        bridge.dolby.drc_mode = DrcMode::Standard;
+        let dep_info = info_with_drc_and_dialnorm(FrameType::Dependent, -23, Some(0xC0), None);
+        let pcm = object_pcm_frame(make_51_core_pcm(samples), vec![vec![0.0; samples]; 11]);
+        let result = ObjectPcmPushResult {
+            frames_seen: 1,
+            info: dep_info,
+            pcm,
+        };
+        update_eac3_dialogue_level(&mut bridge.dolby, &result.info);
+        let decoded =
+            build_eac3_frame_from_object(result, None, 0, &mut bridge.dolby, &mut bridge.shared);
+        assert!((decoded.drc_gain - core_std).abs() < 1e-6);
+        assert_eq!(decoded.drc_ramp_duration, samples as u32);
+        assert_eq!(decoded.dialogue_level, ROption::RSome(-23));
+    }
+
+    #[test]
+    fn paired_presentation_falls_back_to_dependent_metadata_when_core_info_is_none() {
+        use crate::dolby::DrcMode;
+        use abi_stable::std_types::ROption;
+
+        let samples = 1536usize;
+        let dep_std = decode_ac3_dynamic_range_word(0xC0);
+        let dep_heavy = decode_ac3_heavy_range_word(0xD0);
+
+        for (mode, expected_gain, expected_ramp) in [
+            (DrcMode::Off, 1.0f32, 0u32),
+            (DrcMode::Standard, dep_std, samples as u32),
+            (DrcMode::Heavy, dep_heavy, samples as u32),
+        ] {
+            let mut bridge = TestBridge::new(false);
+            bridge.dolby.drc_mode = mode;
+
+            let dep_info =
+                info_with_drc_and_dialnorm(FrameType::Dependent, -24, Some(0xC0), Some(0xD0));
+            let dependents = vec![make_71_dependent(dep_info, samples)];
+
+            let frame = resolve_eac3_presentation(
+                &mut bridge.dolby,
+                &mut bridge.shared,
+                make_51_core_pcm(samples),
+                None,
+                &dependents,
+            )
+            .expect("presentation with core_info=None falls back to dep_info");
+
+            assert_eq!(frame.channel_count, 8);
+            assert!(
+                (frame.drc_gain - expected_gain).abs() < 1e-6,
+                "mode {mode:?}: expected gain {expected_gain}, got {}",
+                frame.drc_gain
+            );
+            assert_eq!(frame.drc_ramp_duration, expected_ramp, "mode {mode:?}");
+            assert_eq!(frame.dialogue_level, ROption::RSome(-24), "mode {mode:?}");
+        }
     }
 }
 

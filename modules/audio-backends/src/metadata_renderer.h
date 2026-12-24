@@ -87,5 +87,6 @@ private:
     std::uint64_t position_{};
     float oldCoefficient_, newCoefficient_;
     bool finished_{};
+    bool postResetFade_{};
 };
 }
