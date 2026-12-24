@@ -474,17 +474,22 @@ struct SpatialMixer {
     pendingSegmentBoundary = nextPendingSegmentBoundary;
     return true;
   }
+  enum class PrepareResult : uint8_t {
+    Ready,
+    NeedMoreData,
+    InvalidMediaType,
+  };
   // future(i, view) only borrows queued frames while the caller remains their
   // sole consumer. resolve(label,id) returns a prepared current-cycle slot.
   template <class Future, class Resolve, class Fixed,
             class Cleanup = NoopSlotCleanup>
-  bool prepare(const NspFrame &f, uint64_t start, Future future,
-               Resolve resolve, Fixed fixed, Cleanup cleanup = {}) {
+  PrepareResult prepare(const NspFrame &f, uint64_t start, Future future,
+                        Resolve resolve, Fixed fixed, Cleanup cleanup = {}) {
     if (routesValid && mappedStart == start)
-      return true;
+      return PrepareResult::Ready;
     mappingChecks++;
     if (!f.channels || f.channels > maxSignals)
-      return false;
+      return PrepareResult::InvalidMediaType;
     const NspFrame *declaration = &f;
     NspFrame lookahead{};
     bool newSegment = (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0;
@@ -493,16 +498,20 @@ struct SpatialMixer {
     if (!known &&
         (newSegment || pendingSegmentBoundary || channels != f.channels)) {
       bool found = false;
+      bool hitSegmentBoundary = false;
       for (size_t i = 0; future(i, lookahead); i++) {
-        if (lookahead.reserved & NSP_FRAME_FLAG_NEW_SEGMENT)
+        if (lookahead.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) {
+          hitSegmentBoundary = true;
           break;
+        }
         if (lookahead.channels == f.channels && hasCompleteLabels(lookahead)) {
           found = true;
           break;
         }
       }
       if (!found)
-        return false;
+        return hitSegmentBoundary ? PrepareResult::InvalidMediaType
+                                  : PrepareResult::NeedMoreData;
       declaration = &lookahead;
       known = true;
     }
@@ -513,11 +522,11 @@ struct SpatialMixer {
     bool changed = !routesValid || channels != nextChannels || resetSegmentPoses;
     if (known) {
       if (declaration->object_count && !declaration->objects)
-        return false;
+        return PrepareResult::InvalidMediaType;
       for (uint32_t o = 0; o < declaration->object_count; o++) {
         const auto &object = declaration->objects[o];
         if (object.channel >= nextChannels)
-          return false;
+          return PrepareResult::InvalidMediaType;
         nextIds[object.channel] = object.id;
       }
       for (uint32_t ch = 0; ch < nextChannels; ch++) {
@@ -564,12 +573,12 @@ struct SpatialMixer {
         uint32_t id = nextIds[ch];
         if (label == 24 && id == UINT32_MAX) {
           rollback();
-          return false;
+          return PrepareResult::InvalidMediaType;
         }
         auto *s = resolve(label, id);
         if (!s) {
           rollback();
-          return false;
+          return PrepareResult::InvalidMediaType;
         }
         bool isObject = label == 24;
         uint32_t poseId = isObject ? id : (NSP_BED_EVENT_ID_FLAG | ch);
@@ -602,7 +611,7 @@ struct SpatialMixer {
           int idx = pickPoseIndex();
           if (idx < 0) {
             rollback();
-            return false;
+            return PrepareResult::InvalidMediaType;
           }
           savedPoses[savedPoseCount++] = {uint32_t(idx), poses[idx]};
           if (uint32_t(idx) == poseCount)
@@ -676,7 +685,7 @@ struct SpatialMixer {
     }
     mappedStart = start;
     pendingSegmentBoundary = false;
-    return true;
+    return PrepareResult::Ready;
   }
   bool render(const NspFrame &f, uint64_t start, uint32_t &event,
               uint32_t sourceOffset, uint32_t count, uint32_t destination,
