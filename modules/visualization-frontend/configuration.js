@@ -1,4 +1,4 @@
-import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges,EQ_FILTER_TYPES,EQ_MAX_BANDS,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText} from './configuration-model.js';
 import {t,uiReady} from './i18n.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
@@ -145,8 +145,10 @@ function clearFieldError(input){
   }
  }
 }
+function eqFieldInputs(){return Array.from($('fields').querySelectorAll('input')).filter(item=>Boolean(item.dataset?.eqField));}
 function clearFieldErrors(){
  for(const input of Array.from($('fields').querySelectorAll('[data-path]')))clearFieldError(input);
+ for(const input of eqFieldInputs())clearFieldError(input);
 }
 function expandAncestors(node){
  let cur=node?.parentElement;
@@ -174,6 +176,15 @@ function applyValidationError(detail){
   return;
  }
  const targetPath=detail?.field??guide?.field??null;
+ if(Array.isArray(detail?.invalidFields)){
+  for(const extraPath of detail.invalidFields){
+   if(extraPath===targetPath)continue;
+   const extraTarget=findInput(extraPath);
+   if(!extraTarget)continue;
+   extraTarget.setAttribute('aria-invalid','true');
+   if(extraTarget.parentElement?.dataset)extraTarget.parentElement.dataset.invalid='true';
+  }
+ }
  const target=findInput(targetPath);
  if(!target)return;
  target.setAttribute('aria-invalid','true');
@@ -329,9 +340,13 @@ function recordActivatedPreset(name){
 function selectedPreset(){return presets.find(item=>item.name===selectedPresetName)??null;}
 function closeSavePresetInline(){
  const inline=$('savePresetInline');
+ const wasOpen=Boolean(inline&&!inline.hidden);
  if(inline)inline.hidden=true;
  const input=$('presetNameInput');
  if(input)input.value='';
+ const trigger=$('savePresetAs');
+ if(trigger)trigger.setAttribute('aria-expanded','false');
+ if(wasOpen&&trigger&&!$('presetBar')?.hidden&&!trigger.disabled)trigger.focus?.();
 }
 function renderPresetBar(){
  const bar=$('presetBar');
@@ -340,31 +355,39 @@ function renderPresetBar(){
  bar.hidden=false;
  const select=$('presetSelect');
  if(select){
-  select.replaceChildren();
-  if(presets.length===0){
-   const empty=document.createElement('option');
-   empty.value='';
-   empty.disabled=true;
-   empty.textContent=t('config.preset.noneSaved');
-   select.append(empty);
-   select.value='';
-  }else{
-   for(const item of presets){
-    const option=document.createElement('option');
-    option.value=item.name;
-    option.dataset.i18nPreserve='';
-    option.textContent=sessionRunning&&item.liveCompatible===true
+  const nextOptions=presets.length===0
+   ?[{value:'',text:t('config.preset.noneSaved'),disabled:true,preserve:false}]
+   :presets.map(item=>({
+    value:item.name,
+    text:sessionRunning&&item.liveCompatible===true
      ?t('config.preset.optionLive',{name:item.name})
      :sessionRunning&&item.liveCompatible===false
       ?t('config.preset.optionRestart',{name:item.name})
-      :item.name;
+      :item.name,
+    disabled:false,
+    preserve:true
+   }));
+  if(presets.length>0&&!presets.some(item=>item.name===selectedPresetName)){
+   selectedPresetName=presets.find(item=>item.active)?.name??presets[0]?.name??'';
+  }
+  const existingOptions=select.children??[];
+  const optionsChanged=existingOptions.length!==nextOptions.length||nextOptions.some((opt,index)=>{
+   const current=existingOptions[index];
+   return !current||current.value!==opt.value||current.textContent!==opt.text||Boolean(current.disabled)!==opt.disabled;
+  });
+  if(optionsChanged){
+   select.replaceChildren();
+   for(const opt of nextOptions){
+    const option=document.createElement('option');
+    option.value=opt.value;
+    if(opt.disabled)option.disabled=true;
+    if(opt.preserve)option.dataset.i18nPreserve='';
+    option.textContent=opt.text;
     select.append(option);
    }
-   if(!presets.some(item=>item.name===selectedPresetName)){
-    selectedPresetName=presets.find(item=>item.active)?.name??presets[0]?.name??'';
-   }
-   select.value=selectedPresetName;
   }
+  const targetValue=presets.length===0?'':selectedPresetName;
+  if(select.value!==targetValue)select.value=targetValue;
   select.disabled=loading||presetBusy||writeBusy||presets.length===0;
  }
  const busy=loading||presetBusy||writeBusy;
@@ -432,6 +455,7 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
  if(!trimmed){message(t('config.preset.nameRequired'),true);return false;}
  clearFieldErrors();
  presetBusy=true;renderPresetBar();
+ let shouldCloseInline=false;
  try{
   if(rawDirty&&!configOverride)throw Error(t('config.error.applyRawFirst'));
   const config=configOverride??collect();
@@ -446,14 +470,17 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
     throw error;
    }
   }
-  closeSavePresetInline();
+  shouldCloseInline=true;
   await loadPresets(saved.name??trimmed);
   message(t(successKey),false);
   return true;
  }catch(error){
   applyValidationError(error);
   return false;
- }finally{presetBusy=false;renderPresetBar();}
+ }finally{
+  presetBusy=false;renderPresetBar();
+  if(shouldCloseInline)closeSavePresetInline();
+ }
 }
 async function activatePreset(name){
  if(id!=='playback'||!name||loading||presetBusy||writeBusy||!loaded)return;
@@ -1291,7 +1318,7 @@ function renderParametricEq(channelLabels){
   const curEq=working.outputProcessing?.eq??null;
   const bands=getEqBandsForScope(curEq,eqScope,false);
   const curPreamp=eqScope==='Global'?(Number.isFinite(Number(curEq?.preampDb))?Number(curEq.preampDb):0):0;
-  const sr=Number(working.sampleRate)||48000;
+  const sr=DSP_SAMPLE_RATE;
   svg.replaceChildren();
 
   const defs=svgEl('defs');
@@ -1531,9 +1558,15 @@ function renderParametricEq(channelLabels){
    const bindNum=(input,prop)=>{
     input.addEventListener('input',()=>{
      clearFieldError(input);
-     const num=Number(input.value);
-     const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
-     if(target&&input.value.trim()!==''&&Number.isFinite(num))target[prop]=num;
+     const trimmed=input.value.trim();
+     const num=Number(trimmed);
+     if(trimmed===''||!Number.isFinite(num)){
+      input.setAttribute('aria-invalid','true');
+      if(input.parentElement?.dataset)input.parentElement.dataset.invalid='true';
+     }else{
+      const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
+      if(target)target[prop]=num;
+     }
      drawGraph();markDirty();
     });
     input.addEventListener('change',()=>{updateActionButtons();});
@@ -1558,8 +1591,12 @@ function renderParametricEq(channelLabels){
  });
  preampInput.addEventListener('input',()=>{
   clearFieldError(preampInput);
-  const num=Number(preampInput.value);
-  if(preampInput.value.trim()!==''&&Number.isFinite(num)){
+  const trimmed=preampInput.value.trim();
+  const num=Number(trimmed);
+  if(trimmed===''||!Number.isFinite(num)){
+   preampInput.setAttribute('aria-invalid','true');
+   if(preampInput.parentElement?.dataset)preampInput.parentElement.dataset.invalid='true';
+  }else{
    ensureEqState().preampDb=num;
   }
   drawGraph();markDirty();
@@ -1675,7 +1712,42 @@ function updateRoutePreview(){
   routePreview.textContent=t('config.route.incomplete');
  }
 }
-function collect(options){if(!working)throw Error(t('config.error.notLoaded'));const value=structuredClone(working);for(const input of $('fields').querySelectorAll('[data-path]')){if(input.disabled)continue;const path=input.dataset.path;const kind=input.dataset.kind;if(path==='pcmCapture.enabled'&&!input.checked&&!value.pcmCapture)continue;setPath(value,path,kind==='checkbox'?input.checked:(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value));}return id==='playback'?finish(value,options):value;}
+function collect(options){
+ if(!working)throw Error(t('config.error.notLoaded'));
+ const value=structuredClone(working);
+ for(const input of $('fields').querySelectorAll('[data-path]')){
+  if(input.disabled)continue;
+  const path=input.dataset.path;
+  const kind=input.dataset.kind;
+  if(path==='pcmCapture.enabled'&&!input.checked&&!value.pcmCapture)continue;
+  setPath(value,path,kind==='checkbox'?input.checked:(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value));
+ }
+ const eqErrors=[];
+ for(const input of eqFieldInputs()){
+  if(input.disabled)continue;
+  const path=input.dataset.eqField;
+  let parsed;
+  try{
+   parsed=numeric(input.value,false);
+  }catch(error){
+   error.field=path;
+   eqErrors.push(error);
+   continue;
+  }
+  if(path==='outputProcessing.eq.preampDb'&&!value.outputProcessing?.eq){
+   if(parsed===0)continue;
+   value.outputProcessing??={};
+   value.outputProcessing.eq=defaultEqConfig();
+  }
+  setPath(value,path,parsed);
+ }
+ if(eqErrors.length>0){
+  const first=eqErrors[0];
+  first.invalidFields=eqErrors.map(e=>e.field);
+  throw first;
+ }
+ return id==='playback'?finish(value,options):value;
+}
 async function load(next=id){
  if(loading)return;if((dirty||rawDirty)&&!confirm(t('config.confirm.discard')))return;
  tabGeneration++;editGeneration++;writeGeneration++;loading=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
@@ -1775,6 +1847,7 @@ if($('savePresetAs'))$('savePresetAs').onclick=()=>{
  const inline=$('savePresetInline');
  if(!inline)return;
  inline.hidden=false;
+ $('savePresetAs').setAttribute('aria-expanded','true');
  const input=$('presetNameInput');
  if(input){input.value='';input.focus?.();}
 };

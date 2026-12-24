@@ -147,7 +147,8 @@ for(const mutate of [
 }
 console.log('PASS live DSP vs structural configuration change classification');
 
-const {parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS}=await import('./configuration-model.js');
+const {parseEqFilterText,evaluateEqMagnitudeDb,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS}=await import('./configuration-model.js');
+assert.equal(DSP_SAMPLE_RATE,48000);
 assert.deepEqual(EQ_FILTER_TYPES,['PK','LS','HS','LP','HP','NO','AP']);
 assert.equal(EQ_MAX_BANDS,16);
 const rewSample=`
@@ -217,9 +218,13 @@ const parsedOverLimit=parseEqFilterText(overLimitLines);
 assert.equal(parsedOverLimit.bands.length,EQ_MAX_BANDS);
 assert.equal(parsedOverLimit.truncated,2);
 assert.equal(parsedOverLimit.skipped,0);
-const peakMag=evaluateEqMagnitudeDb([{enabled:true,type:'PK',frequencyHz:1000,gainDb:6,q:2}],1000,-3.5,48000);
+const peakMag=evaluateEqMagnitudeDb([{enabled:true,type:'PK',frequencyHz:1000,gainDb:6,q:2}],1000,-3.5,DSP_SAMPLE_RATE);
 assert.ok(Math.abs(peakMag-2.5)<0.05,`Expected +2.5 dB at 1 kHz (+6 dB peak - 3.5 dB preamp), got ${peakMag}`);
-const flatMag=evaluateEqMagnitudeDb([{enabled:false,type:'PK',frequencyHz:1000,gainDb:12,q:2}],1000,0,48000);
+const lp15kDsp=evaluateEqMagnitudeDb([{enabled:true,type:'LP',frequencyHz:15000,gainDb:0,q:0.7}],20000);
+const lp15k96k=evaluateEqMagnitudeDb([{enabled:true,type:'LP',frequencyHz:15000,gainDb:0,q:0.7}],20000,0,96000);
+assert.ok(Math.abs(lp15kDsp-(-16.01))<0.05,`Expected ~-16.01 dB at 20 kHz for 15 kHz LP Q=0.7 at DSP 48 kHz, got ${lp15kDsp}`);
+assert.ok(Math.abs(lp15k96k-(-7.27))<0.05,`Expected ~-7.27 dB at 20 kHz for 15 kHz LP Q=0.7 at 96 kHz, got ${lp15k96k}`);
+const flatMag=evaluateEqMagnitudeDb([{enabled:false,type:'PK',frequencyHz:1000,gainDb:12,q:2}],1000,0,DSP_SAMPLE_RATE);
 assert.ok(Math.abs(flatMag)<1e-6);
 const eqPrepared=prepare({...original,outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[parsedEq.bands[0]],channelBands:{L:[parsedEq.bands[2]]}}}},'playback');
 assert.equal(eqPrepared.outputProcessing.eq.enabled,true);

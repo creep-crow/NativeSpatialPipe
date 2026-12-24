@@ -8,6 +8,7 @@ export const deviceChannels=value=>value.outputBackend==='wasapi'?['L','R']:layo
 export const channelLabels=['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr'];
 export const EQ_FILTER_TYPES=['PK','LS','HS','LP','HP','NO','AP'];
 export const EQ_MAX_BANDS=16;
+export const DSP_SAMPLE_RATE=48000;
 export function defaultEqConfig(){return {enabled:false,preampDb:0,globalBands:[],channelBands:{}};}
 export function normalizeEqBand(band={}){
  return {
@@ -18,7 +19,7 @@ export function normalizeEqBand(band={}){
   q:Number.isFinite(Number(band.q))?Number(band.q):1.41
  };
 }
-export function computeBiquadCoeffs(band,sampleRate=48000){
+export function computeBiquadCoeffs(band,sampleRate=DSP_SAMPLE_RATE){
  const f0=Math.min(23900,Math.max(10,Number(band?.frequencyHz)||1000));
  const q=Math.min(30,Math.max(0.1,Number(band?.q)||1.41));
  const gainDb=Math.min(24,Math.max(-24,Number(band?.gainDb)||0));
@@ -57,7 +58,7 @@ export function computeBiquadCoeffs(band,sampleRate=48000){
  const invA0=1/a0;
  return {b0:b0*invA0,b1:b1*invA0,b2:b2*invA0,a1:a1*invA0,a2:a2*invA0};
 }
-export function evaluateEqMagnitudeDb(bands,freqHz,preampDb=0,sampleRate=48000){
+export function evaluateEqMagnitudeDb(bands,freqHz,preampDb=0,sampleRate=DSP_SAMPLE_RATE){
  const w=(2*Math.PI*freqHz)/sampleRate;
  const cosW=Math.cos(w),sinW=Math.sin(w),cos2W=Math.cos(2*w),sin2W=Math.sin(2*w);
  let totalDb=Number.isFinite(Number(preampDb))?Number(preampDb):0;

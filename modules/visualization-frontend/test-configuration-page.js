@@ -68,6 +68,8 @@ const prior={document:globalThis.document,window:globalThis.window,fetch:globalT
 globalThis.document={getElementById:element,createElement:tag=>new Element(tag),hidden:false};
 // Mirror the real form hierarchy used by configuration.js.
 element('configForm').append(element('fields'));
+element('savePresetInline').hidden=true;
+element('savePresetAs').setAttribute('aria-expanded','false');
 let nextPoll=null,timerSeq=0;
 const activeTimers=new Map();
 globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;
@@ -648,16 +650,84 @@ try{
  assert.equal(element('presetBar').hidden,false);
  assert.equal(element('applyPreset').disabled,true);
  assert.equal(element('abTogglePreset').disabled,true);
+ // Save As disclosure: Cancel, Escape, and Save restore focus and aria-expanded="false" on #savePresetAs.
+ element('savePresetAs').onclick();
+ assert.equal(element('savePresetInline').hidden,false);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
+ assert.equal(focusedElement,element('presetNameInput'));
+ element('cancelSavePreset').onclick();
+ assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('savePresetAs'));
+ // Closing when already hidden does not steal focus.
+ focusedElement=element('applyPreset');
+ element('cancelSavePreset').onclick();
+ assert.equal(focusedElement,element('applyPreset'));
+ // Escape closes the inline form and restores focus and aria-expanded="false".
+ element('savePresetAs').onclick();
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
+ assert.equal(focusedElement,element('presetNameInput'));
+ element('presetNameInput').listeners.keydown({key:'Escape'});
+ assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('savePresetAs'));
+ // Closing while #savePresetAs is disabled skips focus restoration.
+ element('savePresetAs').onclick();
+ element('savePresetAs').disabled=true;
+ focusedElement=element('presetNameInput');
+ element('cancelSavePreset').onclick();
+ assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('presetNameInput'));
+ element('savePresetAs').disabled=false;
  // Save As "Daytime 7.1.4" (input must start empty, never pre-filled with selected preset)
  element('savePresetAs').onclick();
  assert.equal(element('savePresetInline').hidden,false);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
  assert.equal(element('presetNameInput').value,'');
  element('presetNameInput').value='Daytime 7.1.4';
  await element('confirmSavePreset').onclick();
  assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('savePresetAs'));
  assert.equal(presetStore.has('Daytime 7.1.4'),true);
  assert.equal(element('presetSelect').value,'Daytime 7.1.4');
  assert.equal(element('applyPreset').disabled,false);
+ // Unchanged status polls must not rebuild #presetSelect option elements.
+ const presetSelectEl=element('presetSelect');
+ const originalReplaceChildren=presetSelectEl.replaceChildren.bind(presetSelectEl);
+ let presetSelectRebuilds=0;
+ presetSelectEl.replaceChildren=(...args)=>{presetSelectRebuilds++;return originalReplaceChildren(...args);};
+ const optionsBeforePoll=presetSelectEl.children.slice();
+ await nextPoll();
+ assert.equal(presetSelectRebuilds,0,'Unchanged poll must not call replaceChildren() on #presetSelect');
+ assert.equal(presetSelectEl.children.length,optionsBeforePoll.length);
+ for(let i=0;i<optionsBeforePoll.length;i++)assert.equal(presetSelectEl.children[i],optionsBeforePoll[i]);
+ // Session state transitions must refresh #presetSelect option labels.
+ sessionState='stopped';
+ await nextPoll();
+ assert.ok(presetSelectRebuilds>0,'Session stop must refresh #presetSelect option labels');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4');
+ presetSelectRebuilds=0;
+ await nextPoll();
+ assert.equal(presetSelectRebuilds,0,'Unchanged stopped poll must not rebuild #presetSelect');
+ sessionState='running';
+ await nextPoll();
+ assert.ok(presetSelectRebuilds>0,'Session start must refresh #presetSelect option labels');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+ // Language switches must refresh #presetSelect option labels without breaking poll stability.
+ presetSelectRebuilds=0;
+ setLanguage('zh');
+ await nextPoll();
+ assert.ok(presetSelectRebuilds>0,'Language change must refresh #presetSelect option labels');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4（实时 DSP · 0 丢帧）');
+ presetSelectRebuilds=0;
+ await nextPoll();
+ assert.equal(presetSelectRebuilds,0,'Unchanged zh poll must not rebuild #presetSelect');
+ setLanguage('en');
+ await nextPoll();
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+ presetSelectEl.replaceChildren=originalReplaceChildren;
  // Opening Save As again while "Daytime 7.1.4" is selected must still start empty.
  element('savePresetAs').onclick();
  assert.equal(element('presetNameInput').value,'');
@@ -808,10 +878,12 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'pending');
  assert.equal(activeTimers.size,1,'Consecutive pending activations must not spawn additional polling chains');
  presetActivateMode='applied';
- // Overwrite selected preset updates stored config.
+ // Overwrite selected preset updates stored config without stealing focus when inline form is closed.
+ focusedElement=element('overwritePreset');
  input('master').value='0.6';input('master').listeners.input();
  await element('overwritePreset').onclick();
  assert.equal(presetStore.get('Late-Night Limiter').config.master,0.6);
+ assert.equal(focusedElement,element('overwritePreset'));
  // Duplicate/case-only Import must require explicit overwrite confirmation.
  globalThis.confirm=()=>false;
  element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.33})}];
@@ -1087,6 +1159,68 @@ try{
  await eqImport().listeners.change();
  assert.equal(element('result').dataset.error,'false');
  assert.ok(element('result').textContent.includes('1 skipped')&&element('result').textContent.includes('2 truncated'),`Expected skipped and truncated counts in result: ${element('result').textContent}`);
+ // Regression: blank EQ numeric fields must show invalid state and prevent Save and Save & Apply Live instead of silently submitting stale values.
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5}],channelBands:{}}}
+ };
+ currentRevision='eq-blank-validation-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ eqScopeBtn('Global').listeners.click();
+ const blankEqFreqInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
+ assert.equal(blankEqFreqInputs[0].value,'63');
+ assert.equal(eqPreamp().value,'-3.5');
+ blankEqFreqInputs[0].value='';blankEqFreqInputs[0].listeners.input();
+ eqPreamp().value='';eqPreamp().listeners.input();
+ assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],'true','Cleared EQ frequency input shows aria-invalid');
+ assert.equal(eqPreamp().attrs['aria-invalid'],'true','Cleared EQ preamp input shows aria-invalid');
+ const savesBeforeBlank=saves;
+ const liveAppliesBeforeBlank=liveApplies;
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(saves,savesBeforeBlank,'Save is prevented when EQ numeric fields are blank');
+ assert.equal(element('result').dataset.error,'true','Save reports validation error for blank EQ numeric fields');
+ assert.equal(eqPreamp().attrs['aria-invalid'],'true','Preamp remains aria-invalid after rejected Save');
+ assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],'true','Band frequency remains aria-invalid after rejected Save');
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeBlank,'Save & Apply Live is prevented when EQ numeric fields are blank');
+ assert.equal(element('result').dataset.error,'true','Save & Apply Live reports validation error for blank EQ numeric fields');
+ assert.equal(playback.outputProcessing.eq.preampDb,-3.5);
+ assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,63);
+ // Restoring valid numbers clears invalid state and allows Save & Apply Live.
+ eqPreamp().value='-2.0';eqPreamp().listeners.input();
+ blankEqFreqInputs[0].value='80';blankEqFreqInputs[0].listeners.input();
+ assert.equal(eqPreamp().attrs['aria-invalid'],undefined);
+ assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],undefined);
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeBlank+1,'Save & Apply Live succeeds after restoring valid EQ numbers');
+ assert.equal(playback.outputProcessing.eq.preampDb,-2.0);
+ assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,80);
+ // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, y=212.0, not -7.27 dB / y~161.5).
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:96000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{eq:{enabled:true,preampDb:0,globalBands:[{enabled:true,type:'LP',frequencyHz:15000,gainDb:0,q:0.7}],channelBands:{}}}
+ };
+ currentRevision='eq-96k-dsp-rate-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ const eqSvg=element('fields').querySelector('svg');
+ assert.ok(eqSvg,'EQ SVG graph renders for 96 kHz ASIO device');
+ const curvePath=eqSvg.querySelectorAll('path').find(p=>p.attrs.fill==='none');
+ assert.ok(curvePath,'EQ composite curve path renders');
+ const curveSegments=curvePath.attrs.d.trim().split(/\s+/);
+ const lastCoord=curveSegments[curveSegments.length-1];
+ const [lastX,lastY]=lastCoord.split(',').map(Number);
+ assert.equal(lastX,900,'Last curve point is at 20 kHz right edge (x=900)');
+ assert.equal(lastY,212,'20 kHz magnitude for 15 kHz LP Q=0.7 on 96 kHz ASIO device plots at 48 kHz DSP rate (-16.01 dB clamped to y=212, not 96 kHz y~161.5)');
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 

@@ -748,7 +748,6 @@ const en = Object.freeze({
   // DSP preset switcher
   'config.preset.barAria': 'DSP preset switcher',
   'config.preset.activeLabel': 'Active Preset',
-  'config.preset.selectAria': 'Select DSP preset',
   'config.preset.apply': 'Apply Preset',
   'config.preset.saveNextSession': 'Save for Next Session',
   'config.preset.abToggle': 'A/B Toggle',
@@ -1533,7 +1532,6 @@ const zh = Object.freeze({
   // DSP preset switcher
   'config.preset.barAria': 'DSP 预设切换',
   'config.preset.activeLabel': '当前预设',
-  'config.preset.selectAria': '选择 DSP 预设',
   'config.preset.apply': '应用预设',
   'config.preset.saveNextSession': '保存供下次会话',
   'config.preset.abToggle': 'A/B 切换',
