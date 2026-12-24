@@ -51,18 +51,13 @@ def main():
         "modules/audio-backends/src/sinc_resampler.cpp",
     ]
     libraries = ["-lole32", "-ladvapi32", "-luser32", "-luuid", "-lavrt", "-lwinmm"]
-    # asio-legacy executes ~10.2M HighQualitySinc frames across its 24-cell
+    # asio-runtime executes ~10.2M HighQualitySinc frames across its 24-cell
     # starvation matrix, stall-reset, spectral, and clock-gating tests (~42s
     # pure compute on fast x86_64, longer on 2-vCPU CI runners); its internal
     # concurrency waits enforce 5s deadlines so deadlocks fail fast.
-    for name, source, adapter, run_timeout in (
-        ("asio-device", "modules/audio-backends/tests/asio_device_tests.cpp", [], 30),
-        (
-            "asio-legacy",
-            "modules/audio-backends/tests/asio_runtime_tests.cpp",
-            ["modules/audio-backends/src/asio_layout_adapter.cpp"],
-            180,
-        ),
+    for name, source, run_timeout in (
+        ("asio-device", "modules/audio-backends/tests/asio_device_tests.cpp", 30),
+        ("asio-runtime", "modules/audio-backends/tests/asio_runtime_tests.cpp", 180),
     ):
         executable = output / (name + ".exe")
         subprocess.run(
@@ -71,7 +66,6 @@ def main():
                 *flags,
                 source,
                 *device,
-                *adapter,
                 *libraries,
                 "-o",
                 str(executable),
@@ -83,8 +77,8 @@ def main():
         subprocess.run(
             [str(executable)], cwd=ROOT, env=env, check=True, timeout=run_timeout
         )
-    # Check extracted real-driver/ABI and legacy adapter compatibility without
-    # linking or starting a capture host, renderer or device.
+    # Check extracted real-driver/ABI compatibility without linking or starting
+    # a capture host, renderer or device.
     production = [flag for flag in flags if flag != "-DSPATIAL_AUDIO_ASIO_TESTING"]
     subprocess.run(
         [
@@ -93,7 +87,6 @@ def main():
             "-DNSP_ASIO_STATIC",
             "-fsyntax-only",
             "modules/audio-backends/src/asio_backend.cpp",
-            "modules/audio-backends/src/asio_layout_adapter.cpp",
             "modules/audio-backends/src/asio_output_c.cpp",
         ],
         cwd=ROOT,

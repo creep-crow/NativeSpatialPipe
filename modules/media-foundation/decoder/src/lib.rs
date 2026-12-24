@@ -16,6 +16,7 @@ pub const DIALOGUE_LEVEL_NONE: i32 = i32::MIN;
 pub const DRC_MODE_OFF: u32 = 0;
 pub const DRC_MODE_STANDARD: u32 = 1;
 pub const DRC_MODE_HEAVY: u32 = 2;
+pub const LOUDNESS_FLAG_DRC_HOLD: u32 = 1;
 
 fn drc_mode_str(mode: u32) -> Option<&'static str> {
     match mode {
@@ -59,6 +60,13 @@ pub struct View {
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrcEvent {
+    pub sample_pos: u64,
+    pub gain: f32,
+    pub ramp: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameLoudness {
     pub drc_gain: f32,
     pub drc_ramp_duration: u32,
@@ -69,6 +77,7 @@ pub struct Frame {
     data: RDecodedFrame,
     objects: Vec<Object>,
     events: Vec<Event>,
+    drc_events: Vec<DrcEvent>,
     pts: i64,
     start: u64,
 }
@@ -100,7 +109,11 @@ impl Frame {
                 ROption::RSome(level) => i32::from(level),
                 ROption::RNone => DIALOGUE_LEVEL_NONE,
             },
-            reserved: 0,
+            reserved: if self.data.drc_hold {
+                LOUDNESS_FLAG_DRC_HOLD
+            } else {
+                0
+            },
         }
     }
 }
@@ -229,6 +242,16 @@ impl Decoder {
                 })
                 .map(|(&id, &channel)| Object { id, channel })
                 .collect();
+            let mut drc_events: Vec<DrcEvent> = f
+                .drc_events
+                .iter()
+                .map(|e| DrcEvent {
+                    sample_pos: start + u64::from(e.sample_offset.min(f.sample_count)),
+                    gain: e.gain,
+                    ramp: e.ramp_duration,
+                })
+                .collect();
+            drc_events.sort_by_key(|e| e.sample_pos);
             let frame_pts = self.anchor.unwrap_or(0)
                 + ((self.cursor as u128 * 10_000_000) / self.rate as u128) as i64;
             self.cursor = end;
@@ -236,6 +259,7 @@ impl Decoder {
                 data: f,
                 objects,
                 events,
+                drc_events,
                 pts: frame_pts,
                 start,
             });
@@ -402,6 +426,36 @@ pub unsafe extern "C" fn nsp_decoder_front_loudness(
     .unwrap_or(-1)
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_decoder_front_drc_events(
+    p: *const Decoder,
+    out_events: *mut *const DrcEvent,
+    out_count: *mut u32,
+) -> i32 {
+    if p.is_null() || out_events.is_null() || out_count.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let d = unsafe { &*p };
+        let Some(f) = d.queue.front() else {
+            unsafe {
+                out_events.write(ptr::null());
+                out_count.write(0);
+            }
+            return 0;
+        };
+        unsafe {
+            out_events.write(if f.drc_events.is_empty() {
+                ptr::null()
+            } else {
+                f.drc_events.as_ptr()
+            });
+            out_count.write(f.drc_events.len() as u32);
+        }
+        1
+    }))
+    .unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_decoder_pop(p: *mut Decoder) -> i32 {
     if p.is_null() {
         return -1;
@@ -458,6 +512,29 @@ pub unsafe extern "C" fn nsp_frame_loudness(p: *const Frame, out: *mut FrameLoud
     .unwrap_or(-1)
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_frame_drc_events(
+    p: *const Frame,
+    out_events: *mut *const DrcEvent,
+    out_count: *mut u32,
+) -> i32 {
+    if p.is_null() || out_events.is_null() || out_count.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let f = unsafe { &*p };
+        unsafe {
+            out_events.write(if f.drc_events.is_empty() {
+                ptr::null()
+            } else {
+                f.drc_events.as_ptr()
+            });
+            out_count.write(f.drc_events.len() as u32);
+        }
+        1
+    }))
+    .unwrap_or(-1)
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_frame_start(p: *const Frame) -> u64 {
     if p.is_null() { 0 } else { unsafe { &*p }.start }
 }
@@ -485,7 +562,7 @@ pub unsafe extern "C" fn nsp_decoder_error(
 mod tests {
     use super::*;
     use abi_stable::std_types::RVec;
-    use bridge_api::{RChannelGain, REvent, RMetadataFrame, RObjectChannel};
+    use bridge_api::{RChannelGain, RDrcEvent, REvent, RMetadataFrame, RObjectChannel};
 
     fn synthetic_frame(
         channels: u32,
@@ -514,6 +591,8 @@ mod tests {
             metadata,
             drc_gain,
             drc_ramp_duration,
+            drc_events: RVec::new(),
+            drc_hold: false,
             dialogue_level,
             is_new_segment: false,
         }
@@ -686,6 +765,8 @@ mod tests {
             metadata,
             drc_gain: 1.0,
             drc_ramp_duration: 0,
+            drc_events: RVec::new(),
+            drc_hold: false,
             dialogue_level: ROption::RNone,
             is_new_segment,
         }
@@ -1085,6 +1166,8 @@ mod tests {
                 metadata,
                 drc_gain: 1.0,
                 drc_ramp_duration: 0,
+                drc_events: RVec::new(),
+                drc_hold: false,
                 dialogue_level: ROption::RNone,
                 is_new_segment: false,
             }
@@ -1325,5 +1408,87 @@ mod tests {
                 nsp_decoder_destroy(p);
             }
         }
+    }
+
+    #[test]
+    fn drc_events_and_hold_flag_cross_ffi_with_absolute_sample_positions() {
+        assert_eq!(std::mem::size_of::<DrcEvent>(), 16);
+        let p = nsp_decoder_create(1);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(0);
+
+        // Frame 0: 1536-sample E-AC-3 frame with 6 per-block DRC events.
+        let mut block_events = RVec::new();
+        for blk in 0..6u32 {
+            block_events.push(RDrcEvent {
+                sample_offset: blk * 256,
+                gain: 0.25 + 0.125 * blk as f32,
+                ramp_duration: 256,
+            });
+        }
+        let mut f0 = synthetic_frame(2, 1536, RVec::new(), 0.875, 256, ROption::RSome(-24));
+        f0.drc_events = block_events;
+
+        // Frame 1: 40-sample TrueHD hold frame.
+        let mut f1 = synthetic_frame(2, 40, RVec::new(), 0.5, 0, ROption::RSome(-27));
+        f1.drc_hold = true;
+
+        assert_eq!(d.ingest_frames([f0, f1]), 0);
+
+        // Inspect Frame 0 via front and owned APIs.
+        let mut ptr_front: *const DrcEvent = ptr::null();
+        let mut count_front: u32 = 0;
+        assert_eq!(
+            unsafe { nsp_decoder_front_drc_events(p, &mut ptr_front, &mut count_front) },
+            1
+        );
+        assert_eq!(count_front, 6);
+        assert!(!ptr_front.is_null());
+        let evs0 = unsafe { std::slice::from_raw_parts(ptr_front, count_front as usize) };
+        for (blk, ev) in evs0.iter().enumerate() {
+            assert_eq!(ev.sample_pos, (blk as u64) * 256);
+            assert!((ev.gain - (0.25 + 0.125 * blk as f32)).abs() < 1e-6);
+            assert_eq!(ev.ramp, 256);
+        }
+
+        let owned0 = unsafe { nsp_decoder_take(p) };
+        assert!(!owned0.is_null());
+        let mut ptr_owned: *const DrcEvent = ptr::null();
+        let mut count_owned: u32 = 0;
+        assert_eq!(
+            unsafe { nsp_frame_drc_events(owned0, &mut ptr_owned, &mut count_owned) },
+            1
+        );
+        assert_eq!(count_owned, 6);
+        let mut loud0 = unsafe { std::mem::zeroed::<FrameLoudness>() };
+        assert_eq!(unsafe { nsp_frame_loudness(owned0, &mut loud0) }, 1);
+        assert_eq!(loud0.reserved, 0);
+        assert_eq!(loud0.dialogue_level, -24);
+        unsafe { nsp_frame_release(owned0) };
+
+        // Inspect Frame 1 (hold frame): empty drc_events, LOUDNESS_FLAG_DRC_HOLD set.
+        let mut loud1 = unsafe { std::mem::zeroed::<FrameLoudness>() };
+        assert_eq!(unsafe { nsp_decoder_front_loudness(p, &mut loud1) }, 1);
+        assert_eq!(loud1.reserved, LOUDNESS_FLAG_DRC_HOLD);
+        assert_eq!(loud1.dialogue_level, -27);
+        assert_eq!(
+            unsafe { nsp_decoder_front_drc_events(p, &mut ptr_front, &mut count_front) },
+            1
+        );
+        assert_eq!(count_front, 0);
+        assert!(ptr_front.is_null());
+
+        // Null pointer guards.
+        assert_eq!(
+            unsafe { nsp_decoder_front_drc_events(ptr::null(), &mut ptr_front, &mut count_front) },
+            -1
+        );
+        assert_eq!(
+            unsafe { nsp_frame_drc_events(ptr::null(), &mut ptr_owned, &mut count_owned) },
+            -1
+        );
+
+        unsafe { nsp_decoder_destroy(p) };
     }
 }

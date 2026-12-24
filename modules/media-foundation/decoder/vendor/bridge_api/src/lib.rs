@@ -322,6 +322,19 @@ pub struct RMetadataFrame {
 /// layout involved.
 pub const I32_PCM_FULL_SCALE: i32 = 1 << 23;
 
+/// Timestamped sub-frame Dynamic Range Control ramp trigger relative to the
+/// start of its [`RDecodedFrame`].
+#[repr(C)]
+#[derive(StableAbi, Clone, Copy, Debug, PartialEq)]
+pub struct RDrcEvent {
+    /// Sample offset from the start of the decoded frame (`0..sample_count`).
+    pub sample_offset: u32,
+    /// Target DRC gain (linear, 1.0 = 0 dB).
+    pub gain: f32,
+    /// Ramp duration in samples.
+    pub ramp_duration: u32,
+}
+
 /// A fully decoded audio frame: interleaved PCM + metadata.
 #[repr(C)]
 #[derive(StableAbi)]
@@ -340,6 +353,10 @@ pub struct RDecodedFrame {
     pub drc_gain: f32,
     /// DRC ramp duration in samples.
     pub drc_ramp_duration: u32,
+    /// Timestamped sub-frame DRC ramp triggers (empty on hold frames or DRC Off).
+    pub drc_events: RVec<RDrcEvent>,
+    /// True when this frame holds the active DRC ramp rather than starting a new one.
+    pub drc_hold: bool,
     /// Dialogue normalisation level in dBFS (updated from major sync).
     pub dialogue_level: ROption<i8>,
     /// True when the stream format changed mid-stream (new segment boundary).
