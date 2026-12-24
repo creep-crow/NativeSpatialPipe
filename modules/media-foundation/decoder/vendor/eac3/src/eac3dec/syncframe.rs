@@ -871,6 +871,7 @@ impl AuxDataDecodeState {
 
 #[derive(Debug, Default)]
 pub(crate) struct CoreDecodeState {
+    channel_mode: Option<u8>,
     fullband_channels: usize,
     lfe_on: bool,
     sample_rate_index: Option<usize>,
@@ -884,6 +885,7 @@ pub(crate) struct CoreDecodeState {
 
 impl CoreDecodeState {
     pub(crate) fn reset(&mut self) {
+        self.channel_mode = None;
         self.fullband_channels = 0;
         self.lfe_on = false;
         self.sample_rate_index = None;
@@ -911,12 +913,20 @@ impl CoreDecodeState {
             .unwrap_or(&[])
     }
 
-    fn reconfigure(&mut self, fullband_channels: usize, lfe_on: bool, sample_rate_index: usize) {
-        let needs_reset = self.sample_rate_index != Some(sample_rate_index)
+    fn reconfigure(
+        &mut self,
+        channel_mode: u8,
+        fullband_channels: usize,
+        lfe_on: bool,
+        sample_rate_index: usize,
+    ) {
+        let needs_reset = self.channel_mode != Some(channel_mode)
+            || self.sample_rate_index != Some(sample_rate_index)
             || self.fullband_channels != fullband_channels
             || self.lfe_on != lfe_on
             || self.block_syntax.is_none();
         if needs_reset {
+            self.channel_mode = Some(channel_mode);
             self.fullband_channels = fullband_channels;
             self.lfe_on = lfe_on;
             self.sample_rate_index = Some(sample_rate_index);
@@ -2907,6 +2917,7 @@ fn read_rematrixing(
     state: &mut BlockSyntaxState,
 ) -> Result<(), ParseError> {
     if channel_mode != 2 {
+        state.num_rematrixing_bands = 0;
         return Ok(());
     }
     let strategy = (is_eac3 && block == 0) || reader.read_bit().ok_or(ParseError::ShortPacket)?;
@@ -3551,6 +3562,7 @@ fn decode_core_pcm_frame_with_state_into(
     );
     prepare_lfe_channel_storage(&mut pcm.lfe_channel, info.lfe_on, frame_samples);
     state.reconfigure(
+        info.channel_mode,
         info.fullband_channels as usize,
         info.lfe_on,
         sample_rate_index,
@@ -3865,6 +3877,7 @@ fn decode_block_core_pcm(
         reader,
         block,
         block_offset,
+        info.channel_mode,
         info.lfe_on,
         audio_frame,
         state,
@@ -3884,6 +3897,7 @@ fn decode_block_pcm_mantissas(
     reader: &mut BitReader<'_>,
     block: usize,
     block_offset: usize,
+    channel_mode: u8,
     lfe_on: bool,
     audio_frame: &AudioFrameInfo,
     state: &mut BlockSyntaxState,
@@ -3901,6 +3915,7 @@ fn decode_block_pcm_mantissas(
         reader,
         block,
         block_offset,
+        channel_mode,
         lfe_on,
         audio_frame,
         state,
@@ -3916,10 +3931,12 @@ fn decode_block_pcm_mantissas(
     decoded
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_block_pcm_mantissas_into(
     reader: &mut BitReader<'_>,
     block: usize,
     block_offset: usize,
+    channel_mode: u8,
     lfe_on: bool,
     audio_frame: &AudioFrameInfo,
     state: &mut BlockSyntaxState,
@@ -3951,11 +3968,11 @@ fn decode_block_pcm_mantissas_into(
     };
 
     // Stereo rematrixing mixes the two channels' coefficients before the IMDCT,
-    // so in 2/0 mode (exactly two fullband channels) the per-channel transforms
-    // are deferred: decode both channels' coeffs into their own buffer,
-    // rematrix, then IMDCT. Other modes IMDCT each channel immediately, all
-    // from the first buffer.
-    let stereo = allocation.channel_end_mantissas().len() == 2;
+    // so in 2/0 mode (acmod == 2, two fullband channels) the per-channel
+    // transforms are deferred: decode both channels' coeffs into their own
+    // buffer, rematrix, then IMDCT. Other modes (including 1+1 dual mono,
+    // acmod == 0) IMDCT each channel immediately, all from the first buffer.
+    let stereo = channel_mode == 2 && allocation.channel_end_mantissas().len() == 2;
 
     for (channel, &end_mantissa) in allocation.channel_end_mantissas().iter().enumerate() {
         if end_mantissa > 256 {
@@ -5198,5 +5215,259 @@ mod tests {
         )
         .expect_err("empty coupling range must be rejected");
         assert!(matches!(err, ParseError::InvalidHeader("cpl-band-range")));
+    }
+
+    #[test]
+    fn read_rematrixing_clears_bands_outside_stereo_and_preserves_stereo_reuse() {
+        let audio_frame = single_block_audio_frame(2, false);
+        let mut state = BlockSyntaxState::new(2, false, 0);
+
+        // E-AC-3 block 0 in 2/0 stereo reads 4 rematrixing flags unconditionally.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0b1011, 4);
+        let bytes = bits_to_bytes(&bits, 1);
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_rematrixing(&mut reader, 0, 2, true, &audio_frame, &mut state)
+            .expect("2/0 stereo block 0 rematrixing should parse");
+        assert_eq!(state.num_rematrixing_bands, 4);
+        assert_eq!(state.rematrixing_flags, [true, false, true, true]);
+        assert_eq!(reader.position(), 4);
+
+        // Subsequent 2/0 block with strategy=0 reuses prior bands and flags.
+        let reuse_bytes = [0u8; 1];
+        let mut reader = super::BitReader::new(&reuse_bytes);
+        super::read_rematrixing(&mut reader, 1, 2, true, &audio_frame, &mut state)
+            .expect("2/0 stereo block 1 reuse should parse");
+        assert_eq!(state.num_rematrixing_bands, 4);
+        assert_eq!(state.rematrixing_flags, [true, false, true, true]);
+        assert_eq!(reader.position(), 1);
+
+        // Transitioning to 1+1 dual-mono (acmod == 0) must clear stale bands without reading bits.
+        let mut reader = super::BitReader::new(&reuse_bytes);
+        super::read_rematrixing(&mut reader, 0, 0, true, &audio_frame, &mut state)
+            .expect("1+1 dual-mono rematrixing should clear bands");
+        assert_eq!(state.num_rematrixing_bands, 0);
+        assert_eq!(reader.position(), 0);
+
+        // Legacy AC-3 non-stereo mode must also clear stale bands without reading bits.
+        state.num_rematrixing_bands = 4;
+        let mut reader = super::BitReader::new(&reuse_bytes);
+        super::read_rematrixing(&mut reader, 0, 0, false, &audio_frame, &mut state)
+            .expect("legacy AC-3 1+1 rematrixing should clear bands");
+        assert_eq!(state.num_rematrixing_bands, 0);
+        assert_eq!(reader.position(), 0);
+    }
+
+    #[test]
+    fn core_decode_state_reconfigure_resets_on_channel_mode_change() {
+        let mut core = CoreDecodeState::default();
+        core.reconfigure(2, 2, false, 0);
+        {
+            let syntax = core
+                .block_syntax
+                .as_mut()
+                .expect("block_syntax initialized");
+            syntax.num_rematrixing_bands = 4;
+            syntax.rematrixing_flags = [true; 4];
+        }
+
+        // Same channel_mode, channel count, LFE, and sample rate preserves state.
+        core.reconfigure(2, 2, false, 0);
+        assert_eq!(
+            core.block_syntax
+                .as_ref()
+                .expect("block_syntax preserved")
+                .num_rematrixing_bands,
+            4
+        );
+
+        // Same fullband channel count (2) but channel_mode 2 (2/0) -> 0 (1+1) must reset.
+        core.reconfigure(0, 2, false, 0);
+        let syntax = core.block_syntax.as_ref().expect("block_syntax reset");
+        assert_eq!(syntax.num_rematrixing_bands, 0);
+        assert_eq!(syntax.rematrixing_flags, [false; 4]);
+        assert_eq!(core.channel_mode, Some(0));
+
+        // Other same-channel-count transitions (3/0 -> 2/1 and 3/1 -> 2/2) also reset.
+        core.reconfigure(3, 3, false, 0);
+        core.block_syntax.as_mut().unwrap().num_rematrixing_bands = 2;
+        core.reconfigure(4, 3, false, 0);
+        assert_eq!(core.block_syntax.as_ref().unwrap().num_rematrixing_bands, 0);
+
+        core.reconfigure(5, 4, false, 0);
+        core.block_syntax.as_mut().unwrap().num_rematrixing_bands = 3;
+        core.reconfigure(6, 4, false, 0);
+        assert_eq!(core.block_syntax.as_ref().unwrap().num_rematrixing_bands, 0);
+
+        core.reset();
+        assert_eq!(core.channel_mode, None);
+    }
+
+    /// Build a minimal, valid 1-block 2-channel E-AC-3 independent syncframe
+    /// (acmod 2 = 2/0 stereo or acmod 0 = 1+1 dual-mono) with optional active
+    /// Ch0 spectral energy in the rematrixing range and completely silent Ch1.
+    fn build_two_channel_eac3_frame(
+        channel_mode: u8,
+        rematrix_flags: [bool; 4],
+        ch0_active: bool,
+    ) -> Vec<u8> {
+        const FRAME_SIZE: usize = 256;
+        let mut bits = Vec::new();
+        let frmsiz = ((FRAME_SIZE / 2) - 1) as u32;
+        let volume_programs = if channel_mode == 0 { 2 } else { 1 };
+
+        // Syncframe header
+        push_bits(&mut bits, 0x0B77, 16); // syncword
+        push_bits(&mut bits, 0, 2); // strmtyp = Independent
+        push_bits(&mut bits, 0, 3); // substreamid = 0
+        push_bits(&mut bits, frmsiz, 11);
+        push_bits(&mut bits, 0, 2); // fscod = 48 kHz
+        push_bits(&mut bits, 0, 2); // numblkscod = 0 (1 block)
+        push_bits(&mut bits, channel_mode as u32, 3); // acmod
+        push_bits(&mut bits, 0, 1); // lfeon = false
+        push_bits(&mut bits, 16, 5); // bsid = 16 (E-AC-3)
+        for _ in 0..volume_programs {
+            push_bits(&mut bits, 31, 5); // dialnorm = -31 dB
+            push_bits(&mut bits, 0, 1); // compre = false
+        }
+        push_bits(&mut bits, 0, 1); // mixmdate = false
+        push_bits(&mut bits, 0, 1); // infomdate = false
+        push_bits(&mut bits, 0, 1); // convsync (present when Independent && num_blocks != 6)
+        push_bits(&mut bits, 0, 1); // addbsie = false
+
+        // Audio frame header (num_blocks == 1 -> embedded exponent strategies, no AHT)
+        push_bits(&mut bits, 2, 2); // snroffststr = 2 (block-level per-channel SNR offset)
+        push_bits(&mut bits, 0, 1); // transproce = false
+        push_bits(&mut bits, 0, 1); // blkswe = false
+        push_bits(&mut bits, 0, 1); // dithflag = false
+        push_bits(&mut bits, 0, 1); // bamode = false
+        push_bits(&mut bits, 0, 1); // frmfgaincode = false
+        push_bits(&mut bits, 0, 1); // dbaflde = false
+        push_bits(&mut bits, 0, 1); // skipflde = false
+        push_bits(&mut bits, 0, 1); // spxattene = false
+        if channel_mode > 1 {
+            push_bits(&mut bits, 0, 1); // cplinu[0] = false
+        }
+        // Embedded exponent strategies for block 0: D45 (3) for both channels
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 0, 1); // convexpstre = false
+
+        // Audio block 0
+        for _ in 0..volume_programs {
+            push_bits(&mut bits, 0, 1); // dynrnge = false
+        }
+        push_bits(&mut bits, 0, 1); // spxinu = false (block 0 implies spxstre)
+        if channel_mode == 2 {
+            // E-AC-3 block 0 always transmits 4 rematrixing flags when not coupled/SPX
+            for flag in rematrix_flags {
+                push_bits(&mut bits, u32::from(flag), 1);
+            }
+        }
+
+        // Exponents: chbwcod for all channels first (0 -> end_mantissa = 73,
+        // covering rematrixing bins 13..73), followed by per-channel exponents.
+        push_bits(&mut bits, 0, 6); // chbwcod[0] = 0
+        push_bits(&mut bits, 0, 6); // chbwcod[1] = 0
+        let groups =
+            super::grouped_exponent_count(73, ExpStrategy::D45).expect("D45 exponent groups");
+        // Ch0
+        if ch0_active {
+            push_bits(&mut bits, 0, 4); // absexp = 0 (strongest level)
+            for _ in 0..groups {
+                push_bits(&mut bits, 62, 7); // deltas (0, 0, 0) -> all exponents stay 0
+            }
+        } else {
+            push_bits(&mut bits, 15, 4); // absexp = 15 (minimum level)
+            for _ in 0..groups {
+                push_bits(&mut bits, 124, 7); // deltas (+2, +2, +2) -> saturate at 24
+            }
+        }
+        push_bits(&mut bits, 0, 2); // gainrng[0]
+
+        // Ch1: always silent (zero BAP via csnroffst=0, fsnroffst[1]=0)
+        push_bits(&mut bits, 15, 4); // absexp = 15
+        for _ in 0..groups {
+            push_bits(&mut bits, 124, 7); // deltas (+2, +2, +2) -> saturate at 24
+        }
+        push_bits(&mut bits, 0, 2); // gainrng[1]
+
+        // Block-level SNR offsets (snroffststr == 2)
+        push_bits(&mut bits, 1, 1); // snroffste = true
+        push_bits(&mut bits, 15, 6); // csnroffst = 15 -> Ch0 (fsnr=15) active, Ch1 (fsnr=0) zero BAP
+        push_bits(&mut bits, if ch0_active { 15 } else { 0 }, 4); // fsnroffst[0]
+        push_bits(&mut bits, 0, 4); // fsnroffst[1]
+
+        // Independent frame convsnroffste = false
+        push_bits(&mut bits, 0, 1);
+
+        // Fill remaining mantissa bits with a deterministic non-zero pattern so active
+        // Ch0 bins decode to a strong non-zero waveform while zero-BAP Ch1 stays silent.
+        let mut bytes = bits_to_bytes(&bits, FRAME_SIZE);
+        let mantissa_byte_start = bits.len().div_ceil(8);
+        for (idx, byte) in bytes[mantissa_byte_start..FRAME_SIZE.saturating_sub(2)]
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = if idx % 2 == 0 { 0x5A } else { 0x3C };
+        }
+        bytes
+    }
+
+    #[test]
+    fn persistent_pcm_decoder_isolates_dual_mono_channels_after_stereo_rematrixing() {
+        let stereo_frame = build_two_channel_eac3_frame(2, [true; 4], true);
+        let dual_mono_frame = build_two_channel_eac3_frame(0, [false; 4], true);
+
+        // First confirm that normal 2/0 stereo rematrixing still mixes Ch0 into Ch1
+        // (L' = c0 + c1, R' = c0 - c1) when rematrixing flags are active.
+        let mut persistent = crate::PcmDecoder::new();
+        let stereo_out = persistent
+            .push_access_unit(&stereo_frame)
+            .expect("2/0 stereo frame should decode");
+        let stereo_ch0_peak = stereo_out.pcm.fullband_channels[0]
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+        let stereo_ch1_peak = stereo_out.pcm.fullband_channels[1]
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(
+            stereo_ch0_peak > 1e-3,
+            "2/0 stereo Ch0 should carry active signal, got peak {stereo_ch0_peak}"
+        );
+        assert!(
+            stereo_ch1_peak > 1e-3,
+            "2/0 stereo rematrixing should reconstruct Ch1 from sum/diff, got peak {stereo_ch1_peak}"
+        );
+
+        // Now transition the same persistent PcmDecoder to 1+1 dual-mono (acmod == 0)
+        // with an isolated Ch0 signal and silent Ch1, and compare against a fresh decoder.
+        let persistent_dm = persistent
+            .push_access_unit(&dual_mono_frame)
+            .expect("1+1 dual-mono frame should decode in persistent decoder");
+        let mut fresh = crate::PcmDecoder::new();
+        let fresh_dm = fresh
+            .push_access_unit(&dual_mono_frame)
+            .expect("1+1 dual-mono frame should decode in fresh decoder");
+
+        let dm_ch0_peak = persistent_dm.pcm.fullband_channels[0]
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+        let dm_ch1_peak = persistent_dm.pcm.fullband_channels[1]
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+
+        assert!(
+            dm_ch0_peak > 1e-3,
+            "1+1 dual-mono Ch0 should preserve isolated tone, got peak {dm_ch0_peak}"
+        );
+        assert_eq!(
+            dm_ch1_peak, 0.0,
+            "1+1 dual-mono Ch1 must remain silent with zero cross-channel leakage, got peak {dm_ch1_peak}"
+        );
+        assert_eq!(
+            persistent_dm.pcm.fullband_channels, fresh_dm.pcm.fullband_channels,
+            "persistent decoder 1+1 output must match fresh control decoder bit-for-bit"
+        );
     }
 }
