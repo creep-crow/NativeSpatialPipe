@@ -16,7 +16,7 @@
 <section id="presetBar" class="preset-bar" aria-label="DSP 预设切换" data-i18n-attr="aria-label:config.preset.barAria" hidden>
 <div class="preset-bar-main">
 <label class="preset-label" for="presetSelect" data-i18n="config.preset.activeLabel">当前预设</label>
-<select id="presetSelect" aria-label="选择 DSP 预设" data-i18n-attr="aria-label:config.preset.selectAria"></select>
+<select id="presetSelect"></select>
 <button type="button" id="applyPreset" class="btn-primary" disabled data-i18n="config.preset.apply">应用预设</button>
 <button type="button" id="abTogglePreset" disabled data-i18n="config.preset.abToggle">A/B 切换</button>
 </div>
@@ -29,7 +29,7 @@
 <div class="preset-bar-meta">
 <p id="presetHint" class="preset-hint" role="status" aria-live="polite"></p>
 <div class="preset-bar-actions">
-<button type="button" id="savePresetAs" class="preset-action" data-i18n="config.preset.saveAs">另存为</button>
+<button type="button" id="savePresetAs" class="preset-action" aria-expanded="false" aria-controls="savePresetInline" data-i18n="config.preset.saveAs">另存为</button>
 <button type="button" id="overwritePreset" class="preset-action" disabled data-i18n="config.preset.overwrite">覆盖保存</button>
 <button type="button" id="importPreset" class="preset-action" data-i18n="config.preset.import">导入</button>
 <button type="button" id="exportPreset" class="preset-action" data-i18n="config.preset.export">导出</button>
