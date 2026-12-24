@@ -3485,6 +3485,7 @@ fn consume_block_mantissas(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn decode_core_pcm_frame_with_state(
     frame: &[u8],
     info: &AccessUnitInfo,
@@ -3492,6 +3493,22 @@ pub(crate) fn decode_core_pcm_frame_with_state(
 ) -> Result<CorePcmFrame, ParseError> {
     let mut pcm = CorePcmFrame::empty();
     decode_core_pcm_frame_with_state_into(frame, info, state, &mut pcm, None)?;
+    Ok(pcm)
+}
+
+pub(crate) fn decode_legacy_ac3_core_pcm_frame_with_state(
+    frame: &[u8],
+    info: &mut AccessUnitInfo,
+    state: &mut CoreDecodeState,
+) -> Result<CorePcmFrame, ParseError> {
+    let mut pcm = CorePcmFrame::empty();
+    let mut side = BlockSideInfo {
+        block_drc: Vec::with_capacity(info.num_blocks as usize),
+        skip_fields: Vec::new(),
+    };
+    decode_core_pcm_frame_with_state_into(frame, info, state, &mut pcm, Some(&mut side))?;
+    info.block_drc = side.block_drc;
+    info.skip_fields = side.skip_fields;
     Ok(pcm)
 }
 
@@ -4644,6 +4661,109 @@ mod tests {
                 available: 1670,
             })
         ));
+    }
+
+    #[test]
+    fn legacy_ac3_decode_preserves_dialnorm_heavy_and_all_six_block_drc_entries() {
+        let frame_size = 1536usize; // 48 kHz, 384 kbps (fscod=0, frmsizecod=28)
+        let block_words = [
+            Some(0x80u8),
+            Some(0xA0),
+            None,
+            Some(0xE0),
+            Some(0x20),
+            Some(0xC0),
+        ];
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0x0B77, 16);
+        push_bits(&mut bits, 0, 16);
+        push_bits(&mut bits, 0, 2); // fscod = 48 kHz
+        push_bits(&mut bits, 28, 6); // frmsizecod = 28 -> 1536 bytes
+        push_bits(&mut bits, 8, 5); // bsid = 8 (legacy AC-3)
+        push_bits(&mut bits, 0, 3); // bsmod
+        push_bits(&mut bits, 7, 3); // acmod = 7 (3/2)
+        push_bits(&mut bits, 0, 2); // cmixlev
+        push_bits(&mut bits, 0, 2); // surmixlev
+        push_bits(&mut bits, 1, 1); // lfeon = 1
+        push_bits(&mut bits, 27, 5); // dialnorm = -27 dB
+        push_bits(&mut bits, 1, 1); // compre = 1
+        push_bits(&mut bits, 0xD0, 8); // compr = 0xD0
+        push_bits(&mut bits, 0, 7); // langcode..addbsie
+
+        for (block, dynrng) in block_words.iter().enumerate() {
+            push_bits(&mut bits, 0, 5); // blksw
+            push_bits(&mut bits, 0, 5); // dithflag
+            if let Some(word) = dynrng {
+                push_bits(&mut bits, 1, 1);
+                push_bits(&mut bits, u32::from(*word), 8);
+            } else {
+                push_bits(&mut bits, 0, 1);
+            }
+            if block == 0 {
+                push_bits(&mut bits, 1, 1); // cplstre
+                push_bits(&mut bits, 0, 1); // cplinu
+                for _ in 0..5 {
+                    push_bits(&mut bits, 3, 2); // D45
+                }
+                push_bits(&mut bits, 1, 1); // lfeexpstr = D15
+                for _ in 0..5 {
+                    push_bits(&mut bits, 0, 6); // chbwcod = 0 -> endmant = 73 -> 6 D45 groups
+                }
+                for _ in 0..5 {
+                    push_bits(&mut bits, 15, 4);
+                    for _ in 0..6 {
+                        push_bits(&mut bits, 62, 7);
+                    }
+                    push_bits(&mut bits, 0, 2);
+                }
+                push_bits(&mut bits, 15, 4);
+                for _ in 0..2 {
+                    push_bits(&mut bits, 62, 7);
+                }
+                push_bits(&mut bits, 1, 1); // baie
+                push_bits(&mut bits, 0, 11);
+                push_bits(&mut bits, 1, 1); // snroffste
+                push_bits(&mut bits, 0, 6);
+                for _ in 0..6 {
+                    push_bits(&mut bits, 0, 7);
+                }
+            } else {
+                push_bits(&mut bits, 0, 1); // cplstre
+                for _ in 0..5 {
+                    push_bits(&mut bits, 0, 2); // Reuse
+                }
+                push_bits(&mut bits, 0, 1); // lfeexpstr = Reuse
+                push_bits(&mut bits, 0, 1); // baie = 0
+                push_bits(&mut bits, 0, 1); // snroffste = 0
+            }
+            push_bits(&mut bits, 0, 1); // deltbaie = 0
+            push_bits(&mut bits, 0, 1); // skiple = 0
+        }
+
+        let frame = bits_to_bytes(&bits, frame_size);
+        let mut decoder = crate::PcmDecoder::new();
+        let push = decoder
+            .push_legacy_ac3_access_unit(&frame)
+            .expect("legacy AC-3 frame decodes");
+
+        assert_eq!(push.info.frame_type, FrameType::LegacyAc3);
+        assert_eq!(push.info.dialogue_normalization[0], -27);
+        assert!(push.info.heavy_compression_exists[0]);
+        assert_eq!(push.info.heavy_compression_word[0], 0xD0);
+        assert_eq!(push.info.block_drc.len(), 6);
+        for (idx, expected) in block_words.iter().enumerate() {
+            assert_eq!(
+                push.info.block_drc[idx].dynamic_range_exists[0],
+                expected.is_some(),
+                "block {idx} exists mismatch"
+            );
+            if let Some(word) = expected {
+                assert_eq!(
+                    push.info.block_drc[idx].dynamic_range_word[0], *word,
+                    "block {idx} word mismatch"
+                );
+            }
+        }
     }
 
     fn push_bits(bits: &mut Vec<bool>, value: u32, width: usize) {
