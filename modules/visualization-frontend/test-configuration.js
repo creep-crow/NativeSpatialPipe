@@ -146,3 +146,48 @@ for(const mutate of [
  assert.equal(hasStructuralChanges(wasapiBase,structural),true);
 }
 console.log('PASS live DSP vs structural configuration change classification');
+
+const {parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS}=await import('./configuration-model.js');
+assert.deepEqual(EQ_FILTER_TYPES,['PK','LS','HS','LP','HP','NO','AP']);
+assert.equal(EQ_MAX_BANDS,16);
+const rewSample=`
+# Room EQ Wizard export
+Preamp: -3.5 dB
+Filter 1: ON PK Fc 63 Hz Gain -6.2 dB Q 4.50
+Filter 2: ON LSC Fc 120 Hz Gain +2.5 dB Q 0.71
+Filter 3: ON HSC Fc 8000 Hz Gain -1.5 dB Q 0.71
+Filter 4: OFF PK Fc 500 Hz Gain -3.0 dB Q 2.0
+Filter 5: ON LPQ Fc 18000 Hz Q 0.707
+Filter 6: ON HP Fc 25 Hz
+Filter 7: ON NO Fc 1000 Hz Q 8.0
+Filter 8: ON AP Fc 400 Hz Q 1.0
+`;
+const parsedEq=parseEqFilterText(rewSample);
+assert.equal(parsedEq.preampDb,-3.5);
+assert.equal(parsedEq.bands.length,8);
+assert.deepEqual(parsedEq.bands[0],{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5});
+assert.deepEqual(parsedEq.bands[1],{enabled:true,type:'LS',frequencyHz:120,gainDb:2.5,q:0.71});
+assert.deepEqual(parsedEq.bands[2],{enabled:true,type:'HS',frequencyHz:8000,gainDb:-1.5,q:0.71});
+assert.equal(parsedEq.bands[3].enabled,false);
+assert.equal(parsedEq.bands[4].type,'LP');
+assert.equal(parsedEq.bands[5].type,'HP');
+assert.equal(parsedEq.bands[6].type,'NO');
+assert.equal(parsedEq.bands[7].type,'AP');
+const peakMag=evaluateEqMagnitudeDb([{enabled:true,type:'PK',frequencyHz:1000,gainDb:6,q:2}],1000,-3.5,48000);
+assert.ok(Math.abs(peakMag-2.5)<0.05,`Expected +2.5 dB at 1 kHz (+6 dB peak - 3.5 dB preamp), got ${peakMag}`);
+const flatMag=evaluateEqMagnitudeDb([{enabled:false,type:'PK',frequencyHz:1000,gainDb:12,q:2}],1000,0,48000);
+assert.ok(Math.abs(flatMag)<1e-6);
+const eqPrepared=prepare({...original,outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[parsedEq.bands[0]],channelBands:{L:[parsedEq.bands[2]]}}}},'playback');
+assert.equal(eqPrepared.outputProcessing.eq.enabled,true);
+assert.equal(eqPrepared.outputProcessing.eq.preampDb,-3.5);
+assert.equal(eqPrepared.outputProcessing.eq.globalBands.length,1);
+assert.equal(eqPrepared.outputProcessing.eq.channelBands.L.length,1);
+const eqFinished=finish(structuredClone(eqPrepared));
+assert.equal(eqFinished.outputProcessing.eq.enabled,true);
+assert.equal(eqFinished.outputProcessing.eq.preampDb,-3.5);
+assert.deepEqual(eqFinished.outputProcessing.eq.globalBands,[parsedEq.bands[0]]);
+assert.deepEqual(eqFinished.outputProcessing.eq.channelBands,{L:[parsedEq.bands[2]]});
+const eqLiveEdited=structuredClone(dspBase);
+eqLiveEdited.outputProcessing.eq={enabled:true,preampDb:-2.0,globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:-4,q:3}],channelBands:{R:[{enabled:true,type:'HS',frequencyHz:8000,gainDb:-1.5,q:0.71}]}};
+assert.equal(hasStructuralChanges(dspBase,eqLiveEdited),false);
+console.log('PASS parametric EQ REW/APO parser, frequency response evaluator, config round-trip and live-DSP classification');

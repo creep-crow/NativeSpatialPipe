@@ -141,5 +141,42 @@
 .route-preview{white-space:pre-line;line-height:1.8!important;background:#0f1417;border-left:3px solid #4fd1a5;border-radius:6px;padding:12px 14px;overflow-wrap:anywhere;color:#d6eeea!important;font:12px/1.7 Consolas,'JetBrains Mono',monospace}
 .configuration .config-channels select{min-width:100px}
 .configuration .config-channels td label{margin:0}
+.eq-section .config-fields{display:flex;flex-direction:column;gap:14px}
+.eq-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.eq-header-left{display:flex;flex-wrap:wrap;align-items:center;gap:14px}
+.eq-header-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.eq-toggle-label{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:500;color:#dfe3e7;cursor:pointer;user-select:none}
+.configuration button.eq-toggle-switch{position:relative;display:inline-flex;align-items:center;width:36px;height:20px;padding:0;border-radius:9999px;border:1px solid #3d4a43;background:#262b2e;transition:background .15s,border-color .15s}
+.configuration button.eq-toggle-switch[aria-checked=true]{background:#4fd1a5;border-color:#4fd1a5}
+.eq-toggle-knob{width:14px;height:14px;border-radius:50%;background:#0f1417;transform:translateX(3px);transition:transform .15s;display:inline-block}
+.configuration button.eq-toggle-switch[aria-checked=true] .eq-toggle-knob{transform:translateX(17px)}
+.eq-preamp-wrap{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:#bccac1}
+.eq-preamp-box{display:inline-flex;align-items:center;background:#0f1417;border:1px solid var(--border-control);border-radius:6px;padding:0 8px 0 4px}
+.eq-preamp-box:focus-within{border-color:#4fd1a5}
+.configuration .eq-preamp-box input{width:64px;border:0;background:transparent;padding:6px 4px;text-align:right;font-size:13px}
+.eq-unit{font:11px/1 Consolas,'JetBrains Mono',monospace;color:#8fa4aa}
+.configuration .eq-header-actions button{padding:7px 12px;font-size:12px}
+.configuration .eq-add-btn{color:#6feec0;border-color:#35524b}
+.eq-scope-strip{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.configuration button.eq-scope-pill{padding:5px 10px;font-size:11px;font-weight:500;border-radius:6px;border:1px solid #3d4a43;background:#0f1417;color:#bccac1}
+.configuration button.eq-scope-pill:hover:not(:disabled){background:#1b2023;color:#dfe3e7}
+.configuration button.eq-scope-pill[aria-pressed=true]{border-color:#4fd1a5;background:rgba(79,209,165,.14);color:#6feec0}
+.eq-graph-wrap{background:#0a0f13;border:1px solid #2b3835;border-radius:8px;padding:8px}
+.eq-graph-svg{display:block;width:100%;height:210px;user-select:none}
+.eq-band-handle{cursor:grab}
+.eq-band-handle:active{cursor:grabbing}
+.eq-table-wrap{overflow:auto;border:1px solid #2b3835;border-radius:8px;background:#0f1417}
+.eq-band-table{width:100%;border-collapse:collapse;min-width:560px}
+.eq-band-table th,.eq-band-table td{padding:8px 10px;border-bottom:1px solid #222d2b;text-align:left;vertical-align:middle}
+.eq-band-table thead th{background:#12181c;font-size:11px;font-weight:600;letter-spacing:.04em;color:#bccac1}
+.eq-band-table tbody tr:hover{background:#1b2023}
+.eq-band-index{font:13px/1.4 Consolas,'JetBrains Mono',monospace;color:#6feec0;font-variant-numeric:tabular-nums}
+.configuration .eq-band-table select{min-width:74px;padding:6px 8px;font-size:12px}
+.configuration .eq-band-table input[type=number]{width:92px;padding:6px 8px;text-align:right;font-size:13px}
+.configuration .eq-band-table input[type=checkbox]{margin:0}
+.configuration button.eq-delete-btn{padding:5px 9px;font-size:12px;background:transparent;border-color:transparent;color:#8fa4aa}
+.configuration button.eq-delete-btn:hover:not(:disabled){background:#3a191c;border-color:#ffb4ab;color:#ffb4ab}
+.eq-empty{margin:0;padding:16px;font-size:12px;color:#8fa4aa;text-align:center}
+.eq-status{margin:0;font:12px/1.4 Consolas,'JetBrains Mono',monospace;color:#8fa4aa}
 @media(forced-colors:active){.configuration [aria-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}}
 @media(max-width:720px){.config-fields{grid-template-columns:1fr}.configuration main{padding:16px}.configuration header{padding:16px;gap:14px}.config-status,.config-editor{padding:16px}.config-actions{flex-direction:column;align-items:flex-start}}

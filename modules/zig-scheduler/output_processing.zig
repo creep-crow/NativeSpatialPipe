@@ -1,5 +1,44 @@
 //! DSP configuration only. Runtime PCM processing belongs to Rust.
 const std = @import("std");
+pub const max_eq_bands: usize = 16;
+
+pub const EqFilterType = enum(u32) {
+    pk = 0,
+    ls = 1,
+    hs = 2,
+    lp = 3,
+    hp = 4,
+    no = 5,
+    ap = 6,
+
+    pub fn fromName(name: []const u8) ?EqFilterType {
+        if (std.mem.eql(u8, name, "PK")) return .pk;
+        if (std.mem.eql(u8, name, "LS")) return .ls;
+        if (std.mem.eql(u8, name, "HS")) return .hs;
+        if (std.mem.eql(u8, name, "LP")) return .lp;
+        if (std.mem.eql(u8, name, "HP")) return .hp;
+        if (std.mem.eql(u8, name, "NO")) return .no;
+        if (std.mem.eql(u8, name, "AP")) return .ap;
+        return null;
+    }
+};
+
+pub const EqBand = extern struct {
+    enabled: u32 = 0,
+    filter_type: u32 = 0,
+    frequency_hz: f64 = 1000,
+    gain_db: f64 = 0,
+    q: f64 = 1.41,
+
+    pub fn validate(self: EqBand) !void {
+        if (self.enabled > 1 or self.filter_type > @intFromEnum(EqFilterType.ap) or
+            !std.math.isFinite(self.frequency_hz) or self.frequency_hz < 10 or self.frequency_hz > 23900 or
+            !std.math.isFinite(self.gain_db) or self.gain_db < -24 or self.gain_db > 24 or
+            !std.math.isFinite(self.q) or self.q < 0.1 or self.q > 30)
+            return error.InvalidOutputConfig;
+    }
+};
+
 pub const Config = struct {
     channels: u32 = 12,
     sample_rate: u32 = 48000,
@@ -11,9 +50,31 @@ pub const Config = struct {
     release_ms: f64 = 50,
     lookahead_frames: u32 = 48,
     bypass: bool = false,
+    eq_enabled: bool = false,
+    eq_preamp_db: f64 = 0,
+    eq_global_count: u32 = 0,
+    eq_global_bands: [max_eq_bands]EqBand = [_]EqBand{.{}} ** max_eq_bands,
+    eq_channel_counts: [32]u32 = [_]u32{0} ** 32,
+    eq_channel_bands: [32][max_eq_bands]EqBand = [_][max_eq_bands]EqBand{[_]EqBand{.{}} ** max_eq_bands} ** 32,
     pub const true_peak_min_lookahead_frames: u32 = 6;
+    pub fn eqActive(config: Config) bool {
+        if (!config.eq_enabled) return false;
+        if (config.eq_preamp_db != 0) return true;
+        const gcount = @min(@as(usize, config.eq_global_count), max_eq_bands);
+        for (config.eq_global_bands[0..gcount]) |band| {
+            if (band.enabled != 0) return true;
+        }
+        const ch_count = @min(@as(usize, config.channels), 32);
+        for (0..ch_count) |ch| {
+            const ccount = @min(@as(usize, config.eq_channel_counts[ch]), max_eq_bands);
+            for (config.eq_channel_bands[ch][0..ccount]) |band| {
+                if (band.enabled != 0) return true;
+            }
+        }
+        return false;
+    }
     pub fn neutral(config: Config) bool {
-        if (config.master != 1 or config.limiter) return false;
+        if (config.master != 1 or config.limiter or config.eqActive()) return false;
         for (0..config.channels) |ch| if (config.trim[ch] != 1 or config.delay_frames[ch] != 0) return false;
         return true;
     }
@@ -26,10 +87,18 @@ pub const Config = struct {
             !std.math.isFinite(config.master) or config.master < 0 or config.master > 16 or
             !std.math.isFinite(config.ceiling) or config.ceiling <= 0 or config.ceiling > 1 or
             !std.math.isFinite(config.release_ms) or config.release_ms < 0 or config.release_ms > 10000 or
-            config.lookahead_frames > 4800) return error.InvalidOutputConfig;
+            config.lookahead_frames > 4800 or
+            !std.math.isFinite(config.eq_preamp_db) or config.eq_preamp_db < -24 or config.eq_preamp_db > 24 or
+            config.eq_global_count > max_eq_bands) return error.InvalidOutputConfig;
+        for (0..config.eq_global_count) |i| {
+            try config.eq_global_bands[i].validate();
+        }
         for (0..config.channels) |ch| {
             if (!std.math.isFinite(config.trim[ch]) or config.trim[ch] < 0 or config.trim[ch] > 16 or
-                config.delay_frames[ch] > 48000) return error.InvalidOutputConfig;
+                config.delay_frames[ch] > 48000 or config.eq_channel_counts[ch] > max_eq_bands) return error.InvalidOutputConfig;
+            for (0..config.eq_channel_counts[ch]) |i| {
+                try config.eq_channel_bands[ch][i].validate();
+            }
         }
     }
     pub fn timing(config: Config) Timing {
@@ -45,7 +114,7 @@ pub const Timing = struct { calibration_max_frames: u32, lookahead_frames: u32, 
 
 pub const NativeConfig = extern struct {
     size: u32 = @sizeOf(NativeConfig),
-    version: u32 = 1,
+    version: u32 = 2,
     channels: u32,
     sample_rate: u32,
     bypass: u32,
@@ -57,7 +126,30 @@ pub const NativeConfig = extern struct {
     release_ms: f64,
     trim: [32]f64,
     delay_frames: [32]u32,
+    eq_enabled: u32,
+    eq_global_count: u32,
+    eq_preamp_db: f64,
+    eq_global_bands: [max_eq_bands]EqBand,
+    eq_channel_counts: [32]u32,
+    eq_channel_bands: [32][max_eq_bands]EqBand,
     pub fn from(config: Config) NativeConfig {
-        return .{ .channels = config.channels, .sample_rate = config.sample_rate, .bypass = @intFromBool(config.bypass), .limiter = @intFromBool(config.limiter), .lookahead_frames = config.lookahead_frames, .master = config.master, .ceiling = config.ceiling, .release_ms = config.release_ms, .trim = config.trim, .delay_frames = config.delay_frames };
+        return .{
+            .channels = config.channels,
+            .sample_rate = config.sample_rate,
+            .bypass = @intFromBool(config.bypass),
+            .limiter = @intFromBool(config.limiter),
+            .lookahead_frames = config.lookahead_frames,
+            .master = config.master,
+            .ceiling = config.ceiling,
+            .release_ms = config.release_ms,
+            .trim = config.trim,
+            .delay_frames = config.delay_frames,
+            .eq_enabled = @intFromBool(config.eq_enabled),
+            .eq_global_count = config.eq_global_count,
+            .eq_preamp_db = config.eq_preamp_db,
+            .eq_global_bands = config.eq_global_bands,
+            .eq_channel_counts = config.eq_channel_counts,
+            .eq_channel_bands = config.eq_channel_bands,
+        };
     }
 };

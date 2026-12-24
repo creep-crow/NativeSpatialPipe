@@ -317,6 +317,35 @@ const Bridge = struct {
             else => error.ExpectedNumber,
         };
     }
+    fn parseEqBand(v: u.Value) !@import("output_processing.zig").EqBand {
+        if (v != .object) return error.InvalidOutputConfig;
+        const enabled_val = u.field(v, "enabled");
+        const enabled: u32 = switch (enabled_val) {
+            .bool => |b| @intFromBool(b),
+            .integer => |n| if (n == 0 or n == 1) @intCast(n) else return error.InvalidOutputConfig,
+            else => return error.InvalidOutputConfig,
+        };
+        const filter_type: u32 = blk: {
+            const ft_num = u.field(v, "filter_type");
+            if (ft_num != .null) {
+                break :blk std.math.cast(u32, try u.number(ft_num)) orelse return error.InvalidOutputConfig;
+            }
+            const ft_str = try u.string(u.field(v, "type"));
+            const parsed_type = @import("output_processing.zig").EqFilterType.fromName(ft_str) orelse return error.InvalidOutputConfig;
+            break :blk @intFromEnum(parsed_type);
+        };
+        const freq_val = if (u.field(v, "frequency_hz") != .null) u.field(v, "frequency_hz") else u.field(v, "frequencyHz");
+        const gain_val = if (u.field(v, "gain_db") != .null) u.field(v, "gain_db") else u.field(v, "gainDb");
+        const band = @import("output_processing.zig").EqBand{
+            .enabled = enabled,
+            .filter_type = filter_type,
+            .frequency_hz = try jsonFloat(freq_val),
+            .gain_db = try jsonFloat(gain_val),
+            .q = try jsonFloat(u.field(v, "q")),
+        };
+        try band.validate();
+        return band;
+    }
     fn parseDspConfig(v: u.Value) !@import("output_processing.zig").Config {
         const processing = u.field(v, "processing");
         if (processing != .object) return error.InvalidDspReloadRequest;
@@ -337,6 +366,32 @@ const Bridge = struct {
         const delays = u.field(processing, "delayFrames");
         if (delays != .array or delays.array.items.len < cfg.channels) return error.InvalidOutputConfig;
         for (0..cfg.channels) |ch| cfg.delay_frames[ch] = std.math.cast(u32, try u.number(delays.array.items[ch])) orelse return error.InvalidOutputConfig;
+        const eq_val = u.field(processing, "eq");
+        if (eq_val != .null) {
+            if (eq_val != .object) return error.InvalidOutputConfig;
+            cfg.eq_enabled = u.yes(u.field(eq_val, "enabled"));
+            const preamp_val = u.field(eq_val, "preampDb");
+            if (preamp_val != .null) cfg.eq_preamp_db = try jsonFloat(preamp_val);
+            const gbands = u.field(eq_val, "globalBands");
+            if (gbands != .null) {
+                if (gbands != .array or gbands.array.items.len > @import("output_processing.zig").max_eq_bands) return error.InvalidOutputConfig;
+                cfg.eq_global_count = @intCast(gbands.array.items.len);
+                for (gbands.array.items, 0..) |item, i| {
+                    cfg.eq_global_bands[i] = try parseEqBand(item);
+                }
+            }
+            const cbands = u.field(eq_val, "channelBands");
+            if (cbands != .null) {
+                if (cbands != .array or cbands.array.items.len > cfg.channels) return error.InvalidOutputConfig;
+                for (cbands.array.items, 0..) |ch_arr, ch| {
+                    if (ch_arr != .array or ch_arr.array.items.len > @import("output_processing.zig").max_eq_bands) return error.InvalidOutputConfig;
+                    cfg.eq_channel_counts[ch] = @intCast(ch_arr.array.items.len);
+                    for (ch_arr.array.items, 0..) |item, i| {
+                        cfg.eq_channel_bands[ch][i] = try parseEqBand(item);
+                    }
+                }
+            }
+        }
         try cfg.validate();
         return cfg;
     }

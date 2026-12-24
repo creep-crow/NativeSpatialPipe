@@ -994,6 +994,67 @@ try{
  assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) — 默认');
  assert.equal(endpointWarning('pcmCapture.inputEndpointId').hidden,false);
  assert.ok(endpointWarning('pcmCapture.inputEndpointId').textContent.includes('WASAPI'));
+ // Parametric EQ live-apply UI: scope switching, band add/edit/delete, REW/APO import, live apply, and preset preservation.
+ setLanguage('en');
+ sessionState='stopped';
+ await nextPoll();
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false}
+ };
+ sessionState='running';
+ currentRevision='eq-live-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ const eqToggle=()=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqToggle==='true');
+ const eqPreamp=()=>element('fields').querySelectorAll('input').find(i=>i.dataset.eqPreamp==='true');
+ const eqAdd=()=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqAddBand==='true');
+ const eqImport=()=>element('fields').querySelectorAll('input').find(i=>i.id==='eqImportFile');
+ const eqScopeBtn=scope=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqScope===scope);
+ assert.ok(eqToggle()&&eqPreamp()&&eqAdd()&&eqImport(),'Parametric EQ controls render');
+ assert.equal(eqToggle().attrs['aria-checked'],'false');
+ assert.ok(eqScopeBtn('Global')&&eqScopeBtn('L')&&eqScopeBtn('R'),'Global and channel scope pills render');
+ // Toggle EQ enabled, set preamp, add a Global band.
+ eqToggle().listeners.click();
+ assert.equal(eqToggle().attrs['aria-checked'],'true');
+ eqPreamp().value='-2.5';eqPreamp().listeners.input();
+ eqAdd().listeners.click();
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz').length,1);
+ // Switch scope to L and import REW / Equalizer APO text.
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true');
+ eqImport().files=[{text:async()=>'Preamp: -3.5 dB\nFilter 1: ON PK Fc 63 Hz Gain -6.2 dB Q 4.5\nFilter 2: ON HS Fc 8000 Hz Gain -1.5 dB Q 0.71\n'}];
+ await eqImport().listeners.change();
+ const eqFreqInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
+ assert.equal(eqFreqInputs.length,2,'Imported 2 bands into L scope');
+ assert.equal(eqFreqInputs[0].value,'63');
+ assert.equal(eqFreqInputs[1].value,'8000');
+ assert.equal(eqPreamp().value,'-3.5');
+ assert.equal(element('saveApply').dataset.structural,'false','EQ edits are live-reloadable without restart');
+ assert.equal(element('saveApply').disabled,false);
+ const liveAppliesBeforeEq=liveApplies;
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeEq+1,'Save & Apply Live posts EQ via /api/web/dsp/apply');
+ assert.equal(playback.outputProcessing.eq.enabled,true);
+ assert.equal(playback.outputProcessing.eq.preampDb,-3.5);
+ assert.equal(playback.outputProcessing.eq.globalBands.length,1);
+ assert.equal(playback.outputProcessing.eq.channelBands.L.length,2);
+ // Save EQ preset, disable EQ, then activate EQ preset (A/B) and confirm EQ is preserved.
+ element('savePresetAs').onclick();
+ element('presetNameInput').value='RoomEQ';
+ await element('confirmSavePreset').onclick();
+ assert.equal(presetStore.get('RoomEQ').config.outputProcessing.eq.channelBands.L.length,2);
+ eqToggle().listeners.click();
+ await element('saveApply').onclick();
+ assert.equal(playback.outputProcessing.eq.enabled,false);
+ element('presetSelect').value='RoomEQ';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(playback.outputProcessing.eq.enabled,true,'Preset activation restores EQ enabled state');
+ assert.equal(playback.outputProcessing.eq.preampDb,-3.5,'Preset activation restores EQ preampDb');
+ assert.equal(playback.outputProcessing.eq.channelBands.L.length,2,'Preset activation restores per-channel EQ bands');
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 
