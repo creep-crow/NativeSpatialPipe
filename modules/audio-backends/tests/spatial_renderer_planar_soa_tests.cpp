@@ -1023,16 +1023,16 @@ void TestObjectCountScalingPerformanceCheck() {
                ", us160=" + std::to_string(us160) + ")");
 }
 
-void TestDiscontinuityCheckpointRecoveryAndPostResetFade() {
+void TestDiscontinuityUnknownSlotSilenceAndPostResetFade() {
     constexpr std::uint32_t kFrames = 480;
     constexpr std::uint32_t kChannels = 12;
 
-    // 1. Steady flags == 0 bed + dynamic object recovery across a dropped packet via C API:
-    //    must restore metadata with zero heap allocations and apply the 64-frame linear fade-in
+    // 1. Refreshed post-gap bed + dynamic object recovery across a dropped packet via C API:
+    //    must recover with zero heap allocations and apply the 64-frame linear fade-in
     //    starting at frame 32 of the post-gap block (after 512 frames of reset priming).
     {
         void* h = nsp_spatial_create_layout(714);
-        Expect(h != nullptr, "Failed to create C renderer for steady flags==0 gap test");
+        Expect(h != nullptr, "Failed to create C renderer for refreshed gap fade test");
 
         std::array<spatial::NativeProperty, 2> initProps{{
             {1, kFrames, 2, 3, 0.f, 0.f, 0.f, 0.5f},    // FL bed, gain 0.5
@@ -1049,16 +1049,17 @@ void TestDiscontinuityCheckpointRecoveryAndPostResetFade() {
 
         // Warm up packets 0..3 (seq 0 creates, seq 1..3 continue with flags == 0).
         Expect(nsp_spatial_process(h, 0, 2, kFrames, initProps.data(), planar.data(), out.data()) == 0,
-               std::string("Steady gap seq 0 failed: ") + nsp_spatial_error());
+               std::string("Gap fade seq 0 failed: ") + nsp_spatial_error());
         for (std::uint64_t seq = 1; seq <= 3; ++seq) {
             Expect(nsp_spatial_process(h, seq, 2, kFrames, contProps.data(), planar.data(), out.data()) == 0,
-                   std::string("Steady gap warmup failed: ") + nsp_spatial_error());
+                   std::string("Gap fade warmup failed: ") + nsp_spatial_error());
         }
         // Verify pre-gap steady output is unfaded.
         Expect(std::abs(out[0] - 0.4f) < 1e-5f, "Pre-gap FL level mismatch");
         Expect(std::abs(out[2] - 0.3f) < 1e-5f, "Pre-gap FC level mismatch");
 
-        // Drop seq 4; process seq 5..8 with flags == 0 under strict zero-allocation check.
+        // Drop seq 4; seq 5 refreshes metadata explicitly, seq 6..8 continue with flags == 0,
+        // all under strict zero-allocation verification.
         std::vector<float> out5(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
         std::vector<float> out6(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
         std::vector<float> out7(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
@@ -1066,18 +1067,18 @@ void TestDiscontinuityCheckpointRecoveryAndPostResetFade() {
         std::uint64_t resyncAllocs = 0;
         {
             ScopedAllocCounter allocs;
-            if (nsp_spatial_process(h, 5, 2, kFrames, contProps.data(), planar.data(), out5.data()) != 0)
-                throw std::runtime_error(std::string("Steady gap seq 5 failed: ") + nsp_spatial_error());
+            if (nsp_spatial_process(h, 5, 2, kFrames, initProps.data(), planar.data(), out5.data()) != 0)
+                throw std::runtime_error(std::string("Gap fade seq 5 failed: ") + nsp_spatial_error());
             if (nsp_spatial_process(h, 6, 2, kFrames, contProps.data(), planar.data(), out6.data()) != 0)
-                throw std::runtime_error(std::string("Steady gap seq 6 failed: ") + nsp_spatial_error());
+                throw std::runtime_error(std::string("Gap fade seq 6 failed: ") + nsp_spatial_error());
             if (nsp_spatial_process(h, 7, 2, kFrames, contProps.data(), planar.data(), out7.data()) != 0)
-                throw std::runtime_error(std::string("Steady gap seq 7 failed: ") + nsp_spatial_error());
+                throw std::runtime_error(std::string("Gap fade seq 7 failed: ") + nsp_spatial_error());
             if (nsp_spatial_process(h, 8, 2, kFrames, contProps.data(), planar.data(), out8.data()) != 0)
-                throw std::runtime_error(std::string("Steady gap seq 8 failed: ") + nsp_spatial_error());
+                throw std::runtime_error(std::string("Gap fade seq 8 failed: ") + nsp_spatial_error());
             resyncAllocs = allocs.Count();
         }
         Expect(resyncAllocs == 0,
-               "Expected 0 heap allocations during checkpointed resync, got " +
+               "Expected 0 heap allocations during refreshed resync, got " +
                    std::to_string(resyncAllocs));
         for (float s : out5) Expect(s == 0.f, "Discontinuity priming block seq 5 must be silence");
         // Frames 0..31 are remaining priming zeros (512 - 480 = 32).
@@ -1107,75 +1108,105 @@ void TestDiscontinuityCheckpointRecoveryAndPostResetFade() {
         nsp_spatial_destroy(h);
     }
 
-    // 2. NativeSpatialScene::BuildStreamCheckpoint isolation rules and zero allocations:
-    //    emit flags == 0 for unseen objects, unsupported types, duplicate (type, candidateId)
-    //    collisions, and entries carrying creation flag 1.
+    // 2. Lost mute regression:
+    //    512-frame FL id=42, input 0.8, seq0 flags=3 gain=0.5, seq1 flags=2 gain=0, seq2..4 flags=0.
+    //    Yields steady-state 0 normally. Dropping seq1 must NOT revive the pre-gap gain 0.5
+    //    (frame 128 of seq4 must remain 0.0, not 0.4). Only an explicit refresh may resume output.
     {
-        spatial::NativeSpatialScene scene(Layout714());
-        spatial::NativePacketHeader hdr{};
-        hdr.stream = 1;
-        hdr.sequence = 0;
-        hdr.captureNs = 1;
-        hdr.objects = 3;
-        hdr.frames = kFrames;
-        hdr.bytes = 3 * (32 + kFrames * 4);
-        std::array<spatial::NativeProperty, 3> liveProps{{
-            {10, kFrames, 2, 3, 0.f, 0.f, 0.f, 0.45f},
-            {20, kFrames, 1, 7, 0.2f, 0.3f, -0.4f, 0.75f},
-            {30, kFrames, 2, 3, 0.f, 0.f, 0.f, 0.85f},
-        }};
-        std::vector<float> livePlanar(3 * kFrames, 0.1f);
-        std::vector<float> out(static_cast<std::size_t>(kFrames) * kChannels, 0.f);
-        scene.RenderInto(hdr, liveProps, livePlanar, {}, out);
+        constexpr std::uint32_t kBlockFrames = 512;
+        const spatial::NativeProperty seq0Prop{42, kBlockFrames, 2, 3, 0.f, 0.f, 0.f, 0.5f};
+        const spatial::NativeProperty seq1Mute{42, kBlockFrames, 2, 2, 0.f, 0.f, 0.f, 0.0f};
+        const spatial::NativeProperty contProp{42, kBlockFrames, 2, 0, 0.f, 0.f, 0.f, 0.0f};
+        const spatial::NativeProperty refreshProp{42, kBlockFrames, 2, 2, 0.f, 0.f, 0.f, 0.25f};
+        const std::vector<float> pcm(kBlockFrames, 0.8f);
+        std::vector<float> out(static_cast<std::size_t>(kBlockFrames) * kChannels, 0.f);
 
-        std::array<spatial::NativeProperty, 7> query{{
-            {10, kFrames, 2, 0, 0.f, 0.f, 0.f, 0.f},       // duplicate (2, 10) -> flags == 0
-            {20, kFrames, 1, 0, 0.f, 0.f, 0.f, 0.f},       // live dynamic -> restore gain + pos
-            {10, kFrames, 2, 1, 0.f, 0.f, 0.f, 0.f},       // duplicate (2, 10) + creation flag -> flags == 0
-            {99, kFrames, 1, 0, 0.f, 0.f, 0.f, 0.f},       // unseen -> flags == 0
-            {40, kFrames, 0x123456U, 0, 0.f, 0.f, 0.f, 0.f}, // unsupported type -> flags == 0
-            {30, kFrames, 2, 0, 0.f, 0.f, 0.f, 0.f},       // duplicate (2, 30) collision -> flags == 0
-            {30, kFrames, 2, 0, 0.f, 0.f, 0.f, 0.f},       // duplicate (2, 30) collision -> flags == 0
-        }};
-        // First test distinct creation flag 1 without duplicate collision on id 10.
-        std::array<spatial::NativeProperty, 6> queryNoDupOn10{{
-            {10, kFrames, 2, 1, 0.f, 0.f, 0.f, 0.f},       // creation flag 1 -> flags == 0
-            {20, kFrames, 1, 0, 0.f, 0.f, 0.f, 0.f},       // live dynamic -> flags == 6
-            {99, kFrames, 1, 0, 0.f, 0.f, 0.f, 0.f},       // unseen -> flags == 0
-            {40, kFrames, 0x123456U, 0, 0.f, 0.f, 0.f, 0.f}, // unsupported -> flags == 0
-            {30, kFrames, 2, 0, 0.f, 0.f, 0.f, 0.f},       // duplicate (2, 30) -> flags == 0
-            {30, kFrames, 2, 0, 0.f, 0.f, 0.f, 0.f},       // duplicate (2, 30) -> flags == 0
-        }};
-        std::array<spatial::NativeProperty, 160> scratch1{};
-        std::array<spatial::NativeProperty, 160> scratch2{};
-        std::span<const spatial::NativeProperty> cp;
-        std::span<const spatial::NativeProperty> cp2;
-        std::uint64_t cpAllocs = 0;
-        {
-            ScopedAllocCounter allocs;
-            cp = scene.BuildStreamCheckpoint(1, queryNoDupOn10, scratch1);
-            cp2 = scene.BuildStreamCheckpoint(1, query, scratch2);
-            cpAllocs = allocs.Count();
+        // Baseline without drop: seq0..4 -> steady-state 0.
+        void* hNormal = nsp_spatial_create_layout(714);
+        Expect(hNormal != nullptr, "Failed to create baseline renderer for lost mute test");
+        Expect(nsp_spatial_process(hNormal, 0, 1, kBlockFrames, &seq0Prop, pcm.data(), out.data()) == 0,
+               "Lost mute baseline seq 0 failed");
+        Expect(nsp_spatial_process(hNormal, 1, 1, kBlockFrames, &seq1Mute, pcm.data(), out.data()) == 0,
+               "Lost mute baseline seq 1 failed");
+        for (std::uint64_t seq = 2; seq <= 4; ++seq) {
+            Expect(nsp_spatial_process(hNormal, seq, 1, kBlockFrames, &contProp, pcm.data(), out.data()) == 0,
+                   "Lost mute baseline continuation failed");
         }
-        Expect(cpAllocs == 0,
-               "BuildStreamCheckpoint must not allocate, got " + std::to_string(cpAllocs));
-        Expect(cp.size() == queryNoDupOn10.size(), "Checkpoint size mismatch");
-        Expect(cp[0].flags == 0U, "Creation flag 1 entry must emit checkpoint flags == 0");
-        Expect(cp[1].flags == 6U && std::abs(cp[1].gain - 0.75f) < 1e-6f &&
-                   std::abs(cp[1].x - 0.2f) < 1e-6f && std::abs(cp[1].y - 0.3f) < 1e-6f &&
-                   std::abs(cp[1].z - (-0.4f)) < 1e-6f,
-               "Live dynamic object checkpoint did not copy gain and coordinates");
-        Expect(cp[2].flags == 0U, "Unseen object must emit checkpoint flags == 0");
-        Expect(cp[3].flags == 0U, "Unsupported type must emit checkpoint flags == 0");
-        Expect(cp[4].flags == 0U && cp[5].flags == 0U,
-               "Duplicate (type, candidateId) collisions must emit checkpoint flags == 0");
+        Expect(out[128 * kChannels + 0] == 0.f, "Baseline muted FL frame 128 of seq 4 must be 0");
+        nsp_spatial_destroy(hNormal);
 
-        // Also verify duplicate with (2, 10) suppresses both entries of (2, 10).
-        Expect(cp2[0].flags == 0U && cp2[2].flags == 0U,
-               "Duplicate (type, candidateId) must suppress checkpoint on all matching entries");
+        // Dropped seq1 (lost mute): unknown post-gap slot must stay silent until refreshed.
+        void* hDrop = nsp_spatial_create_layout(714);
+        Expect(hDrop != nullptr, "Failed to create drop renderer for lost mute test");
+        Expect(nsp_spatial_process(hDrop, 0, 1, kBlockFrames, &seq0Prop, pcm.data(), out.data()) == 0,
+               "Lost mute drop seq 0 failed");
+        for (std::uint64_t seq = 2; seq <= 4; ++seq) {
+            Expect(nsp_spatial_process(hDrop, seq, 1, kBlockFrames, &contProp, pcm.data(), out.data()) == 0,
+                   "Lost mute drop post-gap continuation failed");
+            for (float s : out) {
+                Expect(s == 0.f,
+                       "Lost mute regression: pre-gap gain revived on seq " + std::to_string(seq));
+            }
+        }
+        Expect(out[128 * kChannels + 0] == 0.f,
+               "Lost mute regression: frame 128 of seq 4 revived pre-gap gain");
+
+        // Explicit refresh on seq 5 resumes cleanly at the new gain (0.8 * 0.25 = 0.2) on seq 6.
+        Expect(nsp_spatial_process(hDrop, 5, 1, kBlockFrames, &refreshProp, pcm.data(), out.data()) == 0,
+               "Lost mute refresh seq 5 failed");
+        Expect(nsp_spatial_process(hDrop, 6, 1, kBlockFrames, &contProp, pcm.data(), out.data()) == 0,
+               "Lost mute post-refresh seq 6 failed");
+        Expect(std::abs(out[128 * kChannels + 0] - 0.2f) < 1e-5f,
+               "Post-refresh FL level mismatch after lost mute");
+        nsp_spatial_destroy(hDrop);
     }
 
-    // 3. Invalid post-gap packets (negative gain and NaN PCM) fail validation and latch r->failed.
+    // 3. Source reassignment regression:
+    //    Dynamic object id=42 plays at FL (-1, 0, -1) gain 0.5 before a gap. The dropped packet
+    //    reassigns id=42 to a different voice; unrefreshed post-gap flags==0 packets must stay
+    //    silent instead of reviving the old FL voice, and an explicit refresh at FR (1, 0, -1)
+    //    gain 0.25 must render only at FR with no stale FL energy.
+    {
+        constexpr std::uint32_t kBlockFrames = 512;
+        const spatial::NativeProperty oldVoice{42, kBlockFrames, 1, 7, -1.f, 0.f, -1.f, 0.5f};
+        const spatial::NativeProperty contProp{42, kBlockFrames, 1, 0, 0.f, 0.f, 0.f, 0.f};
+        const spatial::NativeProperty reassignedVoice{42, kBlockFrames, 1, 7, 1.f, 0.f, -1.f, 0.25f};
+        const std::vector<float> pcm(kBlockFrames, 0.8f);
+        std::vector<float> out(static_cast<std::size_t>(kBlockFrames) * kChannels, 0.f);
+
+        void* h = nsp_spatial_create_layout(714);
+        Expect(h != nullptr, "Failed to create renderer for source reassignment test");
+        Expect(nsp_spatial_process(h, 0, 1, kBlockFrames, &oldVoice, pcm.data(), out.data()) == 0,
+               "Reassignment seq 0 failed");
+        Expect(nsp_spatial_process(h, 1, 1, kBlockFrames, &contProp, pcm.data(), out.data()) == 0,
+               "Reassignment seq 1 failed");
+        // Confirm pre-gap voice is audible on FL and silent on FR.
+        Expect(out[128 * kChannels + 0] > 0.2f, "Expected pre-gap voice energy on FL");
+        Expect(std::abs(out[128 * kChannels + 1]) < 1e-5f, "Expected pre-gap voice silent on FR");
+
+        // Drop seq 2 (reassignment packet); unrefreshed seq 3..4 must remain completely silent.
+        for (std::uint64_t seq = 3; seq <= 4; ++seq) {
+            Expect(nsp_spatial_process(h, seq, 1, kBlockFrames, &contProp, pcm.data(), out.data()) == 0,
+                   "Reassignment post-gap continuation failed");
+            for (float s : out) {
+                Expect(s == 0.f,
+                       "Source reassignment regression: old voice revived on seq " + std::to_string(seq));
+            }
+        }
+
+        // Explicit refresh on seq 5 with reassigned FR voice renders at FR on seq 6 with no FL bleed.
+        Expect(nsp_spatial_process(h, 5, 1, kBlockFrames, &reassignedVoice, pcm.data(), out.data()) == 0,
+               "Reassignment refresh seq 5 failed");
+        Expect(nsp_spatial_process(h, 6, 1, kBlockFrames, &contProp, pcm.data(), out.data()) == 0,
+               "Reassignment post-refresh seq 6 failed");
+        Expect(std::abs(out[128 * kChannels + 0]) < 1e-5f,
+               "Source reassignment regression: stale FL energy leaked after refresh");
+        Expect(out[128 * kChannels + 1] > 0.1f,
+               "Expected reassigned voice energy on FR after explicit refresh");
+        nsp_spatial_destroy(h);
+    }
+
+    // 4. Invalid post-gap packets (negative gain and NaN PCM) fail validation and latch r->failed.
     {
         std::vector<float> goodPcm(kFrames, 0.5f);
         std::vector<float> nanPcm(kFrames, 0.5f);
@@ -1206,7 +1237,7 @@ void TestDiscontinuityCheckpointRecoveryAndPostResetFade() {
         nsp_spatial_destroy(h2);
     }
 
-    // 4. Back-to-back discontinuities re-arm postResetFade_ cleanly.
+    // 5. Back-to-back discontinuities with refreshed post-gap metadata re-arm postResetFade_ cleanly.
     {
         void* h = nsp_spatial_create_layout(714);
         spatial::NativeProperty initProp{1, kFrames, 2, 3, 0.f, 0.f, 0.f, 0.5f};
@@ -1216,8 +1247,8 @@ void TestDiscontinuityCheckpointRecoveryAndPostResetFade() {
 
         Expect(nsp_spatial_process(h, 0, 1, kFrames, &initProp, pcm.data(), out.data()) == 0, "b2b seq 0 failed");
         Expect(nsp_spatial_process(h, 1, 1, kFrames, &contProp, pcm.data(), out.data()) == 0, "b2b seq 1 failed");
-        Expect(nsp_spatial_process(h, 4, 1, kFrames, &contProp, pcm.data(), out.data()) == 0, "b2b seq 4 failed");
-        Expect(nsp_spatial_process(h, 7, 1, kFrames, &contProp, pcm.data(), out.data()) == 0, "b2b seq 7 failed");
+        Expect(nsp_spatial_process(h, 4, 1, kFrames, &initProp, pcm.data(), out.data()) == 0, "b2b seq 4 failed");
+        Expect(nsp_spatial_process(h, 7, 1, kFrames, &initProp, pcm.data(), out.data()) == 0, "b2b seq 7 failed");
         for (float s : out) Expect(s == 0.f, "Second back-to-back gap block must be priming silence");
         Expect(nsp_spatial_process(h, 8, 1, kFrames, &contProp, pcm.data(), out.data()) == 0, "b2b seq 8 failed");
         for (unsigned k = 0; k < 64; ++k) {
@@ -1230,7 +1261,7 @@ void TestDiscontinuityCheckpointRecoveryAndPostResetFade() {
         nsp_spatial_destroy(h);
     }
 
-    // 5. Short Flush() (< 64 frames) after MetadataRenderer::Reset() scales only available frames
+    // 6. Short Flush() (< 64 frames) after MetadataRenderer::Reset() scales only available frames
     //    linearly from 0/64 to (fadeLen - 1)/64 without out-of-bounds access.
     {
         spatial::MetadataRenderer renderer(Layout714(), 48000, 1);
@@ -1292,7 +1323,7 @@ int main() {
         TestStableSlotAccumulationOrderAcrossRetirementAndReuse();
         TestMetadataRendererPlanarEdgeCases();
         TestObjectCountScalingPerformanceCheck();
-        TestDiscontinuityCheckpointRecoveryAndPostResetFade();
+        TestDiscontinuityUnknownSlotSilenceAndPostResetFade();
         std::cout << "spatial_renderer_planar_soa_tests: all tests passed\n";
         return 0;
     } catch (const std::exception& e) {

@@ -29,7 +29,6 @@ struct Renderer {
     explicit Renderer(unsigned code):channels(static_cast<unsigned>(NspLayoutIndices(code).size())),scene(Layout(code)){}
     std::optional<uint64_t> last;
     std::array<spatial::NativeProperty,160> propScratch{};
-    std::array<spatial::NativeProperty,160> checkpointScratch{};
     std::vector<float> planarScratch;
     bool sealed{},failed{};
 };
@@ -76,13 +75,7 @@ int nsp_spatial_process(void* handle,uint64_t sequence,uint32_t objects,uint32_t
             std::memcpy(r->planarScratch.data(),planar,planarBytes);
             planarSpan={r->planarScratch.data(),sampleCount};
         }
-        std::span<const spatial::NativeProperty> checkpointSpan;
-        if(r->last && (*r->last==~std::uint64_t{0} || sequence!=*r->last+1)){
-            checkpointSpan=r->scene.BuildStreamCheckpoint(h.stream,propSpan,r->checkpointScratch);
-            h.flags|=spatial::NativeStateCheckpoint;
-            h.bytes+=static_cast<std::uint32_t>(objects*sizeof(spatial::NativeProperty));
-        }
-        r->scene.RenderInto(h,propSpan,planarSpan,checkpointSpan,std::span<float>(output,outCount));
+        r->scene.RenderInto(h,propSpan,planarSpan,{},std::span<float>(output,outCount));
         r->last=sequence;
         return 0;
     }catch(const std::exception& e){if(r)r->failed=true;error=e.what();return -1;}

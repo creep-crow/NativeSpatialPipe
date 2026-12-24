@@ -50,10 +50,6 @@ struct NativeSpatialStats {
 class NativeSpatialScene {
 public:
     explicit NativeSpatialScene(const SpeakerLayout& layout);
-    std::span<const NativeProperty> BuildStreamCheckpoint(
-        std::uint64_t stream,
-        std::span<const NativeProperty> properties,
-        std::span<NativeProperty> outCheckpoint) const;
     void RenderInto(const NativePacketHeader& header,
                     std::span<const NativeProperty> properties,
                     std::span<const float> planar,

@@ -628,13 +628,13 @@
       "path": "modules/audio-backends/src/native_scene.cpp",
       "sourcePath": "modules/audio-backends/src/native_scene.cpp",
       "sourceSha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288",
-      "sha256": "882846d58709244e49c8b468ca25ae5377e33177599307fb2864d96b2f1ae82a"
+      "sha256": "3b83b74ce94f4c0f6ec7a93c9762f16639689e3a345b965eadfa14d2bca2d90c"
     },
     {
       "path": "modules/audio-backends/src/native_scene.h",
       "sourcePath": "modules/audio-backends/src/native_scene.h",
       "sourceSha256": "ea96d07cd0db2f7a1d24184170ec1b0d99c67c070ea3538a7701af907eaa77e9",
-      "sha256": "ad4ada924ee9de2bc5c790bf37e7f534aa859bdab4c3326cec6151e01757fc09"
+      "sha256": "d34f7ab7533dfbcc641d582060169b099e5bee4623e6691c1ce7ba651d9fe084"
     },
     {
       "path": "modules/audio-backends/src/output_deadline.h",
@@ -664,7 +664,7 @@
       "path": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourcePath": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourceSha256": "9edbefb89a24b61837af7b33bc2c69207f7d2c28caaead18f6f968c83cbd7c9d",
-      "sha256": "0859ee6346d7ac6227d224ace4ccd091ac83189a2d66de796ab0c7fb9a16c9a5"
+      "sha256": "79ca288c8bd59083d4d07dae6043e40f0d383bdfc5a7945d8d8acf1a1304f07b"
     },
     {
       "path": "modules/audio-backends/src/spatial_renderer_c.h",
@@ -767,7 +767,7 @@
     {
       "path": "modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp",
       "origin": "public-maintained",
-      "sha256": "ea15bd6c91d95460bd40c40d82522deb24b61eeac4a082f221d635bf6821c8a6",
+      "sha256": "5fdc1e9a294878272b48d27c2e9dc0dee515a30c44f056eec8fad9a2cb83dd92",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
@@ -1210,7 +1210,7 @@
       "path": "modules/croksor/src/render/spatial_input.rs",
       "sourcePath": "modules/croksor/src/render/spatial_input.rs",
       "sourceSha256": "998f84b234a01aa3c2a29377f8ba2c780064cfd1c8cd054df885b05630e53edc",
-      "sha256": "fbf81adb2b7b4982d6f754ea6d3c546c8c3184a946b5053bf4201ae9ab83c6e5"
+      "sha256": "3fd983ea637e6bfff4a1cede2018fd6d6641f5772e383672486bdc92754bfc84"
     },
     {
       "path": "modules/croksor/test_abi_exports.py",

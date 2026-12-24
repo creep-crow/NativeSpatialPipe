@@ -442,31 +442,35 @@ mod tests {
         assert_eq!(tail.len(), 512 * 12);
         assert!(tail.iter().all(|s| s.is_finite()));
 
-        // 1b. Steady flags == 0 continuation packets (FL bed + dynamic point object) recover
-        //     across a dropped packet via C API checkpoints and fade in smoothly starting at
-        //     frame 32 of the post-gap block (after 512 frames of reset priming).
-        let mut steady =
+        // 1b. Refreshed post-gap metadata fades in smoothly starting at frame 32 of the
+        //     post-gap block (after 512 frames of reset priming), while unrefreshed flags == 0
+        //     slots stay silent across a dropped packet (lost mute regression).
+        let mut refreshed =
             Spatial::new_layout(480, path_str, 714).expect("real spatial renderer should load");
-        let make_steady_fl_packet = |flags: u32| -> Vec<u8> {
-            let mut bytes = Vec::with_capacity(32 + 480 * 4);
-            for field in [1u32, 480u32, 2u32, flags] {
+        let make_fl_packet = |frames: usize, id: u32, flags: u32, gain: f32| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(32 + frames * 4);
+            for field in [id, frames as u32, 2u32, flags] {
                 bytes.extend(field.to_le_bytes());
             }
-            for field in [0.0f32, 0.0, 0.0, 0.5] {
+            for field in [0.0f32, 0.0, 0.0, gain] {
                 bytes.extend(field.to_le_bytes());
             }
-            for _ in 0..480 {
+            for _ in 0..frames {
                 bytes.extend(0.8f32.to_le_bytes());
             }
             bytes
         };
-        let init_pkt = make_steady_fl_packet(3);
-        let cont_pkt = make_steady_fl_packet(0);
+        let init_pkt = make_fl_packet(480, 1, 3, 0.5);
+        let cont_pkt = make_fl_packet(480, 1, 0, 0.0);
         for seq in (0u64..4).chain(5u64..=8) {
-            let pkt = if seq == 0 { &init_pkt } else { &cont_pkt };
-            steady
+            let pkt = if seq == 0 || seq == 5 {
+                &init_pkt
+            } else {
+                &cont_pkt
+            };
+            refreshed
                 .process_into(seq, 1, pkt, &mut output)
-                .unwrap_or_else(|e| panic!("steady seq {seq} should succeed: {e}"));
+                .unwrap_or_else(|e| panic!("refreshed seq {seq} should succeed: {e}"));
             assert!(output.iter().all(|s| s.is_finite()));
             if seq == 5 {
                 assert!(output.iter().all(|&s| s == 0.0));
@@ -491,8 +495,31 @@ mod tests {
                 assert!((output[479 * 12] - 0.4).abs() < 1e-5);
             }
         }
-        assert_eq!(steady.discontinuities(), 1);
-        assert_eq!(steady.resync_count(), 1);
+        assert_eq!(refreshed.discontinuities(), 1);
+        assert_eq!(refreshed.resync_count(), 1);
+
+        // 1c. Lost mute regression: dropping seq 1 (flags=2, gain=0) must not revive seq 0's
+        //     gain=0.5 on unrefreshed seq 2..4 (flags=0).
+        let mut lost_mute =
+            Spatial::new_layout(512, path_str, 714).expect("real spatial renderer should load");
+        let mut out512 = vec![0.0f32; 512 * 12];
+        let mute_seq0 = make_fl_packet(512, 42, 3, 0.5);
+        let mute_cont = make_fl_packet(512, 42, 0, 0.0);
+        lost_mute
+            .process_into(0, 1, &mute_seq0, &mut out512)
+            .expect("lost mute seq 0 should succeed");
+        for seq in 2u64..=4 {
+            lost_mute
+                .process_into(seq, 1, &mute_cont, &mut out512)
+                .unwrap_or_else(|e| panic!("lost mute seq {seq} should succeed: {e}"));
+            assert!(
+                out512.iter().all(|&s| s == 0.0),
+                "lost mute seq {seq} revived stale pre-gap gain"
+            );
+        }
+        assert_eq!(out512[128 * 12], 0.0);
+        assert_eq!(lost_mute.discontinuities(), 1);
+        assert_eq!(lost_mute.resync_count(), 1);
 
         // 2. Truly invalid input (negative gain) on a discontinuity must fail fatally in C++
         //    without incrementing resync_count, and must latch r->failed = true.
