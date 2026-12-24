@@ -502,13 +502,13 @@
       "path": "modules/audio-backends/source-manifest.json",
       "sourcePath": "modules/audio-backends/source-manifest.json",
       "sourceSha256": "9d72116e528c30070ba5ee754a402a6a953cf677cdaae99e0c39941310eb75fc",
-      "sha256": "93abde9c50c34dfdc3ae859724d1ff0354fa10acb756f0368a054990fd7a2d51"
+      "sha256": "31fda94e02cc8c66783ddbcf7bcf89055d9f6c4daa0f21dd4e5c884659f3eb34"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
       "sourcePath": "modules/audio-backends/src/asio_backend.cpp",
       "sourceSha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76",
-      "sha256": "fa47f1a44d14bdf54c3a02c47b69b2cc31e819541bf572baaa93ba1cca9c0e08"
+      "sha256": "3a8bc716d29062e5c2c98a349006400e547b112803ae7b6396414e8cacd91b43"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -550,7 +550,7 @@
       "path": "modules/audio-backends/src/audio_gap_ramp.h",
       "sourcePath": "modules/audio-backends/src/audio_gap_ramp.h",
       "sourceSha256": "8860e92322fc15958ffaddc3074a28afa9987fecbf21de6968b550323c3cbcfa",
-      "sha256": "e068849098c6ab7717c7b3631e9d5ae929093e4bda825f8ecfa45776eaab25eb"
+      "sha256": "837ee7fc5d91dc985b2f933e0a9229bc14840503bd0e557ee6914db961c09d81"
     },
     {
       "path": "modules/audio-backends/src/audio_platform.h",
@@ -731,7 +731,7 @@
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourceSha256": "55961a7d424aa69943ace8613d6b2466511590f3f3de02eca11036b6449340e0",
-      "sha256": "1c917153bf99ee05c09dcd19c52accd1e3c547fd926c9f91c0aeca3633fbd1bc"
+      "sha256": "c92a26cfb41980780bb2df1b733b2f6d7fbee4413ca715156b6f4d77be5d8190"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
@@ -1078,7 +1078,7 @@
       "path": "modules/croksor/src/dsp/joint.rs",
       "sourcePath": "modules/croksor/src/dsp/joint.rs",
       "sourceSha256": "701c0a0b4da2c7a42cbc97e09ddd6185170dbbdec7ae980050a3498ca04aad6b",
-      "sha256": "1c06c5bbee1864e7c9ca9c8d19e9f96321488e1bccba13b9f27e4abfee8552d9"
+      "sha256": "5dce4bd7d98514591a00d9a55fd4eaecc2632843ff0f3dcf085b925082b9a841"
     },
     {
       "path": "modules/croksor/src/dsp/limiter_control.rs",
@@ -1120,7 +1120,7 @@
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "a6fd352256a2895abd67866c52edd020d0747c8a4dd19bf3b6ae31a63b5aeed0"
+      "sha256": "8152d30b98044bb8b5afaae01dd60fa1059b05ae39ce0ed0ac1a0f1c68662082"
     },
     {
       "path": "modules/croksor/src/lib.rs",

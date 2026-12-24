@@ -1033,10 +1033,9 @@ impl PcmUpmix {
             return;
         };
         let Ok(first) = input.property(0) else { return };
-        if self
-            .last
-            .is_some_and(|(seq, id)| seq.checked_add(1) != Some(packet.seq) || id != first.ident)
-        {
+        if self.last.is_some_and(|(seq, id)| {
+            packet.discontinuity || seq.checked_add(1) != Some(packet.seq) || id != first.ident
+        }) {
             self.joint.reset();
             self.has_surround = false;
         }
@@ -1054,7 +1053,8 @@ impl PcmUpmix {
                 2 => front[0] = Some(bytes),
                 4 => front[1] = Some(bytes),
                 // Keep a padded stereo endpoint multichannel once a surround
-                // channel has carried signal, until its generation changes.
+                // channel has carried signal, until its generation changes or
+                // a stream discontinuity occurs.
                 _ if bytes
                     .as_chunks::<4>()
                     .0
@@ -2251,5 +2251,152 @@ mod tests {
             rendered >= 9_940,
             "rendered {rendered}, discarded {dropped}"
         );
+    }
+
+    fn pcm_payload(ident: u32, channels: &[(u32, f32)]) -> Vec<u8> {
+        const FRAMES: usize = 480;
+        let mut data = Vec::with_capacity(channels.len() * (32 + FRAMES * 4));
+        for &(typ, _) in channels {
+            for word in [ident, FRAMES as u32, typ, 0] {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+            for coord in [0.0f32, 0.0, 0.0, 1.0] {
+                data.extend_from_slice(&coord.to_le_bytes());
+            }
+        }
+        for &(_, sample) in channels {
+            let bytes = sample.to_le_bytes();
+            for _ in 0..FRAMES {
+                data.extend_from_slice(&bytes);
+            }
+        }
+        data
+    }
+
+    fn pcm_packet(
+        lease: u64,
+        seq: u64,
+        discontinuity: bool,
+        ident: u32,
+        channels: &[(u32, f32)],
+        received: Instant,
+    ) -> Packet {
+        Packet {
+            lane: PCM,
+            seq,
+            count: channels.len(),
+            data: pcm_payload(ident, channels),
+            received,
+            capture_ns: 0,
+            source_lease: lease,
+            discontinuity,
+            upmix_ticket: None,
+            upmix_eligible: false,
+        }
+    }
+
+    #[test]
+    fn pcm_upmix_resets_joint_epoch_on_contiguous_leased_discontinuity() {
+        let now = Instant::now();
+        let mut upmix = PcmUpmix {
+            joint: Joint::mock_for_test(),
+            last: None,
+            has_surround: false,
+        };
+        let stereo = [(2, 0.25), (4, -0.25)];
+
+        // First packet of a stream must not trigger a redundant reset even if discontinuity is set.
+        let mut first = pcm_packet(1, 10, true, 7, &stereo, now);
+        upmix.submit(&mut first);
+        assert!(first.upmix_eligible);
+        assert_eq!(first.upmix_ticket, Some((1, 1)));
+        assert_eq!(upmix.joint.epoch(), 1);
+
+        let mut second = pcm_packet(1, 11, false, 7, &stereo, now + PERIOD);
+        upmix.submit(&mut second);
+        assert!(second.upmix_eligible);
+        assert_eq!(second.upmix_ticket, Some((1, 1)));
+        assert_eq!(upmix.joint.epoch(), 1);
+
+        // Same-source contiguous sequence with discontinuity must advance Joint epoch once.
+        let mut discontinuous = pcm_packet(1, 12, true, 7, &stereo, now + PERIOD * 2);
+        upmix.submit(&mut discontinuous);
+        assert!(discontinuous.upmix_eligible);
+        assert_eq!(discontinuous.upmix_ticket, Some((2, 2)));
+        assert_eq!(upmix.joint.epoch(), 2);
+
+        let mut steady = pcm_packet(1, 13, false, 7, &stereo, now + PERIOD * 3);
+        upmix.submit(&mut steady);
+        assert!(steady.upmix_eligible);
+        assert_eq!(steady.upmix_ticket, Some((2, 2)));
+        assert_eq!(upmix.joint.epoch(), 2);
+    }
+
+    #[test]
+    fn pcm_upmix_clears_has_surround_on_discontinuity_and_resumes_stereo_upmixing() {
+        let now = Instant::now();
+        let mut upmix = PcmUpmix {
+            joint: Joint::mock_for_test(),
+            last: None,
+            has_surround: false,
+        };
+        let multichannel = [(2, 0.25), (4, -0.25), (8, 0.125)];
+        let padded_stereo = [(2, 0.25), (4, -0.25), (8, -0.0)];
+
+        let mut surround = pcm_packet(1, 0, false, 11, &multichannel, now);
+        upmix.submit(&mut surround);
+        assert!(upmix.has_surround);
+        assert!(!surround.upmix_eligible);
+        assert_eq!(surround.upmix_ticket, None);
+        assert_eq!(upmix.joint.epoch(), 1);
+
+        // Without discontinuity, surround latch persists across silent padded channels.
+        let mut latched = pcm_packet(1, 1, false, 11, &padded_stereo, now + PERIOD);
+        upmix.submit(&mut latched);
+        assert!(upmix.has_surround);
+        assert!(!latched.upmix_eligible);
+        assert_eq!(latched.upmix_ticket, None);
+        assert_eq!(upmix.joint.epoch(), 1);
+
+        // A contiguous discontinuity clears has_surround, advances epoch, and resumes stereo upmix.
+        let mut resumed = pcm_packet(1, 2, true, 11, &padded_stereo, now + PERIOD * 2);
+        upmix.submit(&mut resumed);
+        assert!(!upmix.has_surround);
+        assert!(resumed.upmix_eligible);
+        assert_eq!(resumed.upmix_ticket, Some((2, 2)));
+        assert_eq!(upmix.joint.epoch(), 2);
+    }
+
+    #[test]
+    fn source_lease_replacement_with_discontinuity_resets_pcm_upmix_only_once() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(Some(Joint::mock_for_test()), false);
+        let stereo = [(2, 0.25), (4, -0.25)];
+
+        // Transitioning lease 0 -> 1 runs replace_lane_source (epoch 1 -> 2, last = None);
+        // PcmUpmix::submit must not reset a second time.
+        ingress.enqueue(pcm_packet(1, 0, true, 5, &stereo, start), &recycle, None);
+        assert_eq!(ingress.upmix.as_ref().unwrap().joint.epoch(), 2);
+        assert_eq!(ingress.pcm[0].back().unwrap().1.upmix_ticket, Some((2, 2)));
+
+        // Same-lease contiguous discontinuity resets once inside PcmUpmix::submit (epoch 2 -> 3).
+        ingress.enqueue(
+            pcm_packet(1, 1, true, 5, &stereo, start + PERIOD),
+            &recycle,
+            None,
+        );
+        assert_eq!(ingress.upmix.as_ref().unwrap().joint.epoch(), 3);
+        assert_eq!(ingress.pcm[0].back().unwrap().1.upmix_ticket, Some((3, 3)));
+
+        // Lease replacement 1 -> 2 with discontinuity set resets once in replace_lane_source
+        // (epoch 3 -> 4, last = None), and PcmUpmix::submit must not reset again.
+        ingress.enqueue(
+            pcm_packet(2, 0, true, 5, &stereo, start + PERIOD * 2),
+            &recycle,
+            None,
+        );
+        assert_eq!(ingress.upmix.as_ref().unwrap().joint.epoch(), 4);
+        assert_eq!(ingress.pcm[0].back().unwrap().1.upmix_ticket, Some((4, 4)));
     }
 }

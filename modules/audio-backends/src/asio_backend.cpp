@@ -200,7 +200,7 @@ struct AsioRenderer::Impl {
         try { Open(); } catch (...) { Close(); instance.store(nullptr); throw; }
     }
     ~Impl() { Close(); instance.store(nullptr, std::memory_order_release); }
-    void Open(bool adoptDriverFormat = false) {
+    void Open(bool adoptDriverFormat = false, bool primeSilent = false) {
         const auto& route = config;
         driver = std::make_unique<Driver>(route.endpointFilter);
         long inputs{}, outputs{}, maximum{}, granularity{};
@@ -249,7 +249,8 @@ struct AsioRenderer::Impl {
         Check(driver->api->getBufferSize(&minimum, &maximum, &preferred, &granularity), "getBufferSize");
         bufferFrames = SelectAsioBuffer(minimum, maximum, preferred, granularity,
             adoptDriverFormat ? 0 : route.asioBufferFrames);
-        gapRamp.Reset(rate);
+        if (adoptDriverFormat && primeSilent) gapRamp.ResetPrimedSilent(rate);
+        else gapRamp.Reset(rate);
         // A zero size follows the driver's control panel; explicit sizes are validated.
         ring = std::make_unique<AsioPcmRing>(static_cast<std::size_t>(bufferFrames) * 4, channels);
         pending.store(0, std::memory_order_release);
@@ -406,6 +407,13 @@ struct AsioRenderer::Impl {
                     if(sequence&1)continue;
                     const auto stamp=clockNs.load(std::memory_order_relaxed);const auto frame=clockConsumed.load(std::memory_order_relaxed);
                     if(sequence!=clockSequence.load(std::memory_order_acquire))continue;
+                    const auto latestGapEpoch=clockGapEpoch.load(std::memory_order_acquire);
+                    if(latestGapEpoch!=gapEpoch){
+                        clockServo.MarkDiscontinuity();
+                        seenClockGapEpoch=latestGapEpoch;
+                        seenClockSequence=clockSequence.load(std::memory_order_acquire);
+                        break;
+                    }
                     if(sequence!=seenClockSequence){clockServo.Observe(stamp,frame);seenClockSequence=sequence;}break;
                 }
             }
@@ -508,6 +516,7 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         p.recentResets[p.recentResetCount++] = now;
         if(p.diagnostics)p.diagnostics->Event("{\"event\":\"asio_reset_begin\"}");
         const bool wasStarted = p.started;
+        const bool hadActivity = wasStarted || p.rendered.load(std::memory_order_acquire) > 0;
         // Stop joins the callback before replacing any callback-owned storage.
         p.Close();
         p.pending.store(0, std::memory_order_release);
@@ -515,7 +524,7 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         p.clockServo.Reset();p.primeRendered=p.rendered.load(std::memory_order_acquire);
         p.seenClockGapEpoch=p.clockGapEpoch.load(std::memory_order_acquire);
         p.seenClockSequence=p.clockSequence.load(std::memory_order_acquire);
-        p.Open(/*adoptDriverFormat=*/true);SetDiagnostics(p.diagnostics);
+        p.Open(/*adoptDriverFormat=*/true, /*primeSilent=*/hadActivity);SetDiagnostics(p.diagnostics);
         if(p.feeding){p.Fill(queue);p.primed.store(true, std::memory_order_release);}
         if(wasStarted)p.Start();
         if(p.diagnostics)p.diagnostics->Event("{\"event\":\"asio_reset_end\"}");
