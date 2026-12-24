@@ -2074,6 +2074,198 @@ mod tests {
             "unprimed old-tap decrease exceeded ceiling: peak={peak} > ceiling={ceiling}"
         );
     }
+
+    #[test]
+    fn true_peak_taps_f32_match_f64_and_preserve_symmetry() {
+        for p in 0..3 {
+            for i in 0..TRUE_PEAK_TAPS_PER_PHASE {
+                assert_eq!(TRUE_PEAK_TAPS_F32[p][i], TRUE_PEAK_TAPS[p][i] as f32);
+            }
+        }
+        for i in 0..TRUE_PEAK_TAPS_PER_PHASE / 2 {
+            assert_eq!(
+                TRUE_PEAK_TAPS_F32[1][i],
+                TRUE_PEAK_TAPS_F32[1][TRUE_PEAK_TAPS_PER_PHASE - 1 - i]
+            );
+        }
+        for i in 0..TRUE_PEAK_TAPS_PER_PHASE {
+            assert_eq!(
+                TRUE_PEAK_TAPS_F32[2][i],
+                TRUE_PEAK_TAPS_F32[0][TRUE_PEAK_TAPS_PER_PHASE - 1 - i]
+            );
+        }
+    }
+
+    #[test]
+    fn true_peak_4x_soa_matches_f64_reference_across_12_and_32_channels() {
+        for channels in [1_usize, 2, 12, 32] {
+            let frames = 2048_usize;
+            let mut ref_hist = vec![[0.0_f64; TRUE_PEAK_TAPS_PER_PHASE]; channels];
+            let mut soa_hist = vec![0.0_f32; channels * TRUE_PEAK_RING_SLOTS];
+            let mut write_pos = 0_usize;
+            let mut silent_frames = TRUE_PEAK_TAPS_PER_PHASE;
+            let mut frame = vec![0.0_f32; channels];
+            let mut max_abs_diff = 0.0_f64;
+
+            for n in 0..frames {
+                for (ch, slot) in frame.iter_mut().enumerate() {
+                    // Mix of 12 kHz intersample-peak cosine, mid-band sine, and periodic transients
+                    // with different per-channel phases and amplitudes.
+                    let phase = ch as f64 * 0.37;
+                    let s = if (n + ch * 17) % 256 == 50 {
+                        1.45 * if ch % 2 == 0 { 1.0 } else { -1.0 }
+                    } else if (300..360).contains(&n) {
+                        0.0
+                    } else {
+                        0.75 * (std::f64::consts::FRAC_PI_2 * n as f64 + phase).cos()
+                            + 0.35
+                                * (std::f64::consts::TAU * 1730.0 * n as f64 / 48_000.0 + phase)
+                                    .sin()
+                    };
+                    *slot = s as f32;
+                }
+
+                let mut ref_peak = 0.0_f64;
+                for ch in 0..channels {
+                    ref_peak =
+                        ref_peak.max(true_peak_4x_sample(&mut ref_hist[ch], frame[ch] as f64));
+                }
+                let soa_peak =
+                    true_peak_4x_frame(&mut soa_hist, &mut write_pos, &mut silent_frames, &frame);
+                max_abs_diff = max_abs_diff.max((soa_peak - ref_peak).abs());
+            }
+
+            assert!(
+                max_abs_diff <= 1e-6,
+                "channels={channels}: SoA true-peak max diff {max_abs_diff:.3e} exceeded 1e-6"
+            );
+        }
+    }
+
+    #[test]
+    fn true_peak_4x_soa_handles_silence_to_impulse_and_tail_decay_transitions() {
+        let channels = 12_usize;
+        let mut ref_hist = vec![[0.0_f64; TRUE_PEAK_TAPS_PER_PHASE]; channels];
+        let mut soa_hist = vec![0.0_f32; channels * TRUE_PEAK_RING_SLOTS];
+        let mut write_pos = 0_usize;
+        let mut silent_frames = TRUE_PEAK_TAPS_PER_PHASE;
+        let mut frame = vec![0.0_f32; channels];
+        let mut max_abs_diff = 0.0_f64;
+
+        // 1. Sustained leading silence (fast-path).
+        for _ in 0..48 {
+            frame.fill(0.0);
+            let mut ref_peak = 0.0_f64;
+            for hist in &mut ref_hist {
+                ref_peak = ref_peak.max(true_peak_4x_sample(hist, 0.0));
+            }
+            let soa_peak =
+                true_peak_4x_frame(&mut soa_hist, &mut write_pos, &mut silent_frames, &frame);
+            assert_eq!(ref_peak, 0.0);
+            assert_eq!(soa_peak, 0.0);
+            assert_eq!(silent_frames, TRUE_PEAK_TAPS_PER_PHASE);
+        }
+
+        // 2. Single-channel impulse after sustained silence, followed by silence tail and
+        //    a second impulse on a different channel after re-entering sustained silence.
+        for n in 0..96_usize {
+            frame.fill(0.0);
+            if n == 0 {
+                frame[7] = 1.25;
+            } else if n == 40 {
+                frame[11] = -1.5;
+            }
+            let mut ref_peak = 0.0_f64;
+            for (hist, &sample) in ref_hist.iter_mut().zip(&frame) {
+                ref_peak = ref_peak.max(true_peak_4x_sample(hist, sample as f64));
+            }
+            let soa_peak =
+                true_peak_4x_frame(&mut soa_hist, &mut write_pos, &mut silent_frames, &frame);
+            max_abs_diff = max_abs_diff.max((soa_peak - ref_peak).abs());
+
+            if n == 0 {
+                assert_eq!(silent_frames, 0);
+                assert!(
+                    soa_peak > 0.0,
+                    "first impulse after silence must be detected"
+                );
+            }
+            if n == 12 {
+                assert_eq!(silent_frames, TRUE_PEAK_TAPS_PER_PHASE);
+                assert_eq!(soa_peak, 0.0);
+            }
+            if n == 40 {
+                assert_eq!(silent_frames, 0);
+                assert!(
+                    soa_peak > 0.0,
+                    "second impulse after silence must be detected"
+                );
+            }
+        }
+
+        assert!(
+            max_abs_diff <= 1e-6,
+            "silence-to-impulse max diff {max_abs_diff:.3e} exceeded 1e-6"
+        );
+    }
+
+    #[test]
+    fn true_peak_4x_soa_resets_ring_and_silence_state_across_live_config_transitions() {
+        let cfg = Config {
+            channels: 12,
+            bypass: 0,
+            master: 1.0,
+            limiter: 1,
+            ceiling: 0.9,
+            lookahead_frames: 48,
+            release_ms: 50.0,
+            ..Config::default()
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        // Feed active 12 kHz signal to populate tp_history and advance tp_write_pos.
+        let mut active = vec![0.0_f32; 256 * 12];
+        for n in 0..256 {
+            let s = (1.2 * (std::f64::consts::FRAC_PI_2 * n as f64 + 0.5).cos()) as f32;
+            for ch in 0..12 {
+                active[n * 12 + ch] = s;
+            }
+        }
+        p.process(&mut active).unwrap();
+        assert_eq!(p.tp_silent_frames, 0);
+
+        // Disable limiter (triggers prime_limiter_state_from_pending with limiter_active = false),
+        // resetting tp_history, tp_write_pos, and tp_silent_frames.
+        let mut off = cfg;
+        off.limiter = 0;
+        live.publish(off).unwrap();
+        let mut quiet = vec![0.0_f32; 64 * 12];
+        p.process(&mut quiet).unwrap();
+        assert_eq!(p.tp_write_pos, 0);
+        assert_eq!(p.tp_silent_frames, TRUE_PEAK_TAPS_PER_PHASE);
+        assert!(p.tp_history.iter().all(|&s| s == 0.0));
+
+        // Re-enable limiter, let the 256-frame enable crossfade finish on silence, then send
+        // a hot impulse; it must be caught cleanly after sustained silence and limited to ceiling.
+        live.publish(cfg).unwrap();
+        let mut settle = vec![0.0_f32; XFADE_FRAMES as usize * 12];
+        p.process(&mut settle).unwrap();
+        assert_eq!(p.tp_silent_frames, TRUE_PEAK_TAPS_PER_PHASE);
+
+        let mut impulse = vec![0.0_f32; 128 * 12];
+        impulse[10 * 12 + 3] = 2.0;
+        p.process(&mut impulse).unwrap();
+        let max_out = impulse.iter().copied().fold(0.0_f32, |m, s| m.max(s.abs()));
+        assert!(
+            max_out <= cfg.ceiling as f32 + 1e-4,
+            "impulse after live reset exceeded ceiling: {max_out}"
+        );
+        assert!(
+            max_out > 0.1,
+            "impulse after live reset was unexpectedly attenuated to {max_out}"
+        );
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -2132,6 +2324,7 @@ impl Config {
 }
 pub(crate) const TRUE_PEAK_GROUP_DELAY: u32 = 6;
 const TRUE_PEAK_TAPS_PER_PHASE: usize = 12;
+const TRUE_PEAK_RING_SLOTS: usize = 2 * TRUE_PEAK_TAPS_PER_PHASE;
 
 /// 4-phase, 12-tap/phase (48-tap) 4x oversampling FIR filter for 48 kHz true-peak detection
 /// (ITU-R BS.1770-4 Annex 2 compliant 4x polyphase architecture, 6-frame group delay).
@@ -2185,6 +2378,21 @@ const TRUE_PEAK_TAPS: [[f64; TRUE_PEAK_TAPS_PER_PHASE]; 3] = [
     ],
 ];
 
+const TRUE_PEAK_TAPS_F32: [[f32; TRUE_PEAK_TAPS_PER_PHASE]; 3] = {
+    let mut out = [[0.0_f32; TRUE_PEAK_TAPS_PER_PHASE]; 3];
+    let mut p = 0;
+    while p < 3 {
+        let mut i = 0;
+        while i < TRUE_PEAK_TAPS_PER_PHASE {
+            out[p][i] = TRUE_PEAK_TAPS[p][i] as f32;
+            i += 1;
+        }
+        p += 1;
+    }
+    out
+};
+
+#[cfg(test)]
 #[inline]
 fn true_peak_4x_sample(hist: &mut [f64], sample: f64) -> f64 {
     hist.copy_within(0..TRUE_PEAK_TAPS_PER_PHASE - 1, 1);
@@ -2198,6 +2406,93 @@ fn true_peak_4x_sample(hist: &mut [f64], sample: f64) -> f64 {
         peak = peak.max(acc.abs());
     }
     peak
+}
+
+/// Evaluates the 4x polyphase true-peak FIR across all channels for one frame using a
+/// channel-contiguous Structure-of-Arrays (SoA) doubled ring buffer of `2 * 12` slots
+/// (`history[slot * channels + ch]`).
+///
+/// Exploits Phase 2 symmetry (`t2[i] == t2[11 - i]`) and Phase 1 / Phase 3 mirror symmetry
+/// (`t3[i] == t1[11 - i]`) so inner loops vectorize cleanly across channels, and skips FIR
+/// evaluation during sustained all-channel silence.
+#[inline]
+fn true_peak_4x_frame(
+    history: &mut [f32],
+    write_pos: &mut usize,
+    silent_frames: &mut usize,
+    frame: &[f32],
+) -> f64 {
+    let channels = frame.len();
+    if channels == 0 {
+        return 0.0;
+    }
+    debug_assert!(channels <= 32);
+    let is_silent = frame.iter().all(|&s| s == 0.0);
+    if is_silent && *silent_frames >= TRUE_PEAK_TAPS_PER_PHASE {
+        return 0.0;
+    }
+
+    let pos = if *write_pos == 0 {
+        TRUE_PEAK_TAPS_PER_PHASE - 1
+    } else {
+        *write_pos - 1
+    };
+    *write_pos = pos;
+
+    let slot_a = pos * channels;
+    let slot_b = (pos + TRUE_PEAK_TAPS_PER_PHASE) * channels;
+    if is_silent {
+        history[slot_a..slot_a + channels].fill(0.0);
+        history[slot_b..slot_b + channels].fill(0.0);
+        *silent_frames += 1;
+        if *silent_frames >= TRUE_PEAK_TAPS_PER_PHASE {
+            return 0.0;
+        }
+    } else {
+        history[slot_a..slot_a + channels].copy_from_slice(frame);
+        history[slot_b..slot_b + channels].copy_from_slice(frame);
+        *silent_frames = 0;
+    }
+
+    let window = &history[slot_a..slot_b];
+    let mut p1_buf = [0.0_f32; 32];
+    let mut p2_buf = [0.0_f32; 32];
+    let mut p3_buf = [0.0_f32; 32];
+    let p1 = &mut p1_buf[..channels];
+    let p2 = &mut p2_buf[..channels];
+    let p3 = &mut p3_buf[..channels];
+
+    let t1 = &TRUE_PEAK_TAPS_F32[0];
+    let t2 = &TRUE_PEAK_TAPS_F32[1];
+    let half = TRUE_PEAK_TAPS_PER_PHASE / 2;
+    for k in 0..half {
+        let a_row = &window[k * channels..(k + 1) * channels];
+        let b_row = &window[(TRUE_PEAK_TAPS_PER_PHASE - 1 - k) * channels
+            ..(TRUE_PEAK_TAPS_PER_PHASE - k) * channels];
+        let c1a = t1[k];
+        let c1b = t1[TRUE_PEAK_TAPS_PER_PHASE - 1 - k];
+        let c2 = t2[k];
+        for ch in 0..channels {
+            let a = a_row[ch];
+            let b = b_row[ch];
+            p2[ch] += c2 * (a + b);
+            p1[ch] += c1a * a + c1b * b;
+            p3[ch] += c1b * a + c1a * b;
+        }
+    }
+
+    let p0_row = &window[TRUE_PEAK_GROUP_DELAY as usize * channels
+        ..(TRUE_PEAK_GROUP_DELAY as usize + 1) * channels];
+    let mut peak = 0.0_f32;
+    for ch in 0..channels {
+        let ch_peak = p0_row[ch]
+            .abs()
+            .max(p1[ch].abs())
+            .max(p2[ch].abs())
+            .max(p3[ch].abs());
+        peak = peak.max(ch_peak);
+    }
+    peak as f64
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2313,7 +2608,7 @@ impl DerivedOutputParams {
             0
         };
         let has_tp_capacity = limits
-            .map(|l| l.tp_history_len >= channels * TRUE_PEAK_TAPS_PER_PHASE)
+            .map(|l| l.tp_history_len >= channels * TRUE_PEAK_RING_SLOTS)
             .unwrap_or(true);
         let use_true_peak = limiter_active && lookahead >= TRUE_PEAK_GROUP_DELAY && has_tp_capacity;
         let effective_lookahead = if use_true_peak {
@@ -2389,7 +2684,9 @@ pub struct Processor {
     delay: Vec<f32>,
     pending: Vec<f32>,
     peaks: Vec<Peak>,
-    tp_history: Vec<f64>,
+    tp_history: Vec<f32>,
+    tp_write_pos: usize,
+    tp_silent_frames: usize,
     smooth_buf: Vec<f64>,
     smooth_len: usize,
     smooth_pos: usize,
@@ -2470,13 +2767,15 @@ impl Processor {
                 }
             ],
             tp_history: vec![
-                0.;
+                0.0_f32;
                 if derived.use_true_peak {
-                    channels * TRUE_PEAK_TAPS_PER_PHASE
+                    channels * TRUE_PEAK_RING_SLOTS
                 } else {
                     0
                 }
             ],
+            tp_write_pos: 0,
+            tp_silent_frames: TRUE_PEAK_TAPS_PER_PHASE,
             smooth_buf: vec![1.; derived.smooth_len],
             smooth_len: derived.smooth_len,
             smooth_pos: 0,
@@ -2514,9 +2813,9 @@ impl Processor {
         if self.peaks.len() < peaks_needed {
             self.peaks.resize(peaks_needed, Peak::default());
         }
-        let tp_needed = channels * TRUE_PEAK_TAPS_PER_PHASE;
+        let tp_needed = channels * TRUE_PEAK_RING_SLOTS;
         if self.tp_history.len() < tp_needed {
-            self.tp_history.resize(tp_needed, 0.);
+            self.tp_history.resize(tp_needed, 0.0_f32);
         }
         let smooth_needed = LIVE_MAX_LOOKAHEAD_FRAMES + 1;
         if self.smooth_buf.len() < smooth_needed {
@@ -2565,6 +2864,8 @@ impl Processor {
         self.peak_head = 0;
         self.peak_count = 0;
         self.tp_history.fill(0.0);
+        self.tp_write_pos = 0;
+        self.tp_silent_frames = TRUE_PEAK_TAPS_PER_PHASE;
         let smooth_seed = if preserve_release_gain {
             self.release_gain.clamp(0.0, 1.0)
         } else {
@@ -2613,14 +2914,12 @@ impl Processor {
         for f in start_frame..self.frame {
             let read = (f % pending_len as u64) as usize * channels;
             let peak = if derived.use_true_peak {
-                let mut tp = 0.0_f64;
-                for ch in 0..channels {
-                    let sample = self.pending[read + ch] as f64;
-                    let base = ch * TRUE_PEAK_TAPS_PER_PHASE;
-                    let hist = &mut self.tp_history[base..base + TRUE_PEAK_TAPS_PER_PHASE];
-                    tp = tp.max(true_peak_4x_sample(hist, sample));
-                }
-                tp
+                true_peak_4x_frame(
+                    &mut self.tp_history,
+                    &mut self.tp_write_pos,
+                    &mut self.tp_silent_frames,
+                    &self.pending[read..read + channels],
+                )
             } else {
                 self.pending[read..read + channels]
                     .iter()
@@ -3227,12 +3526,12 @@ impl Processor {
                 }
             } else {
                 if self.use_true_peak {
-                    peak = 0.0;
-                    for (ch, &sample) in aligned.iter().enumerate().take(channels) {
-                        let base = ch * TRUE_PEAK_TAPS_PER_PHASE;
-                        let hist = &mut self.tp_history[base..base + TRUE_PEAK_TAPS_PER_PHASE];
-                        peak = peak.max(true_peak_4x_sample(hist, sample as f64));
-                    }
+                    peak = true_peak_4x_frame(
+                        &mut self.tp_history,
+                        &mut self.tp_write_pos,
+                        &mut self.tp_silent_frames,
+                        &aligned[..channels],
+                    );
                 }
                 let oldest = self.frame.saturating_sub(self.peak_window as u64);
                 while self.peak_count > 0 && self.peaks[self.peak_head].index < oldest {
