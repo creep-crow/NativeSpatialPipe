@@ -643,7 +643,7 @@ impl DolbyPipeline {
     ///
     /// Returns the decode error rather than swallowing it, so strict mode can
     /// reset the pipeline; the caller decides whether to fall back.
-    fn resolve_pending_presentation(
+    pub(crate) fn resolve_pending_presentation(
         &mut self,
         shared: &mut SharedState,
         result: &mut RPushResult,
@@ -689,11 +689,19 @@ impl DolbyPipeline {
         }
 
         self.eac3_diag_stats.dependent_pair_attempts += 1;
-        let core_pcm = match core {
-            PendingEac3Core::LegacyAc3 { core, .. } => core,
-            PendingEac3Core::Independent(push) => push.pcm,
+        let (core_pcm, core_info) = match core {
+            PendingEac3Core::LegacyAc3 { core, access_unit } => {
+                (core, inspect_eac3_frame(&access_unit).ok())
+            }
+            PendingEac3Core::Independent(push) => (push.pcm, Some(push.info)),
         };
-        match crate::eac3_pipeline::resolve_eac3_presentation(self, shared, core_pcm, &dependents) {
+        match crate::eac3_pipeline::resolve_eac3_presentation(
+            self,
+            shared,
+            core_pcm,
+            core_info.as_ref(),
+            &dependents,
+        ) {
             Ok(frame) => {
                 result.frames.push(frame);
                 Ok(())
