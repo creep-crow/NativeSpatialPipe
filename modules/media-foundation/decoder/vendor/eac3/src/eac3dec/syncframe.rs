@@ -5354,7 +5354,7 @@ mod tests {
         push_bits(&mut bits, 2, 2); // snroffststr = 2 (block-level per-channel SNR offset)
         push_bits(&mut bits, 0, 1); // transproce = false
         push_bits(&mut bits, 0, 1); // blkswe = false
-        push_bits(&mut bits, 0, 1); // dithflag = false
+        push_bits(&mut bits, 1, 1); // dithflage = true (explicitly disable dither per channel)
         push_bits(&mut bits, 0, 1); // bamode = false
         push_bits(&mut bits, 0, 1); // frmfgaincode = false
         push_bits(&mut bits, 0, 1); // dbaflde = false
@@ -5369,6 +5369,8 @@ mod tests {
         push_bits(&mut bits, 0, 1); // convexpstre = false
 
         // Audio block 0
+        push_bits(&mut bits, 0, 1); // dithflag[0] = false
+        push_bits(&mut bits, 0, 1); // dithflag[1] = false
         for _ in 0..volume_programs {
             push_bits(&mut bits, 0, 1); // dynrnge = false
         }
