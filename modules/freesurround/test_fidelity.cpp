@@ -144,10 +144,16 @@ ToneMetrics measure_mono_tone_via_abi(double freq_hz, double amplitude = 1.0) {
   return m;
 }
 
-double run_mono_peak_direct(channel_setup setup, float center_image, unsigned channel_index) {
+double run_mono_peak_direct(channel_setup setup,
+                            float center_image,
+                            unsigned channel_index,
+                            double amplitude = 1.0,
+                            bool set_center_image = true) {
   CFreeSurroundDecoder dec(setup, kWindow, kSampleRate);
   dec.SetBassRedirection(false);
-  dec.SetCenterImage(center_image);
+  if (set_center_image) {
+    dec.SetCenterImage(center_image);
+  }
 
   std::array<float, kHop> left{};
   std::array<float, kHop> right{};
@@ -160,7 +166,7 @@ double run_mono_peak_direct(channel_setup setup, float center_image, unsigned ch
   for (unsigned h = 0; h < kTotalHops; ++h) {
     for (unsigned i = 0; i < kHop; ++i) {
       const double t = static_cast<double>(h * kHop + i) / static_cast<double>(kSampleRate);
-      const float s = static_cast<float>(std::sin(2.0 * kPi * 1000.0 * t));
+      const float s = static_cast<float>(amplitude * std::sin(2.0 * kPi * 1000.0 * t));
       left[i] = s;
       right[i] = s;
     }
@@ -230,11 +236,31 @@ bool test_center_image_behavior_and_edge_cases() {
   const double fl_00 = run_mono_peak_direct(cs_7point1, 0.0f, 0);
   const double fr_00 = run_mono_peak_direct(cs_7point1, 0.0f, 2);
 
+  const double fc_035 = run_mono_peak_direct(cs_7point1, 0.35f, 1);
+
   const double fc_07 = run_mono_peak_direct(cs_7point1, 0.7f, 1);
   const double fl_07 = run_mono_peak_direct(cs_7point1, 0.7f, 0);
   const double fr_07 = run_mono_peak_direct(cs_7point1, 0.7f, 2);
 
+  const double fc_075 = run_mono_peak_direct(cs_7point1, 0.75f, 1);
+  const double fl_075 = run_mono_peak_direct(cs_7point1, 0.75f, 0);
+  const double fr_075 = run_mono_peak_direct(cs_7point1, 0.75f, 2);
+
+  const double fc_080 = run_mono_peak_direct(cs_7point1, 0.80f, 1);
+  const double fl_080 = run_mono_peak_direct(cs_7point1, 0.80f, 0);
+  const double fr_080 = run_mono_peak_direct(cs_7point1, 0.80f, 2);
+
   const double fc_10 = run_mono_peak_direct(cs_7point1, 1.0f, 1);
+  const double fl_10 = run_mono_peak_direct(cs_7point1, 1.0f, 0);
+  const double fr_10 = run_mono_peak_direct(cs_7point1, 1.0f, 2);
+
+  const double fc_def = run_mono_peak_direct(cs_7point1, 1.0f, 1, 1.0, false);
+  const double fl_def = run_mono_peak_direct(cs_7point1, 1.0f, 0, 1.0, false);
+  const double fr_def = run_mono_peak_direct(cs_7point1, 1.0f, 2, 1.0, false);
+
+  // -6 dBFS mono (amplitude = 0.5) unclamped linearity & scale-invariance check.
+  const double fc_035_m6 = run_mono_peak_direct(cs_7point1, 0.35f, 1, 0.5);
+  const double fc_07_m6 = run_mono_peak_direct(cs_7point1, 0.7f, 1, 0.5);
 
   // Out-of-range clamping checks.
   const double fc_neg = run_mono_peak_direct(cs_7point1, -0.5f, 1);
@@ -243,10 +269,20 @@ bool test_center_image_behavior_and_edge_cases() {
 
   std::printf(
       "CenterImage sweep (1 kHz 0 dBFS mono, cs_7point1):\n"
-      "  0.0: FL=%.4f FC=%.4f FR=%.4f\n"
-      "  0.7: FL=%.4f FC=%.4f FR=%.4f\n"
-      "  1.0: FC=%.4f\n",
-      fl_00, fc_00, fr_00, fl_07, fc_07, fr_07, fc_10);
+      "  0.00: FL=%.4f FC=%.4f FR=%.4f\n"
+      "  0.35: FC=%.4f (-6 dBFS FC=%.4f)\n"
+      "  0.70: FL=%.4f FC=%.4f FR=%.4f (-6 dBFS FC=%.4f)\n"
+      "  0.75: FL=%.4f FC=%.4f FR=%.4f\n"
+      "  0.80: FL=%.4f FC=%.4f FR=%.4f\n"
+      "  1.00: FL=%.4f FC=%.4f FR=%.4f\n"
+      "  dflt: FL=%.4f FC=%.4f FR=%.4f\n",
+      fl_00, fc_00, fr_00,
+      fc_035, fc_035_m6,
+      fl_07, fc_07, fr_07, fc_07_m6,
+      fl_075, fc_075, fr_075,
+      fl_080, fc_080, fr_080,
+      fl_10, fc_10, fr_10,
+      fl_def, fc_def, fr_def);
 
   if (fc_00 > 1e-6) {
     std::fprintf(stderr, "FAIL: CenterImage=0.0 should silence FC, got %.6f\n", fc_00);
@@ -261,8 +297,36 @@ bool test_center_image_behavior_and_edge_cases() {
                  fl_07, fc_07, fr_07);
     ok = false;
   }
-  if (std::fabs(fc_07 - 0.7 * fc_10) > 1e-3) {
-    std::fprintf(stderr, "FAIL: CenterImage=0.7 FC=%.4f != 0.7 * %.4f\n", fc_07, fc_10);
+  if (fc_075 >= 1.0 || fl_075 >= 1.0 || fr_075 >= 1.0) {
+    std::fprintf(stderr, "FAIL: CenterImage=0.75 exceeded 0 dBFS: FL=%.4f FC=%.4f FR=%.4f\n",
+                 fl_075, fc_075, fr_075);
+    ok = false;
+  }
+  if (fc_080 >= 1.0 || fl_080 >= 1.0 || fr_080 >= 1.0) {
+    std::fprintf(stderr, "FAIL: CenterImage=0.80 exceeded 0 dBFS: FL=%.4f FC=%.4f FR=%.4f\n",
+                 fl_080, fc_080, fr_080);
+    ok = false;
+  }
+  if (fc_10 >= 1.0 || fl_10 >= 1.0 || fr_10 >= 1.0) {
+    std::fprintf(stderr, "FAIL: CenterImage=1.0 exceeded 0 dBFS: FL=%.4f FC=%.4f FR=%.4f\n",
+                 fl_10, fc_10, fr_10);
+    ok = false;
+  }
+  if (fc_def >= 1.0 || fl_def >= 1.0 || fr_def >= 1.0) {
+    std::fprintf(stderr, "FAIL: Constructor default exceeded 0 dBFS: FL=%.4f FC=%.4f FR=%.4f\n",
+                 fl_def, fc_def, fr_def);
+    ok = false;
+  }
+  if (std::fabs(fc_035 - 0.5 * fc_07) > 1e-3) {
+    std::fprintf(stderr, "FAIL: Unclamped CenterImage=0.35 FC=%.4f != 0.5 * %.4f\n",
+                 fc_035, fc_07);
+    ok = false;
+  }
+  if (std::fabs(fc_035_m6 - 0.5 * fc_07_m6) > 1e-3 ||
+      std::fabs(fc_07_m6 - 0.5 * fc_07) > 1e-3) {
+    std::fprintf(stderr,
+                 "FAIL: -6 dBFS mono unclamped FC linearity violated: fc_035=%.4f fc_07=%.4f (0 dBFS fc_07=%.4f)\n",
+                 fc_035_m6, fc_07_m6, fc_07);
     ok = false;
   }
   if (std::fabs(fc_neg - fc_00) > 1e-6 || std::fabs(fl_neg - fl_00) > 1e-6) {
@@ -599,6 +663,48 @@ bool test_stereo_phase_energy_and_hard_pan() {
     }
   }
 
+  // Off-center front points: verify energy stays flat and peaks stay below 0 dBFS.
+  struct OffCenterCase {
+    const char* label;
+    double amp_l;
+    double amp_r;
+    double deg;
+  };
+  const std::array<OffCenterCase, 2> off_center_cases = {{
+      {"L=1.0, R=0.10, 40 deg", 1.0, 0.10, 40.0},
+      {"L=1.0, R=0.50, 0 deg", 1.0, 0.50, 0.0},
+  }};
+  for (const auto& tc : off_center_cases) {
+    const double phase_rad = tc.deg * kPi / 180.0;
+    std::vector<float> src_l(kTotal);
+    std::vector<float> src_r(kTotal);
+    for (unsigned i = 0; i < kTotal; ++i) {
+      const double t = static_cast<double>(i) / static_cast<double>(kSampleRate);
+      src_l[i] = static_cast<float>(tc.amp_l * std::sin(2.0 * kPi * kFreq * t));
+      src_r[i] = static_cast<float>(tc.amp_r * std::sin(2.0 * kPi * kFreq * t + phase_rad));
+    }
+
+    const StereoMetrics leg = measure_stereo_via_legacy_abi(src_l, src_r, kWarmup, kAnalyze);
+    const StereoMetrics mat = measure_stereo_via_mature_abi(src_l, src_r, kWarmup, kAnalyze);
+
+    std::printf("  %s: legacy=%+.3f dB (peak=%.4f), mature=%+.3f dB (peak=%.4f)\n",
+                tc.label, leg.energy_error_db, leg.max_peak, mat.energy_error_db, mat.max_peak);
+
+    for (const auto& [name, m] : std::array<std::pair<const char*, StereoMetrics>, 2>{
+             {{"legacy", leg}, {"mature", mat}}}) {
+      if (std::fabs(m.energy_error_db) > 0.5) {
+        std::fprintf(stderr, "FAIL: %s %s energy error %+.3f dB exceeds +-0.5 dB\n",
+                     name, tc.label, m.energy_error_db);
+        ok = false;
+      }
+      if (m.max_peak >= 1.0) {
+        std::fprintf(stderr, "FAIL: %s %s peak %.4f >= 1.0000\n",
+                     name, tc.label, m.max_peak);
+        ok = false;
+      }
+    }
+  }
+
   // Hard-left 1 kHz stereo (L=1.0, R=0.0): 0.00 dB energy error and 0.00 dBFS peak on FL.
   {
     std::vector<float> src_l(kTotal);
@@ -709,13 +815,18 @@ bool test_off_center_antiphase_rear_headroom() {
     const StereoMetrics leg = measure_stereo_via_legacy_abi(src_l, src_r, kWarmup, kAnalyze);
     const StereoMetrics mat = measure_stereo_via_mature_abi(src_l, src_r, kWarmup, kAnalyze);
 
-    std::printf("  %s: legacy[BL=%.6f, BR=%.6f], mature[BL=%.6f, BR=%.6f]\n",
+    std::printf("  %s: legacy=%+.3f dB [BL=%.6f, BR=%.6f], mature=%+.3f dB [BL=%.6f, BR=%.6f]\n",
                 tc.label,
-                leg.channel_peaks[6], leg.channel_peaks[7],
-                mat.channel_peaks[6], mat.channel_peaks[7]);
+                leg.energy_error_db, leg.channel_peaks[6], leg.channel_peaks[7],
+                mat.energy_error_db, mat.channel_peaks[6], mat.channel_peaks[7]);
 
     for (const auto& [name, m] : std::array<std::pair<const char*, StereoMetrics>, 2>{
              {{"legacy", leg}, {"mature", mat}}}) {
+      if (std::fabs(m.energy_error_db) > 0.5) {
+        std::fprintf(stderr, "FAIL: %s %s energy error %+.3f dB exceeds +-0.5 dB\n",
+                     name, tc.label, m.energy_error_db);
+        ok = false;
+      }
       if (m.channel_peaks[6] > 1.0 || m.channel_peaks[7] > 1.0) {
         std::fprintf(stderr, "FAIL: %s %s rear peak exceeded 1.0000 (BL=%.6f, BR=%.6f)\n",
                      name, tc.label, m.channel_peaks[6], m.channel_peaks[7]);

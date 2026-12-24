@@ -70,6 +70,8 @@ globalThis.localStorage={getItem:k=>storageMap.has(k)?storageMap.get(k):null,set
 globalThis.document={getElementById:element,createElement:tag=>new Element(tag),hidden:false};
 // Mirror the real form hierarchy used by configuration.js.
 element('configForm').append(element('fields'));
+element('savePresetInline').hidden=true;
+element('savePresetAs').setAttribute('aria-expanded','false');
 let nextPoll=null,timerSeq=0;
 const activeTimers=new Map();
 globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;
@@ -765,16 +767,84 @@ try{
  assert.equal(element('presetBar').hidden,false);
  assert.equal(element('applyPreset').disabled,true);
  assert.equal(element('abTogglePreset').disabled,true);
+ // Save As disclosure: Cancel, Escape, and Save restore focus and aria-expanded="false" on #savePresetAs.
+ element('savePresetAs').onclick();
+ assert.equal(element('savePresetInline').hidden,false);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
+ assert.equal(focusedElement,element('presetNameInput'));
+ element('cancelSavePreset').onclick();
+ assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('savePresetAs'));
+ // Closing when already hidden does not steal focus.
+ focusedElement=element('applyPreset');
+ element('cancelSavePreset').onclick();
+ assert.equal(focusedElement,element('applyPreset'));
+ // Escape closes the inline form and restores focus and aria-expanded="false".
+ element('savePresetAs').onclick();
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
+ assert.equal(focusedElement,element('presetNameInput'));
+ element('presetNameInput').listeners.keydown({key:'Escape'});
+ assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('savePresetAs'));
+ // Closing while #savePresetAs is disabled skips focus restoration.
+ element('savePresetAs').onclick();
+ element('savePresetAs').disabled=true;
+ focusedElement=element('presetNameInput');
+ element('cancelSavePreset').onclick();
+ assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('presetNameInput'));
+ element('savePresetAs').disabled=false;
  // Save As "Daytime 7.1.4" (input must start empty, never pre-filled with selected preset)
  element('savePresetAs').onclick();
  assert.equal(element('savePresetInline').hidden,false);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
  assert.equal(element('presetNameInput').value,'');
  element('presetNameInput').value='Daytime 7.1.4';
  await element('confirmSavePreset').onclick();
  assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('savePresetAs'));
  assert.equal(presetStore.has('Daytime 7.1.4'),true);
  assert.equal(element('presetSelect').value,'Daytime 7.1.4');
  assert.equal(element('applyPreset').disabled,false);
+ // Unchanged status polls must not rebuild #presetSelect option elements.
+ const presetSelectEl=element('presetSelect');
+ const originalReplaceChildren=presetSelectEl.replaceChildren.bind(presetSelectEl);
+ let presetSelectRebuilds=0;
+ presetSelectEl.replaceChildren=(...args)=>{presetSelectRebuilds++;return originalReplaceChildren(...args);};
+ const optionsBeforePoll=presetSelectEl.children.slice();
+ await nextPoll();
+ assert.equal(presetSelectRebuilds,0,'Unchanged poll must not call replaceChildren() on #presetSelect');
+ assert.equal(presetSelectEl.children.length,optionsBeforePoll.length);
+ for(let i=0;i<optionsBeforePoll.length;i++)assert.equal(presetSelectEl.children[i],optionsBeforePoll[i]);
+ // Session state transitions must refresh #presetSelect option labels.
+ sessionState='stopped';
+ await nextPoll();
+ assert.ok(presetSelectRebuilds>0,'Session stop must refresh #presetSelect option labels');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4');
+ presetSelectRebuilds=0;
+ await nextPoll();
+ assert.equal(presetSelectRebuilds,0,'Unchanged stopped poll must not rebuild #presetSelect');
+ sessionState='running';
+ await nextPoll();
+ assert.ok(presetSelectRebuilds>0,'Session start must refresh #presetSelect option labels');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+ // Language switches must refresh #presetSelect option labels without breaking poll stability.
+ presetSelectRebuilds=0;
+ setLanguage('zh');
+ await nextPoll();
+ assert.ok(presetSelectRebuilds>0,'Language change must refresh #presetSelect option labels');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4（实时 DSP · 0 丢帧）');
+ presetSelectRebuilds=0;
+ await nextPoll();
+ assert.equal(presetSelectRebuilds,0,'Unchanged zh poll must not rebuild #presetSelect');
+ setLanguage('en');
+ await nextPoll();
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+ presetSelectEl.replaceChildren=originalReplaceChildren;
  // Opening Save As again while "Daytime 7.1.4" is selected must still start empty.
  element('savePresetAs').onclick();
  assert.equal(element('presetNameInput').value,'');
@@ -925,10 +995,12 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'pending');
  assert.equal(activeTimers.size,1,'Consecutive pending activations must not spawn additional polling chains');
  presetActivateMode='applied';
- // Overwrite selected preset updates stored config.
+ // Overwrite selected preset updates stored config without stealing focus when inline form is closed.
+ focusedElement=element('overwritePreset');
  input('master').value='0.6';input('master').listeners.input();
  await element('overwritePreset').onclick();
  assert.equal(presetStore.get('Late-Night Limiter').config.master,0.6);
+ assert.equal(focusedElement,element('overwritePreset'));
  // Duplicate/case-only Import must require explicit overwrite confirmation.
  globalThis.confirm=()=>false;
  element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.33})}];

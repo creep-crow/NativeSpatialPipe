@@ -340,9 +340,13 @@ function recordActivatedPreset(name){
 function selectedPreset(){return presets.find(item=>item.name===selectedPresetName)??null;}
 function closeSavePresetInline(){
  const inline=$('savePresetInline');
+ const wasOpen=Boolean(inline&&!inline.hidden);
  if(inline)inline.hidden=true;
  const input=$('presetNameInput');
  if(input)input.value='';
+ const trigger=$('savePresetAs');
+ if(trigger)trigger.setAttribute('aria-expanded','false');
+ if(wasOpen&&trigger&&!$('presetBar')?.hidden&&!trigger.disabled)trigger.focus?.();
 }
 function renderPresetBar(){
  const bar=$('presetBar');
@@ -351,31 +355,39 @@ function renderPresetBar(){
  bar.hidden=false;
  const select=$('presetSelect');
  if(select){
-  select.replaceChildren();
-  if(presets.length===0){
-   const empty=document.createElement('option');
-   empty.value='';
-   empty.disabled=true;
-   empty.textContent=t('config.preset.noneSaved');
-   select.append(empty);
-   select.value='';
-  }else{
-   for(const item of presets){
-    const option=document.createElement('option');
-    option.value=item.name;
-    option.dataset.i18nPreserve='';
-    option.textContent=sessionRunning&&item.liveCompatible===true
+  const nextOptions=presets.length===0
+   ?[{value:'',text:t('config.preset.noneSaved'),disabled:true,preserve:false}]
+   :presets.map(item=>({
+    value:item.name,
+    text:sessionRunning&&item.liveCompatible===true
      ?t('config.preset.optionLive',{name:item.name})
      :sessionRunning&&item.liveCompatible===false
       ?t('config.preset.optionRestart',{name:item.name})
-      :item.name;
+      :item.name,
+    disabled:false,
+    preserve:true
+   }));
+  if(presets.length>0&&!presets.some(item=>item.name===selectedPresetName)){
+   selectedPresetName=presets.find(item=>item.active)?.name??presets[0]?.name??'';
+  }
+  const existingOptions=select.children??[];
+  const optionsChanged=existingOptions.length!==nextOptions.length||nextOptions.some((opt,index)=>{
+   const current=existingOptions[index];
+   return !current||current.value!==opt.value||current.textContent!==opt.text||Boolean(current.disabled)!==opt.disabled;
+  });
+  if(optionsChanged){
+   select.replaceChildren();
+   for(const opt of nextOptions){
+    const option=document.createElement('option');
+    option.value=opt.value;
+    if(opt.disabled)option.disabled=true;
+    if(opt.preserve)option.dataset.i18nPreserve='';
+    option.textContent=opt.text;
     select.append(option);
    }
-   if(!presets.some(item=>item.name===selectedPresetName)){
-    selectedPresetName=presets.find(item=>item.active)?.name??presets[0]?.name??'';
-   }
-   select.value=selectedPresetName;
   }
+  const targetValue=presets.length===0?'':selectedPresetName;
+  if(select.value!==targetValue)select.value=targetValue;
   select.disabled=loading||presetBusy||writeBusy||presets.length===0;
  }
  const busy=loading||presetBusy||writeBusy;
@@ -443,6 +455,7 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
  if(!trimmed){message(t('config.preset.nameRequired'),true);return false;}
  clearFieldErrors();
  presetBusy=true;renderPresetBar();
+ let shouldCloseInline=false;
  try{
   if(rawDirty&&!configOverride)throw Error(t('config.error.applyRawFirst'));
   const config=configOverride??collect();
@@ -457,14 +470,17 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
     throw error;
    }
   }
-  closeSavePresetInline();
+  shouldCloseInline=true;
   await loadPresets(saved.name??trimmed);
   message(t(successKey),false);
   return true;
  }catch(error){
   applyValidationError(error);
   return false;
- }finally{presetBusy=false;renderPresetBar();}
+ }finally{
+  presetBusy=false;renderPresetBar();
+  if(shouldCloseInline)closeSavePresetInline();
+ }
 }
 async function activatePreset(name){
  if(id!=='playback'||!name||loading||presetBusy||writeBusy||!loaded)return;
@@ -1456,6 +1472,7 @@ if($('savePresetAs'))$('savePresetAs').onclick=()=>{
  const inline=$('savePresetInline');
  if(!inline)return;
  inline.hidden=false;
+ $('savePresetAs').setAttribute('aria-expanded','true');
  const input=$('presetNameInput');
  if(input){input.value='';input.focus?.();}
 };

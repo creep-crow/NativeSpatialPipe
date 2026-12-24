@@ -19,6 +19,11 @@ const DEPTH_FACTORS: [f32; 4] = [0.25, 0.5, 1.0, 2.0];
 const XY_SCALE: f32 = 1.0 / 62.0;
 const Z_SCALE: f32 = 1.0 / 15.0;
 const SIZE_SCALE: f32 = 1.0 / 31.0;
+const DEFAULT_OAMD_POSITION: Vec3 = Vec3 {
+    x: 0.5,
+    y: 0.5,
+    z: 0.0,
+};
 const JOC_NUM_BANDS: [usize; 8] = [1, 3, 5, 7, 9, 12, 15, 23];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,14 +221,10 @@ struct OamdPayloadParseState {
 }
 
 #[derive(Debug, Clone, Default)]
-struct OamdElementParseState {
-    object: Option<OamdObjectElementParseState>,
-}
+struct OamdElementParseState;
 
 #[derive(Debug, Clone, Default)]
-struct OamdObjectElementParseState {
-    object_blocks: Vec<Vec<OamdObjectBlockParseState>>,
-}
+struct OamdObjectElementParseState;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct OamdObjectBlockParseState {
@@ -243,7 +244,7 @@ impl Default for OamdObjectBlockParseState {
     fn default() -> Self {
         Self {
             anchor: ObjectAnchor::Room,
-            gain_db: None,
+            gain_db: Some(f32::NEG_INFINITY),
             priority: None,
             valid_position: false,
             differential_position: false,
@@ -277,47 +278,22 @@ pub(crate) fn parse_emdf_payload_body_with_state(
 impl OamdPayloadParseState {
     fn resolve_payload(&mut self, payload: &mut OamdPayload) {
         if self.elements.len() != payload.element_count {
-            self.elements = vec![OamdElementParseState::default(); payload.element_count];
+            self.elements = vec![OamdElementParseState; payload.element_count];
         }
 
         for (slot, element) in payload.elements.iter_mut().enumerate() {
-            self.elements[slot].resolve_element(
-                element,
-                payload.object_count,
-                payload.bed_or_isf_objects,
-            );
+            self.elements[slot].resolve_element(element, payload.bed_or_isf_objects);
         }
     }
 }
 
 impl OamdElementParseState {
-    fn resolve_element(
-        &mut self,
-        element: &mut OamdElement,
-        object_count: usize,
-        bed_or_isf_objects: usize,
-    ) {
+    fn resolve_element(&mut self, element: &mut OamdElement, bed_or_isf_objects: usize) {
         let OamdElementKind::Object(object_element) = &mut element.kind else {
             return;
         };
 
-        let block_count = object_element.block_updates.len();
-        let needs_reset = self.object.as_ref().is_none_or(|state| {
-            state.object_blocks.len() != object_count
-                || state.object_blocks.first().map(Vec::len).unwrap_or(0) != block_count
-        });
-        if needs_reset {
-            self.object = Some(OamdObjectElementParseState {
-                object_blocks: vec![
-                    vec![OamdObjectBlockParseState::default(); block_count];
-                    object_count
-                ],
-            });
-        }
-
-        if let Some(state) = self.object.as_mut() {
-            state.resolve_object_element(object_element, bed_or_isf_objects);
-        }
+        OamdObjectElementParseState.resolve_object_element(object_element, bed_or_isf_objects);
     }
 }
 
@@ -327,29 +303,65 @@ impl OamdObjectElementParseState {
         element: &mut OamdObjectElement,
         bed_or_isf_objects: usize,
     ) {
+        let block_count = element.block_updates.len().max(
+            element
+                .object_blocks
+                .iter()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0),
+        );
+        let mut prev_object_gains: Vec<Option<f32>> = vec![None; block_count];
+
         for (object_index, blocks) in element.object_blocks.iter_mut().enumerate() {
+            let mut state = OamdObjectBlockParseState::default();
             for (block_index, block) in blocks.iter_mut().enumerate() {
                 if block.gain_from_previous_object {
-                    // Objects resolve in order, so the previous object's state
-                    // already holds its gain for this block, −∞ dB if it is
-                    // inactive; the first object has no previous one and
-                    // defaults to 0 dB (table 18). A previous object that
-                    // reuses a gain the stream never gave it plays at 0 dB,
-                    // and so does the one that takes its gain.
-                    let previous = object_index
-                        .checked_sub(1)
-                        .and_then(|prev| self.object_blocks[prev][block_index].gain_db);
+                    // Objects resolve in order, so `prev_object_gains[block_index]`
+                    // already holds the previous object's resolved gain for this
+                    // block (−∞ dB if it is inactive); the first object has no
+                    // previous one and defaults to 0 dB (ETSI TS 103 420 table 18).
+                    let previous = if object_index == 0 {
+                        None
+                    } else {
+                        prev_object_gains[block_index]
+                    };
                     block.gain_db = Some(previous.unwrap_or(0.0));
                 }
-                self.object_blocks[object_index][block_index]
-                    .resolve_block(block, object_index < bed_or_isf_objects);
+                state.resolve_block(block, block_index, object_index < bed_or_isf_objects);
+                prev_object_gains[block_index] = state.gain_db;
             }
         }
     }
 }
 
 impl OamdObjectBlockParseState {
-    fn resolve_block(&mut self, parsed: &mut OamdObjectBlock, bed_or_isf_object: bool) {
+    fn reset_basic_info(&mut self) {
+        self.gain_db = Some(f32::NEG_INFINITY);
+        self.priority = None;
+    }
+
+    fn reset_render_info(&mut self) {
+        self.anchor = ObjectAnchor::Room;
+        self.valid_position = false;
+        self.differential_position = false;
+        self.position = None;
+        self.distance = None;
+        self.size = None;
+        self.screen_factor = None;
+        self.depth_factor = None;
+    }
+
+    fn resolve_block(
+        &mut self,
+        parsed: &mut OamdObjectBlock,
+        block_index: usize,
+        bed_or_isf_object: bool,
+    ) {
+        if block_index == 0 {
+            *self = Self::default();
+        }
+
         let inactive = parsed.inactive;
         let basic_info_status = if inactive {
             0
@@ -359,19 +371,20 @@ impl OamdObjectBlockParseState {
         if basic_info_status == 0 {
             // Default values (table 28): an inactive object, like a block that
             // neither signals nor reuses its basic info, has a gain of −∞ dB.
-            self.gain_db = Some(f32::NEG_INFINITY);
+            self.reset_basic_info();
         } else if (basic_info_status & 1) != 0 {
             let blocks = parsed
                 .basic_info_blocks
                 .unwrap_or(if basic_info_status == 1 { 3 } else { 0 });
 
-            if (blocks & 2) != 0
+            // ETSI TS 103 420 table 17: bit 0 = object_gain, bit 1 = object_priority.
+            if (blocks & 1) != 0
                 && let Some(gain_db) = parsed.gain_db
             {
                 self.gain_db = Some(gain_db);
             }
 
-            if (blocks & 1) != 0 && parsed.priority.is_some() {
+            if (blocks & 2) != 0 {
                 self.priority = parsed.priority;
             }
         }
@@ -381,16 +394,33 @@ impl OamdObjectBlockParseState {
         } else {
             parsed.render_info_status
         };
-        if (render_info_status & 1) != 0 {
+        if render_info_status == 0 {
+            self.reset_render_info();
+        } else if (render_info_status & 1) != 0 {
             let blocks = parsed
                 .render_info_blocks
                 .unwrap_or(if render_info_status == 1 { 15 } else { 0 });
 
             self.valid_position = (blocks & 1) != 0;
             if self.valid_position {
-                self.differential_position = parsed.differential_position;
+                let is_diff = block_index > 0 && parsed.differential_position;
+                self.differential_position = is_diff;
                 if let Some(position) = parsed.position {
-                    self.position = Some(position);
+                    let resolved = if is_diff {
+                        let base = self.position.unwrap_or(DEFAULT_OAMD_POSITION);
+                        Vec3 {
+                            x: (base.x + position.x).clamp(0.0, 1.0),
+                            y: (base.y + position.y).clamp(0.0, 1.0),
+                            z: (base.z + position.z).clamp(-1.0, 1.0),
+                        }
+                    } else {
+                        Vec3 {
+                            x: position.x.clamp(0.0, 1.0),
+                            y: position.y.clamp(0.0, 1.0),
+                            z: position.z.clamp(-1.0, 1.0),
+                        }
+                    };
+                    self.position = Some(resolved);
                 }
                 self.distance = parsed.distance;
             }
@@ -401,10 +431,16 @@ impl OamdObjectBlockParseState {
                 self.size = Some(size);
             }
 
-            if (blocks & 8) != 0 && parsed.anchor == ObjectAnchor::Screen {
-                self.anchor = ObjectAnchor::Screen;
-                self.screen_factor = parsed.screen_factor;
-                self.depth_factor = parsed.depth_factor;
+            if (blocks & 8) != 0 {
+                if parsed.anchor == ObjectAnchor::Screen {
+                    self.anchor = ObjectAnchor::Screen;
+                    self.screen_factor = parsed.screen_factor;
+                    self.depth_factor = parsed.depth_factor;
+                } else {
+                    self.anchor = ObjectAnchor::Room;
+                    self.screen_factor = None;
+                    self.depth_factor = None;
+                }
             }
         }
 
@@ -710,7 +746,8 @@ fn parse_md_update_info(
     let blocks = read_bits(reader, 3, "num_obj_info_blocks")? as usize + 1;
     let mut updates = Vec::with_capacity(blocks);
     for _ in 0..blocks {
-        let offset = read_bits(reader, 6, "block_offset_factor")? as i16 + sample_offset as i16;
+        let offset =
+            read_bits(reader, 6, "block_offset_factor")? as i16 * 32 + sample_offset as i16;
         let ramp_duration = match read_bits(reader, 2, "ramp_duration_code")? {
             code @ 0..=2 => RAMP_DURATIONS[code as usize],
             _ => {
@@ -761,7 +798,8 @@ fn parse_oamd_object_block(
         };
         basic_info_blocks = Some(blocks);
 
-        if (blocks & 2) != 0 {
+        // ETSI TS 103 420 table 17: bit 0 = object_gain, bit 1 = object_priority.
+        if (blocks & 1) != 0 {
             // object_gain_idx, then object_gain_bits (tables 18 and 19).
             gain_db = match read_bits(reader, 2, "oa_gain_helper")? {
                 0 => Some(0.0),
@@ -781,7 +819,7 @@ fn parse_oamd_object_block(
             };
         }
 
-        if (blocks & 1) != 0 && !read_bit(reader, "oa_default_priority")? {
+        if (blocks & 2) != 0 && !read_bit(reader, "oa_default_priority")? {
             priority = Some(read_bits(reader, 5, "oa_priority")? as u8);
         }
     }
@@ -2148,56 +2186,517 @@ mod tests {
     }
 
     #[test]
-    fn oamd_state_reuses_omitted_fields_across_frames() {
-        let position = Vec3 {
-            x: 0.25,
-            y: 0.5,
-            z: -0.25,
+    fn parse_md_update_info_scales_block_offset_factor_by_32() {
+        // mdOffset = 0 (0 samples), num_obj_info_blocks = 1 (2 blocks):
+        //   block 0: factor = 0, ramp_duration_code = 0 (0)
+        //   block 1: factor = 24 (768 samples), ramp_duration_code = 1 (512)
+        let bytes = pack_bits(&[
+            (0, 2),  // mdOffset = 0
+            (1, 3),  // 2 blocks
+            (0, 6),  // block 0 factor = 0
+            (0, 2),  // ramp = 0
+            (24, 6), // block 1 factor = 24 -> 768
+            (1, 2),  // ramp = 512
+        ]);
+        let mut reader = BitReader::new(&bytes);
+        let (sample_offset, updates) = parse_md_update_info(&mut reader).expect("md_update_info");
+        assert_eq!(sample_offset, 0);
+        assert_eq!(
+            updates,
+            vec![
+                OamdBlockUpdate {
+                    offset: 0,
+                    ramp_duration: 0,
+                },
+                OamdBlockUpdate {
+                    offset: 768,
+                    ramp_duration: 512,
+                },
+            ]
+        );
+
+        // Max valid offset: mdOffset = 2 (explicit 31), factor = 63 -> 63 * 32 + 31 = 2047.
+        let max_bytes = pack_bits(&[
+            (2, 2),  // mdOffset explicit
+            (31, 5), // sample_offset = 31
+            (1, 3),  // 2 blocks
+            (47, 6), // factor = 47 -> 47 * 32 + 31 = 1535
+            (0, 2),  // ramp = 0
+            (63, 6), // factor = 63 -> 63 * 32 + 31 = 2047
+            (2, 2),  // ramp = 1536
+        ]);
+        let mut reader = BitReader::new(&max_bytes);
+        let (sample_offset, updates) =
+            parse_md_update_info(&mut reader).expect("max md_update_info");
+        assert_eq!(sample_offset, 31);
+        assert_eq!(updates[0].offset, 47 * 32 + 31);
+        assert_eq!(updates[1].offset, 2047);
+
+        // Reserved mdOffset == 3 returns UnsupportedFeature("mdOffset") instead of panicking.
+        let reserved = pack_bits(&[(3, 2)]);
+        let mut reader = BitReader::new(&reserved);
+        assert_eq!(
+            parse_md_update_info(&mut reader),
+            Err(ParseError::UnsupportedFeature("mdOffset"))
+        );
+    }
+
+    #[test]
+    fn oamd_state_reuses_within_frame_and_resets_across_frames() {
+        let pos0 = Vec3 {
+            x: 1.0,
+            y: 0.0,
+            z: 1.0,
         };
-        let mut initial = payload_with_object_blocks(vec![vec![
-            OamdObjectBlock::default(),
+        let pos1 = Vec3 {
+            x: 0.0,
+            y: 1.0,
+            z: -1.0,
+        };
+
+        // Frame 0: block 0 sets -6 dB at (1.0, 0.0, 1.0); block 1 reuses basic info
+        // and applies differential delta (-1/62, +1/62, 0).
+        let mut frame0 = payload_with_object_blocks(vec![vec![
             OamdObjectBlock {
-                basic_info_status: 3,
+                basic_info_status: 1,
                 basic_info_blocks: Some(3),
-                render_info_status: 3,
-                render_info_blocks: Some(13),
+                render_info_status: 1,
+                render_info_blocks: Some(15),
                 anchor: ObjectAnchor::Screen,
                 gain_db: Some(-6.0),
                 priority: Some(7),
                 valid_position: true,
                 differential_position: false,
-                position: Some(position),
+                position: Some(pos0),
                 distance: Some(4.0),
                 size: Some([0.25, 0.25, 0.25]),
                 screen_factor: Some(0.5),
                 depth_factor: Some(2.0),
                 ..OamdObjectBlock::default()
             },
-        ]]);
-        let mut omitted = payload_with_object_blocks(vec![vec![
-            OamdObjectBlock::default(),
             OamdObjectBlock {
                 basic_info_status: 2,
-                render_info_status: 0,
+                render_info_status: 3,
+                render_info_blocks: Some(1),
+                valid_position: true,
+                differential_position: true,
+                position: Some(Vec3 {
+                    x: -XY_SCALE,
+                    y: XY_SCALE,
+                    z: 0.0,
+                }),
+                ..OamdObjectBlock::default()
+            },
+        ]]);
+
+        // Frame 1: block 0 sets -12 dB at (0.0, 1.0, -1.0); block 1 reuses both
+        // basic and render info from Frame 1 block 0 (must not leak Frame 0 state).
+        let mut frame1 = payload_with_object_blocks(vec![vec![
+            OamdObjectBlock {
+                basic_info_status: 1,
+                basic_info_blocks: Some(3),
+                render_info_status: 1,
+                render_info_blocks: Some(15),
+                anchor: ObjectAnchor::Room,
+                gain_db: Some(-12.0),
+                priority: None,
+                valid_position: true,
+                differential_position: false,
+                position: Some(pos1),
+                distance: None,
+                size: Some([0.0, 0.0, 0.0]),
+                ..OamdObjectBlock::default()
+            },
+            OamdObjectBlock {
+                basic_info_status: 2,
+                render_info_status: 2,
                 ..OamdObjectBlock::default()
             },
         ]]);
 
         let mut state = MetadataParseState::default();
-        state.oamd.resolve_payload(&mut initial);
-        state.oamd.resolve_payload(&mut omitted);
+        state.oamd.resolve_payload(&mut frame0);
+        state.oamd.resolve_payload(&mut frame1);
 
-        let resolved = second_block(&omitted);
-        assert_eq!(resolved.anchor, ObjectAnchor::Screen);
-        assert_eq!(resolved.gain_db, Some(-6.0));
-        assert_eq!(resolved.priority, Some(7));
-        assert!(resolved.valid_position);
-        assert!(!resolved.differential_position);
-        assert_eq!(resolved.position, Some(position));
-        assert_eq!(resolved.distance, Some(4.0));
-        assert_eq!(resolved.size, Some([0.25, 0.25, 0.25]));
-        assert_eq!(resolved.screen_factor, Some(0.5));
-        assert_eq!(resolved.depth_factor, Some(2.0));
+        let f0_b1 = second_block(&frame0);
+        assert_eq!(f0_b1.gain_db, Some(-6.0));
+        assert_eq!(f0_b1.priority, Some(7));
+        assert_eq!(f0_b1.anchor, ObjectAnchor::Screen);
+        assert!(f0_b1.valid_position);
+        assert!(f0_b1.differential_position);
+        let p0 = f0_b1.position.expect("resolved differential position");
+        assert!((p0.x - 61.0 / 62.0).abs() < 1e-6, "x={}", p0.x);
+        assert!((p0.y - 1.0 / 62.0).abs() < 1e-6, "y={}", p0.y);
+        assert!((p0.z - 1.0).abs() < 1e-6, "z={}", p0.z);
+        assert_eq!(f0_b1.size, Some([0.25, 0.25, 0.25]));
+        assert_eq!(f0_b1.screen_factor, Some(0.5));
+        assert_eq!(f0_b1.depth_factor, Some(2.0));
+
+        let f1_b1 = second_block(&frame1);
+        assert_eq!(f1_b1.gain_db, Some(-12.0));
+        assert_eq!(f1_b1.priority, None);
+        assert_eq!(f1_b1.anchor, ObjectAnchor::Room);
+        assert!(f1_b1.valid_position);
+        assert!(!f1_b1.differential_position);
+        assert_eq!(f1_b1.position, Some(pos1));
+        assert_eq!(f1_b1.distance, None);
+        assert_eq!(f1_b1.size, Some([0.0, 0.0, 0.0]));
+        assert_eq!(f1_b1.screen_factor, None);
+        assert_eq!(f1_b1.depth_factor, None);
+    }
+
+    #[test]
+    fn oamd_state_clamps_differential_positions_and_resets_status_zero() {
+        let mut payload = payload_with_object_blocks(vec![vec![
+            // Block 0: start at (1.0, 0.0, -1.0)
+            OamdObjectBlock {
+                basic_info_status: 1,
+                basic_info_blocks: Some(3),
+                render_info_status: 1,
+                render_info_blocks: Some(15),
+                gain_db: Some(-3.0),
+                priority: Some(5),
+                valid_position: true,
+                position: Some(Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: -1.0,
+                }),
+                size: Some([0.5, 0.5, 0.5]),
+                ..OamdObjectBlock::default()
+            },
+            // Block 1: push past boundaries (+3/62, -3/62, -4/15) -> must clamp to (1.0, 0.0, -1.0)
+            OamdObjectBlock {
+                basic_info_status: 2,
+                render_info_status: 3,
+                render_info_blocks: Some(1),
+                valid_position: true,
+                differential_position: true,
+                position: Some(Vec3 {
+                    x: 3.0 * XY_SCALE,
+                    y: -3.0 * XY_SCALE,
+                    z: -4.0 * Z_SCALE,
+                }),
+                ..OamdObjectBlock::default()
+            },
+            // Block 2: step back inward (-1/62, +1/62, +1/15) from clamped boundary
+            OamdObjectBlock {
+                basic_info_status: 2,
+                render_info_status: 3,
+                render_info_blocks: Some(1),
+                valid_position: true,
+                differential_position: true,
+                position: Some(Vec3 {
+                    x: -XY_SCALE,
+                    y: XY_SCALE,
+                    z: Z_SCALE,
+                }),
+                ..OamdObjectBlock::default()
+            },
+            // Block 3: basic_info_status == 0 and render_info_status == 0 reset to defaults
+            OamdObjectBlock {
+                basic_info_status: 0,
+                render_info_status: 0,
+                ..OamdObjectBlock::default()
+            },
+            // Block 4: differential after reset adds delta to default (0.5, 0.5, 0.0)
+            OamdObjectBlock {
+                basic_info_status: 2,
+                render_info_status: 3,
+                render_info_blocks: Some(1),
+                valid_position: true,
+                differential_position: true,
+                position: Some(Vec3 {
+                    x: 2.0 * XY_SCALE,
+                    y: -2.0 * XY_SCALE,
+                    z: 3.0 * Z_SCALE,
+                }),
+                ..OamdObjectBlock::default()
+            },
+        ]]);
+
+        let mut state = MetadataParseState::default();
+        state.oamd.resolve_payload(&mut payload);
+
+        let OamdElementKind::Object(object) = &payload.elements[0].kind else {
+            panic!("expected object element");
+        };
+        let blocks = &object.object_blocks[0];
+
+        assert_eq!(
+            blocks[1].position,
+            Some(Vec3 {
+                x: 1.0,
+                y: 0.0,
+                z: -1.0,
+            })
+        );
+
+        let p2 = blocks[2].position.expect("block 2 position");
+        assert!((p2.x - 61.0 / 62.0).abs() < 1e-6);
+        assert!((p2.y - 1.0 / 62.0).abs() < 1e-6);
+        assert!((p2.z - (-14.0 / 15.0)).abs() < 1e-6);
+
+        assert_eq!(blocks[3].gain_db, Some(f32::NEG_INFINITY));
+        assert_eq!(blocks[3].priority, None);
+        assert!(!blocks[3].valid_position);
+        assert_eq!(blocks[3].position, None);
+        assert_eq!(blocks[3].size, None);
+
+        assert_eq!(blocks[4].gain_db, Some(f32::NEG_INFINITY));
+        let p4 = blocks[4].position.expect("block 4 position");
+        assert!((p4.x - (0.5 + 2.0 * XY_SCALE)).abs() < 1e-6);
+        assert!((p4.y - (0.5 - 2.0 * XY_SCALE)).abs() < 1e-6);
+        assert!((p4.z - (3.0 * Z_SCALE)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn oa_basic_info_blocks_bitmask_follows_etsi_table_17() {
+        // Block 1 of a bed object with basic_info_status = 3:
+        //   blocks = 1 (bit 0) -> gain only (object_gain_idx = 2, bits = 20 -> 14 - 20 = -6 dB)
+        let gain_only_bytes = pack_bits(&[
+            (0, 1),  // active
+            (3, 2),  // basic_info_status = 3 (partial)
+            (1, 2),  // basic_info_blocks = 1 (gain only)
+            (2, 2),  // object_gain_idx = 2
+            (20, 6), // -6 dB
+            (0, 1),  // no additional table data
+        ]);
+        let mut reader = BitReader::new(&gain_only_bytes);
+        let gain_only = parse_oamd_object_block(&mut reader, 0, 1, true).expect("gain only");
+        assert_eq!(gain_only.basic_info_blocks, Some(1));
+        assert_eq!(gain_only.gain_db, Some(-6.0));
+        assert_eq!(gain_only.priority, None);
+
+        //   blocks = 2 (bit 1) -> priority only (default_priority = 0, priority = 12)
+        let prio_only_bytes = pack_bits(&[
+            (0, 1),  // active
+            (3, 2),  // basic_info_status = 3 (partial)
+            (2, 2),  // basic_info_blocks = 2 (priority only)
+            (0, 1),  // default_priority = false
+            (12, 5), // priority = 12
+            (0, 1),  // no additional table data
+        ]);
+        let mut reader = BitReader::new(&prio_only_bytes);
+        let prio_only = parse_oamd_object_block(&mut reader, 0, 1, true).expect("prio only");
+        assert_eq!(prio_only.basic_info_blocks, Some(2));
+        assert_eq!(prio_only.gain_db, None);
+        assert_eq!(prio_only.priority, Some(12));
+
+        // Resolve block 0 (0 dB, priority 4) -> block 1 (gain only -6 dB) -> block 2 (prio only 12).
+        let mut payload = payload_with_object_blocks(vec![vec![
+            OamdObjectBlock {
+                basic_info_status: 1,
+                basic_info_blocks: Some(3),
+                gain_db: Some(0.0),
+                priority: Some(4),
+                ..OamdObjectBlock::default()
+            },
+            gain_only,
+            prio_only,
+        ]]);
+        let mut state = MetadataParseState::default();
+        state.oamd.resolve_payload(&mut payload);
+
+        let OamdElementKind::Object(object) = &payload.elements[0].kind else {
+            panic!("expected object element");
+        };
+        assert_eq!(object.object_blocks[0][1].gain_db, Some(-6.0));
+        assert_eq!(object.object_blocks[0][1].priority, Some(4));
+        assert_eq!(object.object_blocks[0][2].gain_db, Some(-6.0));
+        assert_eq!(object.object_blocks[0][2].priority, Some(12));
+    }
+
+    #[test]
+    fn parse_emdf_oamd_payload_resolves_multi_block_reproducers() {
+        fn pack_two_block_dynamic_oamd(
+            block1_factor: u32,
+            block0_fields: &[(u32, usize)],
+            block1_fields: &[(u32, usize)],
+        ) -> Vec<u8> {
+            let mut elem = vec![
+                (0, 1), // oa_alternate_object_info (alt = false -> 1 bit)
+                (0, 2), // mdOffset = 0
+                (1, 3), // num_obj_info_blocks = 1 (2 blocks)
+                (0, 6), // block 0 factor = 0
+                (0, 2), // block 0 ramp = 0
+                (block1_factor, 6),
+                (1, 2), // block 1 ramp = 512
+                (1, 1), // oa_reserved_flag = 1 (no reserved bits)
+            ];
+            elem.extend_from_slice(block0_fields);
+            elem.extend_from_slice(block1_fields);
+            let elem_bits: usize = elem.iter().map(|&(_, w)| w).sum();
+            let elem_bytes = elem_bits.div_ceil(8);
+            assert!(elem_bytes <= 15);
+            let pad_bits = elem_bytes * 8 - elem_bits;
+            if pad_bits > 0 {
+                elem.push((0, pad_bits));
+            }
+
+            let mut payload = vec![
+                (0, 2),                       // OAver = 0
+                (0, 5),                       // object_count = 1 (0 + 1)
+                (1, 1),                       // b_dyn_object_only_program = true
+                (0, 1),                       // b_lfe_present = false
+                (0, 1),                       // alternate_object_present = false
+                (1, 4),                       // oa_element_count = 1
+                (1, 4),                       // oa_element_id_idx = 1 (Object)
+                ((elem_bytes - 1) as u32, 4), // oa_element_length (bytes - 1)
+                (0, 1),                       // variable_bits stop bit
+            ];
+            payload.extend(elem);
+            pack_bits(&payload)
+        }
+
+        // Frame 0: block 0 active, -6 dB (idx=2, bits=20), default prio,
+        // pos=(62, 0, +15) -> (1.0, 0.0, 1.0), no dist, zone=0, size=0, no screen, snap=0, no addtl.
+        // block 1 active, basic_info_status=2 (reuse), render_info_status=3,
+        // render_info_blocks=1 (pos only), diff=1, delta=(-1, +1, 0) in 3-bit two's complement,
+        // no dist, snap=0, no addtl.
+        let frame0_bytes = pack_two_block_dynamic_oamd(
+            24,
+            &[
+                (0, 1),  // active
+                (2, 2),  // gain_idx = 2
+                (20, 6), // -6 dB
+                (1, 1),  // default priority
+                (62, 6), // x = 1.0
+                (0, 6),  // y = 0.0
+                (1, 1),  // z sign = +
+                (15, 4), // z mag = 15 -> +1.0
+                (0, 1),  // no distance
+                (0, 4),  // zone_constraints
+                (0, 2),  // size mode 0 (point)
+                (0, 1),  // no screen anchor
+                (0, 1),  // snap
+                (0, 1),  // no additional table data
+            ],
+            &[
+                (0, 1),     // active
+                (2, 2),     // basic_info_status = 2 (reuse)
+                (3, 2),     // render_info_status = 3 (partial)
+                (1, 4),     // render_info_blocks = 1 (position only)
+                (1, 1),     // differential_position = true
+                (0b111, 3), // dx = -1
+                (0b001, 3), // dy = +1
+                (0b000, 3), // dz = 0
+                (0, 1),     // no distance
+                (0, 1),     // snap
+                (0, 1),     // no additional table data
+            ],
+        );
+
+        // Frame 1: block 0 active, -12 dB (idx=2, bits=26), default prio,
+        // pos=(0, 62, -15) -> (0.0, 1.0, -1.0); block 1 reuses basic & render info.
+        let frame1_bytes = pack_two_block_dynamic_oamd(
+            47,
+            &[
+                (0, 1),  // active
+                (2, 2),  // gain_idx = 2
+                (26, 6), // -12 dB
+                (1, 1),  // default priority
+                (0, 6),  // x = 0.0
+                (62, 6), // y = 1.0
+                (0, 1),  // z sign = -
+                (15, 4), // z mag = 15 -> -1.0
+                (0, 1),  // no distance
+                (0, 4),  // zone_constraints
+                (0, 2),  // size mode 0 (point)
+                (0, 1),  // no screen anchor
+                (0, 1),  // snap
+                (0, 1),  // no additional table data
+            ],
+            &[
+                (0, 1), // active
+                (2, 2), // basic_info_status = 2 (reuse)
+                (2, 2), // render_info_status = 2 (reuse)
+                (0, 1), // no additional table data
+            ],
+        );
+
+        let mut state = MetadataParseState::default();
+        let ParsedEmdfPayloadData::Oamd(f0) =
+            parse_emdf_payload_body_with_state(11, &frame0_bytes, &mut state).expect("frame0")
+        else {
+            panic!("expected OAMD payload");
+        };
+        let ParsedEmdfPayloadData::Oamd(f1) =
+            parse_emdf_payload_body_with_state(11, &frame1_bytes, &mut state).expect("frame1")
+        else {
+            panic!("expected OAMD payload");
+        };
+
+        let OamdElementKind::Object(obj0) = &f0.elements[0].kind else {
+            panic!("expected object element");
+        };
+        assert_eq!(obj0.block_updates[1].offset, 768);
+        let f0_b1 = &obj0.object_blocks[0][1];
+        assert_eq!(f0_b1.gain_db, Some(-6.0));
+        let p0 = f0_b1.position.expect("frame 0 block 1 position");
+        assert!((p0.x - 61.0 / 62.0).abs() < 1e-6);
+        assert!((p0.y - 1.0 / 62.0).abs() < 1e-6);
+        assert!((p0.z - 1.0).abs() < 1e-6);
+
+        let OamdElementKind::Object(obj1) = &f1.elements[0].kind else {
+            panic!("expected object element");
+        };
+        assert_eq!(obj1.block_updates[1].offset, 1504);
+        let f1_b1 = &obj1.object_blocks[0][1];
+        assert_eq!(f1_b1.gain_db, Some(-12.0));
+        assert_eq!(
+            f1_b1.position,
+            Some(Vec3 {
+                x: 0.0,
+                y: 1.0,
+                z: -1.0,
+            })
+        );
+    }
+
+    #[test]
+    fn object_gain_idx_3_resolves_per_block_within_frame() {
+        let mut payload = payload_with_object_blocks(vec![
+            // Object 0: block 0 = -6 dB, block 1 reuses -6 dB
+            vec![
+                OamdObjectBlock {
+                    basic_info_status: 1,
+                    basic_info_blocks: Some(3),
+                    gain_db: Some(-6.0),
+                    ..OamdObjectBlock::default()
+                },
+                OamdObjectBlock {
+                    basic_info_status: 2,
+                    ..OamdObjectBlock::default()
+                },
+            ],
+            // Object 1: block 0 = -12 dB, block 1 takes previous object's block 1 gain (-6 dB)
+            vec![
+                OamdObjectBlock {
+                    basic_info_status: 1,
+                    basic_info_blocks: Some(3),
+                    gain_db: Some(-12.0),
+                    ..OamdObjectBlock::default()
+                },
+                OamdObjectBlock {
+                    basic_info_status: 3,
+                    basic_info_blocks: Some(1),
+                    gain_from_previous_object: true,
+                    ..OamdObjectBlock::default()
+                },
+            ],
+        ]);
+
+        let mut state = MetadataParseState::default();
+        state.oamd.resolve_payload(&mut payload);
+
+        let OamdElementKind::Object(obj) = &payload.elements[0].kind else {
+            panic!("expected object element");
+        };
+        assert_eq!(obj.object_blocks[0][0].gain_db, Some(-6.0));
+        assert_eq!(obj.object_blocks[0][1].gain_db, Some(-6.0));
+        assert_eq!(obj.object_blocks[1][0].gain_db, Some(-12.0));
+        assert_eq!(obj.object_blocks[1][1].gain_db, Some(-6.0));
     }
 
     #[test]
@@ -2207,18 +2706,17 @@ mod tests {
             y: 0.125,
             z: 0.5,
         };
-        let mut first = payload_with_object_blocks(vec![vec![
-            OamdObjectBlock::default(),
+        let mut payload = payload_with_object_blocks(vec![vec![
             OamdObjectBlock {
-                basic_info_status: 3,
+                basic_info_status: 1,
                 basic_info_blocks: Some(3),
-                render_info_status: 3,
+                render_info_status: 1,
                 render_info_blocks: Some(13),
                 anchor: ObjectAnchor::Screen,
                 gain_db: Some(-2.0),
                 priority: Some(3),
                 valid_position: true,
-                differential_position: true,
+                differential_position: false,
                 position: Some(position),
                 distance: Some(3.2),
                 size: Some([0.4, 0.4, 0.4]),
@@ -2226,9 +2724,6 @@ mod tests {
                 depth_factor: Some(0.5),
                 ..OamdObjectBlock::default()
             },
-        ]]);
-        let mut second = payload_with_object_blocks(vec![vec![
-            OamdObjectBlock::default(),
             OamdObjectBlock {
                 basic_info_status: 2,
                 render_info_status: 3,
@@ -2239,15 +2734,14 @@ mod tests {
         ]]);
 
         let mut state = MetadataParseState::default();
-        state.oamd.resolve_payload(&mut first);
-        state.oamd.resolve_payload(&mut second);
+        state.oamd.resolve_payload(&mut payload);
 
-        let resolved = second_block(&second);
+        let resolved = second_block(&payload);
         assert_eq!(resolved.anchor, ObjectAnchor::Screen);
         assert_eq!(resolved.gain_db, Some(-2.0));
         assert_eq!(resolved.priority, Some(3));
         assert!(!resolved.valid_position);
-        assert!(resolved.differential_position);
+        assert!(!resolved.differential_position);
         assert_eq!(resolved.position, Some(position));
         assert_eq!(resolved.distance, Some(3.2));
         assert_eq!(resolved.size, Some([0.75, 0.75, 0.75]));
