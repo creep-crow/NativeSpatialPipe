@@ -9,7 +9,7 @@
 use abi_stable::std_types::{RString, RVec};
 use bridge_api::{RPushResult, RSourceFamily};
 use bridge_common::family::{FamilyPipeline, source_family};
-use eac3::{CorePcmFrame, Extractor as Eac3RawExtractor, FrameType, ObjectPcmDecoder, PcmDecoder};
+use eac3::{Extractor as Eac3RawExtractor, FrameType, ObjectPcmDecoder, PcmDecoder};
 #[cfg(feature = "bridge-perf")]
 use std::env;
 #[cfg(feature = "bridge-perf")]
@@ -124,12 +124,11 @@ const MAX_EAC3_DEPENDENTS: usize = 8;
 /// non-dependent access unit ends the presentation without one.
 pub(crate) enum PendingEac3Core {
     /// A legacy AC-3 core. AC-3 carries no JOC, so this is only ever the
-    /// channel half of a pair. The access unit is kept so a standalone flush
-    /// can recover its DRC and dialnorm.
-    LegacyAc3 {
-        core: CorePcmFrame,
-        access_unit: Vec<u8>,
-    },
+    /// channel half of a pair.
+    ///
+    /// Boxed to keep `DolbyPipeline` pointer-sized per field, which
+    /// `tests::atmos_bridge_stack_footprint_stays_small` holds it to.
+    LegacyAc3(Box<eac3::PcmPushResult>),
     /// An independent E-AC-3 frame that carried no JOC payload of its own.
     ///
     /// Boxed to keep `DolbyPipeline` pointer-sized per field, which
@@ -656,7 +655,7 @@ impl DolbyPipeline {
     ///
     /// Returns the decode error rather than swallowing it, so strict mode can
     /// reset the pipeline; the caller decides whether to fall back.
-    fn resolve_pending_presentation(
+    pub(crate) fn resolve_pending_presentation(
         &mut self,
         shared: &mut SharedState,
         result: &mut RPushResult,
@@ -681,13 +680,11 @@ impl DolbyPipeline {
         // Nothing attached: the core stands on its own.
         if dependents.is_empty() {
             match core {
-                PendingEac3Core::LegacyAc3 { core, access_unit } => {
+                PendingEac3Core::LegacyAc3(push) => {
                     result
                         .frames
                         .push(crate::eac3_pipeline::build_standalone_ac3_core_frame(
-                            self,
-                            &core,
-                            &access_unit,
+                            self, &push.pcm, &push.info,
                         ));
                 }
                 PendingEac3Core::Independent(push) => {
@@ -702,11 +699,16 @@ impl DolbyPipeline {
         }
 
         self.eac3_diag_stats.dependent_pair_attempts += 1;
-        let core_pcm = match core {
-            PendingEac3Core::LegacyAc3 { core, .. } => core,
-            PendingEac3Core::Independent(push) => push.pcm,
+        let push = match core {
+            PendingEac3Core::LegacyAc3(push) | PendingEac3Core::Independent(push) => push,
         };
-        match crate::eac3_pipeline::resolve_eac3_presentation(self, shared, core_pcm, &dependents) {
+        match crate::eac3_pipeline::resolve_eac3_presentation(
+            self,
+            shared,
+            push.pcm,
+            Some(&push.info),
+            &dependents,
+        ) {
             Ok(frame) => {
                 result.frames.push(frame);
                 Ok(())
@@ -791,14 +793,11 @@ impl DolbyPipeline {
         let decode_result = if is_legacy {
             let inspection = inspection.unwrap_or_else(|| inspect_eac3_frame(frame));
             match self.ac3_decoder.decode_frame(frame) {
-                Ok(core) => {
+                Ok(push) => {
                     diagnose_eac3_frame(self, frame, &inspection);
                     self.eac3_diag_stats.ac3_core_decoded += 1;
                     self.pending_eac3_core = Some(PendingEac3Presentation {
-                        core: PendingEac3Core::LegacyAc3 {
-                            core,
-                            access_unit: frame.to_vec(),
-                        },
+                        core: PendingEac3Core::LegacyAc3(Box::new(push)),
                         dependents: Vec::new(),
                     });
                     return Ok(());

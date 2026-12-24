@@ -502,7 +502,7 @@
       "path": "modules/audio-backends/source-manifest.json",
       "sourcePath": "modules/audio-backends/source-manifest.json",
       "sourceSha256": "9d72116e528c30070ba5ee754a402a6a953cf677cdaae99e0c39941310eb75fc",
-      "sha256": "c99c7fcd8601c7fa698de853c5289c6190efdb3322ffefb5ab78030655424b50"
+      "sha256": "ed03936aee2edd4fb4307c83667ea0e3f2482de3b03132c8b27999b2a073eb96"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
@@ -616,25 +616,25 @@
       "path": "modules/audio-backends/src/metadata_renderer.cpp",
       "sourcePath": "modules/audio-backends/src/metadata_renderer.cpp",
       "sourceSha256": "7d9ec2b6f481d297ac2ec8756d20d0a070d6449c8e7b0b7c226d2ffb9c54007a",
-      "sha256": "344bc51f32d969c161212731967ece13c0dcf829e89cb392d4af098c955f6529"
+      "sha256": "526f6e2750738f7cd2bc3c5a1ff3d8f58e1da1b1de5862cc440e39fbabea9fce"
     },
     {
       "path": "modules/audio-backends/src/metadata_renderer.h",
       "sourcePath": "modules/audio-backends/src/metadata_renderer.h",
       "sourceSha256": "2aa81c1f054408b99be1b12f0299257665f599ec22f01ef7c701921ccfa28858",
-      "sha256": "3d35cb9d56b5ed4c769da54f64d9566d80ca8c71edd2e47cf111346aeae7e63b"
+      "sha256": "090c8bb0a65916165eb373884e926e1dec94d95ce68879f7c6ebb80aaeaa3f43"
     },
     {
       "path": "modules/audio-backends/src/native_scene.cpp",
       "sourcePath": "modules/audio-backends/src/native_scene.cpp",
       "sourceSha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288",
-      "sha256": "3b83b74ce94f4c0f6ec7a93c9762f16639689e3a345b965eadfa14d2bca2d90c"
+      "sha256": "14815b750cb93a3b515ef5d817d9490a984533115a1d1cd9a398e97c73221d69"
     },
     {
       "path": "modules/audio-backends/src/native_scene.h",
       "sourcePath": "modules/audio-backends/src/native_scene.h",
       "sourceSha256": "ea96d07cd0db2f7a1d24184170ec1b0d99c67c070ea3538a7701af907eaa77e9",
-      "sha256": "d34f7ab7533dfbcc641d582060169b099e5bee4623e6691c1ce7ba651d9fe084"
+      "sha256": "bd81904275e11c256b655f0a91f0d42ec4e55bf0b4e02dd2b5a509e918642b54"
     },
     {
       "path": "modules/audio-backends/src/output_deadline.h",
@@ -664,7 +664,7 @@
       "path": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourcePath": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourceSha256": "9edbefb89a24b61837af7b33bc2c69207f7d2c28caaead18f6f968c83cbd7c9d",
-      "sha256": "79ca288c8bd59083d4d07dae6043e40f0d383bdfc5a7945d8d8acf1a1304f07b"
+      "sha256": "b6c8b7da863b1fad3c135f2e37d8e9028d5d3e7d6a0981cfc8f1c474eb9b676e"
     },
     {
       "path": "modules/audio-backends/src/spatial_renderer_c.h",
@@ -767,7 +767,7 @@
     {
       "path": "modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp",
       "origin": "public-maintained",
-      "sha256": "ddc9c09810619611299c5b91e0ce7c9510f3ab41291e721ea1d9ed240d4e7f66",
+      "sha256": "5fdc1e9a294878272b48d27c2e9dc0dee515a30c44f056eec8fad9a2cb83dd92",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
@@ -1210,7 +1210,7 @@
       "path": "modules/croksor/src/render/spatial_input.rs",
       "sourcePath": "modules/croksor/src/render/spatial_input.rs",
       "sourceSha256": "998f84b234a01aa3c2a29377f8ba2c780064cfd1c8cd054df885b05630e53edc",
-      "sha256": "521c91de94405640d5d792396fbf0b4bc09106d83a2d92824eac9f158cbb1d14"
+      "sha256": "3fd983ea637e6bfff4a1cede2018fd6d6641f5772e383672486bdc92754bfc84"
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
@@ -3575,19 +3575,19 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/ac3_native.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/ac3_native.rs",
       "sourceSha256": "86228b5d7c327971ccb599dfa91c76f35e6a9e87a3383dd2a499091fdd5bc656",
-      "sha256": "86228b5d7c327971ccb599dfa91c76f35e6a9e87a3383dd2a499091fdd5bc656"
+      "sha256": "c9712dbc6a9b4a810c0b0fbf9cd691514814cdef48f08496aa6c4f6bd33e8d59"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/dolby.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/dolby.rs",
       "sourceSha256": "39ab0c32e42b4f82fed97684112f0bd3e71dcb9276248de7ae2e432bda7129db",
-      "sha256": "0242a94f7e1c05b05decbcaa2adde5576c9c97c512375265ac7b3609ce12c2b7"
+      "sha256": "d39914032d2efafb43f212b54abad994d4e0d05a24e47c790e33eb6716080414"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_pipeline.rs",
       "sourceSha256": "773e6834e20360f2be031b3d5ee61ccb5612214b9fa3eec7950284344e19136c",
-      "sha256": "b771978dcc32d62a04d94c339797efb829d02ec93578b391a8107f6d624a0c06"
+      "sha256": "bcbe5b31efc0079c60b717abf925261f10851dd0210d12df210e69e89f5a1485"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/eac3_spdif.rs",
@@ -3731,7 +3731,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/pcm.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/pcm.rs",
       "sourceSha256": "d7b673ed844c6ef52a03d80b120769e29d0f0a96d1926e6a1b31bc1049e5eb42",
-      "sha256": "d7b673ed844c6ef52a03d80b120769e29d0f0a96d1926e6a1b31bc1049e5eb42"
+      "sha256": "5df0f82e2f40da473d9cea65f984535427d541627180a053380ed3f95502de9b"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/qmf.rs",
@@ -3743,7 +3743,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourceSha256": "17a979b91db249e687e97d22ca47659358cc5c090cdb76b7194a503a174991c1",
-      "sha256": "8c62e8e3bde5106606e1f3bd8ebd8eff3f7f9b3e61d27a7b88b29d7b8e1a69ff"
+      "sha256": "d0f1b253c048618525acd2cb5fe9a123e6d467263a857a7c82670ce77bb296f4"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/extract.rs",
