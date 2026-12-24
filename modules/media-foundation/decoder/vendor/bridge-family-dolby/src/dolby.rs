@@ -210,6 +210,11 @@ pub struct DolbyPipeline {
     /// The DRC mode changed which presentations the TrueHD parser is to be asked
     /// for, and it has not been asked yet: it is at the next major sync.
     pub(crate) truehd_presentations_stale: bool,
+    /// Last TrueHD DRC source `(substream_index, is_heavy)` used to detect
+    /// source changes across access units.
+    pub(crate) truehd_drc_source: Option<(usize, bool)>,
+    /// Fresh TrueHD DRC trigger deferred when it landed on a skipped duplicate AU.
+    pub(crate) truehd_drc_pending_trigger: Option<(f32, u32)>,
     pub(crate) drc_mode: DrcMode,
     pub(crate) frame_count: u64,
     /// Fixed-channel labels of the active TrueHD spatial presentation
@@ -268,6 +273,8 @@ impl DolbyPipeline {
             current_extended_substream_info: None,
             recovering_until_major_sync: false,
             truehd_presentations_stale: false,
+            truehd_drc_source: None,
+            truehd_drc_pending_trigger: None,
             drc_mode: DrcMode::Off,
             frame_count: 0,
             truehd_spatial_labels: None,
@@ -326,6 +333,8 @@ impl DolbyPipeline {
             self.drc_mode,
         );
         self.truehd_presentations_stale = false;
+        self.truehd_drc_source = None;
+        self.truehd_drc_pending_trigger = None;
         self.truehd_spatial_labels = None;
         self.truehd_oamd_warnings = OamdWarnings::default();
         self.recovering_until_major_sync = false;
@@ -589,6 +598,10 @@ impl DolbyPipeline {
             != required_presentations(self.presentation, self.drc_mode)
         {
             self.truehd_presentations_stale = true;
+        }
+        if new_mode != self.drc_mode {
+            self.truehd_drc_source = None;
+            self.truehd_drc_pending_trigger = None;
         }
         self.drc_mode = new_mode;
         true

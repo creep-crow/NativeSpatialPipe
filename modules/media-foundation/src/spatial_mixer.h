@@ -65,6 +65,7 @@ struct SpatialMixer {
   int64_t drcAt = 0;
   uint32_t drcRamp = 0;
   uint64_t drcAppliedStart = UINT64_MAX;
+  uint32_t drcEventCursor = 0;
   static constexpr bool isKnownBedLabel(uint8_t label) {
     return label <= 29 && label != 24;
   }
@@ -329,19 +330,66 @@ struct SpatialMixer {
     }
     return true;
   }
-  void applyDrc(uint64_t start, const NspFrameLoudness *loudness) {
+  void resetDrcState(uint64_t at) {
+    drcFromGain = 1.;
+    drcGain = 1.;
+    drcAt = int64_t(at);
+    drcRamp = 0;
+  }
+  void startDrcRamp(int64_t at, float gain, uint32_t ramp) {
+    double current = drcGainAt(at);
+    double target = (gain > 0.f && std::isfinite(gain)) ? double(gain) : 1.;
+    drcFromGain = current;
+    drcGain = target;
+    drcAt = at;
+    drcRamp = ramp;
+  }
+  void applyDrc(uint64_t start, const NspFrameLoudness *loudness,
+                bool newSegment = false) {
     if (!drcEnabled || drcAppliedStart == start)
       return;
-    double current = drcGainAt(int64_t(start));
+    drcAppliedStart = start;
+    drcEventCursor = 0;
+    if (newSegment)
+      resetDrcState(start);
+    if (loudness && (loudness->reserved & NSP_LOUDNESS_FLAG_DRC_HOLD) != 0)
+      return;
     double target = (loudness && loudness->drc_gain > 0.f &&
                      std::isfinite(loudness->drc_gain))
                         ? double(loudness->drc_gain)
                         : 1.;
+    if (target == drcGain)
+      return;
+    double current = drcGainAt(int64_t(start));
     drcFromGain = current;
     drcGain = target;
     drcAt = int64_t(start);
     drcRamp = loudness ? loudness->drc_ramp_duration : 0u;
-    drcAppliedStart = start;
+  }
+  void beginDrcFrame(const NspFrame &f, uint64_t start,
+                     const NspFrameLoudness *loudness,
+                     const NspDrcEvent *drcEvents, uint32_t drcEventCount) {
+    if (!drcEnabled || drcAppliedStart == start)
+      return;
+    bool newSegment = (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0;
+    if (drcEvents && drcEventCount > 0) {
+      drcAppliedStart = start;
+      drcEventCursor = 0;
+      if (newSegment)
+        resetDrcState(start);
+      return;
+    }
+    applyDrc(start, loudness, newSegment);
+  }
+  void applyDrcEvents(const NspDrcEvent *drcEvents, uint32_t drcEventCount,
+                      uint64_t sample) {
+    if (!drcEnabled || !drcEvents)
+      return;
+    while (drcEventCursor < drcEventCount &&
+           drcEvents[drcEventCursor].sample_pos <= sample) {
+      const auto &e = drcEvents[drcEventCursor++];
+      startDrcRamp(int64_t(e.sample_pos), e.gain, e.ramp);
+    }
   }
   static bool hasCompleteLabels(const NspFrame &v) {
     if (!v.labels)
@@ -353,7 +401,9 @@ struct SpatialMixer {
   }
   bool skipFrame(const NspFrame &f, uint64_t start, uint32_t &event,
                  const NspFrameLoudness *loudness = nullptr,
-                 bool alreadyRendered = false) {
+                 bool alreadyRendered = false,
+                 const NspDrcEvent *drcEvents = nullptr,
+                 uint32_t drcEventCount = 0) {
     if (!f.channels || f.channels > maxSignals)
       return false;
     bool unrendered = !alreadyRendered && mappedStart != start;
@@ -397,7 +447,8 @@ struct SpatialMixer {
     }
     if (!apply(f, event, start + f.samples))
       return false;
-    applyDrc(start, loudness);
+    beginDrcFrame(f, start, loudness, drcEvents, drcEventCount);
+    applyDrcEvents(drcEvents, drcEventCount, start + f.samples);
     pendingSegmentBoundary = nextPendingSegmentBoundary;
     return true;
   }
@@ -573,17 +624,24 @@ struct SpatialMixer {
   }
   bool render(const NspFrame &f, uint64_t start, uint32_t &event,
               uint32_t sourceOffset, uint32_t count, uint32_t destination,
-              uint64_t &nonzero, const NspFrameLoudness *loudness = nullptr) {
-    applyDrc(start, loudness);
+              uint64_t &nonzero, const NspFrameLoudness *loudness = nullptr,
+              const NspDrcEvent *drcEvents = nullptr,
+              uint32_t drcEventCount = 0) {
+    beginDrcFrame(f, start, loudness, drcEvents, drcEventCount);
     uint32_t done = 0;
     while (done < count) {
       uint64_t at = start + sourceOffset + done;
       if (!apply(f, event, at))
         return false;
+      applyDrcEvents(drcEvents, drcEventCount, at);
       uint32_t span = count - done;
       if (event < f.event_count && f.events[event].sample_pos > at)
         span =
             uint32_t(std::min<uint64_t>(span, f.events[event].sample_pos - at));
+      if (drcEnabled && drcEvents && drcEventCursor < drcEventCount &&
+          drcEvents[drcEventCursor].sample_pos > at)
+        span = uint32_t(
+            std::min<uint64_t>(span, drcEvents[drcEventCursor].sample_pos - at));
       for (uint32_t ch = 0; ch < f.channels; ch++) {
         auto &r = routes[ch];
         auto &s = *r.slot;

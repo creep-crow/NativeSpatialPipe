@@ -1,12 +1,12 @@
 use abi_stable::std_types::RVec;
-use bridge_api::{RChannelLabel, RDecodedFrame, RMetadataFrame, RPushResult};
+use bridge_api::{RChannelLabel, RDecodedFrame, RDrcEvent, RMetadataFrame, RPushResult};
 #[cfg(feature = "bridge-perf")]
 use std::time::Instant;
 use truehd::process::{
     MAX_PRESENTATIONS,
     decode::{DecodedAccessUnit, Decoder},
     extract::Extractor,
-    parse::Parser,
+    parse::{Parser, ParserSubstreamState},
 };
 use truehd::structs::access_unit::AccessUnit;
 
@@ -90,6 +90,8 @@ struct DrainContext<'a> {
     drc_mode: DrcMode,
     /// See [`DolbyPipeline::truehd_presentations_stale`].
     presentations_stale: &'a mut bool,
+    drc_source: &'a mut Option<(usize, bool)>,
+    drc_pending_trigger: &'a mut Option<(f32, u32)>,
     total_samples: &'a mut u64,
     declared_object_channels: &'a mut Option<RVec<bridge_api::RObjectChannel>>,
     spatial_labels: &'a mut Option<RVec<RChannelLabel>>,
@@ -110,6 +112,8 @@ impl DrainContext<'_> {
         self.decoder.set_fail_level(fail_level);
         configure_parser(self.parser, fail_level, self.presentation, self.drc_mode);
         *self.presentations_stale = false;
+        *self.drc_source = None;
+        *self.drc_pending_trigger = None;
 
         *self.current_substream_info = None;
         *self.current_extended_substream_info = None;
@@ -291,39 +295,21 @@ fn drain_frames(
                 // even for full Atmos presentations, so scan from the active
                 // presentation down to 0 and use the first substream that has
                 // a DRC update for the selected mode.
-                let mut drc_gain = 1.0f32;
-                let mut drc_ramp_duration = 0u32;
-                let mut drc_source_ss: Option<usize> = None;
-                for i in (0..=ctx.presentation as usize).rev() {
-                    let Some(ss_state) = ctx.parser.substream_state(i) else {
-                        continue;
-                    };
-                    match ctx.drc_mode {
-                        DrcMode::Standard if ss_state.drc_active => {
-                            drc_gain = (ss_state.drc_gain_update as f32 * 0.015625).exp2();
-                            drc_ramp_duration =
-                                ((1 << ss_state.drc_time_update) * decoded.sample_length) as u32;
-                            drc_source_ss = Some(i);
-                            break;
-                        }
-                        DrcMode::Heavy if ss_state.heavy_drc_active || ss_state.drc_active => {
-                            if ss_state.heavy_drc_active {
-                                drc_gain = (ss_state.heavy_drc_gain_update as f32 * 0.03125).exp2();
-                                drc_ramp_duration = ((1 << ss_state.heavy_drc_time_update)
-                                    * decoded.sample_length)
-                                    as u32;
-                            } else {
-                                drc_gain = (ss_state.drc_gain_update as f32 * 0.015625).exp2();
-                                drc_ramp_duration = ((1 << ss_state.drc_time_update)
-                                    * decoded.sample_length)
-                                    as u32;
-                            }
-                            drc_source_ss = Some(i);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
+                //
+                // Only emit a new ramp trigger when `drc_count == 0` /
+                // `heavy_drc_count == 0` (fresh bitstream update) or when the
+                // source substream/kind changes; subsequent sticky AUs are
+                // emitted as hold frames so active ramps are never restarted.
+                let drc = resolve_truehd_drc(
+                    ctx.drc_mode,
+                    ctx.presentation,
+                    decoded.sample_length,
+                    substream_info_changed,
+                    decoded.is_duplicate,
+                    ctx.drc_source,
+                    ctx.drc_pending_trigger,
+                    |i| ctx.parser.substream_state(i),
+                );
                 if drc_diag_log_enabled() && *ctx.frame_count % 96 == 0 {
                     let probe: Vec<_> = (0..=ctx.presentation as usize)
                         .filter_map(|i| {
@@ -332,19 +318,23 @@ fn drain_frames(
                                     i,
                                     s.drc_active,
                                     s.drc_gain_update,
+                                    s.drc_count,
                                     s.heavy_drc_active,
                                     s.heavy_drc_gain_update,
+                                    s.heavy_drc_count,
                                 )
                             })
                         })
                         .collect();
                     bridge_log!(
                         log::Level::Info,
-                        "[harletty][drc] mode={:?} src_ss={:?} gain={:.4} ramp={} state={:?}",
+                        "[harletty][drc] mode={:?} src_ss={:?} gain={:.4} ramp={} hold={} events={} state={:?}",
                         ctx.drc_mode,
-                        drc_source_ss,
-                        drc_gain,
-                        drc_ramp_duration,
+                        drc.source_ss,
+                        drc.drc_gain,
+                        drc.drc_ramp_duration,
+                        drc.drc_hold,
+                        drc.drc_events.len(),
                         probe
                     );
                 }
@@ -367,13 +357,7 @@ fn drain_frames(
 
                 #[cfg(feature = "bridge-perf")]
                 let build_started = Instant::now();
-                frames.push(build_thd_frame(
-                    ctx,
-                    decoded,
-                    base_sample_pos,
-                    drc_gain,
-                    drc_ramp_duration,
-                ));
+                frames.push(build_thd_frame(ctx, decoded, base_sample_pos, drc));
                 #[cfg(feature = "bridge-perf")]
                 ctx.perf.record_build(build_started.elapsed());
                 ctx.perf.maybe_report(*ctx.frame_count);
@@ -404,13 +388,158 @@ fn drain_frames(
     (frames, None)
 }
 
+struct TrueHdDrcOutcome {
+    drc_gain: f32,
+    drc_ramp_duration: u32,
+    drc_events: RVec<RDrcEvent>,
+    drc_hold: bool,
+    source_ss: Option<usize>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_truehd_drc<'a>(
+    drc_mode: DrcMode,
+    presentation: u8,
+    sample_length: usize,
+    substream_info_changed: bool,
+    is_duplicate: bool,
+    drc_source: &mut Option<(usize, bool)>,
+    drc_pending_trigger: &mut Option<(f32, u32)>,
+    substream_state: impl Fn(usize) -> Option<&'a ParserSubstreamState>,
+) -> TrueHdDrcOutcome {
+    if substream_info_changed {
+        *drc_source = None;
+        *drc_pending_trigger = None;
+    }
+    if drc_mode == DrcMode::Off {
+        *drc_source = None;
+        *drc_pending_trigger = None;
+        return TrueHdDrcOutcome {
+            drc_gain: 1.0,
+            drc_ramp_duration: 0,
+            drc_events: RVec::new(),
+            drc_hold: false,
+            source_ss: None,
+        };
+    }
+
+    let mut found: Option<(usize, bool, f32, u32, bool)> = None;
+    for i in (0..=presentation as usize).rev() {
+        let Some(ss_state) = substream_state(i) else {
+            continue;
+        };
+        match drc_mode {
+            DrcMode::Standard if ss_state.drc_active => {
+                let gain = (ss_state.drc_gain_update as f32 * 0.015625).exp2();
+                let ramp = ((1usize << ss_state.drc_time_update) * sample_length) as u32;
+                let is_fresh = ss_state.drc_count == 0;
+                found = Some((i, false, gain, ramp, is_fresh));
+                break;
+            }
+            DrcMode::Heavy if ss_state.heavy_drc_active || ss_state.drc_active => {
+                if ss_state.heavy_drc_active {
+                    let gain = (ss_state.heavy_drc_gain_update as f32 * 0.03125).exp2();
+                    let ramp = ((1usize << ss_state.heavy_drc_time_update) * sample_length) as u32;
+                    let is_fresh = ss_state.heavy_drc_count == 0;
+                    found = Some((i, true, gain, ramp, is_fresh));
+                } else {
+                    let gain = (ss_state.drc_gain_update as f32 * 0.015625).exp2();
+                    let ramp = ((1usize << ss_state.drc_time_update) * sample_length) as u32;
+                    let is_fresh = ss_state.drc_count == 0;
+                    found = Some((i, false, gain, ramp, is_fresh));
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    match found {
+        Some((ss_idx, is_heavy, gain, ramp, is_fresh)) => {
+            let next_source = Some((ss_idx, is_heavy));
+            let source_changed = *drc_source != next_source;
+            let trigger_now = is_fresh || source_changed;
+            if is_duplicate {
+                if trigger_now {
+                    *drc_source = next_source;
+                    *drc_pending_trigger = Some((gain, ramp));
+                }
+                return TrueHdDrcOutcome {
+                    drc_gain: gain,
+                    drc_ramp_duration: 0,
+                    drc_events: RVec::new(),
+                    drc_hold: true,
+                    source_ss: Some(ss_idx),
+                };
+            }
+            *drc_source = next_source;
+            let pending = drc_pending_trigger.take();
+            if trigger_now || pending.is_some() {
+                let (emit_gain, emit_ramp) = if trigger_now {
+                    (gain, ramp)
+                } else {
+                    pending.unwrap()
+                };
+                let mut drc_events = RVec::new();
+                drc_events.push(RDrcEvent {
+                    sample_offset: 0,
+                    gain: emit_gain,
+                    ramp_duration: emit_ramp,
+                });
+                TrueHdDrcOutcome {
+                    drc_gain: emit_gain,
+                    drc_ramp_duration: emit_ramp,
+                    drc_events,
+                    drc_hold: false,
+                    source_ss: Some(ss_idx),
+                }
+            } else {
+                TrueHdDrcOutcome {
+                    drc_gain: gain,
+                    drc_ramp_duration: 0,
+                    drc_events: RVec::new(),
+                    drc_hold: true,
+                    source_ss: Some(ss_idx),
+                }
+            }
+        }
+        None => {
+            let had_source = drc_source.take().is_some();
+            *drc_pending_trigger = None;
+            if had_source && !is_duplicate {
+                let ramp = sample_length as u32;
+                let mut drc_events = RVec::new();
+                drc_events.push(RDrcEvent {
+                    sample_offset: 0,
+                    gain: 1.0,
+                    ramp_duration: ramp,
+                });
+                TrueHdDrcOutcome {
+                    drc_gain: 1.0,
+                    drc_ramp_duration: ramp,
+                    drc_events,
+                    drc_hold: false,
+                    source_ss: None,
+                }
+            } else {
+                TrueHdDrcOutcome {
+                    drc_gain: 1.0,
+                    drc_ramp_duration: 0,
+                    drc_events: RVec::new(),
+                    drc_hold: false,
+                    source_ss: None,
+                }
+            }
+        }
+    }
+}
+
 /// Build an [`RDecodedFrame`] from a TrueHD decoded access unit.
 fn build_thd_frame(
     ctx: &mut DrainContext<'_>,
     decoded: &DecodedAccessUnit,
     base_sample_pos: u64,
-    drc_gain: f32,
-    drc_ramp_duration: u32,
+    drc: TrueHdDrcOutcome,
 ) -> RDecodedFrame {
     #[cfg(feature = "bridge-perf")]
     let pcm_started = Instant::now();
@@ -498,8 +627,10 @@ fn build_thd_frame(
         pcm,
         channel_labels,
         metadata,
-        drc_gain,
-        drc_ramp_duration,
+        drc_gain: drc.drc_gain,
+        drc_ramp_duration: drc.drc_ramp_duration,
+        drc_events: drc.drc_events,
+        drc_hold: drc.drc_hold,
         dialogue_level: (*ctx.current_dialogue_level).into(),
         is_new_segment: decoded.substream_info_changed,
     }
@@ -535,6 +666,8 @@ pub(crate) fn process_extractor_input(
             recovering_until_major_sync: &mut bridge.recovering_until_major_sync,
             drc_mode: bridge.drc_mode,
             presentations_stale: &mut bridge.truehd_presentations_stale,
+            drc_source: &mut bridge.truehd_drc_source,
+            drc_pending_trigger: &mut bridge.truehd_drc_pending_trigger,
             total_samples: &mut shared.total_samples,
             declared_object_channels: &mut shared.declared_object_channels,
             spatial_labels: &mut bridge.truehd_spatial_labels,
@@ -578,5 +711,122 @@ pub(crate) fn process_extractor_input(
             }
             AfterPush::ResetPipeline
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truehd_standard_drc_emits_trigger_only_on_count_zero_or_source_change() {
+        let mut ss0 = ParserSubstreamState::default();
+        ss0.drc_active = true;
+        ss0.drc_gain_update = -64; // -6.02 dB (0.5)
+        ss0.drc_time_update = 4; // 16 AUs = 640 samples
+        ss0.drc_count = 0;
+
+        let mut source = None;
+        let mut pending = None;
+
+        // AU 0: fresh update -> emits trigger event, drc_hold = false.
+        let au0 = resolve_truehd_drc(
+            DrcMode::Standard,
+            0,
+            40,
+            false,
+            false,
+            &mut source,
+            &mut pending,
+            |i| (i == 0).then_some(&ss0),
+        );
+        assert!(!au0.drc_hold);
+        assert_eq!(au0.drc_events.len(), 1);
+        assert_eq!(au0.drc_events[0].sample_offset, 0);
+        assert!((au0.drc_events[0].gain - 0.5).abs() < 1e-6);
+        assert_eq!(au0.drc_events[0].ramp_duration, 640);
+
+        // AU 1..15: sticky drc_active with drc_count > 0 -> hold frame, no event.
+        ss0.drc_count = 1;
+        let au1 = resolve_truehd_drc(
+            DrcMode::Standard,
+            0,
+            40,
+            false,
+            false,
+            &mut source,
+            &mut pending,
+            |i| (i == 0).then_some(&ss0),
+        );
+        assert!(au1.drc_hold);
+        assert!(au1.drc_events.is_empty());
+        assert_eq!(au1.drc_ramp_duration, 0);
+
+        // Source substream changes from ss0 to ss1 (even if ss1.drc_count > 0) -> new trigger.
+        let mut ss1 = ParserSubstreamState::default();
+        ss1.drc_active = true;
+        ss1.drc_gain_update = -128; // 0.25
+        ss1.drc_time_update = 2; // 4 AUs = 160 samples
+        ss1.drc_count = 3;
+        let au_switch = resolve_truehd_drc(
+            DrcMode::Standard,
+            1,
+            40,
+            false,
+            false,
+            &mut source,
+            &mut pending,
+            |i| match i {
+                0 => Some(&ss0),
+                1 => Some(&ss1),
+                _ => None,
+            },
+        );
+        assert!(!au_switch.drc_hold);
+        assert_eq!(au_switch.drc_events.len(), 1);
+        assert!((au_switch.drc_events[0].gain - 0.25).abs() < 1e-6);
+        assert_eq!(au_switch.drc_events[0].ramp_duration, 160);
+    }
+
+    #[test]
+    fn truehd_heavy_drc_respects_heavy_drc_count_and_holds_subsequent_aus() {
+        let mut ss0 = ParserSubstreamState::default();
+        ss0.heavy_drc_active = true;
+        ss0.heavy_drc_gain_update = -128; // -24.08 dB (0.0625)
+        ss0.heavy_drc_time_update = 7; // 128 AUs = 5120 samples
+        ss0.heavy_drc_count = 0;
+
+        let mut source = None;
+        let mut pending = None;
+
+        let au0 = resolve_truehd_drc(
+            DrcMode::Heavy,
+            0,
+            40,
+            false,
+            false,
+            &mut source,
+            &mut pending,
+            |i| (i == 0).then_some(&ss0),
+        );
+        assert!(!au0.drc_hold);
+        assert_eq!(au0.drc_events.len(), 1);
+        assert!((au0.drc_events[0].gain - 0.0625).abs() < 1e-6);
+        assert_eq!(au0.drc_events[0].ramp_duration, 5120);
+
+        ss0.heavy_drc_count = 1;
+        let au1 = resolve_truehd_drc(
+            DrcMode::Heavy,
+            0,
+            40,
+            false,
+            false,
+            &mut source,
+            &mut pending,
+            |i| (i == 0).then_some(&ss0),
+        );
+        assert!(au1.drc_hold);
+        assert!(au1.drc_events.is_empty());
+        assert_eq!(au1.drc_ramp_duration, 0);
     }
 }
