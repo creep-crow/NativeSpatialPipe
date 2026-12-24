@@ -3682,7 +3682,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/allocation.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/allocation.rs",
       "sourceSha256": "dbd4930a73cdf084c91e3d60cc754002f8b7635952475df08e0f79006c244e18",
-      "sha256": "dbd4930a73cdf084c91e3d60cc754002f8b7635952475df08e0f79006c244e18"
+      "sha256": "56ae790f42b438930a7e76e229610a9027ecde03605948f12f3e96503fd7e887"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/bitstream.rs",
@@ -3736,7 +3736,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourceSha256": "17a979b91db249e687e97d22ca47659358cc5c090cdb76b7194a503a174991c1",
-      "sha256": "041d615d8a900d86aff67c31307e439c2e61a63d58d0aaca76646ea0b473a8e9"
+      "sha256": "9eccbbc3157e698b0b6c98fcbc6b05e871f27d7f4625b4109a2e713f8ab695f4"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/extract.rs",

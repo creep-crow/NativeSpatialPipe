@@ -10,7 +10,7 @@ use std::fmt;
 
 use super::allocation::{
     AllocationState, BitAllocationParams, DeltaBitAllocationMode, DeltaBitAllocationState,
-    LFE_END_MANTISSA, MantissaDecodeState, MantissaGroupState, grouped_exponent_count,
+    DitherRng, LFE_END_MANTISSA, MantissaDecodeState, MantissaGroupState, grouped_exponent_count,
     sample_rate_index,
 };
 use super::bitstream::BitReader;
@@ -878,6 +878,8 @@ pub(crate) struct CoreDecodeState {
     block_syntax: Option<BlockSyntaxState>,
     imdct: Vec<ImdctState>,
     lfe_imdct: Option<ImdctState>,
+    /// Deterministic PRNG for ATSC A/52 §7.3.4 `bap == 0` bin dithering.
+    dither_rng: DitherRng,
     /// The frame's audio frame fields, which the block loop updates as it
     /// goes; kept between frames only so its vectors are reused.
     audio_frame: Option<AudioFrameInfo>,
@@ -892,6 +894,7 @@ impl CoreDecodeState {
         self.block_syntax = None;
         self.imdct.clear();
         self.lfe_imdct = None;
+        self.dither_rng.reset();
     }
 
     /// Snapshot of `state.spx_in_use` at the end of the most recently
@@ -937,6 +940,7 @@ impl CoreDecodeState {
             ));
             self.imdct = (0..fullband_channels).map(|_| ImdctState::new()).collect();
             self.lfe_imdct = lfe_on.then(ImdctState::new);
+            self.dither_rng.reset();
         }
     }
 }
@@ -2544,7 +2548,11 @@ fn apply_standard_coupling(
     channel: usize,
     coeffs: &mut [f32; 256],
     coupling_coeffs: &[f32; 256],
+    dither_enabled: bool,
+    dither_rng: &mut DitherRng,
 ) {
+    let coupling_bap = state.coupling_allocation.bap();
+    let coupling_shifts = state.coupling_allocation.shifts();
     let mut used_band = 0usize;
     for subband in 0..state.ncplsubnd {
         if subband != 0
@@ -2562,7 +2570,12 @@ fn apply_standard_coupling(
             .unwrap_or_default();
         let offset = (state.cplbegf + subband) * 12 + 37;
         for bin in 0..12 {
-            coeffs[bin + offset] = coupling_coeffs[bin + offset] * gain;
+            let index = bin + offset;
+            coeffs[index] = if dither_enabled && coupling_bap[index] == 0 {
+                dither_rng.next_dither(coupling_shifts[index]) * gain
+            } else {
+                coupling_coeffs[index] * gain
+            };
         }
     }
 }
@@ -3603,6 +3616,7 @@ fn decode_core_pcm_frame_with_state_into(
         block_syntax,
         imdct,
         lfe_imdct,
+        dither_rng,
         audio_frame,
         ..
     } = state;
@@ -3643,6 +3657,7 @@ fn decode_core_pcm_frame_with_state_into(
             block_syntax,
             imdct,
             lfe_imdct.as_mut(),
+            dither_rng,
             &mut pcm.fullband_channels,
             pcm.lfe_channel.as_mut(),
             side.as_deref_mut(),
@@ -3745,6 +3760,7 @@ fn decode_block_core_pcm(
     state: &mut BlockSyntaxState,
     imdct: &mut [ImdctState],
     lfe_imdct: Option<&mut ImdctState>,
+    dither_rng: &mut DitherRng,
     fullband_channels: &mut [Vec<f32>],
     lfe_channel: Option<&mut Vec<f32>>,
     mut side: Option<&mut BlockSideInfo>,
@@ -3752,6 +3768,10 @@ fn decode_block_core_pcm(
     let fullband_count = info.fullband_channels as usize;
     let mut block_switch_flags = [false; MAX_FULLBAND_CHANNELS];
     let block_switch = &mut block_switch_flags[..fullband_count];
+    // Per ATSC A/52 Annex E §E.2.3.1.24, when dithflage == 0 dithering is
+    // enabled for all fullband channels.
+    let mut dither_flags = [true; MAX_FULLBAND_CHANNELS];
+    let dither = &mut dither_flags[..fullband_count];
 
     bittrace("audblk_start", block, reader.position());
 
@@ -3761,9 +3781,8 @@ fn decode_block_core_pcm(
         }
     }
     if audio_frame.dithering_enabled {
-        for _ in 0..fullband_count {
-            // TODO: Inject AC-3 dithering for zero-BAP bins if it matters in practice.
-            reader.read_bit().ok_or(ParseError::ShortPacket)?;
+        for flag in dither.iter_mut() {
+            *flag = reader.read_bit().ok_or(ParseError::ShortPacket)?;
         }
     }
 
@@ -3915,6 +3934,8 @@ fn decode_block_core_pcm(
         state,
         &allocation,
         block_switch,
+        dither,
+        dither_rng,
         imdct,
         lfe_imdct,
         fullband_channels,
@@ -3935,6 +3956,8 @@ fn decode_block_pcm_mantissas(
     state: &mut BlockSyntaxState,
     allocation: &BlockAllocationInfo,
     block_switch: &[bool],
+    dither: &[bool],
+    dither_rng: &mut DitherRng,
     imdct: &mut [ImdctState],
     lfe_imdct: Option<&mut ImdctState>,
     fullband_channels: &mut [Vec<f32>],
@@ -3953,6 +3976,8 @@ fn decode_block_pcm_mantissas(
         state,
         allocation,
         block_switch,
+        dither,
+        dither_rng,
         imdct,
         lfe_imdct,
         fullband_channels,
@@ -3974,6 +3999,8 @@ fn decode_block_pcm_mantissas_into(
     state: &mut BlockSyntaxState,
     allocation: &BlockAllocationInfo,
     block_switch: &[bool],
+    dither: &[bool],
+    dither_rng: &mut DitherRng,
     imdct: &mut [ImdctState],
     lfe_imdct: Option<&mut ImdctState>,
     fullband_channels: &mut [Vec<f32>],
@@ -4062,12 +4089,14 @@ fn decode_block_pcm_mantissas_into(
                 end_mantissa,
             );
         } else {
+            let channel_dither = dither.get(channel).copied().unwrap_or(false);
             state.channel_allocations[channel].decode_transform_coeffs(
                 reader,
                 coeffs,
                 0,
                 end_mantissa,
                 &mut mantissa_state,
+                channel_dither.then_some(&mut *dither_rng),
             )?;
         }
         if first_coupled_channel == Some(channel) {
@@ -4097,11 +4126,20 @@ fn decode_block_pcm_mantissas_into(
                     cpl_start,
                     cpl_end,
                     &mut mantissa_state,
+                    None,
                 )?;
             }
         }
         if state.chincpl[channel] {
-            apply_standard_coupling(state, channel, coeffs, coupling_coeffs);
+            let channel_dither = dither.get(channel).copied().unwrap_or(false);
+            apply_standard_coupling(
+                state,
+                channel,
+                coeffs,
+                coupling_coeffs,
+                !audio_frame.coupling_uses_aht && channel_dither,
+                dither_rng,
+            );
         }
         if !stereo {
             // FFmpeg applies spectral extension after rematrixing; outside 2/0
@@ -4191,6 +4229,7 @@ fn decode_block_pcm_mantissas_into(
                     0,
                     LFE_END_MANTISSA,
                     &mut mantissa_state,
+                    None,
                 )?;
             }
             lfe_imdct.apply(
@@ -4824,7 +4863,20 @@ mod tests {
     }
 
     fn build_single_block_coupling_payload(frame_type: FrameType, skip_bytes: &[u8]) -> Vec<u8> {
+        build_single_block_coupling_payload_with_dithflags(frame_type, skip_bytes, None)
+    }
+
+    fn build_single_block_coupling_payload_with_dithflags(
+        frame_type: FrameType,
+        skip_bytes: &[u8],
+        dithflags: Option<&[bool; 3]>,
+    ) -> Vec<u8> {
         let mut bits = Vec::new();
+        if let Some(flags) = dithflags {
+            for &flag in flags {
+                push_bits(&mut bits, u32::from(flag), 1);
+            }
+        }
         push_bits(&mut bits, 0, 1);
         push_bits(&mut bits, 0, 1);
         push_bits(&mut bits, 0, 1);
@@ -5057,8 +5109,13 @@ mod tests {
 
     #[test]
     fn decodes_single_block_coupling_pcm_to_silence() {
-        let payload = build_single_block_coupling_payload(FrameType::Independent, &[]);
+        let payload = build_single_block_coupling_payload_with_dithflags(
+            FrameType::Independent,
+            &[],
+            Some(&[false, false, false]),
+        );
         let mut audio_frame = single_block_audio_frame(3, true);
+        audio_frame.dithering_enabled = true;
         let info = AccessUnitInfo {
             frame_size: payload.len(),
             bitstream_id: 16,
@@ -5099,6 +5156,7 @@ mod tests {
             super::ImdctState::new(),
             super::ImdctState::new(),
         ];
+        let mut dither_rng = super::DitherRng::new();
         let mut channels = vec![vec![1.0f32; 256], vec![1.0f32; 256], vec![1.0f32; 256]];
 
         decode_block_core_pcm(
@@ -5109,6 +5167,7 @@ mod tests {
             &mut state,
             &mut imdct,
             None,
+            &mut dither_rng,
             &mut channels,
             None,
             None,
@@ -5608,12 +5667,314 @@ mod tests {
         );
     }
 
+    fn push_constant_channel_exponents(
+        bits: &mut Vec<bool>,
+        strategy: ExpStrategy,
+        end_mantissa: usize,
+        exponent: u32,
+    ) {
+        let groups = super::grouped_exponent_count(end_mantissa, strategy)
+            .expect("channel exponent group count");
+        push_bits(bits, exponent, 4);
+        // 62 = 2*25 + 2*5 + 2 -> delta [0, 0, 0]
+        for _ in 0..groups {
+            push_bits(bits, 62, 7);
+        }
+        push_bits(bits, 0, 2);
+    }
+
+    fn push_constant_coupling_exponents(
+        bits: &mut Vec<bool>,
+        strategy: ExpStrategy,
+        start_mantissa: usize,
+        end_mantissa: usize,
+        cpl_abs_exp: u32,
+    ) {
+        let groups =
+            super::grouped_exponent_count(end_mantissa.saturating_sub(start_mantissa), strategy)
+                .expect("coupling exponent group count");
+        // cplabsexp is shifted left by 1, so cpl_abs_exp=2 gives exponent=4.
+        push_bits(bits, cpl_abs_exp, 4);
+        for _ in 0..groups {
+            push_bits(bits, 62, 7);
+        }
+    }
+
+    fn build_mono_bap0_block_payload(
+        dithflag: Option<bool>,
+        chbwcod: u32,
+        exponent: u32,
+        include_lfe: bool,
+    ) -> Vec<u8> {
+        let mut bits = Vec::new();
+        if let Some(flag) = dithflag {
+            push_bits(&mut bits, u32::from(flag), 1);
+        }
+        push_bits(&mut bits, 0, 1); // dynrnge = 0
+        push_bits(&mut bits, 0, 1); // spxinu = 0 (block 0 spxstre is implicit)
+        push_bits(&mut bits, chbwcod, 6); // end_mantissa = (chbwcod + 12) * 3 + 37
+        let end_mantissa = (chbwcod as usize + 12) * 3 + 37;
+        push_constant_channel_exponents(&mut bits, ExpStrategy::D45, end_mantissa, exponent);
+        if include_lfe {
+            // LFE: 4-bit absolute exponent + two 7-bit groups (delta [0,0,0] = 62)
+            push_bits(&mut bits, exponent, 4);
+            push_bits(&mut bits, 62, 7);
+            push_bits(&mut bits, 62, 7);
+        }
+        push_bits(&mut bits, 0, 1); // convsnroffste = 0
+        push_bits(&mut bits, 0, 1); // skiple = 0
+        bits_to_bytes(&bits, bits.len().div_ceil(8))
+    }
+
+    fn test_access_unit_info(
+        frame_size: usize,
+        channel_mode: u8,
+        fullband_channels: u8,
+        lfe_on: bool,
+        audio_frame: AudioFrameInfo,
+    ) -> AccessUnitInfo {
+        AccessUnitInfo {
+            frame_size,
+            bitstream_id: 16,
+            frame_type: FrameType::Independent,
+            substreamid: 0,
+            sample_rate: 48_000,
+            num_blocks: 1,
+            channel_mode,
+            channels: fullband_channels + u8::from(lfe_on),
+            fullband_channels,
+            lfe_on,
+            dependent_channel_map: None,
+            dialogue_normalization: [-31, -31],
+            heavy_compression_exists: [false, false],
+            heavy_compression_word: [0, 0],
+            addbsi_present: false,
+            extension_type_a: false,
+            complexity_index_type_a: 0,
+            mixing_metadata_present: false,
+            informational_metadata_present: false,
+            addbsi_bytes: Vec::new(),
+            body_start_bit_offset: 0,
+            audio_frame,
+            block_drc: Vec::new(),
+            skip_fields: Vec::new(),
+            trailing_aux_data: Vec::new(),
+            aux_data: Vec::new(),
+            aux_parse_status: super::AuxParseStatus::Disabled,
+            emdf_source: EmdfSource::None,
+            emdf_blocks: Vec::new(),
+            emdf_block_count: 0,
+            first_emdf_sync_offset: None,
+        }
+    }
+
     fn push_coupling_coords_bits(bits: &mut Vec<bool>, master_code: u32, bands: &[(u32, u32)]) {
         push_bits(bits, master_code, 2);
         for &(exp, mant) in bands {
             push_bits(bits, exp, 4);
             push_bits(bits, mant, 4);
         }
+    }
+
+    #[test]
+    fn dithflag_injects_expected_a52_rms_and_respects_flag_and_default() {
+        // 48 kHz mono E-AC-3 with bap == 0 and exp == 4 across 151 bins (chbwcod = 26).
+        // Per ATSC A/52 §7.3.4 (bipolar uniform in [-1/sqrt(2), +1/sqrt(2)) * 2^-exp,
+        // per-bin variance 1/6 * 2^-8 = 1/1536), expected steady-state post-IMDCT RMS is
+        // sqrt(2 * 151 / (3 * 512)) = 0.443412 (-7.064 dBFS), matching FFmpeg libavcodec60
+        // (0.443142 / -7.069 dBFS across 30,720 samples on an equivalent AC-3 fixture).
+        const BLOCKS: usize = 32;
+        const EXPECTED_RMS: f64 = 0.443_412_459_558_224_66;
+
+        let decode_mono = |dithering_enabled: bool, dithflag: Option<bool>| -> Vec<f32> {
+            let payload = build_mono_bap0_block_payload(dithflag, 26, 4, false);
+            let mut audio_frame = single_block_audio_frame(1, false);
+            audio_frame.dithering_enabled = dithering_enabled;
+            let info = test_access_unit_info(payload.len(), 1, 1, false, audio_frame.clone());
+            let mut state = BlockSyntaxState::new(1, false, 0);
+            let mut imdct = vec![super::ImdctState::new()];
+            let mut dither_rng = super::DitherRng::new();
+            let mut out = Vec::with_capacity(BLOCKS * 256);
+
+            for _ in 0..BLOCKS {
+                let mut reader = super::BitReader::new(&payload);
+                let mut channels = vec![vec![0.0f32; 256]];
+                decode_block_core_pcm(
+                    &mut reader,
+                    0,
+                    &info,
+                    &mut audio_frame,
+                    &mut state,
+                    &mut imdct,
+                    None,
+                    &mut dither_rng,
+                    &mut channels,
+                    None,
+                    None,
+                )
+                .expect("mono bap=0 block should decode");
+                out.extend_from_slice(&channels[0]);
+            }
+            out
+        };
+
+        // 1. dithflage = 1, dithflag[0] = 1 -> steady-state RMS within ±0.5 dB of A/52 / FFmpeg reference.
+        let dithered = decode_mono(true, Some(true));
+        let steady = &dithered[256..];
+        let rms = (steady.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
+            / steady.len() as f64)
+            .sqrt();
+        let db_error = 20.0 * (rms / EXPECTED_RMS).log10();
+        assert!(
+            db_error.abs() <= 0.5,
+            "expected RMS ~{EXPECTED_RMS:.6}, got {rms:.6} (error {db_error:+.3} dB)"
+        );
+
+        // 2. dithflage = 1, dithflag[0] = 0 -> exact silence.
+        let muted = decode_mono(true, Some(false));
+        assert!(muted.iter().all(|&s| s == 0.0));
+
+        // 3. dithflage = 0 -> defaults to dithering enabled (matches dithflag = 1 bit-for-bit).
+        let default_on = decode_mono(false, None);
+        assert_eq!(default_on.len(), dithered.len());
+        for (a, b) in default_on.iter().zip(&dithered) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn coupled_bap_zero_bands_receive_uncorrelated_per_channel_dither() {
+        const BLOCKS: usize = 8;
+        let mut bits = Vec::new();
+        // dithflag = [true, true, false]
+        push_bits(&mut bits, 1, 1);
+        push_bits(&mut bits, 1, 1);
+        push_bits(&mut bits, 0, 1);
+        push_bits(&mut bits, 0, 1); // dynrnge = 0
+        push_bits(&mut bits, 0, 1); // spxinu = 0
+        push_bits(&mut bits, 0, 1); // ecplinu = 0
+        push_bits(&mut bits, 1, 1); // chincpl[0]
+        push_bits(&mut bits, 1, 1); // chincpl[1]
+        push_bits(&mut bits, 1, 1); // chincpl[2]
+        push_bits(&mut bits, 0, 4); // cplbegf = 0 (bin 37)
+        push_bits(&mut bits, 0, 4); // cplendf = 0 (3 subbands -> bins 37..73)
+        push_bits(&mut bits, 0, 1); // cplbndstrce = 0
+        for _ in 0..3 {
+            push_bits(&mut bits, 0, 2); // mstrcplco = 0
+            for _ in 0..3 {
+                push_bits(&mut bits, 0, 4); // cplcoexp = 0
+                push_bits(&mut bits, 0, 4); // cplcomant = 0 -> gain = 1.0
+            }
+        }
+        // Coupling exponents = 4 (cplabsexp = 2 -> 2 << 1 = 4) across bins 37..73.
+        push_constant_coupling_exponents(&mut bits, ExpStrategy::D45, 37, 73, 2);
+        // Baseband channel exponents = 15 (very quiet relative to coupled band) across bins 0..37.
+        for _ in 0..3 {
+            push_constant_channel_exponents(&mut bits, ExpStrategy::D45, 37, 15);
+        }
+        push_bits(&mut bits, 0, 1); // convsnroffste = 0
+        push_bits(&mut bits, 0, 3); // cplfleak
+        push_bits(&mut bits, 0, 3); // cplsleak
+        push_bits(&mut bits, 0, 1); // skiple = 0
+        let payload = bits_to_bytes(&bits, bits.len().div_ceil(8));
+
+        let mut audio_frame = single_block_audio_frame(3, true);
+        audio_frame.dithering_enabled = true;
+        let info = test_access_unit_info(payload.len(), 3, 3, false, audio_frame.clone());
+        let mut state = BlockSyntaxState::new(3, false, 0);
+        let mut imdct = vec![
+            super::ImdctState::new(),
+            super::ImdctState::new(),
+            super::ImdctState::new(),
+        ];
+        let mut dither_rng = super::DitherRng::new();
+        let mut out: Vec<Vec<f32>> = (0..3).map(|_| Vec::with_capacity(BLOCKS * 256)).collect();
+
+        for _ in 0..BLOCKS {
+            let mut reader = super::BitReader::new(&payload);
+            let mut channels = vec![vec![0.0f32; 256]; 3];
+            // Reset first_cpl_coords so each block parses the same single-block payload.
+            state.first_cpl_coords.fill(true);
+            state.first_cpl_leak = true;
+            decode_block_core_pcm(
+                &mut reader,
+                0,
+                &info,
+                &mut audio_frame,
+                &mut state,
+                &mut imdct,
+                None,
+                &mut dither_rng,
+                &mut channels,
+                None,
+                None,
+            )
+            .expect("coupled bap=0 block should decode");
+            for ch in 0..3 {
+                out[ch].extend_from_slice(&channels[ch]);
+            }
+        }
+
+        let ch0 = &out[0][256..];
+        let ch1 = &out[1][256..];
+        let ch2 = &out[2][256..];
+
+        // Channel 2 has dithflag = 0 -> exact silence.
+        assert!(ch2.iter().all(|&s| s == 0.0));
+
+        // Channels 0 and 1 have dithflag = 1 -> non-trivial coupled dither and low cross-correlation.
+        let energy0: f64 = ch0.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        let energy1: f64 = ch1.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        let dot: f64 = ch0
+            .iter()
+            .zip(ch1)
+            .map(|(&a, &b)| (a as f64) * (b as f64))
+            .sum();
+        let rms0 = (energy0 / ch0.len() as f64).sqrt();
+        let rms1 = (energy1 / ch1.len() as f64).sqrt();
+        assert!(
+            rms0 > 0.1 && rms1 > 0.1,
+            "expected dither energy, got rms0={rms0}, rms1={rms1}"
+        );
+        let corr = dot / (energy0 * energy1).sqrt();
+        assert!(
+            corr.abs() < 0.25,
+            "expected uncorrelated coupled dither across channels, got corr={corr:.4}"
+        );
+    }
+
+    #[test]
+    fn lfe_channel_never_receives_dither() {
+        let payload = build_mono_bap0_block_payload(None, 26, 4, true);
+        let mut audio_frame = single_block_audio_frame(1, false);
+        audio_frame.dithering_enabled = false; // dithflage == 0 -> fullband dithering enabled
+        audio_frame.lfe_exponent_strategy = vec![true];
+        let info = test_access_unit_info(payload.len(), 1, 1, true, audio_frame.clone());
+        let mut state = BlockSyntaxState::new(1, true, 0);
+        let mut imdct = vec![super::ImdctState::new()];
+        let mut lfe_imdct = super::ImdctState::new();
+        let mut dither_rng = super::DitherRng::new();
+        let mut fullband = vec![vec![0.0f32; 256]];
+        let mut lfe = vec![1.0f32; 256];
+
+        let mut reader = super::BitReader::new(&payload);
+        decode_block_core_pcm(
+            &mut reader,
+            0,
+            &info,
+            &mut audio_frame,
+            &mut state,
+            &mut imdct,
+            Some(&mut lfe_imdct),
+            &mut dither_rng,
+            &mut fullband,
+            Some(&mut lfe),
+            None,
+        )
+        .expect("mono+LFE block should decode");
+
+        assert!(fullband[0].iter().any(|&s| s != 0.0));
+        assert!(lfe.iter().all(|&s| s == 0.0));
     }
 
     #[test]
@@ -5718,7 +6079,15 @@ mod tests {
 
         let coupling_coeffs = [1.0f32; 256];
         let mut right_coeffs = [0.0f32; 256];
-        super::apply_standard_coupling(&state, 1, &mut right_coeffs, &coupling_coeffs);
+        let mut dither_rng = super::DitherRng::new();
+        super::apply_standard_coupling(
+            &state,
+            1,
+            &mut right_coeffs,
+            &coupling_coeffs,
+            false,
+            &mut dither_rng,
+        );
         assert_eq!(right_coeffs[37], -right_mag_0);
         assert_eq!(right_coeffs[49], right_mag_1);
 
@@ -5742,7 +6111,14 @@ mod tests {
         assert_eq!(state.coupling_coordinates[1][0], right_mag_0);
         assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
 
-        super::apply_standard_coupling(&state, 1, &mut right_coeffs, &coupling_coeffs);
+        super::apply_standard_coupling(
+            &state,
+            1,
+            &mut right_coeffs,
+            &coupling_coeffs,
+            false,
+            &mut dither_rng,
+        );
         assert_eq!(right_coeffs[37], right_mag_0);
         assert_eq!(right_coeffs[49], right_mag_1);
     }
@@ -5888,7 +6264,15 @@ mod tests {
 
         let coupling_coeffs = [1.0f32; 256];
         let mut right_coeffs = [0.0f32; 256];
-        super::apply_standard_coupling(&state, 1, &mut right_coeffs, &coupling_coeffs);
+        let mut dither_rng = super::DitherRng::new();
+        super::apply_standard_coupling(
+            &state,
+            1,
+            &mut right_coeffs,
+            &coupling_coeffs,
+            false,
+            &mut dither_rng,
+        );
         assert_eq!(right_coeffs[37], -right_mag_0);
         assert_eq!(right_coeffs[49], right_mag_1);
 
@@ -5922,7 +6306,14 @@ mod tests {
         assert_eq!(state.coupling_coordinates[1][0], right_mag_0);
         assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
 
-        super::apply_standard_coupling(&state, 1, &mut right_coeffs, &coupling_coeffs);
+        super::apply_standard_coupling(
+            &state,
+            1,
+            &mut right_coeffs,
+            &coupling_coeffs,
+            false,
+            &mut dither_rng,
+        );
         assert_eq!(right_coeffs[37], right_mag_0);
         assert_eq!(right_coeffs[49], right_mag_1);
     }
