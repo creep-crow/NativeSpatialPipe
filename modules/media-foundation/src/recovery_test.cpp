@@ -2080,6 +2080,7 @@ static void testDeferredOamdLabelWaitAndBounds() {
       harness.triggerCycle();
       assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
       assert(submit->error.load() == S_OK);
+      assert(harness.nonzeroBuffersAtEnd.load() == 0);
       assert(submit->nonzero.load() == 0);
     }
 
@@ -2089,11 +2090,12 @@ static void testDeferredOamdLabelWaitAndBounds() {
     clock->time100ns.store(samplesTo100ns(3 * kAuSamples));
     harness.triggerCycle();
     assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    assert(harness.nonzeroBuffersAtEnd.load() > 0);
+
+    submit->stop();
     assert(submit->error.load() == S_OK);
     assert(submit->nonzero.load() == UINT64(kAuSamples) * 2);
     assert(submit->lateFramesDropped.load() == 0);
-
-    submit->stop();
     clock->Release();
     decoder.close();
     assert(harness.liveObjects.load() == 0);
@@ -2126,8 +2128,18 @@ static void testDeferredOamdLabelWaitAndBounds() {
     harness.triggerCycle();
     assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
     assert(submit->error.load() == S_OK);
+    UINT64 nonzeroBuffersBefore = harness.nonzeroBuffersAtEnd.load();
+    assert(nonzeroBuffersBefore > 0);
+    auto waitNonzero = [&](UINT64 minVal) {
+      auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (submit->nonzero.load() < minVal) {
+        assert(std::chrono::steady_clock::now() < deadline);
+        Sleep(1);
+      }
+    };
+    waitNonzero(1);
     UINT64 nonzeroBefore = submit->nonzero.load();
-    assert(nonzeroBefore > 0);
 
     // Enqueue NEW_SEGMENT unlabeled frame 1 without declaring frame yet.
     assert(pushFrame(decCtx, *submit, kAuSamples, kAuSamples, {255, 255}, {},
@@ -2137,6 +2149,7 @@ static void testDeferredOamdLabelWaitAndBounds() {
       harness.triggerCycle();
       assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
       assert(submit->error.load() == S_OK);
+      assert(harness.nonzeroBuffersAtEnd.load() == nonzeroBuffersBefore);
       assert(submit->nonzero.load() == nonzeroBefore);
     }
 
@@ -2146,11 +2159,12 @@ static void testDeferredOamdLabelWaitAndBounds() {
     clock->time100ns.store(samplesTo100ns(4 * kAuSamples));
     harness.triggerCycle();
     assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    assert(harness.nonzeroBuffersAtEnd.load() > nonzeroBuffersBefore);
+
+    submit->stop();
     assert(submit->error.load() == S_OK);
     assert(submit->nonzero.load() > nonzeroBefore);
     assert(submit->lateFramesDropped.load() == 0);
-
-    submit->stop();
     clock->Release();
     decoder.close();
     assert(harness.liveObjects.load() == 0);
@@ -2185,6 +2199,7 @@ static void testDeferredOamdLabelWaitAndBounds() {
 
     auto *clock = new MockClock();
     assert(SUCCEEDED(mft.spatial->bind(clock, L"mock-endpoint", 0)));
+    assert(SUCCEEDED(mft.handleMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)));
     assert(pushFrame(decCtx, *mft.spatial, 0, kAuSamples, {255, 255}, {},
                      0u) == S_OK);
 
@@ -2320,10 +2335,11 @@ static void testDeferredOamdLabelWaitAndBounds() {
     clock->time100ns.store(0);
     harness.triggerCycle();
     assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
-    assert(submit->error.load() == S_OK);
-    assert(submit->nonzero.load() == UINT64(kAuSamples) * 2);
+    assert(harness.nonzeroBuffersAtEnd.load() > 0);
 
     submit->stop();
+    assert(submit->error.load() == S_OK);
+    assert(submit->nonzero.load() == UINT64(kAuSamples) * 2);
     clock->Release();
     decoder.close();
     assert(harness.liveObjects.load() == 0);
