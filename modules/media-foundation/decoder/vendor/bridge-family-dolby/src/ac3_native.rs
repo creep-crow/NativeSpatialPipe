@@ -1,4 +1,4 @@
-use eac3::{CorePcmFrame, PcmDecoder};
+use eac3::{PcmDecoder, PcmPushResult};
 
 #[derive(Debug, Default)]
 pub(crate) struct NativeAc3Decoder {
@@ -10,10 +10,9 @@ impl NativeAc3Decoder {
         self.decoder.reset();
     }
 
-    pub(crate) fn decode_frame(&mut self, frame: &[u8]) -> Result<CorePcmFrame, String> {
+    pub(crate) fn decode_frame(&mut self, frame: &[u8]) -> Result<PcmPushResult, String> {
         self.decoder
             .push_legacy_ac3_access_unit(frame)
-            .map(|result| result.pcm)
             .map_err(|err| format!("native AC-3 decode error: {err}"))
     }
 }
