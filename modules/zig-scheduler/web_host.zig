@@ -482,6 +482,65 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
                     return .{ .code = code, .field = f, .expected = "0..48000" };
                 }
             }
+            if (v.outputProcessing) |op| {
+                if (op.eq) |eq| {
+                    if (!std.math.isFinite(eq.preampDb) or eq.preampDb < -24 or eq.preampDb > 24) {
+                        return .{ .code = code, .field = "outputProcessing.eq.preampDb", .expected = "-24..24" };
+                    }
+                    if (eq.globalBands) |bands| {
+                        if (bands.len > @import("output_processing.zig").max_eq_bands) {
+                            return .{ .code = code, .field = "outputProcessing.eq.globalBands", .expected = "0..16 bands" };
+                        }
+                        for (bands, 0..) |band, i| {
+                            if (@import("output_processing.zig").EqFilterType.fromName(band.type) == null) {
+                                const f = std.fmt.allocPrint(allocator, "outputProcessing.eq.globalBands.{d}.type", .{i}) catch "outputProcessing.eq.globalBands.0.type";
+                                return .{ .code = code, .field = f, .expected = "PK, LS, HS, LP, HP, NO, or AP" };
+                            }
+                            if (!std.math.isFinite(band.frequencyHz) or band.frequencyHz < 10 or band.frequencyHz > 23900) {
+                                const f = std.fmt.allocPrint(allocator, "outputProcessing.eq.globalBands.{d}.frequencyHz", .{i}) catch "outputProcessing.eq.globalBands.0.frequencyHz";
+                                return .{ .code = code, .field = f, .expected = "10..23900" };
+                            }
+                            if (!std.math.isFinite(band.gainDb) or band.gainDb < -24 or band.gainDb > 24) {
+                                const f = std.fmt.allocPrint(allocator, "outputProcessing.eq.globalBands.{d}.gainDb", .{i}) catch "outputProcessing.eq.globalBands.0.gainDb";
+                                return .{ .code = code, .field = f, .expected = "-24..24" };
+                            }
+                            if (!std.math.isFinite(band.q) or band.q < 0.1 or band.q > 30) {
+                                const f = std.fmt.allocPrint(allocator, "outputProcessing.eq.globalBands.{d}.q", .{i}) catch "outputProcessing.eq.globalBands.0.q";
+                                return .{ .code = code, .field = f, .expected = "0.1..30" };
+                            }
+                        }
+                    }
+                    if (eq.channelBands) |cb| {
+                        const channel_names = [_][]const u8{ "L", "R", "C", "LFE", "Ls", "Rs", "Lrs", "Rrs", "Ltf", "Rtf", "Ltr", "Rtr", "Lw", "Rw", "Ltm", "Rtm" };
+                        for (channel_names) |ch_name| {
+                            if (cb.get(ch_name)) |bands| {
+                                if (bands.len > @import("output_processing.zig").max_eq_bands) {
+                                    const f = std.fmt.allocPrint(allocator, "outputProcessing.eq.channelBands.{s}", .{ch_name}) catch "outputProcessing.eq.channelBands";
+                                    return .{ .code = code, .field = f, .expected = "0..16 bands" };
+                                }
+                                for (bands, 0..) |band, i| {
+                                    if (@import("output_processing.zig").EqFilterType.fromName(band.type) == null) {
+                                        const f = std.fmt.allocPrint(allocator, "outputProcessing.eq.channelBands.{s}.{d}.type", .{ ch_name, i }) catch "outputProcessing.eq.channelBands";
+                                        return .{ .code = code, .field = f, .expected = "PK, LS, HS, LP, HP, NO, or AP" };
+                                    }
+                                    if (!std.math.isFinite(band.frequencyHz) or band.frequencyHz < 10 or band.frequencyHz > 23900) {
+                                        const f = std.fmt.allocPrint(allocator, "outputProcessing.eq.channelBands.{s}.{d}.frequencyHz", .{ ch_name, i }) catch "outputProcessing.eq.channelBands";
+                                        return .{ .code = code, .field = f, .expected = "10..23900" };
+                                    }
+                                    if (!std.math.isFinite(band.gainDb) or band.gainDb < -24 or band.gainDb > 24) {
+                                        const f = std.fmt.allocPrint(allocator, "outputProcessing.eq.channelBands.{s}.{d}.gainDb", .{ ch_name, i }) catch "outputProcessing.eq.channelBands";
+                                        return .{ .code = code, .field = f, .expected = "-24..24" };
+                                    }
+                                    if (!std.math.isFinite(band.q) or band.q < 0.1 or band.q > 30) {
+                                        const f = std.fmt.allocPrint(allocator, "outputProcessing.eq.channelBands.{s}.{d}.q", .{ ch_name, i }) catch "outputProcessing.eq.channelBands";
+                                        return .{ .code = code, .field = f, .expected = "0.1..30" };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         return .{ .code = code, .field = "master", .expected = "Valid DSP processing parameters" };
     }
