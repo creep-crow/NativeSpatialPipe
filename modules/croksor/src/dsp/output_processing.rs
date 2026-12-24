@@ -2273,6 +2273,137 @@ mod tests {
     }
 
     #[test]
+    fn eq_live_crossfade_to_off_drains_outgoing_bank_tail() {
+        let mut cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut warmup = vec![0.0_f32; 512];
+        p.process(&mut warmup).unwrap();
+
+        let mut off_cfg = cfg;
+        off_cfg.eq_enabled = 0;
+        live.publish(off_cfg).unwrap();
+
+        let mut one_zero = [0.0_f32; 1];
+        p.process(&mut one_zero).unwrap();
+        let mut impulse = [1.0_f32; 1];
+        p.process(&mut impulse).unwrap();
+
+        p.finish();
+        let mut tail = vec![0.0_f32; 512];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, 152);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
+
+        let peak_64 = (0..64).fold(0.0_f32, |m, f| m.max(tail[f].abs()));
+        assert!(
+            (peak_64 - 0.057171836).abs() < 1e-4,
+            "expected ~0.057171836 peak over first 64 drained frames, got {peak_64}"
+        );
+        assert!(
+            tail[drained - 1].abs() < 1e-5,
+            "crossfade tail did not decay: {}",
+            tail[drained - 1]
+        );
+    }
+
+    #[test]
+    fn eq_queued_off_during_live_crossfade_drains_contributing_banks_bounded() {
+        let mut cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut warmup = vec![0.0_f32; 512];
+        p.process(&mut warmup).unwrap();
+
+        let mut lp2k = cfg;
+        lp2k.eq_global_bands[0].frequency_hz = 2000.0;
+        live.publish(lp2k).unwrap();
+        let mut mid = vec![0.0_f32; 64];
+        p.process(&mut mid).unwrap();
+
+        let mut off_cfg = lp2k;
+        off_cfg.eq_enabled = 0;
+        live.publish(off_cfg).unwrap();
+
+        let mut one_zero = [0.0_f32; 1];
+        p.process(&mut one_zero).unwrap();
+        let mut impulse = [1.0_f32; 1];
+        p.process(&mut impulse).unwrap();
+
+        p.finish();
+        let mut tail = vec![0.0_f32; 512];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, 152);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
+
+        let peak_64 = (0..64).fold(0.0_f32, |m, f| m.max(tail[f].abs()));
+        assert!(
+            (peak_64 - 0.07096669).abs() < 1e-4,
+            "expected ~0.07096669 peak over first 64 drained frames, got {peak_64}"
+        );
+        assert!(
+            tail[drained - 1].abs() < 1e-5,
+            "queued crossfade tail did not decay: {}",
+            tail[drained - 1]
+        );
+
+        // Verify transition drain remains bounded by MAX_EQ_TAIL_FRAMES for long-tail filters.
+        let mut long_cfg = cfg;
+        long_cfg.eq_global_bands[0].frequency_hz = 20.0;
+        long_cfg.eq_global_bands[0].q = 30.0;
+        let mut p_long = Processor::new(long_cfg).unwrap();
+        let live_long = p_long.attach_live_control();
+        let mut w = vec![0.0_f32; 16];
+        p_long.process(&mut w).unwrap();
+        let mut long_off = long_cfg;
+        long_off.eq_enabled = 0;
+        live_long.publish(long_off).unwrap();
+        let mut imp = [0.0_f32, 1.0_f32];
+        p_long.process(&mut imp).unwrap();
+        p_long.finish();
+        let mut drain_buf = vec![0.0_f32; MAX_EQ_TAIL_FRAMES as usize + 64];
+        let long_drained = p_long.drain(&mut drain_buf).unwrap();
+        assert!(long_drained > 0 && long_drained <= MAX_EQ_TAIL_FRAMES as usize);
+        assert_eq!(long_drained, (XFADE_FRAMES - 2 - 1) as usize);
+    }
+
+    #[test]
     fn ffi_boundary_rejects_legacy_v1_440_byte_config_before_copy() {
         #[repr(C)]
         struct LegacyConfigV1 {
@@ -2458,8 +2589,8 @@ impl Config {
         }
         true
     }
-    pub fn eq_tail_frames(&self) -> u32 {
-        if self.bypass != 0 || self.eq_enabled == 0 {
+    fn eq_bank_tail_frames(&self) -> u32 {
+        if self.eq_enabled == 0 {
             return 0;
         }
         let mut global_tail = 0u32;
@@ -2484,6 +2615,12 @@ impl Config {
         global_tail
             .saturating_add(max_ch_tail)
             .min(MAX_EQ_TAIL_FRAMES)
+    }
+    pub fn eq_tail_frames(&self) -> u32 {
+        if self.bypass != 0 {
+            return 0;
+        }
+        self.eq_bank_tail_frames()
     }
     pub fn neutral(&self) -> bool {
         self.master == 1.
@@ -2618,6 +2755,7 @@ impl BiquadStage {
 
 struct EqBank {
     active: bool,
+    tail_frames: u32,
     preamp_linear: f64,
     stage_counts: [usize; 32],
     stages: Box<[BiquadStage]>,
@@ -2627,6 +2765,7 @@ impl EqBank {
     fn new_empty() -> Self {
         Self {
             active: false,
+            tail_frames: 0,
             preamp_linear: 1.0,
             stage_counts: [0; 32],
             stages: vec![BiquadStage::default(); 32 * MAX_EQ_STAGES_PER_CHANNEL].into_boxed_slice(),
@@ -2636,10 +2775,12 @@ impl EqBank {
     fn configure_from(&mut self, config: &Config) {
         self.active = config.eq_active();
         if !self.active {
+            self.tail_frames = 0;
             self.preamp_linear = 1.0;
             self.stage_counts = [0; 32];
             return;
         }
+        self.tail_frames = config.eq_bank_tail_frames();
         self.preamp_linear = if config.eq_preamp_db == 0.0 {
             1.0
         } else {
@@ -2726,6 +2867,30 @@ impl EqState {
     #[inline]
     fn needs_processing(&self) -> bool {
         self.xfade_left > 0 || self.has_pending || self.banks[self.active_bank].active
+    }
+
+    fn active_tail_frames(&self) -> u32 {
+        let active_tail = self.banks[self.active_bank].tail_frames;
+        if self.xfade_left == 0 {
+            return active_tail.min(MAX_EQ_TAIL_FRAMES);
+        }
+        let prev_idx = 1 - self.active_bank;
+        // Outgoing bank contributes with non-zero weight while xfade_left > 1
+        // (on the final crossfade frame xfade_left == 1, eq_xfade_t == 1.0).
+        let prev_contrib = self.banks[prev_idx]
+            .tail_frames
+            .min(self.xfade_left.saturating_sub(1));
+        let active_contrib = if self.has_pending {
+            // Active bank contributes through the remainder of the current crossfade
+            // and then as the outgoing bank during the queued XFADE_FRAMES crossfade.
+            let pending_active_window = self
+                .xfade_left
+                .saturating_add(XFADE_FRAMES.saturating_sub(1));
+            active_tail.min(pending_active_window)
+        } else {
+            active_tail
+        };
+        active_contrib.max(prev_contrib).min(MAX_EQ_TAIL_FRAMES)
     }
 
     #[inline]
@@ -2911,7 +3076,6 @@ struct DerivedOutputParams {
     max_delay: u32,
     limiter_active: bool,
     lookahead: u32,
-    eq_tail_frames: u32,
     use_true_peak: bool,
     peak_window: u32,
     smooth_len: usize,
@@ -2969,12 +3133,10 @@ impl DerivedOutputParams {
         } else {
             (-1.0 / (config.release_ms * 0.001 * 48000.)).exp()
         };
-        let eq_tail_frames = if bypassed { 0 } else { config.eq_tail_frames() };
         Self {
             max_delay,
             limiter_active,
             lookahead,
-            eq_tail_frames,
             use_true_peak,
             peak_window,
             smooth_len,
@@ -3025,7 +3187,6 @@ pub struct Processor {
     peak_window: u32,
     max_delay: u32,
     lookahead: u32,
-    eq_tail_frames: u32,
     frame: u64,
     peak_head: usize,
     peak_count: usize,
@@ -3113,7 +3274,6 @@ impl Processor {
             peak_window: derived.peak_window,
             max_delay: derived.max_delay,
             lookahead: derived.lookahead,
-            eq_tail_frames: derived.eq_tail_frames,
             frame: 0,
             peak_head: 0,
             peak_count: 0,
@@ -3327,7 +3487,6 @@ impl Processor {
 
         self.max_delay = derived.max_delay;
         self.lookahead = derived.lookahead;
-        self.eq_tail_frames = derived.eq_tail_frames;
         self.use_true_peak = derived.use_true_peak;
         self.peak_window = derived.peak_window;
         self.smooth_len = derived.smooth_len;
@@ -4065,7 +4224,18 @@ impl Processor {
         if !self.finishing {
             self.finishing = true;
             self.tail_left = if self.has_input {
-                self.max_delay + self.lookahead + self.eq_tail_frames
+                let eq_tail = if self.target_bypass_mix == 1.0 {
+                    if self.bypass_mix == 1.0 {
+                        0
+                    } else {
+                        let wet_frames_left =
+                            ((1.0 - self.bypass_mix) * XFADE_FRAMES as f64).ceil() as u32;
+                        self.eq.active_tail_frames().min(wet_frames_left)
+                    }
+                } else {
+                    self.eq.active_tail_frames()
+                };
+                self.max_delay + self.lookahead + eq_tail
             } else {
                 0
             };
