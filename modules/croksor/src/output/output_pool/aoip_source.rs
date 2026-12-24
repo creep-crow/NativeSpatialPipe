@@ -260,6 +260,7 @@ struct TimelineSegment {
     net_ts: u64,
     frames: usize,
     src_pos: f64,
+    base_offset: usize,
     step: f64,
 }
 pub struct Adapter {
@@ -362,7 +363,10 @@ impl Adapter {
     }
     fn lookup_or_extrapolate_src_pos(&self, net_ts: u64) -> Option<f64> {
         if let Some(seg) = self.find_segment_covering(net_ts) {
-            return Some(seg.src_pos + ((net_ts - seg.net_ts) as f64) * seg.step);
+            return Some(
+                seg.src_pos
+                    + ((seg.base_offset + (net_ts - seg.net_ts) as usize) as f64) * seg.step,
+            );
         }
         if let Some(next_net) = self.timeline_next_net
             && net_ts >= next_net
@@ -376,12 +380,14 @@ impl Adapter {
             return;
         }
         let seg_end_net = seg.net_ts + seg.frames as u64;
-        let seg_end_src = seg.src_pos + (seg.frames as f64) * seg.step;
+        let seg_end_src = seg.src_pos + ((seg.base_offset + seg.frames) as f64) * seg.step;
         debug_assert!(self.timeline_next_net.is_none_or(|n| seg.net_ts == n));
         debug_assert!(self.timeline_next_net.is_none_or(|n| seg_end_net > n));
         let prev_idx = (self.timeline_head + TIMELINE_HISTORY - 1) % TIMELINE_HISTORY;
         let mut coalesced = false;
         if let Some(prev) = &mut self.timeline[prev_idx]
+            && prev.base_offset == 0
+            && seg.base_offset == 0
             && (prev.step - 1.0).abs() == 0.0
             && (seg.step - 1.0).abs() == 0.0
             && prev.src_pos.fract() == 0.0
@@ -414,7 +420,7 @@ impl Adapter {
             let seg = self.find_segment_covering(cursor)?;
             let seg_end = seg.net_ts + seg.frames as u64;
             let take = (covered_end.min(seg_end) - cursor) as usize;
-            let base_offset = (cursor - seg.net_ts) as usize;
+            let base_offset = seg.base_offset + (cursor - seg.net_ts) as usize;
             if count >= spans_out.len() {
                 return None;
             }
@@ -433,6 +439,7 @@ impl Adapter {
                 net_ts: frontier_net,
                 frames: ext_frames,
                 src_pos: self.timeline_next_src,
+                base_offset: 0,
                 step: self.asrc_ratio,
             };
             let base_offset = (cursor - frontier_net) as usize;
@@ -459,9 +466,51 @@ impl Adapter {
     fn sync_timeline_to_oldest(&mut self, oldest: u64) {
         let oldest_f = oldest as f64;
         for slot in self.timeline.iter_mut() {
-            if slot.is_some_and(|seg| seg.src_pos < oldest_f) {
+            let Some(mut seg) = *slot else {
+                continue;
+            };
+            if seg.frames == 0 {
                 *slot = None;
+                continue;
             }
+            let start_pos = seg.src_pos + (seg.base_offset as f64) * seg.step;
+            if start_pos >= oldest_f {
+                continue;
+            }
+            let last_pos = seg.src_pos + ((seg.base_offset + seg.frames - 1) as f64) * seg.step;
+            if last_pos < oldest_f {
+                *slot = None;
+                continue;
+            }
+            if (seg.step - 1.0).abs() == 0.0 && seg.src_pos.fract() == 0.0 {
+                let start_frame = (seg.src_pos as u64).saturating_add(seg.base_offset as u64);
+                let drop = (oldest - start_frame) as usize;
+                seg.net_ts += drop as u64;
+                seg.frames -= drop;
+                seg.src_pos = oldest_f;
+                seg.base_offset = 0;
+            } else {
+                let mut drop =
+                    (((oldest_f - start_pos) / seg.step).ceil() as usize).min(seg.frames);
+                while drop > 0
+                    && seg.src_pos + ((seg.base_offset + drop - 1) as f64) * seg.step >= oldest_f
+                {
+                    drop -= 1;
+                }
+                while drop < seg.frames
+                    && seg.src_pos + ((seg.base_offset + drop) as f64) * seg.step < oldest_f
+                {
+                    drop += 1;
+                }
+                if drop >= seg.frames {
+                    *slot = None;
+                    continue;
+                }
+                seg.net_ts += drop as u64;
+                seg.frames -= drop;
+                seg.base_offset += drop;
+            }
+            *slot = Some(seg);
         }
         if self.timeline_next_src < oldest_f {
             self.timeline_next_src = oldest_f;
@@ -2646,5 +2695,115 @@ mod tests {
         assert!(aligned_frames > 0);
         assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
         assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn coalesced_unity_segment_straddling_eviction_retains_valid_suffix() {
+        const CHANNELS: usize = 12;
+        const CAPACITY: usize = 2;
+        const PREBUFFER: usize = 48;
+        const FPP: usize = 48;
+        const BLOCK_FRAMES: usize = 480;
+
+        let map_a: [Option<usize>; 4] = [Some(0), Some(1), Some(2), Some(3)];
+        let map_b: [Option<usize>; 4] = [Some(4), Some(5), Some(6), Some(7)];
+        let map_c: [Option<usize>; 4] = [Some(8), Some(9), Some(10), Some(11)];
+
+        let (tx, rx) = sync_channel(8);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (recycle_tx, _recycle_rx) = sync_channel(8);
+
+        let make_block = |val: f32| {
+            Box::new(Block {
+                channels: CHANNELS,
+                data: vec![val; BLOCK_FRAMES * CHANNELS],
+                recycle: recycle_tx.clone(),
+            })
+        };
+
+        let mut payload_a = vec![0u8; FPP * map_a.len() * 3];
+        let mut payload_b = vec![0u8; FPP * map_b.len() * 3];
+        let mut payload_c = vec![0u8; FPP * map_c.len() * 3];
+
+        // Register flows A, B, and C at ts = 0 and leave C stalled.
+        assert!(
+            adapter
+                .prepare(0, 0, FPP, &map_a, 3, &mut payload_a)
+                .unwrap()
+        );
+        adapter.commit(0);
+        assert!(
+            adapter
+                .prepare(1, 0, FPP, &map_b, 3, &mut payload_b)
+                .unwrap()
+        );
+        adapter.commit(1);
+        assert!(
+            adapter
+                .prepare(2, 0, FPP, &map_c, 3, &mut payload_c)
+                .unwrap()
+        );
+        adapter.commit(2);
+
+        // Enqueue block 0 (frames 0..480) and alternate A/B prepare+commit across ts 48..=480.
+        publisher
+            .publish(0, BLOCK_FRAMES, false, make_block(0.1))
+            .unwrap();
+        for step in 1..=10u64 {
+            let ts = step * FPP as u64;
+            assert!(
+                adapter
+                    .prepare(0, ts, FPP, &map_a, 3, &mut payload_a)
+                    .unwrap()
+            );
+            adapter.commit(0);
+            assert!(
+                adapter
+                    .prepare(1, ts, FPP, &map_b, 3, &mut payload_b)
+                    .unwrap()
+            );
+            adapter.commit(1);
+        }
+
+        // Enqueue block 480 (frames 480..960), then advance A at ts = 528.
+        publisher
+            .publish(BLOCK_FRAMES as u64, BLOCK_FRAMES, false, make_block(0.2))
+            .unwrap();
+        assert!(
+            adapter
+                .prepare(0, 528, FPP, &map_a, 3, &mut payload_a)
+                .unwrap()
+        );
+        adapter.commit(0);
+        assert_eq!(&payload_a[0..3], &[25, 153, 154]);
+
+        // Enqueue block 960 (frames 960..1440), evicting block 0 because stalled flow C pins it.
+        publisher
+            .publish(
+                (BLOCK_FRAMES * 2) as u64,
+                BLOCK_FRAMES,
+                false,
+                make_block(0.3),
+            )
+            .unwrap();
+
+        // Now run B at ts = 528: the valid suffix [528..576) -> src [480..528) must be retained.
+        assert!(
+            adapter
+                .prepare(1, 528, FPP, &map_b, 3, &mut payload_b)
+                .unwrap()
+        );
+        adapter.commit(1);
+
+        assert_eq!(&payload_b[0..3], &[25, 153, 154]);
+        assert_eq!(payload_a, payload_b);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 1);
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
     }
 }
