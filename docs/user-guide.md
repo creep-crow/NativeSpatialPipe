@@ -79,7 +79,7 @@ adjust your devices and wiring.
 | PCM | Unified spatial/PCM input follows the FSA session endpoint. |
 | Joint upmix | Enable PCM capture, unified input and ROAR OLR 7.1.4. Keep model and library paths. Switch upmix off to reduce CPU load. |
 | Media Foundation | Enable Apple Music / Films & TV adaptation, then open the corresponding player. |
-| Common DSP | Master, linear trim, delay and limiter. Trim 1 is unity; 48 frames at 48 kHz equal 1 ms. Bypass skips this group. |
+| Common DSP | Master volume, per-channel trim, delay and limiter. Defaults to dB gain (`0` dB = unity, `-inf` = mute) and ms delay (48 kHz; 1 ms = 48 frames), with toggles to switch to linear gain and source frames. Bypass skips this group. |
 | Diagnostics | Enable recording, statistics or snapshots for troubleshooting and check disk space. |
 | Backend defaults | Set startup defaults and restart the corresponding backend service. |
 
