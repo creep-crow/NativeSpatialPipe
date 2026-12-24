@@ -1186,7 +1186,7 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "3dd370fa846a7c92e8cc5b3a5a9b72b0d8e9894fc1b82a8db50b394d6beb92e3"
+      "sha256": "f8765198b4731117a5bd2cf34dc8aa39c55029f48e0767e302ec67cfef33b952"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
@@ -2945,7 +2945,7 @@
       "path": "modules/lsac-adapter/src/lib.rs",
       "sourcePath": "modules/lsac-adapter/src/lib.rs",
       "sourceSha256": "057ad513fd4a39d2b1b7dc15489500227cbdacfe87f7f482719746eca6e10ff7",
-      "sha256": "a09747fe6725b940a71dad1ddb943bece2f7b18c1ad60f314dd938fe8a904b88"
+      "sha256": "dfd29ac4467523fe08964be334487c4a6b36b02f805c09238cb5f3be4caf9923"
     },
     {
       "path": "modules/lsac-adapter/src/loudness.rs",
@@ -2957,7 +2957,7 @@
       "path": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourcePath": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourceSha256": "ef5566498edd724570ab3e9aa96c92730ece5767dfd5dc7b0b20801f6a90212c",
-      "sha256": "46c68eb4d79aa2239846253b9e2976bd5c25b0cf125a3c30548594111280e168"
+      "sha256": "83d36d6167175eea6d96356ce093e537b68c917bab64eb7c6ae5fad76740f547"
     },
     {
       "path": "modules/lsac-capture/Prepare-FieldViewer.ps1",
