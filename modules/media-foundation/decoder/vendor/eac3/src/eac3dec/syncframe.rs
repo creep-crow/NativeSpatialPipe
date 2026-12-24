@@ -871,6 +871,7 @@ impl AuxDataDecodeState {
 
 #[derive(Debug, Default)]
 pub(crate) struct CoreDecodeState {
+    channel_mode: Option<u8>,
     fullband_channels: usize,
     lfe_on: bool,
     sample_rate_index: Option<usize>,
@@ -884,6 +885,7 @@ pub(crate) struct CoreDecodeState {
 
 impl CoreDecodeState {
     pub(crate) fn reset(&mut self) {
+        self.channel_mode = None;
         self.fullband_channels = 0;
         self.lfe_on = false;
         self.sample_rate_index = None;
@@ -911,12 +913,20 @@ impl CoreDecodeState {
             .unwrap_or(&[])
     }
 
-    fn reconfigure(&mut self, fullband_channels: usize, lfe_on: bool, sample_rate_index: usize) {
-        let needs_reset = self.sample_rate_index != Some(sample_rate_index)
+    fn reconfigure(
+        &mut self,
+        channel_mode: u8,
+        fullband_channels: usize,
+        lfe_on: bool,
+        sample_rate_index: usize,
+    ) {
+        let needs_reset = self.channel_mode != Some(channel_mode)
+            || self.sample_rate_index != Some(sample_rate_index)
             || self.fullband_channels != fullband_channels
             || self.lfe_on != lfe_on
             || self.block_syntax.is_none();
         if needs_reset {
+            self.channel_mode = Some(channel_mode);
             self.fullband_channels = fullband_channels;
             self.lfe_on = lfe_on;
             self.sample_rate_index = Some(sample_rate_index);
@@ -2359,6 +2369,9 @@ fn read_legacy_ac3_coupling_strategy(
             } else {
                 false
             };
+            if channel_mode == 2 && !state.phsflginu {
+                clear_stereo_coupling_phase_signs(state);
+            }
             state.cplbegf = reader.read_bits(4).ok_or(ParseError::ShortPacket)? as usize;
             state.cplendf = reader.read_bits(4).ok_or(ParseError::ShortPacket)? as usize;
             // The coupled subband range is [cplbegf, cplendf + 3), so
@@ -2733,6 +2746,9 @@ fn read_coupling_strategy(
             } else {
                 false
             };
+            if channel_mode == 2 && !state.phsflginu {
+                clear_stereo_coupling_phase_signs(state);
+            }
             state.cplbegf = reader.read_bits(4).ok_or(ParseError::ShortPacket)? as usize;
             state.cplendf = if !state.spx_in_use {
                 reader.read_bits(4).ok_or(ParseError::ShortPacket)? as usize
@@ -2861,13 +2877,23 @@ fn read_legacy_ac3_coupling_coordinates(
     Ok(())
 }
 
+fn clear_stereo_coupling_phase_signs(state: &mut BlockSyntaxState) {
+    if let Some(right_coords) = state.coupling_coordinates.get_mut(1) {
+        for coord in right_coords {
+            *coord = coord.abs();
+        }
+    }
+}
+
 /// Consume the stereo coupling phase flags and apply them (A/52 §5.4.3.7).
 ///
 /// In 2/0 mode with `phsflginu` set and at least one channel's coupling
 /// coordinates present this block, the bitstream carries one `phsflg` bit per
-/// coupling band. A set flag phase-inverts the right channel's (index 1)
-/// coupling coordinate for that band, so the channel is multiplied by a negative
-/// gain in `apply_standard_coupling`. The bits must be consumed even when no
+/// coupling band. Each flag sets the absolute sign of the right channel's
+/// (index 1) coupling coordinate for that band (`-magnitude` when set,
+/// `+magnitude` when clear), so reused right-channel coordinates do not retain
+/// or double-invert a prior block's sign when only the left channel refreshes
+/// its coordinates (`cplcoe = [1, 0]`). The bits must be consumed even when no
 /// inversion is applied, to keep the block bit-aligned.
 fn read_stereo_coupling_phase_flags(
     reader: &mut BitReader<'_>,
@@ -2880,14 +2906,13 @@ fn read_stereo_coupling_phase_flags(
     }
     for band in 0..state.ncplbnd {
         let invert = reader.read_bit().ok_or(ParseError::ShortPacket)?;
-        if invert {
-            if let Some(coord) = state
-                .coupling_coordinates
-                .get_mut(1)
-                .and_then(|c| c.get_mut(band))
-            {
-                *coord = -*coord;
-            }
+        if let Some(coord) = state
+            .coupling_coordinates
+            .get_mut(1)
+            .and_then(|c| c.get_mut(band))
+        {
+            let magnitude = coord.abs();
+            *coord = if invert { -magnitude } else { magnitude };
         }
     }
     Ok(())
@@ -2907,6 +2932,7 @@ fn read_rematrixing(
     state: &mut BlockSyntaxState,
 ) -> Result<(), ParseError> {
     if channel_mode != 2 {
+        state.num_rematrixing_bands = 0;
         return Ok(());
     }
     let strategy = (is_eac3 && block == 0) || reader.read_bit().ok_or(ParseError::ShortPacket)?;
@@ -3426,6 +3452,7 @@ fn consume_block_mantissas(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn decode_core_pcm_frame_with_state(
     frame: &[u8],
     info: &AccessUnitInfo,
@@ -3433,6 +3460,22 @@ pub(crate) fn decode_core_pcm_frame_with_state(
 ) -> Result<CorePcmFrame, ParseError> {
     let mut pcm = CorePcmFrame::empty();
     decode_core_pcm_frame_with_state_into(frame, info, state, &mut pcm, None)?;
+    Ok(pcm)
+}
+
+pub(crate) fn decode_legacy_ac3_core_pcm_frame_with_state(
+    frame: &[u8],
+    info: &mut AccessUnitInfo,
+    state: &mut CoreDecodeState,
+) -> Result<CorePcmFrame, ParseError> {
+    let mut pcm = CorePcmFrame::empty();
+    let mut side = BlockSideInfo {
+        block_drc: Vec::with_capacity(info.num_blocks as usize),
+        skip_fields: Vec::new(),
+    };
+    decode_core_pcm_frame_with_state_into(frame, info, state, &mut pcm, Some(&mut side))?;
+    info.block_drc = side.block_drc;
+    info.skip_fields = side.skip_fields;
     Ok(pcm)
 }
 
@@ -3551,6 +3594,7 @@ fn decode_core_pcm_frame_with_state_into(
     );
     prepare_lfe_channel_storage(&mut pcm.lfe_channel, info.lfe_on, frame_samples);
     state.reconfigure(
+        info.channel_mode,
         info.fullband_channels as usize,
         info.lfe_on,
         sample_rate_index,
@@ -3865,6 +3909,7 @@ fn decode_block_core_pcm(
         reader,
         block,
         block_offset,
+        info.channel_mode,
         info.lfe_on,
         audio_frame,
         state,
@@ -3884,6 +3929,7 @@ fn decode_block_pcm_mantissas(
     reader: &mut BitReader<'_>,
     block: usize,
     block_offset: usize,
+    channel_mode: u8,
     lfe_on: bool,
     audio_frame: &AudioFrameInfo,
     state: &mut BlockSyntaxState,
@@ -3901,6 +3947,7 @@ fn decode_block_pcm_mantissas(
         reader,
         block,
         block_offset,
+        channel_mode,
         lfe_on,
         audio_frame,
         state,
@@ -3916,10 +3963,12 @@ fn decode_block_pcm_mantissas(
     decoded
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_block_pcm_mantissas_into(
     reader: &mut BitReader<'_>,
     block: usize,
     block_offset: usize,
+    channel_mode: u8,
     lfe_on: bool,
     audio_frame: &AudioFrameInfo,
     state: &mut BlockSyntaxState,
@@ -3951,11 +4000,11 @@ fn decode_block_pcm_mantissas_into(
     };
 
     // Stereo rematrixing mixes the two channels' coefficients before the IMDCT,
-    // so in 2/0 mode (exactly two fullband channels) the per-channel transforms
-    // are deferred: decode both channels' coeffs into their own buffer,
-    // rematrix, then IMDCT. Other modes IMDCT each channel immediately, all
-    // from the first buffer.
-    let stereo = allocation.channel_end_mantissas().len() == 2;
+    // so in 2/0 mode (acmod == 2, two fullband channels) the per-channel
+    // transforms are deferred: decode both channels' coeffs into their own
+    // buffer, rematrix, then IMDCT. Other modes (including 1+1 dual mono,
+    // acmod == 0) IMDCT each channel immediately, all from the first buffer.
+    let stereo = channel_mode == 2 && allocation.channel_end_mantissas().len() == 2;
 
     for (channel, &end_mantissa) in allocation.channel_end_mantissas().iter().enumerate() {
         if end_mantissa > 256 {
@@ -4548,6 +4597,109 @@ mod tests {
                 available: 1670,
             })
         ));
+    }
+
+    #[test]
+    fn legacy_ac3_decode_preserves_dialnorm_heavy_and_all_six_block_drc_entries() {
+        let frame_size = 1536usize; // 48 kHz, 384 kbps (fscod=0, frmsizecod=28)
+        let block_words = [
+            Some(0x80u8),
+            Some(0xA0),
+            None,
+            Some(0xE0),
+            Some(0x20),
+            Some(0xC0),
+        ];
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0x0B77, 16);
+        push_bits(&mut bits, 0, 16);
+        push_bits(&mut bits, 0, 2); // fscod = 48 kHz
+        push_bits(&mut bits, 28, 6); // frmsizecod = 28 -> 1536 bytes
+        push_bits(&mut bits, 8, 5); // bsid = 8 (legacy AC-3)
+        push_bits(&mut bits, 0, 3); // bsmod
+        push_bits(&mut bits, 7, 3); // acmod = 7 (3/2)
+        push_bits(&mut bits, 0, 2); // cmixlev
+        push_bits(&mut bits, 0, 2); // surmixlev
+        push_bits(&mut bits, 1, 1); // lfeon = 1
+        push_bits(&mut bits, 27, 5); // dialnorm = -27 dB
+        push_bits(&mut bits, 1, 1); // compre = 1
+        push_bits(&mut bits, 0xD0, 8); // compr = 0xD0
+        push_bits(&mut bits, 0, 7); // langcode..addbsie
+
+        for (block, dynrng) in block_words.iter().enumerate() {
+            push_bits(&mut bits, 0, 5); // blksw
+            push_bits(&mut bits, 0, 5); // dithflag
+            if let Some(word) = dynrng {
+                push_bits(&mut bits, 1, 1);
+                push_bits(&mut bits, u32::from(*word), 8);
+            } else {
+                push_bits(&mut bits, 0, 1);
+            }
+            if block == 0 {
+                push_bits(&mut bits, 1, 1); // cplstre
+                push_bits(&mut bits, 0, 1); // cplinu
+                for _ in 0..5 {
+                    push_bits(&mut bits, 3, 2); // D45
+                }
+                push_bits(&mut bits, 1, 1); // lfeexpstr = D15
+                for _ in 0..5 {
+                    push_bits(&mut bits, 0, 6); // chbwcod = 0 -> endmant = 73 -> 6 D45 groups
+                }
+                for _ in 0..5 {
+                    push_bits(&mut bits, 15, 4);
+                    for _ in 0..6 {
+                        push_bits(&mut bits, 62, 7);
+                    }
+                    push_bits(&mut bits, 0, 2);
+                }
+                push_bits(&mut bits, 15, 4);
+                for _ in 0..2 {
+                    push_bits(&mut bits, 62, 7);
+                }
+                push_bits(&mut bits, 1, 1); // baie
+                push_bits(&mut bits, 0, 11);
+                push_bits(&mut bits, 1, 1); // snroffste
+                push_bits(&mut bits, 0, 6);
+                for _ in 0..6 {
+                    push_bits(&mut bits, 0, 7);
+                }
+            } else {
+                push_bits(&mut bits, 0, 1); // cplstre
+                for _ in 0..5 {
+                    push_bits(&mut bits, 0, 2); // Reuse
+                }
+                push_bits(&mut bits, 0, 1); // lfeexpstr = Reuse
+                push_bits(&mut bits, 0, 1); // baie = 0
+                push_bits(&mut bits, 0, 1); // snroffste = 0
+            }
+            push_bits(&mut bits, 0, 1); // deltbaie = 0
+            push_bits(&mut bits, 0, 1); // skiple = 0
+        }
+
+        let frame = bits_to_bytes(&bits, frame_size);
+        let mut decoder = crate::PcmDecoder::new();
+        let push = decoder
+            .push_legacy_ac3_access_unit(&frame)
+            .expect("legacy AC-3 frame decodes");
+
+        assert_eq!(push.info.frame_type, FrameType::LegacyAc3);
+        assert_eq!(push.info.dialogue_normalization[0], -27);
+        assert!(push.info.heavy_compression_exists[0]);
+        assert_eq!(push.info.heavy_compression_word[0], 0xD0);
+        assert_eq!(push.info.block_drc.len(), 6);
+        for (idx, expected) in block_words.iter().enumerate() {
+            assert_eq!(
+                push.info.block_drc[idx].dynamic_range_exists[0],
+                expected.is_some(),
+                "block {idx} exists mismatch"
+            );
+            if let Some(word) = expected {
+                assert_eq!(
+                    push.info.block_drc[idx].dynamic_range_word[0], *word,
+                    "block {idx} word mismatch"
+                );
+            }
+        }
     }
 
     fn push_bits(bits: &mut Vec<bool>, value: u32, width: usize) {
@@ -5198,5 +5350,580 @@ mod tests {
         )
         .expect_err("empty coupling range must be rejected");
         assert!(matches!(err, ParseError::InvalidHeader("cpl-band-range")));
+    }
+
+    #[test]
+    fn read_rematrixing_clears_bands_outside_stereo_and_preserves_stereo_reuse() {
+        let audio_frame = single_block_audio_frame(2, false);
+        let mut state = BlockSyntaxState::new(2, false, 0);
+
+        // E-AC-3 block 0 in 2/0 stereo reads 4 rematrixing flags unconditionally.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0b1011, 4);
+        let bytes = bits_to_bytes(&bits, 1);
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_rematrixing(&mut reader, 0, 2, true, &audio_frame, &mut state)
+            .expect("2/0 stereo block 0 rematrixing should parse");
+        assert_eq!(state.num_rematrixing_bands, 4);
+        assert_eq!(state.rematrixing_flags, [true, false, true, true]);
+        assert_eq!(reader.position(), 4);
+
+        // Subsequent 2/0 block with strategy=0 reuses prior bands and flags.
+        let reuse_bytes = [0u8; 1];
+        let mut reader = super::BitReader::new(&reuse_bytes);
+        super::read_rematrixing(&mut reader, 1, 2, true, &audio_frame, &mut state)
+            .expect("2/0 stereo block 1 reuse should parse");
+        assert_eq!(state.num_rematrixing_bands, 4);
+        assert_eq!(state.rematrixing_flags, [true, false, true, true]);
+        assert_eq!(reader.position(), 1);
+
+        // Transitioning to 1+1 dual-mono (acmod == 0) must clear stale bands without reading bits.
+        let mut reader = super::BitReader::new(&reuse_bytes);
+        super::read_rematrixing(&mut reader, 0, 0, true, &audio_frame, &mut state)
+            .expect("1+1 dual-mono rematrixing should clear bands");
+        assert_eq!(state.num_rematrixing_bands, 0);
+        assert_eq!(reader.position(), 0);
+
+        // Legacy AC-3 non-stereo mode must also clear stale bands without reading bits.
+        state.num_rematrixing_bands = 4;
+        let mut reader = super::BitReader::new(&reuse_bytes);
+        super::read_rematrixing(&mut reader, 0, 0, false, &audio_frame, &mut state)
+            .expect("legacy AC-3 1+1 rematrixing should clear bands");
+        assert_eq!(state.num_rematrixing_bands, 0);
+        assert_eq!(reader.position(), 0);
+    }
+
+    #[test]
+    fn core_decode_state_reconfigure_resets_on_channel_mode_change() {
+        let mut core = CoreDecodeState::default();
+        core.reconfigure(2, 2, false, 0);
+        {
+            let syntax = core
+                .block_syntax
+                .as_mut()
+                .expect("block_syntax initialized");
+            syntax.num_rematrixing_bands = 4;
+            syntax.rematrixing_flags = [true; 4];
+        }
+
+        // Same channel_mode, channel count, LFE, and sample rate preserves state.
+        core.reconfigure(2, 2, false, 0);
+        assert_eq!(
+            core.block_syntax
+                .as_ref()
+                .expect("block_syntax preserved")
+                .num_rematrixing_bands,
+            4
+        );
+
+        // Same fullband channel count (2) but channel_mode 2 (2/0) -> 0 (1+1) must reset.
+        core.reconfigure(0, 2, false, 0);
+        let syntax = core.block_syntax.as_ref().expect("block_syntax reset");
+        assert_eq!(syntax.num_rematrixing_bands, 0);
+        assert_eq!(syntax.rematrixing_flags, [false; 4]);
+        assert_eq!(core.channel_mode, Some(0));
+
+        // Other same-channel-count transitions (3/0 -> 2/1 and 3/1 -> 2/2) also reset.
+        core.reconfigure(3, 3, false, 0);
+        core.block_syntax.as_mut().unwrap().num_rematrixing_bands = 2;
+        core.reconfigure(4, 3, false, 0);
+        assert_eq!(core.block_syntax.as_ref().unwrap().num_rematrixing_bands, 0);
+
+        core.reconfigure(5, 4, false, 0);
+        core.block_syntax.as_mut().unwrap().num_rematrixing_bands = 3;
+        core.reconfigure(6, 4, false, 0);
+        assert_eq!(core.block_syntax.as_ref().unwrap().num_rematrixing_bands, 0);
+
+        core.reset();
+        assert_eq!(core.channel_mode, None);
+    }
+
+    /// Build a minimal, valid 1-block 2-channel E-AC-3 independent syncframe
+    /// (acmod 2 = 2/0 stereo or acmod 0 = 1+1 dual-mono) with optional active
+    /// Ch0 spectral energy in the rematrixing range and completely silent Ch1.
+    fn build_two_channel_eac3_frame(
+        channel_mode: u8,
+        rematrix_flags: [bool; 4],
+        ch0_active: bool,
+    ) -> Vec<u8> {
+        const FRAME_SIZE: usize = 256;
+        let mut bits = Vec::new();
+        let frmsiz = ((FRAME_SIZE / 2) - 1) as u32;
+        let volume_programs = if channel_mode == 0 { 2 } else { 1 };
+
+        // Syncframe header
+        push_bits(&mut bits, 0x0B77, 16); // syncword
+        push_bits(&mut bits, 0, 2); // strmtyp = Independent
+        push_bits(&mut bits, 0, 3); // substreamid = 0
+        push_bits(&mut bits, frmsiz, 11);
+        push_bits(&mut bits, 0, 2); // fscod = 48 kHz
+        push_bits(&mut bits, 0, 2); // numblkscod = 0 (1 block)
+        push_bits(&mut bits, channel_mode as u32, 3); // acmod
+        push_bits(&mut bits, 0, 1); // lfeon = false
+        push_bits(&mut bits, 16, 5); // bsid = 16 (E-AC-3)
+        for _ in 0..volume_programs {
+            push_bits(&mut bits, 31, 5); // dialnorm = -31 dB
+            push_bits(&mut bits, 0, 1); // compre = false
+        }
+        push_bits(&mut bits, 0, 1); // mixmdate = false
+        push_bits(&mut bits, 0, 1); // infomdate = false
+        push_bits(&mut bits, 0, 1); // convsync (present when Independent && num_blocks != 6)
+        push_bits(&mut bits, 0, 1); // addbsie = false
+
+        // Audio frame header (num_blocks == 1 -> embedded exponent strategies, no AHT)
+        push_bits(&mut bits, 2, 2); // snroffststr = 2 (block-level per-channel SNR offset)
+        push_bits(&mut bits, 0, 1); // transproce = false
+        push_bits(&mut bits, 0, 1); // blkswe = false
+        push_bits(&mut bits, 1, 1); // dithflage = true (explicitly disable dither per channel)
+        push_bits(&mut bits, 0, 1); // bamode = false
+        push_bits(&mut bits, 0, 1); // frmfgaincode = false
+        push_bits(&mut bits, 0, 1); // dbaflde = false
+        push_bits(&mut bits, 0, 1); // skipflde = false
+        push_bits(&mut bits, 0, 1); // spxattene = false
+        if channel_mode > 1 {
+            push_bits(&mut bits, 0, 1); // cplinu[0] = false
+        }
+        // Embedded exponent strategies for block 0: D45 (3) for both channels
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 0, 1); // convexpstre = false
+
+        // Audio block 0
+        push_bits(&mut bits, 0, 1); // dithflag[0] = false
+        push_bits(&mut bits, 0, 1); // dithflag[1] = false
+        for _ in 0..volume_programs {
+            push_bits(&mut bits, 0, 1); // dynrnge = false
+        }
+        push_bits(&mut bits, 0, 1); // spxinu = false (block 0 implies spxstre)
+        if channel_mode == 2 {
+            // E-AC-3 block 0 always transmits 4 rematrixing flags when not coupled/SPX
+            for flag in rematrix_flags {
+                push_bits(&mut bits, u32::from(flag), 1);
+            }
+        }
+
+        // Exponents: chbwcod for all channels first (0 -> end_mantissa = 73,
+        // covering rematrixing bins 13..73), followed by per-channel exponents.
+        push_bits(&mut bits, 0, 6); // chbwcod[0] = 0
+        push_bits(&mut bits, 0, 6); // chbwcod[1] = 0
+        let groups =
+            super::grouped_exponent_count(73, ExpStrategy::D45).expect("D45 exponent groups");
+        // Ch0
+        if ch0_active {
+            push_bits(&mut bits, 0, 4); // absexp = 0 (strongest level)
+            for _ in 0..groups {
+                push_bits(&mut bits, 62, 7); // deltas (0, 0, 0) -> all exponents stay 0
+            }
+        } else {
+            push_bits(&mut bits, 15, 4); // absexp = 15 (minimum level)
+            for _ in 0..groups {
+                push_bits(&mut bits, 124, 7); // deltas (+2, +2, +2) -> saturate at 24
+            }
+        }
+        push_bits(&mut bits, 0, 2); // gainrng[0]
+
+        // Ch1: always silent (zero BAP via csnroffst=0, fsnroffst[1]=0)
+        push_bits(&mut bits, 15, 4); // absexp = 15
+        for _ in 0..groups {
+            push_bits(&mut bits, 124, 7); // deltas (+2, +2, +2) -> saturate at 24
+        }
+        push_bits(&mut bits, 0, 2); // gainrng[1]
+
+        // Block-level SNR offsets (snroffststr == 2)
+        push_bits(&mut bits, 1, 1); // snroffste = true
+        push_bits(&mut bits, 15, 6); // csnroffst = 15 -> Ch0 (fsnr=15) active, Ch1 (fsnr=0) zero BAP
+        push_bits(&mut bits, if ch0_active { 15 } else { 0 }, 4); // fsnroffst[0]
+        push_bits(&mut bits, 0, 4); // fsnroffst[1]
+
+        // Independent frame convsnroffste = false
+        push_bits(&mut bits, 0, 1);
+
+        // Fill remaining mantissa bits with a deterministic non-zero pattern so active
+        // Ch0 bins decode to a strong non-zero waveform while zero-BAP Ch1 stays silent.
+        let mut bytes = bits_to_bytes(&bits, FRAME_SIZE);
+        let mantissa_byte_start = bits.len().div_ceil(8);
+        for (idx, byte) in bytes[mantissa_byte_start..FRAME_SIZE.saturating_sub(2)]
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = if idx % 2 == 0 { 0x5A } else { 0x3C };
+        }
+        bytes
+    }
+
+    #[test]
+    fn persistent_pcm_decoder_isolates_dual_mono_channels_after_stereo_rematrixing() {
+        let stereo_frame = build_two_channel_eac3_frame(2, [true; 4], true);
+        let dual_mono_frame = build_two_channel_eac3_frame(0, [false; 4], true);
+
+        // First confirm that normal 2/0 stereo rematrixing still mixes Ch0 into Ch1
+        // (L' = c0 + c1, R' = c0 - c1) when rematrixing flags are active.
+        let mut persistent = crate::PcmDecoder::new();
+        let stereo_out = persistent
+            .push_access_unit(&stereo_frame)
+            .expect("2/0 stereo frame should decode");
+        let stereo_ch0_peak = stereo_out.pcm.fullband_channels[0]
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+        let stereo_ch1_peak = stereo_out.pcm.fullband_channels[1]
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+        assert!(
+            stereo_ch0_peak > 1e-3,
+            "2/0 stereo Ch0 should carry active signal, got peak {stereo_ch0_peak}"
+        );
+        assert!(
+            stereo_ch1_peak > 1e-3,
+            "2/0 stereo rematrixing should reconstruct Ch1 from sum/diff, got peak {stereo_ch1_peak}"
+        );
+
+        // Now transition the same persistent PcmDecoder to 1+1 dual-mono (acmod == 0)
+        // with an isolated Ch0 signal and silent Ch1, and compare against a fresh decoder.
+        let persistent_dm = persistent
+            .push_access_unit(&dual_mono_frame)
+            .expect("1+1 dual-mono frame should decode in persistent decoder");
+        let mut fresh = crate::PcmDecoder::new();
+        let fresh_dm = fresh
+            .push_access_unit(&dual_mono_frame)
+            .expect("1+1 dual-mono frame should decode in fresh decoder");
+
+        let dm_ch0_peak = persistent_dm.pcm.fullband_channels[0]
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+        let dm_ch1_peak = persistent_dm.pcm.fullband_channels[1]
+            .iter()
+            .fold(0.0f32, |acc, s| acc.max(s.abs()));
+
+        assert!(
+            dm_ch0_peak > 1e-3,
+            "1+1 dual-mono Ch0 should preserve isolated tone, got peak {dm_ch0_peak}"
+        );
+        assert_eq!(
+            dm_ch1_peak, 0.0,
+            "1+1 dual-mono Ch1 must remain silent with zero cross-channel leakage, got peak {dm_ch1_peak}"
+        );
+        assert_eq!(
+            persistent_dm.pcm.fullband_channels, fresh_dm.pcm.fullband_channels,
+            "persistent decoder 1+1 output must match fresh control decoder bit-for-bit"
+        );
+    }
+
+    fn push_coupling_coords_bits(bits: &mut Vec<bool>, master_code: u32, bands: &[(u32, u32)]) {
+        push_bits(bits, master_code, 2);
+        for &(exp, mant) in bands {
+            push_bits(bits, exp, 4);
+            push_bits(bits, mant, 4);
+        }
+    }
+
+    #[test]
+    fn eac3_stereo_coupling_phase_flags_set_absolute_sign_and_clear_on_disable() {
+        let mut audio_frame = single_block_audio_frame(2, true);
+        audio_frame.coupling_strategy_updates = vec![true, false, false, false, false, true];
+        audio_frame.coupling_in_use = vec![true; 6];
+        let mut state = BlockSyntaxState::new(2, false, 0);
+
+        let left_mag_0 = super::decode_coupling_coordinate(2, 4, 0);
+        let left_mag_1 = super::decode_coupling_coordinate(3, 6, 0);
+        let right_mag_0 = super::decode_coupling_coordinate(1, 8, 0);
+        let right_mag_1 = super::decode_coupling_coordinate(2, 10, 0);
+        let left_new_0 = super::decode_coupling_coordinate(4, 2, 0);
+        let left_new_1 = super::decode_coupling_coordinate(5, 1, 0);
+
+        // Block 0: cplstre=1, cplinu=1, ecplinu=0, phsflginu=1, cplbegf=0, cplendf=0 (3 subbands),
+        // custom cplbndstrc = [band1=0, band2=1] -> 2 coupling bands.
+        // First block forces cplcoe=[1, 1]; phsflg=[1, 0].
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // ecplinu = 0
+        push_bits(&mut bits, 1, 1); // phsflginu = 1
+        push_bits(&mut bits, 0, 4); // cplbegf = 0
+        push_bits(&mut bits, 0, 4); // cplendf = 0 -> ncplsubnd = 3
+        push_bits(&mut bits, 1, 1); // cplbndstrce = 1
+        push_bits(&mut bits, 0, 1); // band 1: new band
+        push_bits(&mut bits, 1, 1); // band 2: merged into band 1 -> ncplbnd = 2
+        push_coupling_coords_bits(&mut bits, 0, &[(2, 4), (3, 6)]); // left
+        push_coupling_coords_bits(&mut bits, 0, &[(1, 8), (2, 10)]); // right
+        push_bits(&mut bits, 1, 1); // phsflg[0] = 1
+        push_bits(&mut bits, 0, 1); // phsflg[1] = 0
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_coupling_strategy(&mut reader, 0, 2, 2, &audio_frame, &mut state)
+            .expect("block 0 strategy should parse");
+        super::read_coupling_coordinates(&mut reader, 0, 2, 2, &audio_frame, &mut state)
+            .expect("block 0 coords should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert_eq!(state.coupling_coordinates[0][0], left_mag_0);
+        assert_eq!(state.coupling_coordinates[0][1], left_mag_1);
+        assert_eq!(state.coupling_coordinates[1][0], -right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
+
+        // Block 1: cplcoe=[1, 0], phsflg=[1, 1] -> band 0 stays negative (no double-negation),
+        // band 1 becomes negative.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 1, 1); // cplcoe[0] = 1
+        push_coupling_coords_bits(&mut bits, 0, &[(4, 2), (5, 1)]);
+        push_bits(&mut bits, 0, 1); // cplcoe[1] = 0
+        push_bits(&mut bits, 1, 1); // phsflg[0] = 1
+        push_bits(&mut bits, 1, 1); // phsflg[1] = 1
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_coupling_coordinates(&mut reader, 1, 2, 2, &audio_frame, &mut state)
+            .expect("block 1 coords should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert_eq!(state.coupling_coordinates[0][0], left_new_0);
+        assert_eq!(state.coupling_coordinates[0][1], left_new_1);
+        assert_eq!(state.coupling_coordinates[1][0], -right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], -right_mag_1);
+
+        // Block 2: cplcoe=[1, 0], phsflg=[0, 0] -> both bands clear back to positive.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 1, 1); // cplcoe[0] = 1
+        push_coupling_coords_bits(&mut bits, 0, &[(2, 4), (3, 6)]);
+        push_bits(&mut bits, 0, 1); // cplcoe[1] = 0
+        push_bits(&mut bits, 0, 1); // phsflg[0] = 0
+        push_bits(&mut bits, 0, 1); // phsflg[1] = 0
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_coupling_coordinates(&mut reader, 2, 2, 2, &audio_frame, &mut state)
+            .expect("block 2 coords should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert_eq!(state.coupling_coordinates[1][0], right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
+
+        // Block 3: cplcoe=[1, 0], phsflg=[1, 0] -> band 0 negative, band 1 positive.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 1, 1); // cplcoe[0] = 1
+        push_coupling_coords_bits(&mut bits, 0, &[(2, 4), (3, 6)]);
+        push_bits(&mut bits, 0, 1); // cplcoe[1] = 0
+        push_bits(&mut bits, 1, 1); // phsflg[0] = 1
+        push_bits(&mut bits, 0, 1); // phsflg[1] = 0
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_coupling_coordinates(&mut reader, 3, 2, 2, &audio_frame, &mut state)
+            .expect("block 3 coords should parse");
+        assert_eq!(state.coupling_coordinates[1][0], -right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
+
+        // Block 4: cplcoe=[0, 0] -> no phsflg bits read, prior signs persist.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // cplcoe[0] = 0
+        push_bits(&mut bits, 0, 1); // cplcoe[1] = 0
+        let bytes = bits_to_bytes(&bits, 1);
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_coupling_coordinates(&mut reader, 4, 2, 2, &audio_frame, &mut state)
+            .expect("block 4 coords should parse");
+        assert_eq!(reader.position(), 2);
+        assert_eq!(state.coupling_coordinates[1][0], -right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
+
+        let coupling_coeffs = [1.0f32; 256];
+        let mut right_coeffs = [0.0f32; 256];
+        super::apply_standard_coupling(&state, 1, &mut right_coeffs, &coupling_coeffs);
+        assert_eq!(right_coeffs[37], -right_mag_0);
+        assert_eq!(right_coeffs[49], right_mag_1);
+
+        // Block 5: strategy update disables phsflginu without refreshing right-channel coords.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // ecplinu = 0
+        push_bits(&mut bits, 0, 1); // phsflginu = 0
+        push_bits(&mut bits, 0, 4); // cplbegf = 0
+        push_bits(&mut bits, 0, 4); // cplendf = 0
+        push_bits(&mut bits, 0, 1); // cplbndstrce = 0 (reuse prior band structure)
+        push_bits(&mut bits, 0, 1); // cplcoe[0] = 0
+        push_bits(&mut bits, 0, 1); // cplcoe[1] = 0
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_coupling_strategy(&mut reader, 5, 2, 2, &audio_frame, &mut state)
+            .expect("block 5 strategy should parse");
+        super::read_coupling_coordinates(&mut reader, 5, 2, 2, &audio_frame, &mut state)
+            .expect("block 5 coords should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert!(!state.phsflginu);
+        assert_eq!(state.coupling_coordinates[1][0], right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
+
+        super::apply_standard_coupling(&state, 1, &mut right_coeffs, &coupling_coeffs);
+        assert_eq!(right_coeffs[37], right_mag_0);
+        assert_eq!(right_coeffs[49], right_mag_1);
+    }
+
+    #[test]
+    fn legacy_ac3_stereo_coupling_phase_flags_set_absolute_sign_and_clear_on_disable() {
+        let mut audio_frame = super::legacy_ac3_audio_frame_info(0, 2, false);
+        let mut state = BlockSyntaxState::new(2, false, 0);
+
+        let right_mag_0 = super::decode_coupling_coordinate(1, 8, 0);
+        let right_mag_1 = super::decode_coupling_coordinate(2, 10, 0);
+
+        // Block 0: cplstre=1, cplinu=1, chincpl=[1, 1], phsflginu=1, cplbegf=0, cplendf=0,
+        // cplbndstrc=[0, 1] -> 2 bands; cplcoe=[1, 1]; phsflg=[1, 0].
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 1, 1); // cplstre = 1
+        push_bits(&mut bits, 1, 1); // cplinu = 1
+        push_bits(&mut bits, 0b11, 2); // chincpl = [1, 1]
+        push_bits(&mut bits, 1, 1); // phsflginu = 1
+        push_bits(&mut bits, 0, 4); // cplbegf = 0
+        push_bits(&mut bits, 0, 4); // cplendf = 0 -> ncplsubnd = 3
+        push_bits(&mut bits, 0, 1); // band 1: new band
+        push_bits(&mut bits, 1, 1); // band 2: merged -> ncplbnd = 2
+        push_bits(&mut bits, 1, 1); // cplcoe[0] = 1
+        push_coupling_coords_bits(&mut bits, 0, &[(2, 4), (3, 6)]);
+        push_bits(&mut bits, 1, 1); // cplcoe[1] = 1
+        push_coupling_coords_bits(&mut bits, 0, &[(1, 8), (2, 10)]);
+        push_bits(&mut bits, 1, 1); // phsflg[0] = 1
+        push_bits(&mut bits, 0, 1); // phsflg[1] = 0
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_legacy_ac3_coupling_strategy(
+            &mut reader,
+            0,
+            2,
+            2,
+            &mut audio_frame,
+            &mut state,
+        )
+        .expect("block 0 strategy should parse");
+        super::read_legacy_ac3_coupling_coordinates(&mut reader, 0, 2, 2, &audio_frame, &mut state)
+            .expect("block 0 coords should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert_eq!(state.coupling_coordinates[1][0], -right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
+
+        // Block 1: cplstre=0, cplcoe=[1, 0], phsflg=[1, 1] -> band 0 stays negative,
+        // band 1 becomes negative.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // cplstre = 0
+        push_bits(&mut bits, 1, 1); // cplcoe[0] = 1
+        push_coupling_coords_bits(&mut bits, 0, &[(4, 2), (5, 1)]);
+        push_bits(&mut bits, 0, 1); // cplcoe[1] = 0
+        push_bits(&mut bits, 1, 1); // phsflg[0] = 1
+        push_bits(&mut bits, 1, 1); // phsflg[1] = 1
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_legacy_ac3_coupling_strategy(
+            &mut reader,
+            1,
+            2,
+            2,
+            &mut audio_frame,
+            &mut state,
+        )
+        .expect("block 1 strategy should parse");
+        super::read_legacy_ac3_coupling_coordinates(&mut reader, 1, 2, 2, &audio_frame, &mut state)
+            .expect("block 1 coords should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert_eq!(state.coupling_coordinates[1][0], -right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], -right_mag_1);
+
+        // Block 2: cplstre=0, cplcoe=[1, 0], phsflg=[0, 0] -> both bands clear back to positive.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // cplstre = 0
+        push_bits(&mut bits, 1, 1); // cplcoe[0] = 1
+        push_coupling_coords_bits(&mut bits, 0, &[(2, 4), (3, 6)]);
+        push_bits(&mut bits, 0, 1); // cplcoe[1] = 0
+        push_bits(&mut bits, 0, 1); // phsflg[0] = 0
+        push_bits(&mut bits, 0, 1); // phsflg[1] = 0
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_legacy_ac3_coupling_strategy(
+            &mut reader,
+            2,
+            2,
+            2,
+            &mut audio_frame,
+            &mut state,
+        )
+        .expect("block 2 strategy should parse");
+        super::read_legacy_ac3_coupling_coordinates(&mut reader, 2, 2, 2, &audio_frame, &mut state)
+            .expect("block 2 coords should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert_eq!(state.coupling_coordinates[1][0], right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
+
+        // Block 3: cplstre=0, cplcoe=[1, 0], phsflg=[1, 0] -> band 0 negative, band 1 positive.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // cplstre = 0
+        push_bits(&mut bits, 1, 1); // cplcoe[0] = 1
+        push_coupling_coords_bits(&mut bits, 0, &[(2, 4), (3, 6)]);
+        push_bits(&mut bits, 0, 1); // cplcoe[1] = 0
+        push_bits(&mut bits, 1, 1); // phsflg[0] = 1
+        push_bits(&mut bits, 0, 1); // phsflg[1] = 0
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_legacy_ac3_coupling_strategy(
+            &mut reader,
+            3,
+            2,
+            2,
+            &mut audio_frame,
+            &mut state,
+        )
+        .expect("block 3 strategy should parse");
+        super::read_legacy_ac3_coupling_coordinates(&mut reader, 3, 2, 2, &audio_frame, &mut state)
+            .expect("block 3 coords should parse");
+        assert_eq!(state.coupling_coordinates[1][0], -right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
+
+        // Block 4: cplstre=0, cplcoe=[0, 0] -> no phsflg bits read, prior signs persist.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // cplstre = 0
+        push_bits(&mut bits, 0, 1); // cplcoe[0] = 0
+        push_bits(&mut bits, 0, 1); // cplcoe[1] = 0
+        let bytes = bits_to_bytes(&bits, 1);
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_legacy_ac3_coupling_strategy(
+            &mut reader,
+            4,
+            2,
+            2,
+            &mut audio_frame,
+            &mut state,
+        )
+        .expect("block 4 strategy should parse");
+        super::read_legacy_ac3_coupling_coordinates(&mut reader, 4, 2, 2, &audio_frame, &mut state)
+            .expect("block 4 coords should parse");
+        assert_eq!(reader.position(), 3);
+        assert_eq!(state.coupling_coordinates[1][0], -right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
+
+        let coupling_coeffs = [1.0f32; 256];
+        let mut right_coeffs = [0.0f32; 256];
+        super::apply_standard_coupling(&state, 1, &mut right_coeffs, &coupling_coeffs);
+        assert_eq!(right_coeffs[37], -right_mag_0);
+        assert_eq!(right_coeffs[49], right_mag_1);
+
+        // Block 5: strategy update turns phsflginu off without refreshing right-channel coords.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 1, 1); // cplstre = 1
+        push_bits(&mut bits, 1, 1); // cplinu = 1
+        push_bits(&mut bits, 0b11, 2); // chincpl = [1, 1]
+        push_bits(&mut bits, 0, 1); // phsflginu = 0
+        push_bits(&mut bits, 0, 4); // cplbegf = 0
+        push_bits(&mut bits, 0, 4); // cplendf = 0
+        push_bits(&mut bits, 0, 1); // band 1: new band
+        push_bits(&mut bits, 1, 1); // band 2: merged -> ncplbnd = 2
+        push_bits(&mut bits, 0, 1); // cplcoe[0] = 0
+        push_bits(&mut bits, 0, 1); // cplcoe[1] = 0
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_legacy_ac3_coupling_strategy(
+            &mut reader,
+            5,
+            2,
+            2,
+            &mut audio_frame,
+            &mut state,
+        )
+        .expect("block 5 strategy should parse");
+        super::read_legacy_ac3_coupling_coordinates(&mut reader, 5, 2, 2, &audio_frame, &mut state)
+            .expect("block 5 coords should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert!(!state.phsflginu);
+        assert_eq!(state.coupling_coordinates[1][0], right_mag_0);
+        assert_eq!(state.coupling_coordinates[1][1], right_mag_1);
+
+        super::apply_standard_coupling(&state, 1, &mut right_coeffs, &coupling_coeffs);
+        assert_eq!(right_coeffs[37], right_mag_0);
+        assert_eq!(right_coeffs[49], right_mag_1);
     }
 }

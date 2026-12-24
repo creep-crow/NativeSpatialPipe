@@ -1,14 +1,15 @@
-import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText} from './configuration-model.js';
 import {t,uiReady} from './i18n.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
 const $=id=>document.getElementById(id);
-let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null;
+let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null,hostConnected=false,tokenRefreshPromise=null;
 let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null;
 let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefreshing=false,lastStatus=null;
 const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
+let eqScope='Global';
 const openDisclosures=new Set();
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
 const errorGuidance={
@@ -70,7 +71,8 @@ const errorGuidance={
  InvalidConfigPath:{field:null,key:'config.err.InvalidConfigPath'},
  InvalidPresetName:{field:null,key:'config.err.InvalidPresetName'},
  PresetNotFound:{field:null,key:'config.err.PresetNotFound'},
- PresetAlreadyExists:{field:null,key:'config.err.PresetAlreadyExists'}
+ PresetAlreadyExists:{field:null,key:'config.err.PresetAlreadyExists'},
+ WriteAuthorizationRequired:{field:null,key:'config.err.WriteAuthorizationRequired'}
 };
 function shortRev(rev){return rev?String(rev).slice(0,8):'';}
 function message(text,error=false){$('result').textContent=text;$('result').dataset.error=String(error);}
@@ -122,7 +124,69 @@ async function api(path,options={}){
   throw error;
  }
 }
-function findInput(path){if(!path)return null;return Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===path)??null;}
+async function refreshWriteToken(){
+ if(tokenRefreshPromise)return tokenRefreshPromise;
+ tokenRefreshPromise=(async()=>{
+  const bootstrapData=await api('bootstrap');
+  if(bootstrapData&&typeof bootstrapData.token==='string'&&bootstrapData.token){
+   token=bootstrapData.token;
+  }
+  return token;
+ })();
+ try{
+  return await tokenRefreshPromise;
+ }finally{
+  tokenRefreshPromise=null;
+ }
+}
+async function ensureAuthorizedWrite(path,options={}){
+ const send=()=>{
+  const headers={'Content-Type':'application/json',...(options.headers??{}),'X-NSP-Token':token};
+  return api(path,{...options,headers});
+ };
+ try{
+  return await send();
+ }catch(error){
+  if(error?.status===403&&error?.code==='WriteAuthorizationRequired'){
+   try{
+    await refreshWriteToken();
+   }catch(refreshError){
+    throw refreshError?.offline?refreshError:error;
+   }
+   return await send();
+  }
+  throw error;
+ }
+}
+function syncHostConnectionUi(){
+ const ready=Boolean(loaded);
+ const tabs=$('configTabs')??document.querySelector?.('.config-tabs');
+ if(tabs)tabs.hidden=!ready;
+ const editor=$('configEditor')??document.querySelector?.('.config-editor');
+ if(editor?.dataset){
+  if(ready)delete editor.dataset.offline;
+  else editor.dataset.offline='true';
+ }
+ const editorHeader=$('editorHeader')??document.querySelector?.('.editor-header');
+ if(editorHeader)editorHeader.hidden=!ready;
+ if($('fileInfo'))$('fileInfo').hidden=!ready;
+ if($('revisionInfo'))$('revisionInfo').hidden=!ready;
+ const actions=$('configActions')??document.querySelector?.('#configForm .config-actions');
+ if(actions)actions.hidden=!ready;
+ const fullJson=$('fullJsonDetails');
+ if(fullJson){
+  fullJson.hidden=!ready;
+  if(!ready)fullJson.open=false;
+ }
+ const presetBar=$('presetBar');
+ if(presetBar&&!ready)presetBar.hidden=true;
+ if($('playbackTab'))$('playbackTab').disabled=!ready||loading;
+ if($('backendTab'))$('backendTab').disabled=!ready||loading;
+ if($('toJson'))$('toJson').disabled=!ready||!working;
+ if($('fromJson'))$('fromJson').disabled=!ready;
+ if($('rawConfig'))$('rawConfig').disabled=!ready;
+}
+function findInput(path){if(!path)return null;return Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===path)??Array.from($('fields').querySelectorAll('input')).concat(Array.from($('fields').querySelectorAll('select'))).find(item=>item.dataset?.eqField===path)??null;}
 function clearFieldError(input){
  if(!input)return;
  input.removeAttribute?.('aria-invalid');
@@ -144,8 +208,10 @@ function clearFieldError(input){
   }
  }
 }
+function eqFieldInputs(){return Array.from($('fields').querySelectorAll('input')).filter(item=>Boolean(item.dataset?.eqField));}
 function clearFieldErrors(){
  for(const input of Array.from($('fields').querySelectorAll('[data-path]')))clearFieldError(input);
+ for(const input of eqFieldInputs())clearFieldError(input);
 }
 function expandAncestors(node){
  let cur=node?.parentElement;
@@ -173,6 +239,15 @@ function applyValidationError(detail){
   return;
  }
  const targetPath=detail?.field??guide?.field??null;
+ if(Array.isArray(detail?.invalidFields)){
+  for(const extraPath of detail.invalidFields){
+   if(extraPath===targetPath)continue;
+   const extraTarget=findInput(extraPath);
+   if(!extraTarget)continue;
+   extraTarget.setAttribute('aria-invalid','true');
+   if(extraTarget.parentElement?.dataset)extraTarget.parentElement.dataset.invalid='true';
+  }
+ }
  const target=findInput(targetPath);
  if(!target)return;
  target.setAttribute('aria-invalid','true');
@@ -297,6 +372,7 @@ function updateSyncStatus(){
  }
 }
 function updateActionButtons(){
+ syncHostConnectionUi();
  if($('save'))$('save').disabled=loading||presetBusy||writeBusy||!loaded;
  const saveApply=$('saveApply');
  if(saveApply){
@@ -328,42 +404,54 @@ function recordActivatedPreset(name){
 function selectedPreset(){return presets.find(item=>item.name===selectedPresetName)??null;}
 function closeSavePresetInline(){
  const inline=$('savePresetInline');
+ const wasOpen=Boolean(inline&&!inline.hidden);
  if(inline)inline.hidden=true;
  const input=$('presetNameInput');
  if(input)input.value='';
+ const trigger=$('savePresetAs');
+ if(trigger)trigger.setAttribute('aria-expanded','false');
+ if(wasOpen&&trigger&&!$('presetBar')?.hidden&&!trigger.disabled)trigger.focus?.();
 }
 function renderPresetBar(){
  const bar=$('presetBar');
  if(!bar)return;
- if(id!=='playback'){bar.hidden=true;return;}
+ if(!loaded||id!=='playback'){bar.hidden=true;return;}
  bar.hidden=false;
  const select=$('presetSelect');
  if(select){
-  select.replaceChildren();
-  if(presets.length===0){
-   const empty=document.createElement('option');
-   empty.value='';
-   empty.disabled=true;
-   empty.textContent=t('config.preset.noneSaved');
-   select.append(empty);
-   select.value='';
-  }else{
-   for(const item of presets){
-    const option=document.createElement('option');
-    option.value=item.name;
-    option.dataset.i18nPreserve='';
-    option.textContent=sessionRunning&&item.liveCompatible===true
+  const nextOptions=presets.length===0
+   ?[{value:'',text:t('config.preset.noneSaved'),disabled:true,preserve:false}]
+   :presets.map(item=>({
+    value:item.name,
+    text:sessionRunning&&item.liveCompatible===true
      ?t('config.preset.optionLive',{name:item.name})
      :sessionRunning&&item.liveCompatible===false
       ?t('config.preset.optionRestart',{name:item.name})
-      :item.name;
+      :item.name,
+    disabled:false,
+    preserve:true
+   }));
+  if(presets.length>0&&!presets.some(item=>item.name===selectedPresetName)){
+   selectedPresetName=presets.find(item=>item.active)?.name??presets[0]?.name??'';
+  }
+  const existingOptions=select.children??[];
+  const optionsChanged=existingOptions.length!==nextOptions.length||nextOptions.some((opt,index)=>{
+   const current=existingOptions[index];
+   return !current||current.value!==opt.value||current.textContent!==opt.text||Boolean(current.disabled)!==opt.disabled;
+  });
+  if(optionsChanged){
+   select.replaceChildren();
+   for(const opt of nextOptions){
+    const option=document.createElement('option');
+    option.value=opt.value;
+    if(opt.disabled)option.disabled=true;
+    if(opt.preserve)option.dataset.i18nPreserve='';
+    option.textContent=opt.text;
     select.append(option);
    }
-   if(!presets.some(item=>item.name===selectedPresetName)){
-    selectedPresetName=presets.find(item=>item.active)?.name??presets[0]?.name??'';
-   }
-   select.value=selectedPresetName;
   }
+  const targetValue=presets.length===0?'':selectedPresetName;
+  if(select.value!==targetValue)select.value=targetValue;
   select.disabled=loading||presetBusy||writeBusy||presets.length===0;
  }
  const busy=loading||presetBusy||writeBusy;
@@ -426,33 +514,37 @@ async function loadPresets(preferredName=null){
  }
 }
 async function savePreset(name,configOverride=null,successKey='config.preset.saved',{overwrite=false,allowConfirmOverwrite=false}={}){
- if(loading||presetBusy||writeBusy)return false;
+ if(!loaded||loading||presetBusy||writeBusy)return false;
  const trimmed=String(name??'').trim();
  if(!trimmed){message(t('config.preset.nameRequired'),true);return false;}
  clearFieldErrors();
  presetBusy=true;renderPresetBar();
+ let shouldCloseInline=false;
  try{
   if(rawDirty&&!configOverride)throw Error(t('config.error.applyRawFirst'));
   const config=configOverride??collect();
   let saved;
   try{
-   saved=await api(presetUrl(trimmed),{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({config,overwrite})});
+   saved=await ensureAuthorizedWrite(presetUrl(trimmed),{method:'PUT',body:JSON.stringify({config,overwrite})});
   }catch(error){
    if(!overwrite&&allowConfirmOverwrite&&error?.code==='PresetAlreadyExists'){
     if(!confirm(t('config.preset.confirmOverwrite')))throw error;
-    saved=await api(presetUrl(trimmed),{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({config,overwrite:true})});
+    saved=await ensureAuthorizedWrite(presetUrl(trimmed),{method:'PUT',body:JSON.stringify({config,overwrite:true})});
    }else{
     throw error;
    }
   }
-  closeSavePresetInline();
+  shouldCloseInline=true;
   await loadPresets(saved.name??trimmed);
   message(t(successKey),false);
   return true;
  }catch(error){
   applyValidationError(error);
   return false;
- }finally{presetBusy=false;renderPresetBar();}
+ }finally{
+  presetBusy=false;renderPresetBar();
+  if(shouldCloseInline)closeSavePresetInline();
+ }
 }
 async function activatePreset(name){
  if(id!=='playback'||!name||loading||presetBusy||writeBusy||!loaded)return;
@@ -464,7 +556,7 @@ async function activatePreset(name){
  clearFieldErrors();
  presetBusy=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
  try{
-  const activated=await api(presetUrl(name)+'/activate',{method:'POST',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:startRevision})});
+  const activated=await ensureAuthorizedWrite(presetUrl(name)+'/activate',{method:'POST',body:JSON.stringify({revision:startRevision})});
   recordActivatedPreset(name);
   const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   const newerEdits=editGeneration!==startEditGen;
@@ -536,13 +628,13 @@ async function activatePreset(name){
  }finally{presetBusy=false;updateActionButtons();}
 }
 async function deleteSelectedPreset(){
- if(loading||presetBusy||writeBusy)return;
+ if(!loaded||loading||presetBusy||writeBusy)return;
  const sel=selectedPreset();
  if(!sel)return;
  if(!confirm(t('config.preset.confirmDelete')))return;
  presetBusy=true;renderPresetBar();
  try{
-  await api(presetUrl(sel.name),{method:'DELETE',headers:{'Content-Type':'application/json','X-NSP-Token':token}});
+  await ensureAuthorizedWrite(presetUrl(sel.name),{method:'DELETE'});
   if(activePresetName===sel.name)activePresetName=null;
   if(previousPresetName===sel.name)previousPresetName=null;
   if(selectedPresetName===sel.name)selectedPresetName='';
@@ -553,6 +645,7 @@ async function deleteSelectedPreset(){
  }finally{presetBusy=false;renderPresetBar();}
 }
 async function exportSelectedPreset(){
+ if(!loaded)return;
  try{
   const sel=selectedPreset();
   let payload;
@@ -580,7 +673,7 @@ async function exportSelectedPreset(){
  }
 }
 async function importPresetFile(file){
- if(!file||loading||presetBusy||writeBusy)return;
+ if(!file||!loaded||loading||presetBusy||writeBusy)return;
  try{
   const text=typeof file.text==='function'?await file.text():String(file.content??'');
   const parsed=JSON.parse(text);
@@ -987,6 +1080,9 @@ function render(){
  field(body,limiterPath+'.releaseMs',t('config.field.limiterRelease'));
  field(body,limiterPath+'.lookaheadFrames',t('config.field.limiterLookahead'),'integer','',t('config.note.limiterLookahead'));
 
+ // 3b. Essential: Parametric EQ (Live Apply)
+ renderParametricEq(channelLabels);
+
  // 4. Collapsed Disclosure: Channel Calibration (Live Apply)
  const calibrationPanel=disclosure('calibration',t('config.group.calibration',{count:channelLabels.length}),true);
  const wrap=document.createElement('div');wrap.className='config-channels';const table=document.createElement('table');const head=document.createElement('tr');
@@ -1131,6 +1227,577 @@ function render(){
  updateCalibrationHighlights();
  updateActionButtons();
 }
+function svgEl(tag,attrs={}){
+ const node=typeof document.createElementNS==='function'?document.createElementNS('http://www.w3.org/2000/svg',tag):document.createElement(tag);
+ for(const [k,v] of Object.entries(attrs))node.setAttribute(k,String(v));
+ return node;
+}
+function ensureEqState(){
+ working.outputProcessing??={};
+ working.outputProcessing.eq??=defaultEqConfig();
+ working.outputProcessing.eq.globalBands??=[];
+ working.outputProcessing.eq.channelBands??={};
+ return working.outputProcessing.eq;
+}
+function getEqBandsForScope(eq,scope,create=false){
+ if(!eq)return [];
+ if(scope==='Global'){
+  if(create)eq.globalBands??=[];
+  return eq.globalBands??[];
+ }
+ if(create){
+  eq.channelBands??={};
+  eq.channelBands[scope]??=[];
+ }
+ return eq.channelBands?.[scope]??[];
+}
+function scopeDisplayLabel(scope){
+ return scope==='Global'?t('config.eq.scopeGlobal'):scope;
+}
+function renderParametricEq(channelLabels){
+ if(eqScope!=='Global'&&!channelLabels.includes(eqScope))eqScope='Global';
+ const eqBody=group(t('config.group.eq'),true);
+ if(eqBody.parentElement)eqBody.parentElement.className='eq-section';
+
+ const eq=working.outputProcessing?.eq??null;
+ const eqEnabled=Boolean(eq?.enabled);
+ const preampVal=Number.isFinite(Number(eq?.preampDb))?Number(eq.preampDb):0;
+
+ // Header row
+ const header=document.createElement('div');
+ header.className='eq-header';
+ const headerLeft=document.createElement('div');
+ headerLeft.className='eq-header-left';
+
+ const toggleWrap=document.createElement('label');
+ toggleWrap.className='eq-toggle-label';
+ const toggleBtn=document.createElement('button');
+ toggleBtn.type='button';
+ toggleBtn.id='eqEnabledToggle';
+ toggleBtn.className='eq-toggle-switch';
+ toggleBtn.dataset.eqToggle='true';
+ toggleBtn.setAttribute('role','switch');
+ toggleBtn.setAttribute('aria-checked',String(eqEnabled));
+ toggleBtn.setAttribute('aria-label',t('config.eq.enabled'));
+ const knob=document.createElement('span');
+ knob.className='eq-toggle-knob';
+ toggleBtn.append(knob);
+ const toggleText=document.createElement('span');
+ toggleText.textContent=t('config.eq.enabled');
+ toggleWrap.append(toggleBtn,toggleText);
+ headerLeft.append(toggleWrap);
+
+ const preampWrap=document.createElement('label');
+ preampWrap.className='eq-preamp-wrap';
+ const preampLabel=document.createElement('span');
+ preampLabel.textContent=t('config.eq.preamp');
+ const preampBox=document.createElement('span');
+ preampBox.className='eq-preamp-box';
+ const preampInput=document.createElement('input');
+ preampInput.type='number';
+ preampInput.step='any';
+ preampInput.min='-24';
+ preampInput.max='24';
+ preampInput.id='eqPreampDb';
+ preampInput.dataset.eqPreamp='true';
+ preampInput.dataset.eqField='outputProcessing.eq.preampDb';
+ preampInput.value=String(preampVal);
+ preampInput.setAttribute('aria-label',t('config.eq.preamp'));
+ const preampUnit=document.createElement('span');
+ preampUnit.className='eq-unit';
+ preampUnit.textContent='dB';
+ preampBox.append(preampInput,preampUnit);
+ preampWrap.append(preampLabel,preampBox);
+ headerLeft.append(preampWrap);
+
+ const headerActions=document.createElement('div');
+ headerActions.className='eq-header-actions';
+ const importBtn=document.createElement('button');
+ importBtn.type='button';
+ importBtn.id='eqImportRew';
+ importBtn.dataset.eqImport='true';
+ importBtn.textContent=t('config.eq.importRew');
+ const importFile=document.createElement('input');
+ importFile.type='file';
+ importFile.id='eqImportFile';
+ importFile.accept='.txt,text/plain';
+ importFile.hidden=true;
+ const addBtn=document.createElement('button');
+ addBtn.type='button';
+ addBtn.id='eqAddBand';
+ addBtn.className='eq-add-btn';
+ addBtn.dataset.eqAddBand='true';
+ addBtn.textContent=t('config.eq.addBand');
+ headerActions.append(importBtn,importFile,addBtn);
+ header.append(headerLeft,headerActions);
+ eqBody.append(header);
+
+ // Scope selector strip
+ const scopeStrip=document.createElement('div');
+ scopeStrip.className='eq-scope-strip';
+ scopeStrip.setAttribute('role','group');
+ scopeStrip.setAttribute('aria-label',t('config.eq.scopeAria'));
+ const scopes=['Global',...channelLabels];
+ const scopePills=[];
+ function syncScopePills(){
+  for(const pill of scopePills){
+   pill.setAttribute('aria-pressed',String(eqScope===pill.dataset.eqScope));
+  }
+ }
+ function validateActiveEqBandFields(){
+  const bandInputs=Array.from(tableWrap.querySelectorAll('input')).filter(item=>Boolean(item.dataset?.eqField));
+  const bandErrors=[];
+  for(const input of bandInputs){
+   if(input.disabled)continue;
+   try{
+    numeric(input.value,false);
+   }catch(error){
+    error.field=input.dataset.eqField;
+    bandErrors.push(error);
+   }
+  }
+  if(bandErrors.length===0)return true;
+  const first=bandErrors[0];
+  const invalidFields=bandErrors.map(e=>e.field);
+  if(!preampInput.disabled){
+   try{numeric(preampInput.value,false);}catch{invalidFields.push(preampInput.dataset.eqField);}
+  }
+  first.invalidFields=invalidFields;
+  applyValidationError(first);
+  return false;
+ }
+ for(const scope of scopes){
+  const pill=document.createElement('button');
+  pill.type='button';
+  pill.className='eq-scope-pill';
+  pill.dataset.eqScope=scope;
+  pill.setAttribute('aria-pressed',String(eqScope===scope));
+  pill.textContent=scopeDisplayLabel(scope);
+  pill.addEventListener('click',()=>{
+   if(scope===eqScope)return;
+   if(!validateActiveEqBandFields())return;
+   eqScope=scope;
+   syncScopePills();
+   renderBandTable();
+  });
+  scopePills.push(pill);
+  scopeStrip.append(pill);
+ }
+ eqBody.append(scopeStrip);
+
+ // Interactive logarithmic frequency-response graph
+ const graphWrap=document.createElement('div');
+ graphWrap.className='eq-graph-wrap';
+ const svg=svgEl('svg',{class:'eq-graph-svg',viewBox:'0 0 920 240',role:'img','aria-label':t('config.eq.graphAria')});
+ graphWrap.append(svg);
+ eqBody.append(graphWrap);
+
+ // Band table container
+ const tableWrap=document.createElement('div');
+ tableWrap.className='eq-table-wrap';
+ eqBody.append(tableWrap);
+
+ // Status summary line
+ const statusEl=document.createElement('p');
+ statusEl.className='eq-status';
+ statusEl.id='eqStatusText';
+ eqBody.append(statusEl);
+
+ const plotX0=48,plotX1=900,plotW=plotX1-plotX0;
+ const plotY0=16,plotY1=212,plotMidY=114,plotHalfH=98;
+ const logMin=Math.log10(20),logMax=Math.log10(20000);
+ const freqToX=hz=>plotX0+plotW*((Math.log10(Math.min(20000,Math.max(20,hz)))-logMin)/(logMax-logMin));
+ const xToFreq=x=>20*10**(((Math.min(plotX1,Math.max(plotX0,x))-plotX0)/plotW)*(logMax-logMin));
+ const dbToY=db=>plotMidY-(Math.min(15,Math.max(-15,db))/15)*plotHalfH;
+ const yToDb=y=>Math.min(24,Math.max(-24,((plotMidY-Math.min(plotY1,Math.max(plotY0,y)))/plotHalfH)*15));
+
+ function drawGraph(){
+  const curEq=working.outputProcessing?.eq??null;
+  const bands=getEqBandsForScope(curEq,eqScope,false);
+  const curPreamp=eqScope==='Global'?(Number.isFinite(Number(curEq?.preampDb))?Number(curEq.preampDb):0):0;
+  const sr=DSP_SAMPLE_RATE;
+  svg.replaceChildren();
+
+  const defs=svgEl('defs');
+  const grad=svgEl('linearGradient',{id:'eqCurveFill',x1:'0',x2:'0',y1:'0',y2:'1'});
+  grad.append(
+   svgEl('stop',{offset:'0%','stop-color':'#2dd4bf','stop-opacity':'0.20'}),
+   svgEl('stop',{offset:'50%','stop-color':'#2dd4bf','stop-opacity':'0.04'}),
+   svgEl('stop',{offset:'100%','stop-color':'#2dd4bf','stop-opacity':'0.20'})
+  );
+  defs.append(grad);
+  svg.append(defs);
+
+  // Horizontal dB gridlines
+  const hGrid=svgEl('g',{stroke:'#3c4a46','stroke-width':'1'});
+  const yLabels=svgEl('g',{fill:'#8fa4aa','font-size':'11','font-family':'Consolas, monospace','text-anchor':'end'});
+  for(const db of [15,10,5,0,-5,-10,-15]){
+   const y=dbToY(db);
+   hGrid.append(svgEl('line',{x1:plotX0,x2:plotX1,y1:y.toFixed(1),y2:y.toFixed(1),'stroke-opacity':db===0?'0.75':'0.35'}));
+   const label=svgEl('text',{x:'40',y:(y+3.5).toFixed(1)});
+   label.textContent=db===0?'0 dB':(db>0?`+${db}`:String(db));
+   yLabels.append(label);
+  }
+  svg.append(hGrid,yLabels);
+
+  // Vertical log frequency gridlines
+  const vGrid=svgEl('g',{stroke:'#3c4a46','stroke-opacity':'0.35','stroke-width':'1'});
+  const xLabels=svgEl('g',{fill:'#8fa4aa','font-size':'11','font-family':'Consolas, monospace','text-anchor':'middle'});
+  for(const [hz,labelText] of [[20,'20'],[50,'50'],[100,'100'],[200,'200'],[500,'500'],[1000,'1k'],[2000,'2k'],[5000,'5k'],[10000,'10k'],[20000,'20k']]){
+   const x=freqToX(hz);
+   vGrid.append(svgEl('line',{x1:x.toFixed(1),x2:x.toFixed(1),y1:plotY0,y2:plotY1}));
+   const txt=svgEl('text',{x:x.toFixed(1),y:'230'});
+   txt.textContent=labelText;
+   xLabels.append(txt);
+  }
+  svg.append(vGrid,xLabels);
+
+  // Composite curve
+  const pts=[];
+  const steps=140;
+  for(let i=0;i<=steps;i++){
+   const hz=20*10**((i/steps)*(logMax-logMin));
+   const db=evaluateEqMagnitudeDb(bands,hz,curPreamp,sr);
+   pts.push([freqToX(hz),dbToY(db)]);
+  }
+  const linePath=pts.map(([x,y],i)=>`${i===0?'M':'L'} ${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+  const fillPath=`${linePath} L ${plotX1},${plotMidY} L ${plotX0},${plotMidY} Z`;
+  svg.append(
+   svgEl('path',{d:fillPath,fill:'url(#eqCurveFill)'}),
+   svgEl('path',{d:linePath,fill:'none',stroke:curEq?.enabled?'#2dd4bf':'#6d8085','stroke-width':'2.2','stroke-linecap':'round'})
+  );
+
+  // Band handles
+  bands.forEach((band,idx)=>{
+   const hx=freqToX(band.frequencyHz);
+   const hy=dbToY(evaluateEqMagnitudeDb(bands,band.frequencyHz,curPreamp,sr));
+   const g=svgEl('g',{class:'eq-band-handle',transform:`translate(${hx.toFixed(1)}, ${hy.toFixed(1)})`,'data-band-index':String(idx)});
+   g.append(
+    svgEl('circle',{r:'10',fill:'#0a0f13',stroke:band.enabled?'#dfe3e7':'#6d8085','stroke-width':'1.5'}),
+    (()=>{const tEl=svgEl('text',{fill:band.enabled?'#57f1db':'#8fa4aa','font-size':'11','font-family':'Consolas, monospace','text-anchor':'middle',y:'3.5'});tEl.textContent=String(idx+1);return tEl;})()
+   );
+   g.addEventListener('pointerdown',event=>{
+    if(!svg.getBoundingClientRect)return;
+    event.preventDefault?.();
+    const onMove=moveEvent=>{
+     const rect=svg.getBoundingClientRect();
+     if(!rect||rect.width<=0||rect.height<=0)return;
+     const sx=((moveEvent.clientX-rect.left)/rect.width)*920;
+     const sy=((moveEvent.clientY-rect.top)/rect.height)*240;
+     const nextFreq=Math.round(xToFreq(sx)*10)/10;
+     const nextGain=Math.round(yToDb(sy)*10)/10;
+     const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
+     if(!target)return;
+     target.frequencyHz=Math.min(23900,Math.max(10,nextFreq));
+     if(target.type==='PK'||target.type==='LS'||target.type==='HS')target.gainDb=Math.min(24,Math.max(-24,nextGain));
+     const fInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="frequencyHz"]`);
+     const gInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="gainDb"]`);
+     if(fInput)fInput.value=String(target.frequencyHz);
+     if(gInput)gInput.value=String(target.gainDb);
+     drawGraph();
+     markDirty();
+    };
+    const onUp=()=>{
+     window.removeEventListener?.('pointermove',onMove);
+     window.removeEventListener?.('pointerup',onUp);
+     updateActionButtons();
+    };
+    window.addEventListener?.('pointermove',onMove);
+    window.addEventListener?.('pointerup',onUp);
+   });
+   svg.append(g);
+  });
+
+  const activeCount=bands.filter(b=>b.enabled!==false).length;
+  statusEl.textContent=t('config.eq.statusSummary',{count:activeCount,scope:scopeDisplayLabel(eqScope)});
+  addBtn.disabled=bands.length>=EQ_MAX_BANDS;
+ }
+
+ function renderBandTable(){
+  tableWrap.replaceChildren();
+  const curEq=working.outputProcessing?.eq??null;
+  const bands=getEqBandsForScope(curEq,eqScope,false);
+  if(bands.length===0){
+   const empty=document.createElement('p');
+   empty.className='eq-empty';
+   empty.textContent=t('config.eq.emptyScope',{scope:scopeDisplayLabel(eqScope)});
+   tableWrap.append(empty);
+   drawGraph();
+   return;
+  }
+  const table=document.createElement('table');
+  table.className='eq-band-table';
+  const thead=document.createElement('thead');
+  const headRow=document.createElement('tr');
+  for(const col of [t('config.eq.colOn'),t('config.eq.colBand'),t('config.eq.colType'),t('config.eq.colFreq'),t('config.eq.colGain'),t('config.eq.colQ'),'']){
+   const th=document.createElement('th');
+   th.textContent=col;
+   headRow.append(th);
+  }
+  thead.append(headRow);
+  const tbody=document.createElement('tbody');
+  const fieldPrefix=eqScope==='Global'?'outputProcessing.eq.globalBands':`outputProcessing.eq.channelBands.${eqScope}`;
+
+  bands.forEach((band,idx)=>{
+   const tr=document.createElement('tr');
+
+   // On checkbox
+   const tdOn=document.createElement('td');
+   const cb=document.createElement('input');
+   cb.type='checkbox';
+   cb.checked=band.enabled!==false;
+   cb.dataset.eqRow=String(idx);
+   cb.dataset.eqProp='enabled';
+   cb.setAttribute('aria-label',t('config.eq.bandEnabledAria',{index:idx+1}));
+   cb.addEventListener('change',()=>{
+    const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
+    if(target)target.enabled=cb.checked;
+    drawGraph();markDirty();updateActionButtons();
+   });
+   tdOn.append(cb);
+   tr.append(tdOn);
+
+   // Band #
+   const tdIdx=document.createElement('td');
+   tdIdx.className='eq-band-index';
+   tdIdx.textContent=String(idx+1);
+   tr.append(tdIdx);
+
+   // Type select
+   const tdType=document.createElement('td');
+   const sel=document.createElement('select');
+   sel.dataset.eqRow=String(idx);
+   sel.dataset.eqProp='type';
+   sel.dataset.eqField=`${fieldPrefix}.${idx}.type`;
+   sel.setAttribute('aria-label',t('config.eq.bandTypeAria',{index:idx+1}));
+   for(const fType of EQ_FILTER_TYPES){
+    const opt=document.createElement('option');
+    opt.value=fType;
+    opt.textContent=fType;
+    sel.append(opt);
+   }
+   sel.value=band.type;
+   tdType.append(sel);
+   tr.append(tdType);
+
+   // Freq input
+   const tdFreq=document.createElement('td');
+   const freqIn=document.createElement('input');
+   freqIn.type='number';
+   freqIn.step='any';
+   freqIn.min='10';
+   freqIn.max='23900';
+   freqIn.value=String(band.frequencyHz);
+   freqIn.dataset.eqRow=String(idx);
+   freqIn.dataset.eqProp='frequencyHz';
+   freqIn.dataset.eqField=`${fieldPrefix}.${idx}.frequencyHz`;
+   freqIn.setAttribute('aria-label',t('config.eq.bandFreqAria',{index:idx+1}));
+   tdFreq.append(freqIn);
+   tr.append(tdFreq);
+
+   // Gain input
+   const tdGain=document.createElement('td');
+   const gainIn=document.createElement('input');
+   gainIn.type='number';
+   gainIn.step='any';
+   gainIn.min='-24';
+   gainIn.max='24';
+   gainIn.value=String(band.gainDb);
+   gainIn.dataset.eqRow=String(idx);
+   gainIn.dataset.eqProp='gainDb';
+   gainIn.dataset.eqField=`${fieldPrefix}.${idx}.gainDb`;
+   gainIn.setAttribute('aria-label',t('config.eq.bandGainAria',{index:idx+1}));
+   const usesGain=type=>type==='PK'||type==='LS'||type==='HS';
+   gainIn.disabled=!usesGain(band.type);
+   tdGain.append(gainIn);
+   tr.append(tdGain);
+
+   // Q input
+   const tdQ=document.createElement('td');
+   const qIn=document.createElement('input');
+   qIn.type='number';
+   qIn.step='any';
+   qIn.min='0.1';
+   qIn.max='30';
+   qIn.value=String(band.q);
+   qIn.dataset.eqRow=String(idx);
+   qIn.dataset.eqProp='q';
+   qIn.dataset.eqField=`${fieldPrefix}.${idx}.q`;
+   qIn.setAttribute('aria-label',t('config.eq.bandQAria',{index:idx+1}));
+   tdQ.append(qIn);
+   tr.append(tdQ);
+
+   // Delete button
+   const tdDel=document.createElement('td');
+   const delBtn=document.createElement('button');
+   delBtn.type='button';
+   delBtn.className='eq-delete-btn';
+   delBtn.dataset.eqDelete=String(idx);
+   delBtn.setAttribute('aria-label',t('config.eq.deleteBandAria',{index:idx+1}));
+   delBtn.textContent='×';
+   delBtn.addEventListener('click',()=>{
+    const list=getEqBandsForScope(ensureEqState(),eqScope,true);
+    list.splice(idx,1);
+    renderBandTable();markDirty();updateActionButtons();
+   });
+   tdDel.append(delBtn);
+   tr.append(tdDel);
+
+   sel.addEventListener('change',()=>{
+    const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
+    if(target){
+     target.type=sel.value;
+     gainIn.disabled=!usesGain(target.type);
+     if(!usesGain(target.type)){target.gainDb=0;gainIn.value='0';}
+    }
+    drawGraph();markDirty();updateActionButtons();
+   });
+   const bindNum=(input,prop)=>{
+    input.addEventListener('input',()=>{
+     clearFieldError(input);
+     const trimmed=input.value.trim();
+     const num=Number(trimmed);
+     if(trimmed===''||!Number.isFinite(num)){
+      input.setAttribute('aria-invalid','true');
+      if(input.parentElement?.dataset)input.parentElement.dataset.invalid='true';
+     }else{
+      const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
+      if(target)target[prop]=num;
+     }
+     drawGraph();markDirty();
+    });
+    input.addEventListener('change',()=>{updateActionButtons();});
+   };
+   bindNum(freqIn,'frequencyHz');
+   bindNum(gainIn,'gainDb');
+   bindNum(qIn,'q');
+
+   tbody.append(tr);
+  });
+
+  table.append(thead,tbody);
+  tableWrap.append(table);
+  drawGraph();
+ }
+
+ toggleBtn.addEventListener('click',()=>{
+  const state=ensureEqState();
+  state.enabled=!state.enabled;
+  toggleBtn.setAttribute('aria-checked',String(state.enabled));
+  drawGraph();markDirty();updateActionButtons();
+ });
+ preampInput.addEventListener('input',()=>{
+  clearFieldError(preampInput);
+  const trimmed=preampInput.value.trim();
+  const num=Number(trimmed);
+  if(trimmed===''||!Number.isFinite(num)){
+   preampInput.setAttribute('aria-invalid','true');
+   if(preampInput.parentElement?.dataset)preampInput.parentElement.dataset.invalid='true';
+  }else{
+   ensureEqState().preampDb=num;
+  }
+  drawGraph();markDirty();
+ });
+ preampInput.addEventListener('change',()=>{updateActionButtons();});
+
+ addBtn.addEventListener('click',()=>{
+  if(!validateActiveEqBandFields())return;
+  const state=ensureEqState();
+  const list=getEqBandsForScope(state,eqScope,true);
+  if(list.length>=EQ_MAX_BANDS){
+   message(t('config.eq.maxBandsReached',{scope:scopeDisplayLabel(eqScope)}),true);
+   return;
+  }
+  state.enabled=true;
+  toggleBtn.setAttribute('aria-checked','true');
+  list.push({enabled:true,type:'PK',frequencyHz:1000,gainDb:0,q:1.41});
+  renderBandTable();markDirty();updateActionButtons();
+ });
+
+ importBtn.addEventListener('click',()=>{importFile.value='';importFile.click?.();});
+ importFile.addEventListener('change',async()=>{
+  const file=importFile.files?.[0];
+  if(!file)return;
+  try{
+   const text=typeof file.text==='function'?await file.text():String(file.content??'');
+   const parsed=parseEqFilterText(text);
+   if(parsed.unsupportedDirectives.length>0){
+    message(t('config.eq.importUnsupported',{directives:parsed.unsupportedDirectives.join(', ')}),true);
+    return;
+   }
+   const importedChannelKeys=Object.keys(parsed.channelBands);
+   if(parsed.hasChannelDirectives){
+    const unknownChannels=importedChannelKeys.filter(ch=>!channelLabels.includes(ch));
+    if(unknownChannels.length>0){
+     message(t('config.eq.importUnknownChannel',{channels:unknownChannels.join(', ')}),true);
+     return;
+    }
+   }
+   const importedCount=parsed.hasChannelDirectives
+    ?parsed.globalBands.length+importedChannelKeys.reduce((sum,ch)=>sum+parsed.channelBands[ch].length,0)
+    :parsed.bands.length;
+   if(importedCount===0&&parsed.preampDb===null){
+    message(
+     parsed.skipped>0
+      ?t('config.eq.importEmptySkipped',{skipped:parsed.skipped})
+      :t('config.eq.importEmpty'),
+     true
+    );
+    return;
+   }
+   const touchedScopes=[];
+   if(parsed.hasChannelDirectives){
+    if(parsed.globalBands.length>0)touchedScopes.push('Global');
+    for(const ch of importedChannelKeys){
+     if(parsed.channelBands[ch].length>0)touchedScopes.push(ch);
+    }
+   }
+   const willSwitchScope=parsed.hasChannelDirectives&&touchedScopes.length>0&&!touchedScopes.includes(eqScope);
+   if(willSwitchScope&&!validateActiveEqBandFields())return;
+   const state=ensureEqState();
+   state.enabled=true;
+   toggleBtn.setAttribute('aria-checked','true');
+   if(parsed.preampDb!==null){
+    state.preampDb=parsed.preampDb;
+    preampInput.value=String(parsed.preampDb);
+    clearFieldError(preampInput);
+   }
+   let scopeSummary=scopeDisplayLabel(eqScope);
+   if(parsed.hasChannelDirectives){
+    if(parsed.globalBands.length>0)state.globalBands=parsed.globalBands;
+    for(const ch of importedChannelKeys){
+     if(parsed.channelBands[ch].length>0)state.channelBands[ch]=parsed.channelBands[ch];
+    }
+    if(touchedScopes.length>0){
+     scopeSummary=touchedScopes.map(scopeDisplayLabel).join(', ');
+     if(willSwitchScope){
+      eqScope=touchedScopes[0];
+      syncScopePills();
+     }
+    }
+   }else if(parsed.bands.length>0){
+    if(eqScope==='Global')state.globalBands=parsed.bands;
+    else state.channelBands[eqScope]=parsed.bands;
+   }
+   renderBandTable();
+   markDirty();updateActionButtons();
+   const warningParts=[];
+   if(parsed.skipped>0)warningParts.push(t('config.eq.importSkippedNote',{count:parsed.skipped}));
+   if(parsed.truncated>0)warningParts.push(t('config.eq.importTruncatedNote',{count:parsed.truncated}));
+   const suffix=warningParts.length>0
+    ?t('config.eq.importWarningsSuffix',{details:warningParts.join(t('config.eq.importListSeparator'))})
+    :'';
+   const baseMsg=parsed.preampDb!==null
+    ?t('config.eq.importedWithPreamp',{count:importedCount,preamp:parsed.preampDb,scope:scopeSummary})
+    :t('config.eq.imported',{count:importedCount,scope:scopeSummary});
+   message(baseMsg+suffix,false);
+  }catch(error){
+   applyValidationError(error);
+  }
+ });
+
+ renderBandTable();
+}
 function updateRoutePreview(){
  if(!routePreview)return;
  try{
@@ -1144,7 +1811,42 @@ function updateRoutePreview(){
   routePreview.textContent=t('config.route.incomplete');
  }
 }
-function collect(options){if(!working)throw Error(t('config.error.notLoaded'));const value=structuredClone(working);for(const input of $('fields').querySelectorAll('[data-path]')){if(input.disabled)continue;const path=input.dataset.path;const kind=input.dataset.kind;if(path==='pcmCapture.enabled'&&!input.checked&&!value.pcmCapture)continue;setPath(value,path,kind==='checkbox'?input.checked:(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value));}return id==='playback'?finish(value,options):value;}
+function collect(options){
+ if(!working)throw Error(t('config.error.notLoaded'));
+ const value=structuredClone(working);
+ for(const input of $('fields').querySelectorAll('[data-path]')){
+  if(input.disabled)continue;
+  const path=input.dataset.path;
+  const kind=input.dataset.kind;
+  if(path==='pcmCapture.enabled'&&!input.checked&&!value.pcmCapture)continue;
+  setPath(value,path,kind==='checkbox'?input.checked:(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value));
+ }
+ const eqErrors=[];
+ for(const input of eqFieldInputs()){
+  if(input.disabled)continue;
+  const path=input.dataset.eqField;
+  let parsed;
+  try{
+   parsed=numeric(input.value,false);
+  }catch(error){
+   error.field=path;
+   eqErrors.push(error);
+   continue;
+  }
+  if(path==='outputProcessing.eq.preampDb'&&!value.outputProcessing?.eq){
+   if(parsed===0)continue;
+   value.outputProcessing??={};
+   value.outputProcessing.eq=defaultEqConfig();
+  }
+  setPath(value,path,parsed);
+ }
+ if(eqErrors.length>0){
+  const first=eqErrors[0];
+  first.invalidFields=eqErrors.map(e=>e.field);
+  throw first;
+ }
+ return id==='playback'?finish(value,options):value;
+}
 async function load(next=id){
  if(loading)return;if((dirty||rawDirty)&&!confirm(t('config.confirm.discard')))return;
  tabGeneration++;editGeneration++;writeGeneration++;loading=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
@@ -1175,7 +1877,7 @@ async function applyLive(){
  try{
   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
   const config=collect();
-  const applied=await api('dsp/apply',{method:'POST',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});
+  const applied=await ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify({revision:loaded.revision,config})});
   const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   const newerEdits=editGeneration!==startEditGen;
   if(!currentRequest){
@@ -1241,9 +1943,11 @@ if($('presetSelect'))$('presetSelect').addEventListener('change',()=>{selectedPr
 if($('applyPreset'))$('applyPreset').onclick=()=>activatePreset(selectedPresetName);
 if($('abTogglePreset'))$('abTogglePreset').onclick=()=>{if(previousPresetName&&previousPresetName!==activePresetName)return activatePreset(previousPresetName);};
 if($('savePresetAs'))$('savePresetAs').onclick=()=>{
+ if(!loaded||!working)return;
  const inline=$('savePresetInline');
  if(!inline)return;
  inline.hidden=false;
+ $('savePresetAs').setAttribute('aria-expanded','true');
  const input=$('presetNameInput');
  if(input){input.value='';input.focus?.();}
 };
@@ -1253,7 +1957,7 @@ if($('presetNameInput'))$('presetNameInput').addEventListener('keydown',event=>{
 if($('overwritePreset'))$('overwritePreset').onclick=()=>{if(selectedPresetName)return savePreset(selectedPresetName,null,'config.preset.overwritten',{overwrite:true});};
 if($('deletePreset'))$('deletePreset').onclick=deleteSelectedPreset;
 if($('exportPreset'))$('exportPreset').onclick=exportSelectedPreset;
-if($('importPreset'))$('importPreset').onclick=()=>{const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
+if($('importPreset'))$('importPreset').onclick=()=>{if(!loaded)return;const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
 if($('importPresetFile'))$('importPresetFile').addEventListener('change',event=>{const file=event?.target?.files?.[0]??$('importPresetFile')?.files?.[0];if(file)return importPresetFile(file);});
 $('configForm').addEventListener('submit',async event=>{
  event.preventDefault();if(loading||presetBusy||writeBusy||!loaded)return;
@@ -1265,7 +1969,7 @@ $('configForm').addEventListener('submit',async event=>{
  try{
   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
   const config=collect();
-  const saved=await api('config/'+targetId,{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});
+  const saved=await ensureAuthorizedWrite('config/'+targetId,{method:'PUT',body:JSON.stringify({revision:loaded.revision,config})});
   const currentRequest=id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   if(!currentRequest)return;
   loaded=saved;
@@ -1280,10 +1984,10 @@ $('configForm').addEventListener('submit',async event=>{
   if(id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
  }finally{writeBusy=false;updateActionButtons();}
 });
-$('playbackTab').onclick=()=>load('playback');$('backendTab').onclick=()=>load('backend');$('reload').onclick=()=>!loaded?bootstrap():load();
-$('toJson').onclick=()=>{try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){message(error.message,true);}};
-$('rawConfig').addEventListener('input',()=>{rawDirty=true;markDirty();});
-$('fromJson').onclick=()=>{try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error(t('config.error.jsonMustBeObject'));working=prepare(value,id);render();rawDirty=false;markDirty();message(t('config.result.appliedFromJson'));}catch(error){message(error.message,true);}};
+$('playbackTab').onclick=()=>{if(!loaded)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded)return;return load('backend');};$('reload').onclick=()=>!loaded?bootstrap():load();
+$('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){message(error.message,true);}};
+$('rawConfig').addEventListener('input',()=>{if(!loaded)return;rawDirty=true;markDirty();});
+$('fromJson').onclick=()=>{if(!loaded)return;try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error(t('config.error.jsonMustBeObject'));working=prepare(value,id);render();rawDirty=false;markDirty();message(t('config.result.appliedFromJson'));}catch(error){message(error.message,true);}};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
 let pollStarted=false;
 function setHostOfflineStatus(){
@@ -1296,6 +2000,7 @@ function setHostOfflineStatus(){
  }
 }
 function renderOfflineRecovery(){
+ updateActionButtons();
  const fields=$('fields');
  if(!fields)return;
  const card=document.createElement('div');
@@ -1307,6 +2012,7 @@ function renderOfflineRecovery(){
  const retry=document.createElement('button');
  retry.type='button';
  retry.id='retryBootstrap';
+ retry.className='btn-primary';
  retry.textContent=t('config.offline.retryConnection');
  retry.onclick=async()=>{
   retry.disabled=true;
@@ -1343,6 +2049,12 @@ async function poll(){
  try{
   const prevRunning=sessionRunning,prevActiveRev=activeSessionRevision;
   const state=await api('status');
+  const recoveredFromOffline=!hostConnected;
+  hostConnected=true;
+  if(recoveredFromOffline){
+   try{await refreshWriteToken();}
+   catch(refreshError){if(refreshError?.offline)hostConnected=false;}
+  }
   lastStatus=state;
   const fsa=state.fsa;
   const code=formatSessionState(state.backend?.sessionState);
@@ -1363,7 +2075,7 @@ async function poll(){
   renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();
   if(id==='playback'&&(prevRunning!==sessionRunning||prevActiveRev!==activeSessionRevision))await loadPresets();
  }catch(error){
-  if(error?.offline){setHostOfflineStatus();}
+  if(error?.offline){hostConnected=false;setHostOfflineStatus();}
   else{$('runtime').textContent=t('config.error.statusFetchFailed',{error:error?.message||''});}
  }finally{
   pollInFlight=false;
@@ -1373,6 +2085,7 @@ async function poll(){
  }
 }
 async function bootstrap(){
+ syncHostConnectionUi();
  try{
   const bootstrapData=await api('bootstrap');
   token=bootstrapData.token;
@@ -1382,8 +2095,12 @@ async function bootstrap(){
   for(const driver of registeredDrivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}
   await fetchEndpoints();
   await load();
+  if(!loaded)throw Error(t('config.error.bootstrapOffline'));
+  hostConnected=true;
+  syncHostConnectionUi();
   if(!pollStarted)await poll();
  }catch(error){
+  hostConnected=false;
   setHostOfflineStatus();
   renderOfflineRecovery();
   message(t('config.error.bootstrapOffline'),true);

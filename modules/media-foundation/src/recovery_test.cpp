@@ -2286,10 +2286,14 @@ static void testDeferredOamdLabelWaitAndBounds() {
               (unsigned long)lastEventStatus, (unsigned long)lastGetEventHr);
     }
     assert(sawError);
-    assert(mft.async->progress->signals.load() >= 1);
-    assert(mft.async->progress->signalFailures.load() == 0);
-    assert(mft.async->errorEventAttempts.load() >= 1);
-    assert(SUCCEEDED(mft.async->lastErrorEventResult.load()));
+    {
+      std::lock_guard guard(mft.mutex);
+      assert(mft.async->errorSent);
+      assert(mft.async->progress->signals.load() >= 1);
+      assert(mft.async->progress->signalFailures.load() == 0);
+      assert(mft.async->errorEventAttempts.load() >= 1);
+      assert(SUCCEEDED(mft.async->lastErrorEventResult.load()));
+    }
 
     assert(SUCCEEDED(mft.shutdownMft()));
     clock->Release();
@@ -2346,6 +2350,135 @@ static void testDeferredOamdLabelWaitAndBounds() {
     assert(kind == MEError);
     assert(status == MF_E_INVALIDMEDIATYPE);
     assert(SUCCEEDED(mft.shutdownMft()));
+  }
+
+  // Part C3: Pausing the pump thread after QueueEvent makes MEError visible
+  // but before AsyncMftState::event() records the attempt must not race with
+  // success-path diagnostic assertions synchronized on mft.mutex.
+  {
+    struct DelayingEventQueue final : IMFMediaEventQueue {
+      std::atomic<LONG> refs{1};
+      IMFMediaEventQueue *inner = nullptr;
+      HANDLE queuedEvent = nullptr;
+      HANDLE releaseEvent = nullptr;
+      std::atomic<bool> pausedOnce{false};
+      DelayingEventQueue(IMFMediaEventQueue *q, HANDLE queued, HANDLE release)
+          : inner(q), queuedEvent(queued), releaseEvent(release) {}
+      ~DelayingEventQueue() {
+        if (inner)
+          inner->Release();
+      }
+      HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,
+                                               void **out) override {
+        if (!out)
+          return E_POINTER;
+        *out = nullptr;
+        if (iid == IID_IUnknown || iid == __uuidof(IMFMediaEventQueue)) {
+          *out = static_cast<IMFMediaEventQueue *>(this);
+          AddRef();
+          return S_OK;
+        }
+        return E_NOINTERFACE;
+      }
+      ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+      ULONG STDMETHODCALLTYPE Release() override {
+        LONG n = --refs;
+        if (!n)
+          delete this;
+        return n;
+      }
+      HRESULT STDMETHODCALLTYPE GetEvent(DWORD dwFlags,
+                                         IMFMediaEvent **ppEvent) override {
+        return inner->GetEvent(dwFlags, ppEvent);
+      }
+      HRESULT STDMETHODCALLTYPE BeginGetEvent(IMFAsyncCallback *pCallback,
+                                              IUnknown *punkState) override {
+        return inner->BeginGetEvent(pCallback, punkState);
+      }
+      HRESULT STDMETHODCALLTYPE EndGetEvent(IMFAsyncResult *pResult,
+                                            IMFMediaEvent **ppEvent) override {
+        return inner->EndGetEvent(pResult, ppEvent);
+      }
+      HRESULT STDMETHODCALLTYPE QueueEvent(IMFMediaEvent *pEvent) override {
+        HRESULT hr = inner->QueueEvent(pEvent);
+        if (SUCCEEDED(hr) && !pausedOnce.exchange(true)) {
+          SetEvent(queuedEvent);
+          WaitForSingleObject(releaseEvent, 2000);
+        }
+        return hr;
+      }
+      HRESULT STDMETHODCALLTYPE QueueEventParamVar(
+          MediaEventType met, REFGUID guidExtendedType, HRESULT hrStatus,
+          const PROPVARIANT *pvValue) override {
+        return inner->QueueEventParamVar(met, guidExtendedType, hrStatus,
+                                         pvValue);
+      }
+      HRESULT STDMETHODCALLTYPE QueueEventParamUnk(MediaEventType met,
+                                                   REFGUID guidExtendedType,
+                                                   HRESULT hrStatus,
+                                                   IUnknown *pUnk) override {
+        return inner->QueueEventParamUnk(met, guidExtendedType, hrStatus, pUnk);
+      }
+      HRESULT STDMETHODCALLTYPE Shutdown() override {
+        return inner->Shutdown();
+      }
+    };
+
+    HANDLE queuedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE releaseEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(queuedEvent && releaseEvent);
+
+    TransformBase mft;
+    mft.spatialEnabled = true;
+    mft.asynchronous = true;
+    mft.async = std::make_unique<AsyncMftState>();
+    assert(SUCCEEDED(mft.async->init([&] {
+      std::lock_guard guard(mft.mutex);
+      mft.pumpLocked();
+    })));
+    mft.async->events =
+        new DelayingEventQueue(mft.async->events, queuedEvent, releaseEvent);
+    assert(SUCCEEDED(MFCreateMediaType(&mft.input)));
+    assert(SUCCEEDED(MFCreateMediaType(&mft.output)));
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(mft.decoder, decCtx);
+    mft.spatial = std::make_unique<SpatialSubmitter>(mft.decoder,
+                                                     mft.async->progress);
+    mft.spatial->error.store(MF_E_INVALIDMEDIATYPE);
+    assert(SUCCEEDED(mft.async->start()));
+    assert(mft.async->progress->signal());
+
+    // Wait until MEError is queued while the pump thread is still paused
+    // before notification->Release() and record(hr).
+    assert(WaitForSingleObject(queuedEvent, 2000) == WAIT_OBJECT_0);
+    IMFMediaEvent *ev = nullptr;
+    assert(SUCCEEDED(mft.async->events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev)));
+    MediaEventType kind = MEUnknown;
+    HRESULT status = S_OK;
+    assert(SUCCEEDED(ev->GetType(&kind)));
+    assert(SUCCEEDED(ev->GetStatus(&status)));
+    ev->Release();
+    assert(kind == MEError);
+    assert(status == MF_E_INVALIDMEDIATYPE);
+    assert(mft.async->errorEventAttempts.load() == 0);
+
+    // Unblock the producer while the consumer synchronizes on mft.mutex.
+    std::thread releaser([&] {
+      Sleep(15);
+      SetEvent(releaseEvent);
+    });
+    {
+      std::lock_guard guard(mft.mutex);
+      assert(mft.async->errorSent);
+      assert(mft.async->progress->signals.load() >= 1);
+      assert(mft.async->progress->signalFailures.load() == 0);
+      assert(mft.async->errorEventAttempts.load() == 1);
+      assert(SUCCEEDED(mft.async->lastErrorEventResult.load()));
+    }
+    releaser.join();
+    assert(SUCCEEDED(mft.shutdownMft()));
+    CloseHandle(queuedEvent);
+    CloseHandle(releaseEvent);
   }
 
   // Part D: Queue full (maxSamples = 96000) without declaring frame fails

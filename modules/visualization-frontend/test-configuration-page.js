@@ -68,6 +68,8 @@ const prior={document:globalThis.document,window:globalThis.window,fetch:globalT
 globalThis.document={getElementById:element,createElement:tag=>new Element(tag),hidden:false};
 // Mirror the real form hierarchy used by configuration.js.
 element('configForm').append(element('fields'));
+element('savePresetInline').hidden=true;
+element('savePresetAs').setAttribute('aria-expanded','false');
 let nextPoll=null,timerSeq=0;
 const activeTimers=new Map();
 globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;
@@ -648,16 +650,84 @@ try{
  assert.equal(element('presetBar').hidden,false);
  assert.equal(element('applyPreset').disabled,true);
  assert.equal(element('abTogglePreset').disabled,true);
+ // Save As disclosure: Cancel, Escape, and Save restore focus and aria-expanded="false" on #savePresetAs.
+ element('savePresetAs').onclick();
+ assert.equal(element('savePresetInline').hidden,false);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
+ assert.equal(focusedElement,element('presetNameInput'));
+ element('cancelSavePreset').onclick();
+ assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('savePresetAs'));
+ // Closing when already hidden does not steal focus.
+ focusedElement=element('applyPreset');
+ element('cancelSavePreset').onclick();
+ assert.equal(focusedElement,element('applyPreset'));
+ // Escape closes the inline form and restores focus and aria-expanded="false".
+ element('savePresetAs').onclick();
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
+ assert.equal(focusedElement,element('presetNameInput'));
+ element('presetNameInput').listeners.keydown({key:'Escape'});
+ assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('savePresetAs'));
+ // Closing while #savePresetAs is disabled skips focus restoration.
+ element('savePresetAs').onclick();
+ element('savePresetAs').disabled=true;
+ focusedElement=element('presetNameInput');
+ element('cancelSavePreset').onclick();
+ assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('presetNameInput'));
+ element('savePresetAs').disabled=false;
  // Save As "Daytime 7.1.4" (input must start empty, never pre-filled with selected preset)
  element('savePresetAs').onclick();
  assert.equal(element('savePresetInline').hidden,false);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
  assert.equal(element('presetNameInput').value,'');
  element('presetNameInput').value='Daytime 7.1.4';
  await element('confirmSavePreset').onclick();
  assert.equal(element('savePresetInline').hidden,true);
+ assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
+ assert.equal(focusedElement,element('savePresetAs'));
  assert.equal(presetStore.has('Daytime 7.1.4'),true);
  assert.equal(element('presetSelect').value,'Daytime 7.1.4');
  assert.equal(element('applyPreset').disabled,false);
+ // Unchanged status polls must not rebuild #presetSelect option elements.
+ const presetSelectEl=element('presetSelect');
+ const originalReplaceChildren=presetSelectEl.replaceChildren.bind(presetSelectEl);
+ let presetSelectRebuilds=0;
+ presetSelectEl.replaceChildren=(...args)=>{presetSelectRebuilds++;return originalReplaceChildren(...args);};
+ const optionsBeforePoll=presetSelectEl.children.slice();
+ await nextPoll();
+ assert.equal(presetSelectRebuilds,0,'Unchanged poll must not call replaceChildren() on #presetSelect');
+ assert.equal(presetSelectEl.children.length,optionsBeforePoll.length);
+ for(let i=0;i<optionsBeforePoll.length;i++)assert.equal(presetSelectEl.children[i],optionsBeforePoll[i]);
+ // Session state transitions must refresh #presetSelect option labels.
+ sessionState='stopped';
+ await nextPoll();
+ assert.ok(presetSelectRebuilds>0,'Session stop must refresh #presetSelect option labels');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4');
+ presetSelectRebuilds=0;
+ await nextPoll();
+ assert.equal(presetSelectRebuilds,0,'Unchanged stopped poll must not rebuild #presetSelect');
+ sessionState='running';
+ await nextPoll();
+ assert.ok(presetSelectRebuilds>0,'Session start must refresh #presetSelect option labels');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+ // Language switches must refresh #presetSelect option labels without breaking poll stability.
+ presetSelectRebuilds=0;
+ setLanguage('zh');
+ await nextPoll();
+ assert.ok(presetSelectRebuilds>0,'Language change must refresh #presetSelect option labels');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4（实时 DSP · 0 丢帧）');
+ presetSelectRebuilds=0;
+ await nextPoll();
+ assert.equal(presetSelectRebuilds,0,'Unchanged zh poll must not rebuild #presetSelect');
+ setLanguage('en');
+ await nextPoll();
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+ presetSelectEl.replaceChildren=originalReplaceChildren;
  // Opening Save As again while "Daytime 7.1.4" is selected must still start empty.
  element('savePresetAs').onclick();
  assert.equal(element('presetNameInput').value,'');
@@ -808,10 +878,12 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'pending');
  assert.equal(activeTimers.size,1,'Consecutive pending activations must not spawn additional polling chains');
  presetActivateMode='applied';
- // Overwrite selected preset updates stored config.
+ // Overwrite selected preset updates stored config without stealing focus when inline form is closed.
+ focusedElement=element('overwritePreset');
  input('master').value='0.6';input('master').listeners.input();
  await element('overwritePreset').onclick();
  assert.equal(presetStore.get('Late-Night Limiter').config.master,0.6);
+ assert.equal(focusedElement,element('overwritePreset'));
  // Duplicate/case-only Import must require explicit overwrite confirmation.
  globalThis.confirm=()=>false;
  element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.33})}];
@@ -994,6 +1066,226 @@ try{
  assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) — 默认');
  assert.equal(endpointWarning('pcmCapture.inputEndpointId').hidden,false);
  assert.ok(endpointWarning('pcmCapture.inputEndpointId').textContent.includes('WASAPI'));
+ // Parametric EQ live-apply UI: scope switching, band add/edit/delete, REW/APO import, live apply, and preset preservation.
+ setLanguage('en');
+ sessionState='stopped';
+ await nextPoll();
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false}
+ };
+ sessionState='running';
+ currentRevision='eq-live-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ const eqToggle=()=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqToggle==='true');
+ const eqPreamp=()=>element('fields').querySelectorAll('input').find(i=>i.dataset.eqPreamp==='true');
+ const eqAdd=()=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqAddBand==='true');
+ const eqImport=()=>element('fields').querySelectorAll('input').find(i=>i.id==='eqImportFile');
+ const eqScopeBtn=scope=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqScope===scope);
+ assert.ok(eqToggle()&&eqPreamp()&&eqAdd()&&eqImport(),'Parametric EQ controls render');
+ assert.equal(eqToggle().attrs['aria-checked'],'false');
+ assert.ok(eqScopeBtn('Global')&&eqScopeBtn('L')&&eqScopeBtn('R'),'Global and channel scope pills render');
+ // Toggle EQ enabled, set preamp, add a Global band.
+ eqToggle().listeners.click();
+ assert.equal(eqToggle().attrs['aria-checked'],'true');
+ eqPreamp().value='-2.5';eqPreamp().listeners.input();
+ eqAdd().listeners.click();
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz').length,1);
+ // Switch scope to L and import REW / Equalizer APO text.
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true');
+ eqImport().files=[{text:async()=>'Preamp: -3.5 dB\nFilter 1: ON PK Fc 63 Hz Gain -6.2 dB Q 4.5\nFilter 2: ON HS Fc 8000 Hz Gain -1.5 dB Q 0.71\n'}];
+ await eqImport().listeners.change();
+ const eqFreqInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
+ assert.equal(eqFreqInputs.length,2,'Imported 2 bands into L scope');
+ assert.equal(eqFreqInputs[0].value,'63');
+ assert.equal(eqFreqInputs[1].value,'8000');
+ assert.equal(eqPreamp().value,'-3.5');
+ assert.equal(element('saveApply').dataset.structural,'false','EQ edits are live-reloadable without restart');
+ assert.equal(element('saveApply').disabled,false);
+ const liveAppliesBeforeEq=liveApplies;
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeEq+1,'Save & Apply Live posts EQ via /api/web/dsp/apply');
+ assert.equal(playback.outputProcessing.eq.enabled,true);
+ assert.equal(playback.outputProcessing.eq.preampDb,-3.5);
+ assert.equal(playback.outputProcessing.eq.globalBands.length,1);
+ assert.equal(playback.outputProcessing.eq.channelBands.L.length,2);
+ // Save EQ preset, disable EQ, then activate EQ preset (A/B) and confirm EQ is preserved.
+ element('savePresetAs').onclick();
+ element('presetNameInput').value='RoomEQ';
+ await element('confirmSavePreset').onclick();
+ assert.equal(presetStore.get('RoomEQ').config.outputProcessing.eq.channelBands.L.length,2);
+ eqToggle().listeners.click();
+ await element('saveApply').onclick();
+ assert.equal(playback.outputProcessing.eq.enabled,false);
+ element('presetSelect').value='RoomEQ';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(playback.outputProcessing.eq.enabled,true,'Preset activation restores EQ enabled state');
+ assert.equal(playback.outputProcessing.eq.preampDb,-3.5,'Preset activation restores EQ preampDb');
+ assert.equal(playback.outputProcessing.eq.channelBands.L.length,2,'Preset activation restores per-channel EQ bands');
+ // Regression: explicit Channel: L / Channel: R import while on Global scope must preserve L and R scopes without clobbering Global.
+ eqScopeBtn('Global').listeners.click();
+ assert.equal(eqScopeBtn('Global').attrs['aria-pressed'],'true');
+ eqImport().files=[{text:async()=>'Channel: L\nFilter 1: ON PK Fc 200 Hz Gain -4 dB Q 1\nChannel: R\nFilter 2: ON PK Fc 400 Hz Gain 3 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false');
+ await element('saveApply').onclick();
+ assert.equal(playback.outputProcessing.eq.globalBands.length,1,'Global bands preserved when importing explicit L/R channel scopes');
+ assert.deepEqual(playback.outputProcessing.eq.channelBands.L,[{enabled:true,type:'PK',frequencyHz:200,gainDb:-4,q:1}]);
+ assert.deepEqual(playback.outputProcessing.eq.channelBands.R,[{enabled:true,type:'PK',frequencyHz:400,gainDb:3,q:1}]);
+ // Regression: unsupported directives and malformed numeric tokens reject before mutating existing EQ state.
+ const eqBeforeRejectedImport=structuredClone(playback.outputProcessing.eq);
+ eqImport().files=[{text:async()=>'Include: extra.txt\nFilter 1: ON PK Fc 250 Hz Gain -2 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'true','Unsupported directive is rejected');
+ eqImport().files=[{text:async()=>'Filter 1: ON PK Fc 1,000 Hz Gain -4 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'true','Malformed 1,000 Hz token is rejected without becoming 10 Hz');
+ assert.ok(element('result').textContent.includes('1'),'Rejected malformed import reports skipped count');
+ // Confirm existing EQ settings were not mutated by either rejected import.
+ assert.equal(element('dirtyState').dataset.tone,'live','Rejected imports do not mark form dirty');
+ assert.deepEqual(playback.outputProcessing.eq,eqBeforeRejectedImport);
+ // Regression: partial import with skipped and truncated filters reports both counts.
+ eqScopeBtn('Global').listeners.click();
+ const partialWithOverflow=[
+  'Filter 1: ON PK Fc 1,000 Hz Gain -4 dB Q 1',
+  ...Array.from({length:18},(_,i)=>`Filter ${i+2}: ON PK Fc ${100+i*100} Hz Gain -1 dB Q 2`)
+ ].join('\n');
+ eqImport().files=[{text:async()=>partialWithOverflow}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false');
+ assert.ok(element('result').textContent.includes('1 skipped')&&element('result').textContent.includes('2 truncated'),`Expected skipped and truncated counts in result: ${element('result').textContent}`);
+ // Regression: blank EQ numeric fields must show invalid state and prevent Save and Save & Apply Live instead of silently submitting stale values.
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5}],channelBands:{}}}
+ };
+ currentRevision='eq-blank-validation-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ eqScopeBtn('Global').listeners.click();
+ const blankEqFreqInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
+ assert.equal(blankEqFreqInputs[0].value,'63');
+ assert.equal(eqPreamp().value,'-3.5');
+ blankEqFreqInputs[0].value='';blankEqFreqInputs[0].listeners.input();
+ eqPreamp().value='';eqPreamp().listeners.input();
+ assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],'true','Cleared EQ frequency input shows aria-invalid');
+ assert.equal(eqPreamp().attrs['aria-invalid'],'true','Cleared EQ preamp input shows aria-invalid');
+ const savesBeforeBlank=saves;
+ const liveAppliesBeforeBlank=liveApplies;
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(saves,savesBeforeBlank,'Save is prevented when EQ numeric fields are blank');
+ assert.equal(element('result').dataset.error,'true','Save reports validation error for blank EQ numeric fields');
+ assert.equal(eqPreamp().attrs['aria-invalid'],'true','Preamp remains aria-invalid after rejected Save');
+ assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],'true','Band frequency remains aria-invalid after rejected Save');
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeBlank,'Save & Apply Live is prevented when EQ numeric fields are blank');
+ assert.equal(element('result').dataset.error,'true','Save & Apply Live reports validation error for blank EQ numeric fields');
+ assert.equal(playback.outputProcessing.eq.preampDb,-3.5);
+ assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,63);
+ // Restoring valid numbers clears invalid state and allows Save & Apply Live.
+ eqPreamp().value='-2.0';eqPreamp().listeners.input();
+ blankEqFreqInputs[0].value='80';blankEqFreqInputs[0].listeners.input();
+ assert.equal(eqPreamp().attrs['aria-invalid'],undefined);
+ assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],undefined);
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeBlank+1,'Save & Apply Live succeeds after restoring valid EQ numbers');
+ assert.equal(playback.outputProcessing.eq.preampDb,-2.0);
+ assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,80);
+ // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, y=212.0, not -7.27 dB / y~161.5).
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:96000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{eq:{enabled:true,preampDb:0,globalBands:[{enabled:true,type:'LP',frequencyHz:15000,gainDb:0,q:0.7}],channelBands:{}}}
+ };
+ currentRevision='eq-96k-dsp-rate-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ const eqSvg=element('fields').querySelector('svg');
+ assert.ok(eqSvg,'EQ SVG graph renders for 96 kHz ASIO device');
+ const curvePath=eqSvg.querySelectorAll('path').find(p=>p.attrs.fill==='none');
+ assert.ok(curvePath,'EQ composite curve path renders');
+ const curveSegments=curvePath.attrs.d.trim().split(/\s+/);
+ const lastCoord=curveSegments[curveSegments.length-1];
+ const [lastX,lastY]=lastCoord.split(',').map(Number);
+ assert.equal(lastX,900,'Last curve point is at 20 kHz right edge (x=900)');
+ assert.equal(lastY,212,'20 kHz magnitude for 15 kHz LP Q=0.7 on 96 kHz ASIO device plots at 48 kHz DSP rate (-16.01 dB clamped to y=212, not 96 kHz y~161.5)');
+ // Regression: manual and automatic EQ scope switches must preserve unsaved form drafts (e.g. master) and block leaving a scope with a blank EQ field instead of silently reverting it.
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[],channelBands:{L:[{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5}]}}}
+ };
+ currentRevision='eq-scope-draft-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true');
+ // Path 1: edit master to 0.734, fire input + change, then manually switch scope L -> R.
+ input('master').value='0.734';
+ input('master').listeners.input();
+ input('master').listeners.change();
+ eqScopeBtn('R').listeners.click();
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Manual scope switch activates R');
+ assert.equal(input('master').value,'0.734','Manual EQ scope switch preserves unsaved master draft');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.734,'Save after manual EQ scope switch writes 0.734 instead of reverting to 1');
+ // Path 2: reset master to 1 on server, edit master to 0.734, then import Channel: R while on L (automatic scope switch).
+ playback.master=1;
+ currentRevision='eq-scope-auto-import-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ eqScopeBtn('L').listeners.click();
+ input('master').value='0.734';
+ input('master').listeners.input();
+ input('master').listeners.change();
+ eqImport().files=[{text:async()=>'Channel: R\nFilter 1: ON PK Fc 400 Hz Gain 3 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false');
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Automatic Channel: R import switches active scope to R');
+ assert.equal(input('master').value,'0.734','Automatic EQ scope switch on import preserves unsaved master draft');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.734,'Save after automatic Channel: R import writes 0.734 instead of reverting to 1');
+ assert.deepEqual(playback.outputProcessing.eq.channelBands.R,[{enabled:true,type:'PK',frequencyHz:400,gainDb:3,q:1}]);
+ // Path 3: blank EQ band field on R must not silently revert to 400 when attempting R -> L (manual or automatic import).
+ const rFreqInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
+ assert.equal(rFreqInputs.length,1);
+ assert.equal(rFreqInputs[0].value,'400');
+ rFreqInputs[0].value='';
+ rFreqInputs[0].listeners.input();
+ assert.equal(rFreqInputs[0].attrs['aria-invalid'],'true');
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Manual R -> L is blocked while R has a blank EQ field');
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'false');
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz')[0].value,'','Blank EQ field on R is preserved instead of reverting to 400');
+ // Automatic import targeting L while R has a blank field is also blocked before mutating L.
+ eqImport().files=[{text:async()=>'Channel: L\nFilter 1: ON PK Fc 250 Hz Gain -2 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Automatic Channel: L import does not leave R while R has a blank EQ field');
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz')[0].value,'');
+ assert.equal(playback.outputProcessing.eq.channelBands.L[0].frequencyHz,63);
+ // Restoring a valid value on R allows switching R -> L cleanly.
+ rFreqInputs[0].value='420';
+ rFreqInputs[0].listeners.input();
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true','R -> L succeeds after restoring valid frequency on R');
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz')[0].value,'63');
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 
@@ -1043,6 +1335,27 @@ for(const expected of [
   assert.ok(retryBtn,`[${expected.locale}] #fields renders inline Retry connection button`);
   assert.equal(retryBtn.textContent,expected.retryLabel,`[${expected.locale}] retry button uses localized label`);
   assert.equal(offlineNextPoll,null,`[${expected.locale}] poll() does not run while bootstrap is offline`);
+  // Offline startup must hide unloaded editor chrome and disable interactive controls.
+  assert.equal(offlineEl('configTabs').hidden,true,`[${expected.locale}] #configTabs hidden while offline`);
+  assert.equal(offlineEl('presetBar').hidden,true,`[${expected.locale}] #presetBar hidden while offline`);
+  assert.equal(offlineEl('configActions').hidden,true,`[${expected.locale}] #configActions hidden while offline`);
+  assert.equal(offlineEl('fullJsonDetails').hidden,true,`[${expected.locale}] #fullJsonDetails hidden while offline`);
+  assert.equal(offlineEl('editorHeader').hidden,true,`[${expected.locale}] #editorHeader hidden while offline`);
+  assert.equal(offlineEl('configEditor').dataset.offline,'true',`[${expected.locale}] #configEditor marked offline`);
+  assert.equal(offlineEl('playbackTab').disabled,true,`[${expected.locale}] #playbackTab disabled while offline`);
+  assert.equal(offlineEl('backendTab').disabled,true,`[${expected.locale}] #backendTab disabled while offline`);
+  assert.equal(offlineEl('toJson').disabled,true,`[${expected.locale}] #toJson disabled while offline`);
+  assert.equal(offlineEl('fromJson').disabled,true,`[${expected.locale}] #fromJson disabled while offline`);
+  // Programmatic clicks on unloaded controls while offline must be safe no-ops and preserve the offline card.
+  offlineEl('rawConfig').value='{"master":0.5}';
+  offlineEl('playbackTab').onclick();
+  offlineEl('backendTab').onclick();
+  offlineEl('savePresetAs').onclick();
+  offlineEl('importPreset').onclick();
+  await offlineEl('exportPreset').onclick();
+  offlineEl('toJson').onclick();
+  offlineEl('fromJson').onclick();
+  assert.ok(offlineEl('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),`[${expected.locale}] unloaded clicks must not overwrite offline recovery card`);
 
   // Bring host online and click Retry connection.
   offlineHostUp=true;
@@ -1050,9 +1363,224 @@ for(const expected of [
   assert.ok(offlineEl('fields').querySelectorAll('[data-path]').some(el=>el.dataset.path==='outputBackend'),`[${expected.locale}] Retry connection reloads configuration form`);
   assert.notEqual(offlineEl('statusDot').dataset.state,'offline',`[${expected.locale}] #statusDot recovers after Retry connection`);
   assert.ok(statusPolls>=1&&offlineNextPoll!==null,`[${expected.locale}] Retry connection starts status polling`);
+  assert.equal(offlineEl('configTabs').hidden,false,`[${expected.locale}] #configTabs restored after Retry connection`);
+  assert.equal(offlineEl('presetBar').hidden,false,`[${expected.locale}] #presetBar restored after Retry connection`);
+  assert.equal(offlineEl('configActions').hidden,false,`[${expected.locale}] #configActions restored after Retry connection`);
+  assert.equal(offlineEl('fullJsonDetails').hidden,false,`[${expected.locale}] #fullJsonDetails restored after Retry connection`);
+  assert.equal(offlineEl('editorHeader').hidden,false,`[${expected.locale}] #editorHeader restored after Retry connection`);
+  assert.equal(offlineEl('configEditor').dataset.offline,undefined,`[${expected.locale}] #configEditor offline marker cleared`);
+  assert.equal(offlineEl('playbackTab').disabled,false,`[${expected.locale}] #playbackTab enabled after Retry connection`);
+  assert.equal(offlineEl('backendTab').disabled,false,`[${expected.locale}] #backendTab enabled after Retry connection`);
+  assert.equal(offlineEl('toJson').disabled,false,`[${expected.locale}] #toJson enabled after Retry connection`);
+  assert.equal(offlineEl('fromJson').disabled,false,`[${expected.locale}] #fromJson enabled after Retry connection`);
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;
  }
 }
 console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry connection recovery (en & zh)');
+
+// Mid-session host restart token rotation: poll() background refresh, single retry on all 5 write routes,
+// RevisionConflict preservation, and localized EN/ZH guidance on persistent 403 WriteAuthorizationRequired.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const restartElements=new Map();
+ const el=id=>{if(!restartElements.has(id))restartElements.set(id,new Element());return restartElements.get(id);};
+ el('configForm').append(el('fields'));
+ let restartNextPoll=null;
+ let hostOnline=true;
+ let serverToken='tok-1';
+ let rejectAllWrites=false;
+ let bootstrapCalls=0;
+ let writeCalls=0;
+ let rev='restart-rev-1';
+ let cfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},
+  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
+ };
+ const store=new Map();
+ const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ globalThis.confirm=()=>true;
+ globalThis.setTimeout=fn=>{restartNextPoll=fn;return 1;};
+ globalThis.clearTimeout=()=>{};
+ globalThis.fetch=async(url,options={})=>{
+  if(!hostOnline){
+   throw new TypeError('Failed to fetch');
+  }
+  const method=options.method??'GET';
+  const hdrs=options.headers??{};
+  const reqToken=hdrs['X-NSP-Token']??'';
+  if(url.endsWith('/bootstrap')){
+   bootstrapCalls++;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:serverToken})};
+  }
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep',playback:structuredClone(cfg)}},activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+  if(url.endsWith('/presets')&&method==='GET'){
+   const list=[...store.entries()].map(([name,entry])=>({name,revision:entry.revision,modifiedMs:1,active:entry.revision===rev,liveCompatible:true,valid:true}));
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:list,sessionRunning:true,activeRevision:rev})};
+  }
+  if(url.endsWith('/config/playback')&&method==='GET'){
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
+  }
+  // Enforce X-NSP-Token on all 5 write routes.
+  writeCalls++;
+  if(rejectAllWrites||reqToken!==serverToken){
+   return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
+  }
+  if(url.endsWith('/config/playback')&&method==='PUT'){
+   const body=JSON.parse(options.body);
+   if(body.revision!==rev)return {ok:false,status:409,headers:jsonHeaders,json:async()=>({error:'RevisionConflict'})};
+   cfg=body.config;
+   rev='restart-rev-put-'+writeCalls;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
+  }
+  if(url.endsWith('/dsp/apply')&&method==='POST'){
+   const body=JSON.parse(options.body);
+   if(body.revision!==rev)return {ok:false,status:409,headers:jsonHeaders,json:async()=>({error:'RevisionConflict'})};
+   cfg=body.config;
+   rev='restart-rev-live-'+writeCalls;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+  }
+  if(url.includes('/presets/')){
+   const after=url.slice(url.indexOf('/presets/')+'/presets/'.length);
+   const isActivate=after.endsWith('/activate');
+   const name=decodeURIComponent(isActivate?after.slice(0,-'/activate'.length):after);
+   if(isActivate&&method==='POST'){
+    const body=JSON.parse(options.body);
+    if(body.revision!==rev)return {ok:false,status:409,headers:jsonHeaders,json:async()=>({error:'RevisionConflict'})};
+    const entry=store.get(name);
+    cfg=structuredClone(entry.config);
+    rev=entry.revision;
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,apply:'live-applied',appliedLive:true,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+   }
+   if(method==='PUT'){
+    const body=JSON.parse(options.body);
+    const presetRev='preset-rev-'+writeCalls;
+    store.set(name,{config:structuredClone(body.config),revision:presetRev});
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name,path:`D:/presets/${name}.json`,revision:presetRev,modifiedMs:1,config:structuredClone(body.config)})};
+   }
+   if(method==='DELETE'){
+    store.delete(name);
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({deleted:true,name})};
+   }
+  }
+  throw Error(`Unexpected restart-fixture API ${method} ${url}`);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?restart-fixture=${Date.now()}`);
+  const find=path=>el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
+  assert.equal(bootstrapCalls,1,'Initial bootstrap called once');
+
+  // 1. poll() offline-to-online recovery refreshes token in background without resetting working, dirty, or rawDirty.
+  find('master').value='0.77';find('master').listeners.input();
+  el('rawConfig').value='{"unsaved":true}';el('rawConfig').listeners.input();
+  assert.equal(el('dirtyState').dataset.tone,'dirty');
+  hostOnline=false;
+  await restartNextPoll();
+  assert.equal(el('statusDot').dataset.state,'offline');
+  // Host restarts with a rotated token.
+  serverToken='tok-2';
+  hostOnline=true;
+  await restartNextPoll();
+  assert.equal(bootstrapCalls,2,'poll() refreshes token from /api/web/bootstrap on offline-to-online recovery');
+  assert.equal(find('master').value,'0.77','Background token refresh preserves unsaved form input');
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Background token refresh preserves dirty state');
+  // rawDirty must also still be preserved (submitting fails with applyRawFirst rather than silently saving).
+  const writesBeforeRawCheck=writeCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(writeCalls,writesBeforeRawCheck,'rawDirty remained set across background token refresh');
+  // Sync form to JSON to clear rawDirty, then save succeeds on first attempt with tok-2.
+  el('toJson').onclick();
+  const writesBeforePollSave=writeCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(writeCalls,writesBeforePollSave+1,'Save succeeded immediately with background-refreshed token');
+  assert.equal(cfg.master,0.77);
+
+  // 2. Silent mid-session token rotation (before poll notices): all 5 write routes auto-refresh once and succeed.
+  // 2a. PUT /api/web/config/playback (Save Only)
+  serverToken='tok-3';
+  find('master').value='0.64';find('master').listeners.input();
+  const bsBeforePut=bootstrapCalls,wBeforePut=writeCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(bootstrapCalls,bsBeforePut+1,'Save Only refreshed token once on 403');
+  assert.equal(writeCalls,wBeforePut+2,'Save Only retried exact write once');
+  assert.equal(cfg.master,0.64,'Save Only preserved unsaved edit across retry');
+  assert.equal(el('result').dataset.error,'false');
+
+  // 2b. POST /api/web/dsp/apply (Save & Apply Live)
+  serverToken='tok-4';
+  find('master').value='0.68';find('master').listeners.input();
+  const bsBeforeLive=bootstrapCalls,wBeforeLive=writeCalls;
+  await el('saveApply').onclick();
+  assert.equal(bootstrapCalls,bsBeforeLive+1,'Save & Apply Live refreshed token once on 403');
+  assert.equal(writeCalls,wBeforeLive+2,'Save & Apply Live retried exact write once');
+  assert.equal(cfg.master,0.68,'Save & Apply Live preserved unsaved edit across retry');
+  assert.equal(el('result').dataset.error,'false');
+
+  // 2c. PUT /api/web/presets/* (Save Preset As)
+  serverToken='tok-5';
+  el('savePresetAs').onclick();
+  el('presetNameInput').value='Rotated Preset';
+  const bsBeforePresetPut=bootstrapCalls,wBeforePresetPut=writeCalls;
+  await el('confirmSavePreset').onclick();
+  assert.equal(bootstrapCalls,bsBeforePresetPut+1,'Preset PUT refreshed token once on 403');
+  assert.equal(writeCalls,wBeforePresetPut+2,'Preset PUT retried once');
+  assert.equal(store.has('Rotated Preset'),true);
+
+  // 2d. POST /api/web/presets/*/activate (Apply Preset)
+  serverToken='tok-6';
+  el('presetSelect').value='Rotated Preset';el('presetSelect').listeners.change();
+  const bsBeforeActivate=bootstrapCalls,wBeforeActivate=writeCalls;
+  await el('applyPreset').onclick();
+  assert.equal(bootstrapCalls,bsBeforeActivate+1,'Preset activate refreshed token once on 403');
+  assert.equal(writeCalls,wBeforeActivate+2,'Preset activate retried once');
+  assert.equal(el('result').dataset.error,'false');
+
+  // 2e. DELETE /api/web/presets/* (Delete Preset)
+  serverToken='tok-7';
+  const bsBeforeDelete=bootstrapCalls,wBeforeDelete=writeCalls;
+  await el('deletePreset').onclick();
+  assert.equal(bootstrapCalls,bsBeforeDelete+1,'Preset DELETE refreshed token once on 403');
+  assert.equal(writeCalls,wBeforeDelete+2,'Preset DELETE retried once');
+  assert.equal(store.has('Rotated Preset'),false);
+
+  // 3. RevisionConflict is preserved when both token rotated and disk revision changed.
+  serverToken='tok-8';
+  rev='external-disk-change-rev';
+  find('master').value='0.55';find('master').listeners.input();
+  const bsBeforeConflict=bootstrapCalls,wBeforeConflict=writeCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(bootstrapCalls,bsBeforeConflict+1,'Token refreshed once before hitting RevisionConflict');
+  assert.equal(writeCalls,wBeforeConflict+2,'Retry ran once and surfaced 409 RevisionConflict');
+  assert.equal(el('result').dataset.error,'true');
+  assert.ok(!el('result').textContent.includes('RevisionConflict'),'Localized RevisionConflict guidance shown');
+  assert.ok(el('result').textContent.toLowerCase().includes('reload'),'RevisionConflict prompts user to reload');
+
+  // 4. Persistent 403 WriteAuthorizationRequired stops after one retry and shows localized EN & ZH guidance.
+  rejectAllWrites=true;
+  for(const [locale,expectedSubstr] of [['en','FSA'],['zh','FSA']]){
+   setLanguage(locale);
+   const bsBeforeFail=bootstrapCalls,wBeforeFail=writeCalls;
+   await el('configForm').listeners.submit({preventDefault(){}});
+   assert.equal(bootstrapCalls,bsBeforeFail+1,`[${locale}] Only one bootstrap refresh attempted per write action`);
+   assert.equal(writeCalls,wBeforeFail+2,`[${locale}] Only one write retry attempted (no infinite loop)`);
+   assert.equal(el('result').dataset.error,'true',`[${locale}] #result marked as error`);
+   assert.ok(!el('result').textContent.includes('WriteAuthorizationRequired'),`[${locale}] #result must not show raw WriteAuthorizationRequired`);
+   assert.ok(el('result').textContent.includes(expectedSubstr),`[${locale}] #result shows localized FSA recovery guidance`);
+  }
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page mid-session host restart token refresh, single retry on all 5 write routes, RevisionConflict preservation, and EN/ZH WriteAuthorizationRequired guidance');

@@ -5,7 +5,7 @@ use super::metadata::{JocPayload, MetadataParseState, OamdPayload, ParsedEmdfPay
 use super::qmf::QMF_RECONSTRUCTION_DELAY;
 use super::syncframe::{
     AccessUnitInfo, AuxDataDecodeState, CoreDecodeState, ParseError,
-    decode_access_unit_with_metadata_state, decode_core_pcm_frame_with_state,
+    decode_access_unit_with_metadata_state, decode_legacy_ac3_core_pcm_frame_with_state,
     inspect_access_unit_with_metadata_state, inspect_legacy_ac3_access_unit,
 };
 use crate::BedChannel;
@@ -353,7 +353,7 @@ impl PcmDecoder {
         access_unit: &[u8],
     ) -> Result<PcmPushResult, ParseError> {
         self.apply_debug_log_level();
-        let info = inspect_legacy_ac3_access_unit(access_unit)?;
+        let mut info = inspect_legacy_ac3_access_unit(access_unit)?;
 
         if access_unit.len() < info.frame_size {
             return Err(ParseError::TruncatedFrame {
@@ -368,7 +368,11 @@ impl PcmDecoder {
             });
         }
 
-        let pcm = decode_core_pcm_frame_with_state(access_unit, &info, &mut self.core_state)?;
+        let pcm = decode_legacy_ac3_core_pcm_frame_with_state(
+            access_unit,
+            &mut info,
+            &mut self.core_state,
+        )?;
         self.frames_seen += 1;
         Ok(PcmPushResult {
             frames_seen: self.frames_seen,

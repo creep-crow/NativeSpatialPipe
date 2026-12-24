@@ -2290,7 +2290,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
         if legacy.is_some() || pool.is_some() {
             return err("Output already configured");
         }
-        let config = unsafe { *config };
+        let config = unsafe { crate::output_processing::read_config_checked(config) }?;
         if config.channels as usize != p.layout.channels {
             return err("Native DSP/output channel mismatch");
         }
@@ -2348,7 +2348,7 @@ pub unsafe extern "C" fn nsp_pipeline_update_output_dsp(
             return err("Null output DSP configuration");
         }
         let p = unsafe { &*(p as *const Pipeline) };
-        let cfg = unsafe { *config };
+        let cfg = unsafe { crate::output_processing::read_config_checked(config) }?;
         cfg.validate()?;
         if cfg.channels as usize != p.layout.channels {
             return err("Native DSP/output channel mismatch");
@@ -2380,7 +2380,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_output(
         if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
             return err("Configure AoIP before PCM");
         }
-        let dsp = unsafe { *config };
+        let dsp = unsafe { crate::output_processing::read_config_checked(config) }?;
         if p.notebook_post || dsp.channels as usize != p.layout.channels {
             return err("AoIP requires a core output layout");
         }
@@ -2421,7 +2421,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
             return err("Null output route configuration");
         }
         let p = unsafe { &mut *p.cast::<Pipeline>() };
-        let dsp = unsafe { *config };
+        let dsp = unsafe { crate::output_processing::read_config_checked(config) }?;
         if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
             return err("Bind route before PCM");
         }
@@ -4281,5 +4281,236 @@ mod source_lease_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pipeline_ffi_rejects_legacy_v1_440_byte_dsp_config_before_copy() {
+        #[repr(C)]
+        struct LegacyConfigV1 {
+            size: u32,
+            version: u32,
+            channels: u32,
+            sample_rate: u32,
+            bypass: u32,
+            limiter: u32,
+            lookahead_frames: u32,
+            reserved: u32,
+            master: f64,
+            ceiling: f64,
+            release_ms: f64,
+            trim: [f64; 32],
+            delay_frames: [u32; 32],
+        }
+        assert_eq!(std::mem::size_of::<LegacyConfigV1>(), 440);
+
+        unsafe extern "C" fn dummy_publish(
+            _ctx: *mut c_void,
+            _first: u64,
+            _pcm: *const f32,
+            _frames: u32,
+            _channels: u32,
+            _tail: u32,
+            _token: *mut c_void,
+            _release: crate::output_pool::Release,
+        ) -> i32 {
+            0
+        }
+
+        let pipeline = unsafe {
+            nsp_pipeline_create_live(480, 4, 714, 0, 1.0, std::ptr::null(), c"".as_ptr(), 0)
+        };
+        assert!(!pipeline.is_null());
+
+        let v1 = LegacyConfigV1 {
+            size: std::mem::size_of::<LegacyConfigV1>() as u32,
+            version: 1,
+            channels: 12,
+            sample_rate: 48000,
+            bypass: 0,
+            limiter: 1,
+            lookahead_frames: 48,
+            reserved: 0,
+            master: 1.0,
+            ceiling: 0.99,
+            release_ms: 50.0,
+            trim: [1.0; 32],
+            delay_frames: [0; 32],
+        };
+        let v1_ptr = (&v1 as *const LegacyConfigV1).cast::<crate::output_processing::Config>();
+        let tiny_v1_header: [u32; 2] = [440, 1];
+        let tiny_ptr = tiny_v1_header
+            .as_ptr()
+            .cast::<crate::output_processing::Config>();
+
+        assert_ne!(
+            unsafe {
+                nsp_pipeline_set_native_pool_output(
+                    pipeline,
+                    v1_ptr,
+                    Some(dummy_publish),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        assert_ne!(
+            unsafe {
+                nsp_pipeline_set_native_pool_output_v2(
+                    pipeline,
+                    tiny_ptr,
+                    Some(dummy_publish),
+                    std::ptr::null_mut(),
+                    0.0,
+                    std::ptr::null(),
+                    0,
+                )
+            },
+            0
+        );
+        assert_ne!(
+            unsafe { nsp_pipeline_update_output_dsp(pipeline, v1_ptr) },
+            0
+        );
+        assert_ne!(
+            unsafe { nsp_pipeline_update_output_dsp(pipeline, tiny_ptr) },
+            0
+        );
+        #[cfg(feature = "aoip-output")]
+        {
+            let dummy_net = crate::output_pool::aoip::NativeConfig {
+                size: std::mem::size_of::<crate::output_pool::aoip::NativeConfig>() as u32,
+                version: 2,
+                interface_ip: [127, 0, 0, 1],
+                master_ip: [127, 0, 0, 2],
+                mac: [0; 12],
+                name: [0; 32],
+                prebuffer_frames: 480,
+                tx_latency_us: 1000,
+                frames_per_packet: 48,
+            };
+            assert_ne!(
+                unsafe { nsp_pipeline_set_aoip_output(pipeline, v1_ptr, &dummy_net) },
+                0
+            );
+            assert_ne!(
+                unsafe { nsp_pipeline_set_aoip_route(pipeline, tiny_ptr, std::ptr::null(), 0) },
+                0
+            );
+        }
+
+        unsafe { nsp_pipeline_destroy(pipeline) };
+    }
+
+    #[test]
+    fn lsac_backend_and_output_limiter_cap_full_scale_center_lfe_with_lr_balance() {
+        let taps = 64usize;
+        let peak_tap = 16usize;
+        let filter_path = std::env::temp_dir().join(format!(
+            "nsp_croksor_lsac_limiter_{}.nbf",
+            std::process::id()
+        ));
+        let mut nbf = Vec::with_capacity(24 + 24 * taps * 4);
+        nbf.extend_from_slice(b"NSPNBF01");
+        nbf.extend_from_slice(&48000u32.to_le_bytes());
+        nbf.extend_from_slice(&12u32.to_le_bytes());
+        nbf.extend_from_slice(&(taps as u32).to_le_bytes());
+        nbf.extend_from_slice(&0u32.to_le_bytes());
+        for k in 0..24 {
+            for t in 0..taps {
+                // Symmetric 12-to-2 filter: FL->L (k=0), FR->R (k=13),
+                // Center->L/R (k=2,14) and LFE->L/R (k=3,15) at unity gain.
+                let sample = if t == peak_tap && matches!(k, 0 | 2 | 3 | 13 | 14 | 15) {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                nbf.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        std::fs::write(&filter_path, nbf).unwrap();
+
+        let make_center_lfe_packet = |block: usize| {
+            let types = [BED_TYPES[2], BED_TYPES[3]];
+            let freqs = [200.0_f64, 60.0_f64];
+            let mut bytes = Vec::with_capacity(types.len() * (32 + 480 * 4));
+            for (ident, &typ) in types.iter().enumerate() {
+                for field in [ident as u32 + 1, 480, typ, 5] {
+                    bytes.extend(field.to_le_bytes());
+                }
+                for field in [0.0f32, 0.0, 0.0, 1.0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            for freq in freqs {
+                for i in 0..480 {
+                    let s = (2.0 * std::f64::consts::PI * freq * (block * 480 + i) as f64
+                        / 48_000.0)
+                        .sin() as f32;
+                    bytes.extend(s.to_le_bytes());
+                }
+            }
+            bytes
+        };
+
+        for highpass in [0.0, 130.0] {
+            let engine =
+                Engine::new_layout_with_storage(480, 48000, false, false, false, 1.0, 714, true)
+                    .unwrap();
+            let mut backend = lsac_backend(
+                Backend::Roar(RoarMode::Olr(engine)),
+                filter_path.to_str().unwrap(),
+                480,
+                true,
+                0.5,
+                highpass,
+            )
+            .unwrap();
+            let mut processor =
+                crate::output_processing::Processor::new(crate::output_processing::Config {
+                    channels: 2,
+                    ..Default::default()
+                })
+                .unwrap();
+            let control = telemetry::Control::objects(false);
+            let mut producer = control.producer();
+            let mut stereo = vec![0.0_f32; 480 * 2];
+            let mut pre_limiter_peak = 0.0_f32;
+            let mut post_limiter_peak = 0.0_f32;
+            let mut max_lr_diff = 0.0_f32;
+
+            for block in 0..40 {
+                let packet = make_center_lfe_packet(block);
+                backend
+                    .process_into(block as u64, 2, &packet, &mut producer, &mut stereo)
+                    .unwrap();
+                for &v in &stereo {
+                    assert!(v.is_finite());
+                    pre_limiter_peak = pre_limiter_peak.max(v.abs());
+                }
+                processor.process(&mut stereo).unwrap();
+                for frame in 0..480 {
+                    let l = stereo[frame * 2];
+                    let r = stereo[frame * 2 + 1];
+                    assert!(l.is_finite() && r.is_finite());
+                    post_limiter_peak = post_limiter_peak.max(l.abs()).max(r.abs());
+                    max_lr_diff = max_lr_diff.max((l - r).abs());
+                }
+            }
+
+            assert!(
+                pre_limiter_peak > 0.99,
+                "expected unclamped LSAC headroom > 0.99 before output limiter (highpass={highpass}), got {pre_limiter_peak}"
+            );
+            assert!(
+                post_limiter_peak <= 0.99 + 1e-4,
+                "output limiter failed to cap full-scale Center+LFE within ceiling 0.99 (highpass={highpass}): got {post_limiter_peak}"
+            );
+            assert!(
+                max_lr_diff < 1e-6,
+                "inter-channel L/R balance skewed (highpass={highpass}): max |L-R| = {max_lr_diff}"
+            );
+        }
+
+        let _ = std::fs::remove_file(filter_path);
     }
 }

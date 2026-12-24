@@ -114,8 +114,8 @@ Windows CI builds the product and runs isolated contracts with:
 `tools/ci/Test-Candidate.ps1` runs all suites by default (`-Suite All`) and keeps
 all compiled test artifacts under `build/ci-test/`. To run one or more suites
 locally, pass `-Suite` with any combination of `Core`, `Wasapi`, `SincResampler`,
-`NativeCapture`, `Asio`, `SpatialRenderer`, `FreeSurround`, `LsacAdapter`, or
-`PackageRelease`:
+`NativeCapture`, `Asio`, `SpatialRenderer`, `FreeSurround`, `LsacAdapter`,
+`MediaFoundationDecoder`, or `PackageRelease`:
 
 ```powershell
 ./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source -Suite Wasapi
@@ -161,7 +161,12 @@ New-Item -ItemType Directory -Force build/ci-test/freesurround | Out-Null
 # 6. LSAC adapter Rust unit tests
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --lib --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml --target-dir build/ci-test/lsac-adapter
 
-# 7. Release packaging Python unit tests (also runs on Linux in lint.yml)
+# 7. Media Foundation decoder Rust unit tests (nsp-mf-decoder + bridge-family-dolby)
+$env:HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0'
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --lib --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/media-foundation/decoder/Cargo.toml --target-dir build/ci-test/media-foundation-decoder
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --lib --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/media-foundation/decoder/Cargo.toml --target-dir build/ci-test/media-foundation-decoder -p bridge-family-dolby
+
+# 8. Release packaging Python unit tests (also runs on Linux in lint.yml)
 python -m unittest discover -s tools/ci -p 'test_*.py' -v
 ```
 

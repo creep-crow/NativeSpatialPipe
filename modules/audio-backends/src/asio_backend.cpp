@@ -148,12 +148,11 @@ void ShowAsioControlPanel(const std::wstring& id) { Driver driver(id); Check(dri
 
 struct AsioRenderer::Impl {
     AsioDeviceConfig config;
-    double gain, targetGain, rate = 48000, source = 0;
+    double rate = 48000, source = 0;
     std::unique_ptr<Driver> driver;
     std::vector<ASIOBufferInfo> buffers;
     std::vector<long> types;
     std::vector<int> bytes;
-    std::vector<double> gains;
     std::vector<std::uint64_t> ditherStates;
     std::vector<float> producerFrame, callbackFrame;
     std::array<float,32> sincFrame{};
@@ -186,11 +185,9 @@ struct AsioRenderer::Impl {
     // ASIO callbacks have no context argument. Exactly one driver per process.
     static inline std::atomic<Impl*> instance{nullptr};
 
-    Impl(const AsioDeviceConfig& value, const LegacyProcessing& processing)
-        : config(value), gain(processing.gain), targetGain(processing.gain) {
+    explicit Impl(const AsioDeviceConfig& value) : config(value) {
         if (!IsAsioEndpoint(config.endpointFilter))
             throw std::runtime_error("所有输出声道必须使用同一个 ASIO 驱动。");
-        if (!std::isfinite(gain) || gain < 0 || gain > 1) throw std::runtime_error("ASIO：输出增益无效。");
         if (!config.sourceChannels || config.sourceChannels > 32 ||
             config.sourceChannelIndices.empty() || config.sourceChannelIndices.size() > 32 ||
             (!config.physicalChannels.empty() && config.physicalChannels.size() != config.sourceChannelIndices.size()) ||
@@ -198,15 +195,12 @@ struct AsioRenderer::Impl {
                 [&](auto index) { return index >= config.sourceChannels; })) {
             throw std::invalid_argument("Invalid ASIO PCM channel configuration");
         }
-        gains = processing.channelGains.empty() ? std::vector<double>(config.sourceChannelIndices.size(), 1.0) : processing.channelGains;
-        source = -processing.delayMilliseconds * 48;
-        consumed.store(source);
         Impl* expected = nullptr;
         if (!instance.compare_exchange_strong(expected, this)) throw std::runtime_error("ASIO：当前进程已打开一个驱动。");
         try { Open(); } catch (...) { Close(); instance.store(nullptr); throw; }
     }
     ~Impl() { Close(); instance.store(nullptr, std::memory_order_release); }
-    void Open(bool adoptDriverFormat = false) {
+    void Open(bool adoptDriverFormat = false, bool primeSilent = false) {
         const auto& route = config;
         driver = std::make_unique<Driver>(route.endpointFilter);
         long inputs{}, outputs{}, maximum{}, granularity{};
@@ -215,7 +209,7 @@ struct AsioRenderer::Impl {
         const std::size_t channels = route.sourceChannelIndices.size();
         if (channels == 0 || channels > 32 || channels > static_cast<std::size_t>(outputs))
             throw std::runtime_error("ASIO：驱动输出声道数不足以容纳此布局。");
-        buffers.assign(channels, {}); types.resize(channels); bytes.resize(channels); gains.resize(channels);
+        buffers.assign(channels, {}); types.resize(channels); bytes.resize(channels);
         ditherStates.resize(channels);
         producerFrame.resize(channels); callbackFrame.resize(channels);
         std::set<long> unique;
@@ -255,7 +249,8 @@ struct AsioRenderer::Impl {
         Check(driver->api->getBufferSize(&minimum, &maximum, &preferred, &granularity), "getBufferSize");
         bufferFrames = SelectAsioBuffer(minimum, maximum, preferred, granularity,
             adoptDriverFormat ? 0 : route.asioBufferFrames);
-        gapRamp.Reset(rate);
+        if (adoptDriverFormat && primeSilent) gapRamp.ResetPrimedSilent(rate);
+        else gapRamp.Reset(rate);
         // A zero size follows the driver's control panel; explicit sizes are validated.
         ring = std::make_unique<AsioPcmRing>(static_cast<std::size_t>(bufferFrames) * 4, channels);
         pending.store(0, std::memory_order_release);
@@ -412,6 +407,13 @@ struct AsioRenderer::Impl {
                     if(sequence&1)continue;
                     const auto stamp=clockNs.load(std::memory_order_relaxed);const auto frame=clockConsumed.load(std::memory_order_relaxed);
                     if(sequence!=clockSequence.load(std::memory_order_acquire))continue;
+                    const auto latestGapEpoch=clockGapEpoch.load(std::memory_order_acquire);
+                    if(latestGapEpoch!=gapEpoch){
+                        clockServo.MarkDiscontinuity();
+                        seenClockGapEpoch=latestGapEpoch;
+                        seenClockSequence=clockSequence.load(std::memory_order_acquire);
+                        break;
+                    }
                     if(sequence!=seenClockSequence){clockServo.Observe(stamp,frame);seenClockSequence=sequence;}break;
                 }
             }
@@ -432,7 +434,6 @@ struct AsioRenderer::Impl {
             if (source >= static_cast<double>(queue.EndFrame())) break;
             const bool useSinc = UsesSinc();
             if (useSinc && !inputComplete && source + HighQualitySinc::Radius(step) >= double(queue.EndFrame())) break;
-            gain += std::clamp(targetGain-gain,-1.0/(rate*.01),1.0/(rate*.01));
             if (useSinc) HighQualitySinc::SampleContiguous(source,step,queue.Channels(),queue.Data(),static_cast<std::int64_t>(queue.BaseFrame()),queue.FrameCount(),{sincFrame.data(),queue.Channels()});
             for (std::size_t c = 0; c < route.sourceChannelIndices.size(); ++c) {
                 double sample = 0;
@@ -440,9 +441,8 @@ struct AsioRenderer::Impl {
                 else if (source >= 0) {
                     sample = queue.Sample(static_cast<std::uint64_t>(source), route.sourceChannelIndices[c]);
                 }
-                const auto value=sample*gains[c]*gain;
-                if(config.legacyOutputClamp&&std::abs(value)>1)++clippedOutputSamples;
-                producerFrame[c] = static_cast<float>(config.legacyOutputClamp?std::clamp(value, -1.0, 1.0):value);
+                if(config.legacyOutputClamp&&std::abs(sample)>1)++clippedOutputSamples;
+                producerFrame[c] = static_cast<float>(config.legacyOutputClamp?std::clamp(sample, -1.0, 1.0):sample);
             }
             const double next = source + step;
             if (!ring->Push(producerFrame.data(), next)) break;
@@ -463,9 +463,7 @@ struct AsioRenderer::Impl {
     }
 };
 AsioRenderer::AsioRenderer(const AsioDeviceConfig& config)
-    : AsioRenderer(config, LegacyProcessing{}) {}
-AsioRenderer::AsioRenderer(const AsioDeviceConfig& config, const LegacyProcessing& processing)
-    : impl_(std::make_unique<Impl>(config, processing)) {}
+    : impl_(std::make_unique<Impl>(config)) {}
 AsioRenderer::~AsioRenderer() = default;
 void AsioRenderer::Prime(const InterleavedPcmQueue& queue) {
     // Start may have been called with an empty ring to finish a blocking
@@ -490,10 +488,6 @@ void AsioRenderer::EnableClockSync(bool enabled) {
     impl_->clockSync=enabled;
 }
 void AsioRenderer::SetInputComplete(){impl_->inputComplete=true;}
-void AsioRenderer::SetGain(double gain) {
-    if(!std::isfinite(gain) || gain<0 || gain>1) throw std::invalid_argument("Invalid output gain");
-    impl_->targetGain=gain;
-}
 void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD timeout,HANDLE captureWake) {
     auto& p = *impl_;
     MSG message{};
@@ -522,6 +516,7 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         p.recentResets[p.recentResetCount++] = now;
         if(p.diagnostics)p.diagnostics->Event("{\"event\":\"asio_reset_begin\"}");
         const bool wasStarted = p.started;
+        const bool hadActivity = wasStarted || p.rendered.load(std::memory_order_acquire) > 0;
         // Stop joins the callback before replacing any callback-owned storage.
         p.Close();
         p.pending.store(0, std::memory_order_release);
@@ -529,7 +524,7 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         p.clockServo.Reset();p.primeRendered=p.rendered.load(std::memory_order_acquire);
         p.seenClockGapEpoch=p.clockGapEpoch.load(std::memory_order_acquire);
         p.seenClockSequence=p.clockSequence.load(std::memory_order_acquire);
-        p.Open(/*adoptDriverFormat=*/true);SetDiagnostics(p.diagnostics);
+        p.Open(/*adoptDriverFormat=*/true, /*primeSilent=*/hadActivity);SetDiagnostics(p.diagnostics);
         if(p.feeding){p.Fill(queue);p.primed.store(true, std::memory_order_release);}
         if(wasStarted)p.Start();
         if(p.diagnostics)p.diagnostics->Event("{\"event\":\"asio_reset_end\"}");

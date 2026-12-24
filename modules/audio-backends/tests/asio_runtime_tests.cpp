@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "asio_test_driver.h"
 #include "asio_backend.h"
-#include "speaker_layout.h"
 #include "diagnostics.h"
 #include "output_deadline.h"
 #include "audio_gap_ramp.h"
@@ -24,7 +23,7 @@
 int main() {
     using namespace spatial;
     try {
-        LogStage("asio-legacy", "stage 1/10: AudioGapRamp and InterleavedPcmQueue precision");
+        LogStage("asio-runtime", "stage 1/10: AudioGapRamp and InterleavedPcmQueue precision");
         for(double rate:{44100.,48000.,96000.,192000.}) {
             AudioGapRamp ramp;ramp.Reset(rate);
             std::array<float,3> preAudio{.25f,-.125f,0.f};
@@ -45,21 +44,53 @@ int main() {
                 Expect(frame[1]==-frame[0]/2&&frame[2]==0,"Gap fade-in split channels");previous=frame[0];
             }
             Expect(frame[0]==.25f,"Gap ramp did not return to exact healthy PCM");
+            // ResetPrimedSilent primes the 2 ms smoothstep fade-in from zero immediately
+            // on resume, and stays silent across post-reopen underruns until PCM arrives.
+            ramp.ResetPrimedSilent(rate);
+            Expect(ramp.InGap(),"ResetPrimedSilent did not enter primed silent gap state");
+            previous=0.f;
+            for(unsigned n=0;n<length+5;++n){
+                frame={.25f,-.125f,0.f};
+                Expect(ramp.Process(frame,true),"ResetPrimedSilent fade-in reported inactive");
+                if(n==0){
+                    const double x=1.0/double(length);
+                    const double w=x*x*(3.0-2.0*x);
+                    Expect(std::abs(frame[0]-float(.25*w))<1e-6f,"ResetPrimedSilent frame 0 did not match smoothstep weight");
+                }
+                Expect(frame[0]>=previous&&frame[0]<=.25f&&frame[0]-previous<.4f/length,"ResetPrimedSilent fade-in has a hard edge");
+                Expect(frame[1]==-frame[0]/2&&frame[2]==0,"ResetPrimedSilent fade-in split channels");
+                previous=frame[0];
+            }
+            Expect(frame[0]==.25f,"ResetPrimedSilent did not return to exact healthy PCM");
+            ramp.ResetPrimedSilent(rate);
+            for(unsigned n=0;n<8;++n){
+                frame={.25f,-.125f,0.f};
+                Expect(!ramp.Process(frame,false)&&frame[0]==0&&frame[1]==0&&frame[2]==0,"ResetPrimedSilent post-reopen underrun was not silent");
+            }
+            previous=0.f;
+            for(unsigned n=0;n<length+5;++n){
+                frame={.25f,-.125f,0.f};
+                Expect(ramp.Process(frame,true),"ResetPrimedSilent underrun-then-resume reported inactive");
+                Expect(frame[0]>=previous&&frame[0]<=.25f&&frame[0]-previous<.4f/length,"ResetPrimedSilent underrun-then-resume has a hard edge");
+                Expect(frame[1]==-frame[0]/2&&frame[2]==0,"ResetPrimedSilent underrun-then-resume split channels");
+                previous=frame[0];
+            }
+            Expect(frame[0]==.25f,"ResetPrimedSilent underrun-then-resume did not return to exact healthy PCM");
         }
         InterleavedPcmQueue precision(2);
         precision.AppendFloat({1e-8F, -1e-8F});
         Expect(precision.Sample(0,0)==1e-8F && precision.Sample(0,1)==-1e-8F,"float PCM quantized before ASIO");
-        LogStage("asio-legacy", "stage 2/10: 16-channel mapping, pause, underrun, reset, diagnostics, failure cleanup");
-        SpeakerLayout layout;
-        for(int i=0;i<16;++i) { SpeakerDefinition speaker; speaker.name=L"S"+std::to_wstring(i); layout.speakers.push_back(speaker); }
-        OutputRouteDefinition route; route.name=L"ASIO";route.endpointFilter=L"asio:test";
-        for(int i=0;i<16;++i) { route.speakerIndices.push_back(i);route.physicalChannels.push_back(31-i); }
-        layout.outputs.push_back(route);
+        LogStage("asio-runtime", "stage 2/10: 16-channel mapping, pause, underrun, reset, diagnostics, failure cleanup");
+        AsioDeviceConfig config;
+        config.name=L"ASIO";
+        config.endpointFilter=L"asio:test";
+        config.sourceChannels=16;
+        for(int i=0;i<16;++i) { config.sourceChannelIndices.push_back(i); config.physicalChannels.push_back(31-i); }
         const auto diagRoot=std::filesystem::temp_directory_path()/(L"SpatialASIO-AsioTest-"+std::to_wstring(GetCurrentProcessId()));std::filesystem::create_directories(diagRoot);
         const auto profile=diagRoot/L"profile.ini";std::ofstream(profile)<<"test";
         Diagnostics diagnostics(diagRoot,profile);
         {
-            AsioRenderer renderer(layout,1,RendererLatencyMode::Balanced);
+            AsioRenderer renderer(config);
             renderer.SetDiagnostics(&diagnostics);
             for(int c=0;c<16;++c) {
                 Expect(current->buffers[c].channelNum==31-c,"physical mapping lost");
@@ -91,10 +122,10 @@ int main() {
         }
         Expect(opens==releases && disposes==2 && stops==3,"driver leaked after stop/pause");
         failCreate=1;
-        bool failed=false; try { AsioRenderer bad(layout,1,RendererLatencyMode::Balanced); } catch(...) { failed=true; }
+        bool failed=false; try { AsioRenderer bad(config); } catch(...) { failed=true; }
         Expect(failed && opens==releases,"createBuffers failure leaked driver");
         failCreate=0;
-        { AsioRenderer next(layout,1,RendererLatencyMode::Balanced); }
+        { AsioRenderer next(config); }
         Expect(opens==releases,"driver could not reopen after failure");
         diagnostics.Finish(true);Expect(!diagnostics.Failed()&&diagnostics.Dropped()==0,"ASIO diagnostics failed");
         std::ifstream recorded(diagnostics.Directory()/L"asio-0.sad",std::ios::binary);
@@ -102,17 +133,22 @@ int main() {
         Expect(header.kind==3&&info.frames==128&&info.channels==16&&info.missing==0,"ASIO evidence header mismatch");
         std::array<float,128> channel{};for(int c=0;c<16;++c){recorded.read(reinterpret_cast<char*>(channel.data()),sizeof(channel));for(auto sample:channel)Expect(sample==(c+1)/32.f,"diagnostics differs from actual driver buffer");}
         recorded.close();Expect(std::filesystem::weakly_canonical(diagRoot).parent_path()==std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()),"unsafe cleanup");std::filesystem::remove_all(diagRoot);
-        LogStage("asio-legacy", "stage 3/10: silent start and clock-drift pacing");
+        LogStage("asio-runtime", "stage 3/10: silent start and clock-drift pacing");
         // Reproduce gradual depletion with a +500 ppm callback clock and a
         // QPC-paced worker. The corrected scheduling must retain every sample,
         // without changing the ASIO buffer size or interpolating at 48 kHz.
-        preferred=128;SpeakerLayout clockLayout=layout;clockLayout.speakers.resize(2);
-        clockLayout.outputs[0].speakerIndices={0,1};clockLayout.outputs[0].physicalChannels={0,1};
+        preferred=128;
+        AsioDeviceConfig clockConfig;
+        clockConfig.name=L"ASIO";
+        clockConfig.endpointFilter=L"asio:test";
+        clockConfig.sourceChannels=2;
+        clockConfig.sourceChannelIndices={0,1};
+        clockConfig.physicalChannels={0,1};
         // DVS can block start() for 500 ms. Start before capture with silence,
         // keep source frame zero across a long idle, then arm the same running
         // driver. Waiting/partial prebuffer must not leak or consume audio.
         {
-            slowStart=true;AsioRenderer driver(clockLayout,1,RendererLatencyMode::Balanced);
+            slowStart=true;AsioRenderer driver(clockConfig);
             InterleavedPcmQueue pcm(2);driver.Start();slowStart=false;
             Expect(driver.IsStarted()&&driver.RequiredWriteFrame()==0,"silent start released PCM deadline");
             pcm.AppendFloat(std::vector<float>(64*2,.125f));
@@ -127,7 +163,7 @@ int main() {
             Expect(driver.Stats()[0].sourceFrame==256,"silent start became permanent source offset");driver.Pause();
         }
         auto clockRun=[&](bool paced){
-            AsioRenderer driver(clockLayout,1,RendererLatencyMode::Balanced);InterleavedPcmQueue pcm(2);
+            AsioRenderer driver(clockConfig);InterleavedPcmQueue pcm(2);
             auto sample=[](std::uint64_t f,unsigned c){return static_cast<float>((f+17*c)%997)/2048.f;};
             auto append=[&](std::uint64_t until){const auto first=pcm.EndFrame();std::vector<float> block;block.reserve(static_cast<std::size_t>(until-first)*2);for(auto f=first;f<until;++f)for(unsigned c=0;c<2;++c)block.push_back(sample(f,c));pcm.AppendFloat(std::move(block));};
             append(256);driver.Prime(pcm);driver.Start();driver.Service(pcm,true,0);
@@ -145,11 +181,11 @@ int main() {
         };
         Expect(clockRun(false)>100,"clock drift regression did not reproduce old starvation");
         Expect(clockRun(true)==0,"sample-clock pacing still starves");
-        LogStage("asio-legacy", "stage 4/10: synchronized underrun and HQ ASIO 44.1/48/96/192 kHz EOF/reset");
+        LogStage("asio-runtime", "stage 4/10: synchronized underrun and HQ ASIO 44.1/48/96/192 kHz EOF/reset");
         {
             // In synchronized live mode a real underrun is elapsed output
             // time, not permission to play old source samples late afterwards.
-            AsioRenderer driver(clockLayout,1,RendererLatencyMode::Balanced);driver.EnableClockSync();
+            AsioRenderer driver(clockConfig);driver.EnableClockSync();
             InterleavedPcmQueue pcm(2);pcm.AppendFloat(std::vector<float>(2048*2,.125f));
             driver.Prime(pcm);driver.Start();driver.Service(pcm,true,0);
             current->Tick();current->Tick();current->Tick();
@@ -172,8 +208,8 @@ int main() {
         for(double rate:{44100.,48000.,96000.,192000.}){
             // Exercise the actual producer/callback through a buffer rebuild,
             // including the last sinc lookahead at EOF, at each device rate.
-            clockLayout.outputs[0].asioSampleRate=rate;preferred=128;
-            AsioRenderer driver(clockLayout,1,RendererLatencyMode::Balanced);driver.EnableClockSync();
+            clockConfig.asioSampleRate=rate;preferred=128;
+            AsioRenderer driver(clockConfig);driver.EnableClockSync();
             InterleavedPcmQueue pcm(2);std::vector<float> signal(4096*2);
             for(unsigned f=0;f<4096;++f){signal[f*2]=.125f;signal[f*2+1]=-.125f;}
             pcm.AppendFloat(std::move(signal));driver.SetInputComplete();driver.Prime(pcm);driver.Start();
@@ -194,25 +230,50 @@ int main() {
             driver.Pause();testClockNs=0;
             std::cout<<"HQ ASIO "<<rate<<" Hz: EOF frames="<<nonzero<<", buffer reset passed\n"<<std::flush;
         }
-        Expect(opens==releases,"HQ reset/EOF leaked driver");
-        LogStage("asio-legacy", "stage 5/10: legacy calibration and direct ClockRateServo verification");
         {
-            SpeakerLayout calibrated;
-            calibrated.speakers={{L"L",0,0,-6.020599913279624},{L"R",0,0,0}};
-            OutputRouteDefinition route;
-            route.name=L"Legacy calibration";route.endpointFilter=L"asio:test";
-            route.speakerIndices={0,1};route.delayMilliseconds=1;
-            calibrated.outputs.push_back(route);
-            AsioRenderer driver(calibrated,.5,RendererLatencyMode::Balanced);
-            Expect(driver.Stats()[0].sourceFrame==-48,"Legacy delay mapping changed");
-            InterleavedPcmQueue pcm(2);pcm.AppendFloat(std::vector<float>(8192,.25f));
+            // Verify ASIO reopen on buffer-size reset primes AudioGapRamp into silence
+            // so frame 0 fades in via the 2 ms smoothstep instead of jumping to 100% FS.
+            preferred=128;driverRate=48000;testClockNs=0;
+            AsioDeviceConfig resetCfg;
+            resetCfg.name=L"ResetRampCheck";resetCfg.endpointFilter=L"asio:test";
+            resetCfg.sourceChannels=2;resetCfg.sourceChannelIndices={0,1};resetCfg.physicalChannels={0,1};
+            resetCfg.asioSampleRate=48000;resetCfg.asioBufferFrames=128;
+            resetCfg.reopenOnReset=true;resetCfg.legacyOutputClamp=false;
+            AsioRenderer driver(resetCfg);
+            InterleavedPcmQueue pcm(2);
+            std::vector<float> dc(4096*2);
+            for(unsigned f=0;f<4096;++f){dc[f*2]=.25f;dc[f*2+1]=-.25f;}
+            pcm.AppendFloat(std::move(dc));
             driver.Prime(pcm);driver.Start();
-            for(unsigned tick=0;tick<4;++tick){driver.Service(pcm,false,0);current->Tick();}
-            Expect(std::abs(current->memory[0].back()-.0625f)<1e-7f,"Legacy trim/gain changed");
-            Expect(std::abs(current->memory[2].back()-.125f)<1e-7f,"Legacy master gain changed");
-            driver.Stop();
+            driver.Service(pcm,true,0);current->Tick();
+            Expect(current->memory[0][0]==.25f&&current->memory[2][0]==-.25f,"Initial ASIO playback was not bit-exact");
+            preferred=64;
+            Expect(current->callbacks.asioMessage(kAsioBufferSizeChange,64,nullptr,nullptr)==1,"Reset ramp buffer change rejected");
+            driver.Service(pcm,true,0);
+            const unsigned rampLength=96;
+            float prev=0.f;
+            for(unsigned tick=0;tick<2;++tick){
+                if(tick>0)driver.Service(pcm,true,0);
+                current->Tick();
+                for(unsigned f=0;f<64;++f){
+                    const unsigned idx=tick*64+f;
+                    const float v=current->memory[0][f];
+                    if(idx==0){
+                        const double x=1.0/double(rampLength);
+                        const double w=x*x*(3.0-2.0*x);
+                        Expect(std::abs(v-float(.25*w))<1e-6f,"ASIO reset frame 0 jumped instead of fading in from zero");
+                    }
+                    Expect(v>=prev&&v<=.25f&&v-prev<.4f/rampLength,"ASIO reset fade-in had a hard edge");
+                    Expect(current->memory[2][f]==-v,"ASIO reset fade-in split channel polarity");
+                    if(idx>=rampLength-1)Expect(std::abs(v-.25f)<1e-6f,"ASIO reset fade-in did not reach steady PCM");
+                    prev=v;
+                }
+            }
+            driver.Pause();
+            preferred=128;driverRate=48000;
         }
-        Expect(opens==releases,"Legacy calibration leaked driver");
+        Expect(opens==releases,"HQ reset/EOF leaked driver");
+        LogStage("asio-runtime", "stage 5/10: direct ClockRateServo verification");
         // Direct ClockRateServo verification: steady drift tracking, stalled
         // frame-count detection, and MarkDiscontinuity idempotency.
         {
@@ -279,11 +340,83 @@ int main() {
             Expect(maxAbsPpm<=50.0,"MarkDiscontinuity recovery exceeded 50 ppm bound");
             Expect(std::abs(gapServo.Ppm())<=10.0,"MarkDiscontinuity end ppm exceeded 10 ppm");
             Expect(std::abs(gapServo.PhaseMs())<=1.0,"MarkDiscontinuity end phase exceeded 1 ms");
+
+            // Seqlock clockGapEpoch race rejection: if starvation increments clockGapEpoch
+            // and a subsequent normal callback advances clockSequence between the initial
+            // gapEpoch load and the post-seqlock recheck, Fill() must call MarkDiscontinuity()
+            // and discard the raced sample with zero false ppm drift.
+            {
+                ClockRateServo raceServo;
+                std::atomic<std::uint64_t> seq{0}, ns{0}, epoch{0};
+                std::atomic<double> cons{0};
+                std::uint64_t seenSeq = 0, seenEpoch = 0, cbIndex = 0;
+                double simCons = 0.0;
+                auto publishNormal = [&]() {
+                    ++cbIndex;
+                    const auto simNs = 1'000'000'000ULL + static_cast<std::uint64_t>(std::llround(double(cbIndex) * periodNs));
+                    simCons += 128.0;
+                    seq.fetch_add(1, std::memory_order_acq_rel);
+                    ns.store(simNs, std::memory_order_relaxed);
+                    cons.store(simCons, std::memory_order_relaxed);
+                    seq.fetch_add(1, std::memory_order_release);
+                };
+                auto readSeqlock = [&](bool injectRaceAfterInitialLoad) {
+                    const auto gapEpoch = epoch.load(std::memory_order_acquire);
+                    if (gapEpoch != seenEpoch) {
+                        raceServo.MarkDiscontinuity();
+                        seenEpoch = gapEpoch;
+                        seenSeq = seq.load(std::memory_order_acquire);
+                    } else {
+                        if (injectRaceAfterInitialLoad) {
+                            // 90 starved periods (~240 ms) followed by 1 normal callback.
+                            for (unsigned s = 0; s < 90; ++s) {
+                                ++cbIndex;
+                                epoch.fetch_add(1, std::memory_order_release);
+                            }
+                            publishNormal();
+                        }
+                        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+                            const auto sequence = seq.load(std::memory_order_acquire);
+                            if (sequence & 1) continue;
+                            const auto stamp = ns.load(std::memory_order_relaxed);
+                            const auto frame = cons.load(std::memory_order_relaxed);
+                            if (sequence != seq.load(std::memory_order_acquire)) continue;
+                            const auto latestGapEpoch = epoch.load(std::memory_order_acquire);
+                            if (latestGapEpoch != gapEpoch) {
+                                raceServo.MarkDiscontinuity();
+                                seenEpoch = latestGapEpoch;
+                                seenSeq = seq.load(std::memory_order_acquire);
+                                break;
+                            }
+                            if (sequence != seenSeq) {
+                                raceServo.Observe(stamp, frame);
+                                seenSeq = sequence;
+                            }
+                            break;
+                        }
+                    }
+                };
+                for (unsigned i = 0; i < 200; ++i) {
+                    publishNormal();
+                    readSeqlock(false);
+                }
+                const double ppmBeforeRace = raceServo.Ppm();
+                Expect(raceServo.Resets() == 0 && std::abs(ppmBeforeRace) < 1e-3, "Seqlock race warmup drifted");
+                readSeqlock(true);
+                Expect(raceServo.Resets() == 1, "Seqlock race did not trigger MarkDiscontinuity");
+                Expect(raceServo.Ppm() == ppmBeforeRace, "Seqlock race injected false ppm drift");
+                for (unsigned i = 0; i < 200; ++i) {
+                    publishNormal();
+                    readSeqlock(false);
+                }
+                Expect(raceServo.Resets() == 1, "Post-race normal callbacks triggered extra resets");
+                Expect(std::abs(raceServo.Ppm()) < 1e-3, "Post-race normal callbacks showed residual ppm drift");
+            }
         }
         // Synthetic-signal AsioRenderer matrix: 1 kHz sine and linear ramp,
         // 48 kHz and 96 kHz, 64/128/256 buffer frames, full (50.67 ms) and
         // partial (half-buffer) underruns with advanceOnStarvation = false.
-        LogStage("asio-legacy", "stage 6/10: starvation clock-servo matrix (24 cells)");
+        LogStage("asio-runtime", "stage 6/10: starvation clock-servo matrix (24 cells)");
         {
             constexpr double kTwoPi=6.28318530717958647692;
             const auto runCell=[&](int signalKind,double rate,long bufFrames,bool partialFault){
@@ -413,7 +546,7 @@ int main() {
                             ++matrixCell;
                             runCell(signalKind,rate,bufFrames,partialFault);
                             if(matrixCell%6==0){
-                                LogStage("asio-legacy", "stage 6/10 progress: completed "+std::to_string(matrixCell)+"/24 cells (last signal="+std::string(signalKind==0?"sine":"ramp")+" rate="+std::to_string(static_cast<int>(rate))+" buf="+std::to_string(bufFrames)+" partial="+std::to_string(partialFault?1:0)+")");
+                                LogStage("asio-runtime", "stage 6/10 progress: completed "+std::to_string(matrixCell)+"/24 cells (last signal="+std::string(signalKind==0?"sine":"ramp")+" rate="+std::to_string(static_cast<int>(rate))+" buf="+std::to_string(bufFrames)+" partial="+std::to_string(partialFault?1:0)+")");
                             }
                         }
             preferred=128;driverRate=48000;testClockNs=0;
@@ -423,7 +556,7 @@ int main() {
         // Recovery path when a device reset arrives during a starvation stall
         // (both serviced stall with format change 48 kHz/128 -> 96 kHz/256 and
         // unserviced stall before Fill observes clockGapEpoch).
-        LogStage("asio-legacy", "stage 7/10: stall-during-reset recovery (serviced + unserviced)");
+        LogStage("asio-runtime", "stage 7/10: stall-during-reset recovery (serviced + unserviced)");
         {
             constexpr double kTwoPi=6.28318530717958647692;
             const auto runStallReset=[&](bool serviceDuringStall){
@@ -549,7 +682,7 @@ int main() {
             Expect(opens==releases,"Stall-reset recovery leaked driver");
             std::cout<<"ASIO stall-during-reset recovery (serviced + unserviced, 48k/128 -> 96k/256) passed\n"<<std::flush;
         }
-        LogStage("asio-legacy", "stage 8/10: prime/hold concurrent BufferSwitch handoff and reset-during-prime");
+        LogStage("asio-runtime", "stage 8/10: prime/hold concurrent BufferSwitch handoff and reset-during-prime");
         {
             constexpr double kTwoPi = 6.283185307179586476925286766559;
             auto sineAt48k = [](std::uint64_t f) -> float {
@@ -1002,9 +1135,9 @@ int main() {
             preferred = 128;
             driverRate = 48000;
             Expect(opens == releases, "Prime/hold signal tests leaked driver");
-            LogStage("asio-legacy", "stage 8/10 passed: prime/hold handoff and reset-during-prime");
+            LogStage("asio-runtime", "stage 8/10 passed: prime/hold handoff and reset-during-prime");
         }
-        LogStage("asio-legacy", "stage 9/10: non-48 kHz and fractional delay spectral/reset tests");
+        LogStage("asio-runtime", "stage 9/10: non-48 kHz and rate-change fractional spectral/reset tests");
         {
             // Verify HighQualitySinc is used for non-48 kHz rates and fractional
             // delays even with clockSync disabled, while integer-aligned 48 kHz
@@ -1031,10 +1164,9 @@ int main() {
             // Integer-aligned 48 kHz with clockSync disabled stays zero-lookahead.
             {
                 preferred = 128; driverRate = 48000;
-                SpeakerLayout aligned = clockLayout;
-                aligned.outputs[0].asioSampleRate = 48000;
-                aligned.outputs[0].delayMilliseconds = 0;
-                AsioRenderer driver(aligned, 1, RendererLatencyMode::Balanced);
+                AsioDeviceConfig aligned = clockConfig;
+                aligned.asioSampleRate = 48000;
+                AsioRenderer driver(aligned);
                 Expect(driver.MaximumBufferFrames() == 256, "48 kHz integer-aligned MaximumBufferFrames changed");
                 Expect(driver.Stats()[0].resamplerLookaheadMilliseconds == 0, "48 kHz integer-aligned reported sinc lookahead");
             }
@@ -1043,10 +1175,9 @@ int main() {
             // MaximumBufferFrames lookahead, DiscardConsumed retention, and EOF drain.
             {
                 preferred = 128; driverRate = 48000;
-                SpeakerLayout layout441 = clockLayout;
-                layout441.outputs[0].asioSampleRate = 44100;
-                layout441.outputs[0].delayMilliseconds = 0;
-                AsioRenderer driver(layout441, 1, RendererLatencyMode::Balanced);
+                AsioDeviceConfig config441 = clockConfig;
+                config441.asioSampleRate = 44100;
+                AsioRenderer driver(config441);
                 const double step = 48000.0 / 44100.0;
                 const auto expectedMax = static_cast<std::uint32_t>(std::ceil(128.0 * 2.0 * step))
                     + HighQualitySinc::Radius(step) + 2;
@@ -1097,10 +1228,9 @@ int main() {
             // MaximumBufferFrames lookahead, and EOF drain.
             {
                 preferred = 128; driverRate = 48000;
-                SpeakerLayout layout96 = clockLayout;
-                layout96.outputs[0].asioSampleRate = 96000;
-                layout96.outputs[0].delayMilliseconds = 0;
-                AsioRenderer driver(layout96, 1, RendererLatencyMode::Balanced);
+                AsioDeviceConfig config96 = clockConfig;
+                config96.asioSampleRate = 96000;
+                AsioRenderer driver(config96);
                 const double step = 48000.0 / 96000.0;
                 const auto expectedMax = static_cast<std::uint32_t>(std::ceil(128.0 * 2.0 * step))
                     + HighQualitySinc::Radius(step) + 2;
@@ -1145,58 +1275,13 @@ int main() {
                     << " dB, image rejection=" << imageRejectionDb << " dB\n" << std::flush;
             }
 
-            // 48 kHz half-sample fractional delay without clockSync: passband flatness,
-            // MaximumBufferFrames lookahead, and EOF drain.
-            {
-                preferred = 128; driverRate = 48000;
-                SpeakerLayout fracLayout = clockLayout;
-                fracLayout.outputs[0].asioSampleRate = 48000;
-                fracLayout.outputs[0].delayMilliseconds = 0.5 / 48.0; // -0.5 source frame
-                AsioRenderer driver(fracLayout, 1, RendererLatencyMode::Balanced);
-                const auto expectedMax = static_cast<std::uint32_t>(256 + HighQualitySinc::Radius(1.0) + 2);
-                Expect(driver.MaximumBufferFrames() == expectedMax, "Fractional 48 kHz MaximumBufferFrames missing sinc lookahead");
-                Expect(std::abs(driver.Stats()[0].resamplerLookaheadMilliseconds - HighQualitySinc::Radius(1.0) / 48.0) < 1e-9,
-                    "Fractional 48 kHz resamplerLookaheadMilliseconds mismatch");
-
-                constexpr std::size_t totalIn = 6144;
-                InterleavedPcmQueue pcm(2);
-                std::vector<float> input(totalIn * 2);
-                for (std::size_t f = 0; f < totalIn; ++f) {
-                    const float s = static_cast<float>(0.5 * std::cos(kTwoPi * 19000.0 * double(f) / 48000.0));
-                    input[f * 2] = s;
-                    input[f * 2 + 1] = -s;
-                }
-                pcm.AppendFloat(std::move(input));
-                driver.Prime(pcm);
-                driver.Start();
-                driver.SetInputComplete();
-
-                std::vector<float> outCh0;
-                bool drained = false;
-                for (unsigned tick = 0; tick < 80; ++tick) {
-                    driver.Service(pcm, false, 0);
-                    current->Tick();
-                    outCh0.insert(outCh0.end(), current->memory[0].begin(), current->memory[0].end());
-                    driver.DiscardConsumed(pcm);
-                    if (driver.IsDrained(pcm)) { drained = true; break; }
-                }
-                Expect(drained && driver.MinimumFramesAvailable(pcm) == 0, "Fractional 48 kHz without clockSync failed to drain at EOF");
-                Expect(driver.Stats()[0].starvationFrames == 0, "Fractional 48 kHz without clockSync starved");
-                outCh0.resize(std::min(outCh0.size(), totalIn));
-                const double passbandDb = db(toneAmplitude(outCh0, 48000.0, 19000.0, 400) / 0.5);
-                Expect(std::abs(passbandDb) < 0.1, "Fractional 48 kHz without clockSync had passband droop");
-                driver.Pause();
-                std::cout << "ASIO 48 kHz half-sample delay (clockSync=false): 19 kHz error=" << passbandDb << " dB\n" << std::flush;
-            }
-
             // Mid-stream rate change from 44.1 kHz back to 48 kHz without clockSync
             // preserves fractional source position on HighQualitySinc.
             {
                 preferred = 128; driverRate = 44100; allow48k = false;
-                SpeakerLayout resetLayout = clockLayout;
-                resetLayout.outputs[0].asioSampleRate = 0; // follow driver rate on open/reset
-                resetLayout.outputs[0].delayMilliseconds = 0;
-                AsioRenderer driver(resetLayout, 1, RendererLatencyMode::Balanced);
+                AsioDeviceConfig resetConfig = clockConfig;
+                resetConfig.asioSampleRate = 0; // follow driver rate on open/reset
+                AsioRenderer driver(resetConfig);
                 Expect(std::abs(driver.Stats()[0].sampleRate - 44100.0) < 0.1, "Rate-change test did not open at 44.1 kHz");
                 constexpr std::size_t totalIn = 8192;
                 InterleavedPcmQueue pcm(2);
@@ -1243,7 +1328,7 @@ int main() {
                 std::cout << "ASIO 44.1->48 kHz reset (clockSync=false): 19 kHz error=" << passbandDb << " dB\n" << std::flush;
             }
         }
-        LogStage("asio-legacy", "stage 10/10: unified armed/held/realStarvation clock-sync gating tests");
+        LogStage("asio-runtime", "stage 10/10: unified armed/held/realStarvation clock-sync gating tests");
         {
             // Verify unified armed/held/resetPending/realStarvation gating under clockSync:
             // pre-prime silence and Hold(true) silence must not trigger clock re-anchoring
@@ -1382,7 +1467,7 @@ int main() {
             std::cout << "ASIO unified armed/held/realStarvation clock-sync gating tests passed\n" << std::flush;
         }
         Expect(opens==releases,"Non-48 kHz / fractional delay tests leaked driver");
-        LogStage("asio-legacy", "all 10 stages completed");
+        LogStage("asio-runtime", "all 10 stages completed");
         std::cout<<"ASIO 16-channel callback mapping, silence, underrun, reset, stop and failure cleanup passed\n"<<std::flush;
         return 0;
     } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'<<std::flush;return 1; }

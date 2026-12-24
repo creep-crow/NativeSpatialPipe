@@ -42,6 +42,14 @@ const PRIMARY_MATCH_WINDOW: Duration = Duration::from_micros(200);
 pub(crate) const PRIMARY_NO_REQUEST: usize = usize::MAX;
 pub(crate) const PRIMARY_DISABLE: usize = usize::MAX - 1;
 
+fn primary_auxiliary_limit(lane: usize) -> usize {
+    if lane >= PCM {
+        PCM_QUEUE_LIMIT
+    } else {
+        QUEUE_LIMIT
+    }
+}
+
 fn packet_due(deadline: Instant, arrival_due: Instant, previous: Option<Instant>) -> Instant {
     let offset = arrival_due.saturating_duration_since(deadline) + PERIOD / 2;
     let cycles = (offset.as_nanos() / PERIOD.as_nanos()) as u32;
@@ -183,7 +191,9 @@ impl PrimaryIngress {
         Self {
             lane,
             main: VecDeque::with_capacity(QUEUE_LIMIT),
-            auxiliary: std::array::from_fn(|_| VecDeque::with_capacity(QUEUE_LIMIT)),
+            auxiliary: std::array::from_fn(|lane| {
+                VecDeque::with_capacity(primary_auxiliary_limit(lane))
+            }),
             clock: None,
             first_sequence: None,
             last_enqueued: None,
@@ -221,29 +231,34 @@ impl PrimaryIngress {
         recycle: &SyncSender<Vec<u8>>,
         trace: Option<PcmTrace>,
         discarded: &mut u64,
-    ) {
+    ) -> bool {
         let lane = packet.lane;
         if lane == self.lane {
             // A primary block is never dropped/relabelled by QPC rounding. Its
-            // accepted sequence must remain contiguous for this pipeline's life.
-            if self.failure.is_some()
-                || self
-                    .last_enqueued
-                    .is_some_and(|last| last.checked_add(1) != Some(packet.seq))
-            {
+            // accepted sequence must remain contiguous unless an explicit
+            // discontinuity advances the sequence forward.
+            let invalid_sequence = self.last_enqueued.is_some_and(|last| {
+                if packet.discontinuity {
+                    packet.seq <= last
+                } else {
+                    last.checked_add(1) != Some(packet.seq)
+                }
+            });
+            if self.failure.is_some() || invalid_sequence {
                 self.failure.get_or_insert(13); // ERROR_INVALID_DATA
                 self.discard(packet, recycle, trace, discarded);
-                return;
+                return false;
             }
             if self.main.len() == QUEUE_LIMIT {
                 self.failure = Some(111); // ERROR_BUFFER_OVERFLOW, never silently evict primary audio.
                 self.discard(packet, recycle, trace, discarded);
-                return;
+                return false;
             }
             self.clock.get_or_insert_with(|| SpatialClock::new(&packet));
             self.first_sequence.get_or_insert(packet.seq);
             self.last_enqueued = Some(packet.seq);
             self.main.push_back(packet);
+            false
         } else {
             if self.consumed[lane].is_some_and(|last| packet.seq <= last)
                 || self.auxiliary[lane]
@@ -251,13 +266,17 @@ impl PrimaryIngress {
                     .any(|queued| queued.seq == packet.seq)
             {
                 self.discard(packet, recycle, trace, discarded);
-                return;
+                return false;
             }
-            if self.auxiliary[lane].len() == QUEUE_LIMIT {
+            let evicted = if self.auxiliary[lane].len() == primary_auxiliary_limit(lane) {
                 let evicted = self.auxiliary[lane].pop_front().unwrap();
                 self.discard(evicted, recycle, trace, discarded);
-            }
+                true
+            } else {
+                false
+            };
             self.auxiliary[lane].push_back(packet);
+            evicted
         }
     }
 
@@ -300,37 +319,43 @@ impl PrimaryIngress {
             if lane == self.lane {
                 continue;
             }
-            let mut best: Option<(usize, u64, u64)> = None;
+            let mut best: Option<(usize, Option<u64>, u64, bool)> = None;
             let mut index = 0;
-            // At most four candidates per auxiliary lane. This is one snapshot
-            // selection, with no retry loop or timer waiting for missing input.
+            // Bounded snapshot selection per auxiliary lane, with no retry loop
+            // or timer waiting for missing input. Untimed PCM bursts drain FIFO.
             while index < self.auxiliary[lane].len() {
                 let packet = &self.auxiliary[lane][index];
                 let auxiliary_slot = self.clock.as_mut().unwrap().slot(packet);
-                if auxiliary_slot.is_none_or(|at| at < oldest)
-                    || self.consumed[lane].is_some_and(|last| packet.seq <= last)
+                let untimed_pcm = lane >= PCM && packet.capture_ns == 0;
+                if self.consumed[lane].is_some_and(|last| packet.seq <= last)
+                    || (!untimed_pcm && auxiliary_slot.is_none_or(|at| at < oldest))
                 {
                     let stale = self.auxiliary[lane].remove(index).unwrap();
                     self.discard(stale, recycle, trace, discarded);
                     continue;
                 }
-                let at = auxiliary_slot.unwrap();
-                if at <= slot
-                    && packet.received <= now
-                    && (at < slot || packet.received <= cutoff)
-                    && best
-                        .is_none_or(|(_, chosen, sequence)| (at, packet.seq) < (chosen, sequence))
+                let eligible = if untimed_pcm {
+                    packet.received <= now && auxiliary_slot.is_none_or(|at| at <= slot)
+                } else {
+                    let at = auxiliary_slot.unwrap();
+                    at <= slot && packet.received <= now && (at < slot || packet.received <= cutoff)
+                };
+                if eligible
+                    && best.is_none_or(|(_, chosen, sequence, _)| {
+                        (auxiliary_slot, packet.seq) < (chosen, sequence)
+                    })
                 {
                     // Consume a still-unplayed previous-period block before a
                     // current block. The current block can then follow once.
-                    best = Some((index, at, packet.seq));
+                    let count_as_same = auxiliary_slot == Some(slot) && packet.received <= cutoff;
+                    best = Some((index, auxiliary_slot, packet.seq, count_as_same));
                 }
                 index += 1;
             }
-            if let Some((index, at, _)) = best {
+            if let Some((index, _, _, count_as_same)) = best {
                 let packet = self.auxiliary[lane].remove(index).unwrap();
                 self.consumed[lane] = Some(packet.seq);
-                if at == slot {
+                if count_as_same {
                     self.same[lane] += 1;
                 } else {
                     self.previous[lane] += 1;
@@ -540,12 +565,28 @@ impl Ingress {
             // before transferring other lanes into their independent FIFOs.
             packets
                 .sort_unstable_by_key(|packet| (packet.lane != lane, packet.seq, packet.received));
-            for packet in packets {
-                if packet.lane == lane && packet.seq < first_sequence.unwrap() {
+            let mut pcm_evicted = false;
+            for mut packet in packets {
+                let packet_lane = packet.lane;
+                if packet_lane == lane && packet.seq < first_sequence.unwrap() {
                     primary.discard(packet, recycle, trace, &mut self.discarded);
                 } else {
-                    primary.enqueue(packet, recycle, trace, &mut self.discarded);
+                    if packet_lane == lane
+                        && primary.last_enqueued.is_some_and(|last| {
+                            packet.seq > last && last.checked_add(1) != Some(packet.seq)
+                        })
+                    {
+                        packet.discontinuity = true;
+                    }
+                    if primary.enqueue(packet, recycle, trace, &mut self.discarded)
+                        && packet_lane == PCM
+                    {
+                        pcm_evicted = true;
+                    }
                 }
+            }
+            if pcm_evicted && let Some(upmix) = &mut self.upmix {
+                upmix.reset();
             }
             self.primary_dropped = primary.dropped;
             self.primary = Some(primary);
@@ -614,9 +655,7 @@ impl Ingress {
             if index == 0
                 && let Some(upmix) = &mut self.upmix
             {
-                upmix.joint.reset();
-                upmix.last = None;
-                upmix.has_surround = false;
+                upmix.reset();
             }
         }
     }
@@ -640,15 +679,24 @@ impl Ingress {
             std::cmp::Ordering::Equal => {}
         }
         if let Some(primary) = &mut self.primary {
-            if packet.lane == PCM {
-                if let Some(upmix) = &mut self.upmix {
-                    upmix.submit(&mut packet);
-                }
-            } else if packet.lane < PCM {
+            let dropped_before = primary.dropped[lane];
+            if lane < PCM {
                 self.spatial_untimed += u64::from(packet.capture_ns == 0);
             }
-            primary.enqueue(packet, recycle, trace, &mut self.discarded);
+            let evicted = primary.enqueue(packet, recycle, trace, &mut self.discarded);
+            let accepted = evicted || primary.dropped[lane] == dropped_before;
             self.primary_dropped = primary.dropped;
+            if lane == PCM
+                && accepted
+                && let Some(upmix) = &mut self.upmix
+            {
+                if evicted {
+                    upmix.reset();
+                }
+                if let Some(queued) = primary.auxiliary[PCM].back_mut() {
+                    upmix.submit(queued);
+                }
+            }
             return;
         }
         let epoch = *self.render_epoch.get_or_insert(packet.received);
@@ -1028,15 +1076,20 @@ struct PcmUpmix {
 }
 
 impl PcmUpmix {
+    fn reset(&mut self) {
+        self.joint.reset();
+        self.last = None;
+        self.has_surround = false;
+    }
+
     fn submit(&mut self, packet: &mut Packet) {
         let Ok(input) = CaptureInput::new(&packet.data, packet.count, 480) else {
             return;
         };
         let Ok(first) = input.property(0) else { return };
-        if self
-            .last
-            .is_some_and(|(seq, id)| seq.checked_add(1) != Some(packet.seq) || id != first.ident)
-        {
+        if self.last.is_some_and(|(seq, id)| {
+            packet.discontinuity || seq.checked_add(1) != Some(packet.seq) || id != first.ident
+        }) {
             self.joint.reset();
             self.has_surround = false;
         }
@@ -1054,7 +1107,8 @@ impl PcmUpmix {
                 2 => front[0] = Some(bytes),
                 4 => front[1] = Some(bytes),
                 // Keep a padded stereo endpoint multichannel once a surround
-                // channel has carried signal, until its generation changes.
+                // channel has carried signal, until its generation changes or
+                // a stream discontinuity occurs.
                 _ if bytes
                     .as_chunks::<4>()
                     .0
@@ -1618,6 +1672,229 @@ mod tests {
         ));
         assert_eq!(ingress.primary_same[0], 1);
         assert_eq!(ingress.primary_dropped[0], 1);
+    }
+
+    #[test]
+    fn primary_discontinuity_rejects_duplicate_and_backward_sequences() {
+        let start = Instant::now();
+        for bad_seq in [10u64, 9u64] {
+            let (recycle, pool) = sync_channel(64);
+            let mut ingress = primary_ingress(0);
+            ingress.enqueue(leased_packet(0, 1, 10, start, 100_000_000), &recycle, None);
+            let mut bad = discontinuous_leased_packet(0, 1, bad_seq, start + PERIOD, 110_000_000);
+            bad.data = vec![1, 2, 3];
+            ingress.enqueue(bad, &recycle, None);
+            assert!(matches!(
+                ingress.poll_at(start + PERIOD, &recycle, None),
+                Poll::Failed(13)
+            ));
+            assert_eq!(ingress.primary_dropped[0], 1);
+            assert_eq!(ingress.discarded, 1);
+            assert!(pool.try_recv().is_ok());
+        }
+    }
+
+    #[test]
+    fn primary_handoff_from_legacy_contiguous_delivers_without_drops() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(packet(0, 10, start, 100_000_000), &recycle, None);
+        ingress.enqueue(packet(0, 11, start + PERIOD, 110_000_000), &recycle, None);
+        ingress.set_primary_lane(Some(0)).unwrap();
+
+        let first = batch(&mut ingress, start + PERIOD, &recycle);
+        assert_eq!(ingress.primary_lane, Some(0));
+        assert_eq!(first[0].as_ref().unwrap().seq, 10);
+        assert!(!first[0].as_ref().unwrap().discontinuity);
+
+        let second = batch(&mut ingress, start + PERIOD, &recycle);
+        assert_eq!(second[0].as_ref().unwrap().seq, 11);
+        assert!(!second[0].as_ref().unwrap().discontinuity);
+
+        assert_eq!(ingress.discarded, 0);
+        assert_eq!(ingress.primary_dropped[0], 0);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+    }
+
+    #[test]
+    fn primary_handoff_from_legacy_reanchors_unflagged_queued_gap() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(packet(0, 10, start, 100_000_000), &recycle, None);
+        ingress.enqueue(packet(1, 10, start, 100_000_000), &recycle, None);
+        ingress.enqueue(
+            packet(0, 12, start + PERIOD * 2, 120_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            packet(1, 12, start + PERIOD * 2, 120_000_000),
+            &recycle,
+            None,
+        );
+        ingress.set_primary_lane(Some(0)).unwrap();
+
+        let first = batch(&mut ingress, start + PERIOD * 2, &recycle);
+        assert_eq!(ingress.primary_lane, Some(0));
+        assert_eq!(first[0].as_ref().unwrap().seq, 10);
+        assert!(!first[0].as_ref().unwrap().discontinuity);
+        assert_eq!(first[1].as_ref().unwrap().seq, 10);
+        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(10));
+        assert_eq!(
+            ingress
+                .primary
+                .as_ref()
+                .unwrap()
+                .clock
+                .as_ref()
+                .unwrap()
+                .capture_origin,
+            Some(100_000_000)
+        );
+
+        let second = batch(&mut ingress, start + PERIOD * 2, &recycle);
+        assert_eq!(second[0].as_ref().unwrap().seq, 12);
+        assert!(second[0].as_ref().unwrap().discontinuity);
+        assert_eq!(second[1].as_ref().unwrap().seq, 12);
+        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(12));
+        assert_eq!(
+            ingress
+                .primary
+                .as_ref()
+                .unwrap()
+                .clock
+                .as_ref()
+                .unwrap()
+                .capture_origin,
+            Some(120_000_000)
+        );
+        assert_eq!(ingress.discarded, 0);
+        assert_eq!(ingress.primary_dropped[0], 0);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+    }
+
+    #[test]
+    fn primary_handoff_from_legacy_after_qpc_slot_collision_reanchors_flagged_gap() {
+        let start = Instant::now();
+        let (recycle, pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(leased_packet(0, 1, 10, start, 100_000_000), &recycle, None);
+        // 4 ms QPC delta rounds into slot 0 and is discarded as a legacy duplicate.
+        let mut colliding = leased_packet(0, 1, 11, start + Duration::from_millis(4), 104_000_000);
+        colliding.data = vec![9, 9];
+        ingress.enqueue(colliding, &recycle, None);
+        assert_eq!(ingress.spatial_duplicates, 1);
+        assert!(pool.try_recv().is_ok());
+
+        ingress.enqueue(
+            discontinuous_leased_packet(0, 1, 12, start + PERIOD * 2, 120_000_000),
+            &recycle,
+            None,
+        );
+        ingress.set_primary_lane(Some(0)).unwrap();
+
+        let first = batch(&mut ingress, start + PERIOD * 2, &recycle);
+        assert_eq!(first[0].as_ref().unwrap().seq, 10);
+        let second = batch(&mut ingress, start + PERIOD * 2, &recycle);
+        assert_eq!(second[0].as_ref().unwrap().seq, 12);
+        assert!(second[0].as_ref().unwrap().discontinuity);
+        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(12));
+        assert_eq!(
+            ingress
+                .primary
+                .as_ref()
+                .unwrap()
+                .clock
+                .as_ref()
+                .unwrap()
+                .capture_origin,
+            Some(120_000_000)
+        );
+        assert_eq!(ingress.primary_dropped[0], 0);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+    }
+
+    #[test]
+    fn primary_handoff_between_primary_lanes_reanchors_auxiliary_gap() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = primary_ingress(0);
+
+        // Establish active playback on primary lane 0 at slot 0.
+        ingress.enqueue(leased_packet(0, 1, 0, start, 100_000_000), &recycle, None);
+        batch(&mut ingress, start, &recycle);
+
+        // Queue non-contiguous future packets on auxiliary lane 1 plus aligned packets on lane 0 & PCM.
+        ingress.enqueue(
+            leased_packet(1, 1, 10, start + PERIOD, 110_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            discontinuous_leased_packet(1, 1, 12, start + PERIOD * 3, 130_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            leased_packet(0, 1, 1, start + PERIOD, 110_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            leased_packet(0, 1, 2, start + PERIOD * 3, 130_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            leased_packet(PCM, 1, 100, start + PERIOD, 110_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            leased_packet(PCM, 1, 101, start + PERIOD * 3, 130_000_000),
+            &recycle,
+            None,
+        );
+
+        ingress.set_primary_lane(Some(1)).unwrap();
+
+        let first = batch(&mut ingress, start + PERIOD * 3, &recycle);
+        assert_eq!(ingress.primary_lane, Some(1));
+        assert_eq!(first[1].as_ref().unwrap().seq, 10);
+        assert_eq!(first[0].as_ref().unwrap().seq, 1);
+        assert_eq!(first[PCM].as_ref().unwrap().seq, 100);
+        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(10));
+
+        let second = batch(&mut ingress, start + PERIOD * 3, &recycle);
+        assert_eq!(second[1].as_ref().unwrap().seq, 12);
+        assert!(second[1].as_ref().unwrap().discontinuity);
+        assert_eq!(second[0].as_ref().unwrap().seq, 2);
+        assert_eq!(second[PCM].as_ref().unwrap().seq, 101);
+        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(12));
+        assert_eq!(
+            ingress
+                .primary
+                .as_ref()
+                .unwrap()
+                .clock
+                .as_ref()
+                .unwrap()
+                .capture_origin,
+            Some(130_000_000)
+        );
+
+        // Next contiguous packet on new primary lane 1 continues cleanly.
+        ingress.enqueue(
+            leased_packet(1, 1, 13, start + PERIOD * 4, 140_000_000),
+            &recycle,
+            None,
+        );
+        let third = batch(&mut ingress, start + PERIOD * 4, &recycle);
+        assert_eq!(third[1].as_ref().unwrap().seq, 13);
+        assert_eq!(ingress.primary_dropped[1], 0);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
     }
 
     #[test]
@@ -2218,6 +2495,183 @@ mod tests {
         assert_eq!(ingress.discarded, 0);
     }
 
+    fn stereo_pcm_packet(seq: u64, received: Instant, capture_ns: u64, ident: u32) -> Packet {
+        let mut data = Vec::with_capacity(2 * (32 + 480 * 4));
+        for typ in [2u32, 4u32] {
+            for word in [ident, 480, typ, 0] {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+            for value in [0.0f32, 0.0, 0.0, 1.0] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for _ in 0..2 {
+            for i in 0..480 {
+                let sample = if i == 0 { 0.25f32 } else { 0.0f32 };
+                data.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        Packet {
+            lane: PCM,
+            seq,
+            count: 2,
+            data,
+            received,
+            capture_ns,
+            source_lease: 0,
+            discontinuity: false,
+            upmix_ticket: None,
+            upmix_eligible: false,
+        }
+    }
+
+    #[test]
+    fn primary_handoff_preserves_12_packet_untimed_pcm_burst() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        for seq in 0..12 {
+            ingress.enqueue(packet(PCM, seq, start, 0), &recycle, None);
+        }
+        ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
+        ingress.set_primary_lane(Some(0)).unwrap();
+
+        let mut delivered = Vec::new();
+        for tick in 0..12u64 {
+            let at = start + PERIOD * tick as u32;
+            if tick > 0 {
+                ingress.enqueue(
+                    packet(0, tick, at, 100_000_000 + tick * 10_000_000),
+                    &recycle,
+                    None,
+                );
+            }
+            let out = batch(&mut ingress, at, &recycle);
+            assert_eq!(out[0].as_ref().unwrap().seq, tick);
+            delivered.push(out[PCM].as_ref().map(|p| p.seq));
+        }
+
+        assert_eq!(ingress.primary_lane, Some(0));
+        assert_eq!(delivered, (0..12).map(Some).collect::<Vec<_>>());
+        assert_eq!(ingress.primary_same[PCM], 1);
+        assert_eq!(ingress.primary_previous[PCM], 11);
+        assert_eq!(ingress.primary_dropped[PCM], 0);
+        assert_eq!(ingress.discarded, 0);
+    }
+
+    #[test]
+    fn primary_steady_state_preserves_12_packet_untimed_pcm_burst() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = primary_ingress(0);
+        ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
+        for seq in 0..12 {
+            ingress.enqueue(packet(PCM, seq, start, 0), &recycle, None);
+        }
+
+        let mut delivered = Vec::new();
+        for tick in 0..12u64 {
+            let at = start + PERIOD * tick as u32;
+            if tick > 0 {
+                ingress.enqueue(
+                    packet(0, tick, at, 100_000_000 + tick * 10_000_000),
+                    &recycle,
+                    None,
+                );
+            }
+            let out = batch(&mut ingress, at, &recycle);
+            delivered.push(out[PCM].as_ref().map(|p| p.seq));
+        }
+
+        assert_eq!(delivered, (0..12).map(Some).collect::<Vec<_>>());
+        assert_eq!(ingress.primary_same[PCM], 1);
+        assert_eq!(ingress.primary_previous[PCM], 11);
+        assert_eq!(ingress.primary_dropped[PCM], 0);
+        assert_eq!(ingress.discarded, 0);
+    }
+
+    #[test]
+    fn primary_preserves_pre_primary_untimed_pcm_burst_when_clock_starts_later() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = primary_ingress(0);
+        for seq in 0..12 {
+            ingress.enqueue(packet(PCM, seq, start, 0), &recycle, None);
+        }
+
+        let primary_start = start + PERIOD * 5;
+        let mut delivered = Vec::new();
+        for tick in 0..12u64 {
+            let at = primary_start + PERIOD * tick as u32;
+            ingress.enqueue(
+                packet(0, tick, at, 200_000_000 + tick * 10_000_000),
+                &recycle,
+                None,
+            );
+            let out = batch(&mut ingress, at, &recycle);
+            delivered.push(out[PCM].as_ref().map(|p| p.seq));
+        }
+
+        assert_eq!(delivered, (0..12).map(Some).collect::<Vec<_>>());
+        assert_eq!(ingress.primary_same[PCM], 0);
+        assert_eq!(ingress.primary_previous[PCM], 12);
+        assert_eq!(ingress.primary_dropped[PCM], 0);
+        assert_eq!(ingress.discarded, 0);
+    }
+
+    #[test]
+    fn primary_pcm_overflow_resets_upmix_before_submitting_incoming_packet() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(Some(Joint::mock_for_test()), false);
+        ingress.primary_lane = Some(0);
+        ingress.primary = Some(PrimaryIngress::new(0));
+
+        for seq in 0..PCM_QUEUE_LIMIT as u64 {
+            ingress.enqueue(stereo_pcm_packet(seq, start, 0, 7), &recycle, None);
+        }
+        assert_eq!(ingress.primary_dropped[PCM], 0);
+        assert_eq!(ingress.upmix.as_ref().unwrap().joint.epoch(), 1);
+        assert_eq!(ingress.upmix.as_ref().unwrap().last, Some((23, 7)));
+
+        // Duplicate rejection at full capacity must not trigger an overflow reset.
+        ingress.enqueue(stereo_pcm_packet(23, start, 0, 7), &recycle, None);
+        assert_eq!(ingress.primary_dropped[PCM], 1);
+        assert_eq!(ingress.upmix.as_ref().unwrap().joint.epoch(), 1);
+
+        // Simulate sticky surround state that must clear when a true overflow occurs.
+        ingress.upmix.as_mut().unwrap().has_surround = true;
+
+        // 25th unique packet evicts seq=0 and resets PcmUpmix/Joint before submitting seq=24.
+        ingress.enqueue(
+            stereo_pcm_packet(PCM_QUEUE_LIMIT as u64, start, 0, 7),
+            &recycle,
+            None,
+        );
+        assert_eq!(ingress.primary_dropped[PCM], 2);
+        assert_eq!(
+            ingress.primary.as_ref().unwrap().auxiliary[PCM].len(),
+            PCM_QUEUE_LIMIT
+        );
+        assert_eq!(
+            ingress.primary.as_ref().unwrap().auxiliary[PCM]
+                .front()
+                .unwrap()
+                .seq,
+            1
+        );
+        let newest = ingress.primary.as_ref().unwrap().auxiliary[PCM]
+            .back()
+            .unwrap();
+        assert_eq!(newest.seq, PCM_QUEUE_LIMIT as u64);
+        assert!(newest.upmix_eligible);
+        assert_eq!(newest.upmix_ticket, Some((2, 2)));
+        let upmix = ingress.upmix.as_ref().unwrap();
+        assert_eq!(upmix.joint.epoch(), 2);
+        assert!(!upmix.has_surround);
+        assert_eq!(upmix.last, Some((PCM_QUEUE_LIMIT as u64, 7)));
+    }
+
     #[test]
     fn a_faster_pcm_source_does_not_push_queued_packets_past_the_render_clock() {
         let start = Instant::now();
@@ -2251,5 +2705,152 @@ mod tests {
             rendered >= 9_940,
             "rendered {rendered}, discarded {dropped}"
         );
+    }
+
+    fn pcm_payload(ident: u32, channels: &[(u32, f32)]) -> Vec<u8> {
+        const FRAMES: usize = 480;
+        let mut data = Vec::with_capacity(channels.len() * (32 + FRAMES * 4));
+        for &(typ, _) in channels {
+            for word in [ident, FRAMES as u32, typ, 0] {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+            for coord in [0.0f32, 0.0, 0.0, 1.0] {
+                data.extend_from_slice(&coord.to_le_bytes());
+            }
+        }
+        for &(_, sample) in channels {
+            let bytes = sample.to_le_bytes();
+            for _ in 0..FRAMES {
+                data.extend_from_slice(&bytes);
+            }
+        }
+        data
+    }
+
+    fn pcm_packet(
+        lease: u64,
+        seq: u64,
+        discontinuity: bool,
+        ident: u32,
+        channels: &[(u32, f32)],
+        received: Instant,
+    ) -> Packet {
+        Packet {
+            lane: PCM,
+            seq,
+            count: channels.len(),
+            data: pcm_payload(ident, channels),
+            received,
+            capture_ns: 0,
+            source_lease: lease,
+            discontinuity,
+            upmix_ticket: None,
+            upmix_eligible: false,
+        }
+    }
+
+    #[test]
+    fn pcm_upmix_resets_joint_epoch_on_contiguous_leased_discontinuity() {
+        let now = Instant::now();
+        let mut upmix = PcmUpmix {
+            joint: Joint::mock_for_test(),
+            last: None,
+            has_surround: false,
+        };
+        let stereo = [(2, 0.25), (4, -0.25)];
+
+        // First packet of a stream must not trigger a redundant reset even if discontinuity is set.
+        let mut first = pcm_packet(1, 10, true, 7, &stereo, now);
+        upmix.submit(&mut first);
+        assert!(first.upmix_eligible);
+        assert_eq!(first.upmix_ticket, Some((1, 1)));
+        assert_eq!(upmix.joint.epoch(), 1);
+
+        let mut second = pcm_packet(1, 11, false, 7, &stereo, now + PERIOD);
+        upmix.submit(&mut second);
+        assert!(second.upmix_eligible);
+        assert_eq!(second.upmix_ticket, Some((1, 1)));
+        assert_eq!(upmix.joint.epoch(), 1);
+
+        // Same-source contiguous sequence with discontinuity must advance Joint epoch once.
+        let mut discontinuous = pcm_packet(1, 12, true, 7, &stereo, now + PERIOD * 2);
+        upmix.submit(&mut discontinuous);
+        assert!(discontinuous.upmix_eligible);
+        assert_eq!(discontinuous.upmix_ticket, Some((2, 2)));
+        assert_eq!(upmix.joint.epoch(), 2);
+
+        let mut steady = pcm_packet(1, 13, false, 7, &stereo, now + PERIOD * 3);
+        upmix.submit(&mut steady);
+        assert!(steady.upmix_eligible);
+        assert_eq!(steady.upmix_ticket, Some((2, 2)));
+        assert_eq!(upmix.joint.epoch(), 2);
+    }
+
+    #[test]
+    fn pcm_upmix_clears_has_surround_on_discontinuity_and_resumes_stereo_upmixing() {
+        let now = Instant::now();
+        let mut upmix = PcmUpmix {
+            joint: Joint::mock_for_test(),
+            last: None,
+            has_surround: false,
+        };
+        let multichannel = [(2, 0.25), (4, -0.25), (8, 0.125)];
+        let padded_stereo = [(2, 0.25), (4, -0.25), (8, -0.0)];
+
+        let mut surround = pcm_packet(1, 0, false, 11, &multichannel, now);
+        upmix.submit(&mut surround);
+        assert!(upmix.has_surround);
+        assert!(!surround.upmix_eligible);
+        assert_eq!(surround.upmix_ticket, None);
+        assert_eq!(upmix.joint.epoch(), 1);
+
+        // Without discontinuity, surround latch persists across silent padded channels.
+        let mut latched = pcm_packet(1, 1, false, 11, &padded_stereo, now + PERIOD);
+        upmix.submit(&mut latched);
+        assert!(upmix.has_surround);
+        assert!(!latched.upmix_eligible);
+        assert_eq!(latched.upmix_ticket, None);
+        assert_eq!(upmix.joint.epoch(), 1);
+
+        // A contiguous discontinuity clears has_surround, advances epoch, and resumes stereo upmix.
+        let mut resumed = pcm_packet(1, 2, true, 11, &padded_stereo, now + PERIOD * 2);
+        upmix.submit(&mut resumed);
+        assert!(!upmix.has_surround);
+        assert!(resumed.upmix_eligible);
+        assert_eq!(resumed.upmix_ticket, Some((2, 2)));
+        assert_eq!(upmix.joint.epoch(), 2);
+    }
+
+    #[test]
+    fn source_lease_replacement_with_discontinuity_resets_pcm_upmix_only_once() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(Some(Joint::mock_for_test()), false);
+        let stereo = [(2, 0.25), (4, -0.25)];
+
+        // Transitioning lease 0 -> 1 runs replace_lane_source (epoch 1 -> 2, last = None);
+        // PcmUpmix::submit must not reset a second time.
+        ingress.enqueue(pcm_packet(1, 0, true, 5, &stereo, start), &recycle, None);
+        assert_eq!(ingress.upmix.as_ref().unwrap().joint.epoch(), 2);
+        assert_eq!(ingress.pcm[0].back().unwrap().1.upmix_ticket, Some((2, 2)));
+
+        // Same-lease contiguous discontinuity resets once inside PcmUpmix::submit (epoch 2 -> 3).
+        ingress.enqueue(
+            pcm_packet(1, 1, true, 5, &stereo, start + PERIOD),
+            &recycle,
+            None,
+        );
+        assert_eq!(ingress.upmix.as_ref().unwrap().joint.epoch(), 3);
+        assert_eq!(ingress.pcm[0].back().unwrap().1.upmix_ticket, Some((3, 3)));
+
+        // Lease replacement 1 -> 2 with discontinuity set resets once in replace_lane_source
+        // (epoch 3 -> 4, last = None), and PcmUpmix::submit must not reset again.
+        ingress.enqueue(
+            pcm_packet(2, 0, true, 5, &stereo, start + PERIOD * 2),
+            &recycle,
+            None,
+        );
+        assert_eq!(ingress.upmix.as_ref().unwrap().joint.epoch(), 4);
+        assert_eq!(ingress.pcm[0].back().unwrap().1.upmix_ticket, Some((4, 4)));
     }
 }

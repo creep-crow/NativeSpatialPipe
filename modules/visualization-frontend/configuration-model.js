@@ -6,6 +6,244 @@ export const deviceChannels=value=>value.outputBackend==='wasapi'?['L','R']:layo
 // Pure form model: preserve existing optional/legacy fields and avoid coercing
 // empty/invalid numeric entries into valid zero values.
 export const channelLabels=['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr'];
+export const EQ_FILTER_TYPES=['PK','LS','HS','LP','HP','NO','AP'];
+export const EQ_MAX_BANDS=16;
+export const DSP_SAMPLE_RATE=48000;
+export function defaultEqConfig(){return {enabled:false,preampDb:0,globalBands:[],channelBands:{}};}
+export function normalizeEqBand(band={}){
+ return {
+  enabled:band.enabled!==false,
+  type:EQ_FILTER_TYPES.includes(band.type)?band.type:'PK',
+  frequencyHz:Number.isFinite(Number(band.frequencyHz))?Number(band.frequencyHz):1000,
+  gainDb:Number.isFinite(Number(band.gainDb))?Number(band.gainDb):0,
+  q:Number.isFinite(Number(band.q))?Number(band.q):1.41
+ };
+}
+export function computeBiquadCoeffs(band,sampleRate=DSP_SAMPLE_RATE){
+ const f0=Math.min(23900,Math.max(10,Number(band?.frequencyHz)||1000));
+ const q=Math.min(30,Math.max(0.1,Number(band?.q)||1.41));
+ const gainDb=Math.min(24,Math.max(-24,Number(band?.gainDb)||0));
+ const omega=(2*Math.PI*f0)/sampleRate;
+ const sinW=Math.sin(omega),cosW=Math.cos(omega);
+ const alpha=sinW/(2*q);
+ const A=10**(gainDb/40);
+ const twoSqrtAAlpha=2*Math.sqrt(A)*alpha;
+ let b0=1,b1=0,b2=0,a0=1,a1=0,a2=0;
+ switch(band?.type){
+  case 'PK':
+   b0=1+alpha*A;b1=-2*cosW;b2=1-alpha*A;a0=1+alpha/A;a1=-2*cosW;a2=1-alpha/A;break;
+  case 'LS':
+   b0=A*((A+1)-(A-1)*cosW+twoSqrtAAlpha);
+   b1=2*A*((A-1)-(A+1)*cosW);
+   b2=A*((A+1)-(A-1)*cosW-twoSqrtAAlpha);
+   a0=(A+1)+(A-1)*cosW+twoSqrtAAlpha;
+   a1=-2*((A-1)+(A+1)*cosW);
+   a2=(A+1)+(A-1)*cosW-twoSqrtAAlpha;break;
+  case 'HS':
+   b0=A*((A+1)+(A-1)*cosW+twoSqrtAAlpha);
+   b1=-2*A*((A-1)+(A+1)*cosW);
+   b2=A*((A+1)+(A-1)*cosW-twoSqrtAAlpha);
+   a0=(A+1)-(A-1)*cosW+twoSqrtAAlpha;
+   a1=2*((A-1)-(A+1)*cosW);
+   a2=(A+1)-(A-1)*cosW-twoSqrtAAlpha;break;
+  case 'LP':
+   b0=(1-cosW)*0.5;b1=1-cosW;b2=(1-cosW)*0.5;a0=1+alpha;a1=-2*cosW;a2=1-alpha;break;
+  case 'HP':
+   b0=(1+cosW)*0.5;b1=-(1+cosW);b2=(1+cosW)*0.5;a0=1+alpha;a1=-2*cosW;a2=1-alpha;break;
+  case 'NO':
+   b0=1;b1=-2*cosW;b2=1;a0=1+alpha;a1=-2*cosW;a2=1-alpha;break;
+  case 'AP':
+   b0=1-alpha;b1=-2*cosW;b2=1+alpha;a0=1+alpha;a1=-2*cosW;a2=1-alpha;break;
+ }
+ const invA0=1/a0;
+ return {b0:b0*invA0,b1:b1*invA0,b2:b2*invA0,a1:a1*invA0,a2:a2*invA0};
+}
+export function evaluateEqMagnitudeDb(bands,freqHz,preampDb=0,sampleRate=DSP_SAMPLE_RATE){
+ const w=(2*Math.PI*freqHz)/sampleRate;
+ const cosW=Math.cos(w),sinW=Math.sin(w),cos2W=Math.cos(2*w),sin2W=Math.sin(2*w);
+ let totalDb=Number.isFinite(Number(preampDb))?Number(preampDb):0;
+ for(const band of bands??[]){
+  if(!band||band.enabled===false)continue;
+  const {b0,b1,b2,a1,a2}=computeBiquadCoeffs(band,sampleRate);
+  const numRe=b0+b1*cosW+b2*cos2W;
+  const numIm=-(b1*sinW+b2*sin2W);
+  const denRe=1+a1*cosW+a2*cos2W;
+  const denIm=-(a1*sinW+a2*sin2W);
+  const numMag=Math.hypot(numRe,numIm);
+  const denMag=Math.hypot(denRe,denIm);
+  totalDb+=20*Math.log10(Math.max(1e-12,numMag/Math.max(1e-12,denMag)));
+ }
+ return totalDb;
+}
+export const EQ_CHANNEL_LABELS=['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr','Lw','Rw','Ltm','Rtm'];
+const EQ_CHANNEL_ALIASES=Object.freeze({
+ l:'L',r:'R',c:'C',lfe:'LFE',sub:'LFE',
+ ls:'Ls',rs:'Rs',sl:'Ls',sr:'Rs',
+ lrs:'Lrs',rrs:'Rrs',rl:'Lrs',rr:'Rrs',
+ ltf:'Ltf',rtf:'Rtf',ltr:'Ltr',rtr:'Rtr',
+ lw:'Lw',rw:'Rw',ltm:'Ltm',rtm:'Rtm'
+});
+const EQ_TYPE_ALIASES={
+ PK:'PK',PEQ:'PK',
+ LS:'LS',LSC:'LS',LSQ:'LS',
+ HS:'HS',HSC:'HS',HSQ:'HS',
+ LP:'LP',LPQ:'LP',
+ HP:'HP',HPQ:'HP',
+ NO:'NO',NOTCH:'NO',
+ AP:'AP',APQ:'AP'
+};
+const STRICT_NUMBER_RE=/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+function parseStrictNumber(token){
+ if(typeof token!=='string'||!STRICT_NUMBER_RE.test(token))return null;
+ const val=Number(token);
+ return Number.isFinite(val)?val:null;
+}
+function parseNumericWithUnit(tokens,index,unit){
+ if(index>=tokens.length)return null;
+ const raw=tokens[index];
+ const lowerUnit=unit.toLowerCase();
+ if(raw.length>unit.length&&raw.toLowerCase().endsWith(lowerUnit)){
+  const val=parseStrictNumber(raw.slice(0,-unit.length));
+  return val===null?null:{value:val,nextIndex:index+1};
+ }
+ const val=parseStrictNumber(raw);
+ if(val===null)return null;
+ if(index+1<tokens.length&&tokens[index+1].toLowerCase()===lowerUnit){
+  return {value:val,nextIndex:index+2};
+ }
+ return {value:val,nextIndex:index+1};
+}
+export function parseEqFilterText(text){
+ const bands=[];
+ const globalBands=[];
+ const channelBands={};
+ const unsupportedDirectives=[];
+ let preampDb=null;
+ let skipped=0;
+ let truncated=0;
+ let hasChannelDirectives=false;
+ let activeScopes=['Global'];
+ const lines=String(text??'').split(/\r?\n/);
+ for(const rawLine of lines){
+  const line=rawLine.trim();
+  if(!line||line.startsWith('#')||line.startsWith('*'))continue;
+  if(/^(?:notes|dated|equalis?er)\s*:/i.test(line))continue;
+  if(/^(?:filter settings file|room eq v\S*|no measurement)$/i.test(line))continue;
+  const channelMatch=line.match(/^Channel\s*:(.*)$/i);
+  if(channelMatch){
+   const rawChannels=channelMatch[1].trim();
+   if(!rawChannels){
+    unsupportedDirectives.push(line);
+    continue;
+   }
+   const tokens=rawChannels.split(/\s+/);
+   const resolved=[];
+   let valid=true;
+   for(const tok of tokens){
+    const key=tok.toLowerCase();
+    if(key==='all'){
+     if(!resolved.includes('Global'))resolved.push('Global');
+     continue;
+    }
+    const mapped=EQ_CHANNEL_ALIASES[key];
+    if(!mapped){valid=false;break;}
+    if(!resolved.includes(mapped))resolved.push(mapped);
+   }
+   if(!valid||resolved.length===0){
+    unsupportedDirectives.push(line);
+    continue;
+   }
+   if(!hasChannelDirectives){
+    hasChannelDirectives=true;
+    if(bands.length>0){
+     globalBands.push(...bands);
+     bands.length=0;
+    }
+   }
+   activeScopes=resolved;
+   continue;
+  }
+  const preampMatch=line.match(/^Preamp\s*:(.*)$/i);
+  if(preampMatch){
+   if(hasChannelDirectives&&(activeScopes.length!==1||activeScopes[0]!=='Global')){
+    unsupportedDirectives.push(line);
+    continue;
+   }
+   const tokens=preampMatch[1].trim().split(/\s+/).filter(Boolean);
+   const parsedPreamp=parseNumericWithUnit(tokens,0,'dB');
+   if(!parsedPreamp||parsedPreamp.nextIndex!==tokens.length||parsedPreamp.value<-24||parsedPreamp.value>24){
+    unsupportedDirectives.push(line);
+    continue;
+   }
+   preampDb=parsedPreamp.value;
+   continue;
+  }
+  if(/^Filter\b/i.test(line)){
+   const filterMatch=line.match(/^Filter(?:\s+\d+)?\s*:\s*(ON|OFF)\s+([A-Za-z0-9]+)(?:\s+(.*))?$/i);
+   if(!filterMatch){skipped++;continue;}
+   const enabled=filterMatch[1].toUpperCase()==='ON';
+   const rawType=filterMatch[2].toUpperCase();
+   if(rawType==='NONE')continue;
+   const type=EQ_TYPE_ALIASES[rawType];
+   if(!type){skipped++;continue;}
+   const rest=(filterMatch[3]??'').trim();
+   if(!rest){skipped++;continue;}
+   const tokens=rest.split(/\s+/);
+   let frequencyHz=null;
+   let gainDb=null;
+   let q=null;
+   let invalid=false;
+   for(let i=0;i<tokens.length;){
+    const key=tokens[i].toLowerCase();
+    if(key==='fc'){
+     if(frequencyHz!==null){invalid=true;break;}
+     const parsed=parseNumericWithUnit(tokens,i+1,'Hz');
+     if(!parsed){invalid=true;break;}
+     frequencyHz=parsed.value;
+     i=parsed.nextIndex;
+    }else if(key==='gain'){
+     if(gainDb!==null){invalid=true;break;}
+     const parsed=parseNumericWithUnit(tokens,i+1,'dB');
+     if(!parsed){invalid=true;break;}
+     gainDb=parsed.value;
+     i=parsed.nextIndex;
+    }else if(key==='q'){
+     if(q!==null){invalid=true;break;}
+     if(i+1>=tokens.length){invalid=true;break;}
+     const parsedQ=parseStrictNumber(tokens[i+1]);
+     if(parsedQ===null){invalid=true;break;}
+     q=parsedQ;
+     i+=2;
+    }else{
+     invalid=true;break;
+    }
+   }
+   const defaultQ=(type==='LS'||type==='HS'||type==='LP'||type==='HP')?0.707:1.41;
+   const finalGain=gainDb===null?0:gainDb;
+   const finalQ=q===null?defaultQ:q;
+   if(invalid||frequencyHz===null||frequencyHz<10||frequencyHz>23900||finalGain<-24||finalGain>24||finalQ<0.1||finalQ>30){
+    skipped++;
+    continue;
+   }
+   const band={enabled,type,frequencyHz,gainDb:finalGain,q:finalQ};
+   if(!hasChannelDirectives){
+    if(bands.length>=EQ_MAX_BANDS){truncated++;continue;}
+    bands.push(band);
+   }else{
+    for(const scope of activeScopes){
+     const target=scope==='Global'?globalBands:(channelBands[scope]??=[]);
+     if(target.length>=EQ_MAX_BANDS){truncated++;continue;}
+     target.push({...band});
+    }
+   }
+   continue;
+  }
+  if(/^[A-Za-z][A-Za-z0-9_-]*\s*:/.test(line)){
+   unsupportedDirectives.push(line);
+  }
+ }
+ return {preampDb,bands,hasChannelDirectives,globalBands,channelBands,skipped,truncated,unsupportedDirectives};
+}
 export const orders={olr:[0,1,2,3,4,5,6,7,8,9,10,11],'dvs-speakers':[0,2,1,5,4,7,6,3,10,8,9,11]};
 export function getPath(object,path){return path.split('.').reduce((value,key)=>value?.[key],object);}
 export function setPath(object,path,value){const keys=path.split('.');let target=object;for(const key of keys.slice(0,-1)){target[key]??={};target=target[key];}target[keys.at(-1)]=value;}
@@ -56,6 +294,19 @@ export function prepare(config,id){
    if(!limiter)continue;
    limiter.enabled??=true;limiter.ceiling??=0.99;limiter.releaseMs??=50;limiter.lookaheadFrames??=48;
   }
+  if(value.outputProcessing.eq&&typeof value.outputProcessing.eq==='object'){
+   const eq=value.outputProcessing.eq;
+   eq.enabled??=false;
+   eq.preampDb??=0;
+   eq.globalBands=Array.isArray(eq.globalBands)?eq.globalBands.map(normalizeEqBand):[];
+   const nextChannelBands={};
+   if(eq.channelBands&&typeof eq.channelBands==='object'){
+    for(const [ch,list] of Object.entries(eq.channelBands)){
+     if(Array.isArray(list))nextChannelBands[ch]=list.map(normalizeEqBand);
+    }
+   }
+   eq.channelBands=nextChannelBands;
+  }
   value.routing??={};value.routing.physicalChannels??=Array.from({length:layoutCount},(_,i)=>i);
   value.sourceStream??=0;value.sampleRate??=48000;value.bufferFrames??=0;value.master??=1;value.clockSync??=true;value.prebufferFrames??=0;value.drainTimeoutMs??=5000;
  }
@@ -77,6 +328,17 @@ export function finish(value,{preserveInactive=false}={}){
  if(!preserveInactive&&value.channelOrder!=='custom'&&value.routing)delete value.routing.sourceChannelIndices;
  if(!preserveInactive&&value.outputBackend!=='wasapi')delete value.preservedOutputLayout;
  if(value.roarCustomLayout?.measurementFile==='')value.roarCustomLayout.measurementFile=null;
+ if(value.outputProcessing?.eq&&typeof value.outputProcessing.eq==='object'){
+  const eq=value.outputProcessing.eq;
+  const cleanedChannels={};
+  if(eq.channelBands&&typeof eq.channelBands==='object'){
+   for(const [ch,list] of Object.entries(eq.channelBands)){
+    if(Array.isArray(list)&&list.length>0)cleanedChannels[ch]=list;
+   }
+  }
+  eq.channelBands=cleanedChannels;
+  eq.globalBands=Array.isArray(eq.globalBands)?eq.globalBands:[];
+ }
  return value;
 }
 
@@ -113,6 +375,7 @@ function stripLiveDspFields(config){
   delete copy.outputProcessing.trim;
   delete copy.outputProcessing.delayFrames;
   delete copy.outputProcessing.limiter;
+  delete copy.outputProcessing.eq;
   if(Object.keys(copy.outputProcessing).length===0)delete copy.outputProcessing;
  }
  if(copy.lsac){

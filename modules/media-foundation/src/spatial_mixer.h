@@ -21,6 +21,7 @@ struct SpatialMixer {
     uint32_t id = 0;
     Pose value{};
     int slot = -1;
+    uint8_t bedLabel = 255;
     bool inUse = false;
     uint64_t lastActiveCycle = 0;
   };
@@ -56,7 +57,8 @@ struct SpatialMixer {
   std::array<uint8_t, maxSignals> knownLabels{};
   std::array<uint32_t, maxSignals> knownIds{};
   uint32_t slotCount = 0, poseCount = 0, channels = 0;
-  uint64_t mappedStart = UINT64_MAX, cycleIndex = 0;
+  uint64_t mappedStart = UINT64_MAX, segmentResetStart = UINT64_MAX,
+           cycleIndex = 0;
   uint64_t mappingChecks = 0, routeBuilds = 0, positionCalculations = 0;
   bool routesValid = false;
   bool pendingSegmentBoundary = false;
@@ -65,6 +67,7 @@ struct SpatialMixer {
   int64_t drcAt = 0;
   uint32_t drcRamp = 0;
   uint64_t drcAppliedStart = UINT64_MAX;
+  uint32_t drcEventCursor = 0;
   static constexpr bool isKnownBedLabel(uint8_t label) {
     return label <= 29 && label != 24;
   }
@@ -295,6 +298,41 @@ struct SpatialMixer {
       if (slots[i].inUse)
         finishPosition(slots[i]);
   }
+  void resetPoses() {
+    for (uint32_t i = 0; i < slotCount; i++) {
+      if (!slots[i].inUse)
+        continue;
+      if (slots[i].positionPending)
+        finishPosition(slots[i]);
+      slots[i].pendingPose = nullptr;
+      slots[i].positionPending = false;
+    }
+    poses.fill(PoseEntry{});
+    poseCount = 0;
+    for (uint32_t ch = 0; ch < maxSignals; ch++)
+      routes[ch].pose = nullptr;
+  }
+  void clearBedPose(uint32_t ch) {
+    if (auto *p = findPose(NSP_BED_EVENT_ID_FLAG | ch)) {
+      for (uint32_t i = 0; i < slotCount; i++)
+        if (slots[i].inUse && slots[i].pendingPose == p) {
+          if (slots[i].positionPending)
+            finishPosition(slots[i]);
+          slots[i].pendingPose = nullptr;
+          slots[i].positionPending = false;
+        }
+      *p = PoseEntry{};
+    }
+  }
+  void bindBedLabels(const std::array<uint8_t, maxSignals> &labels,
+                     uint32_t count) {
+    for (uint32_t ch = 0; ch < count; ch++) {
+      if (labels[ch] == 24)
+        continue;
+      if (auto *p = findPose(NSP_BED_EVENT_ID_FLAG | ch))
+        p->bedLabel = labels[ch];
+    }
+  }
   void resetForDeviceRecovery() {
     slots.fill(Slot{});
     slotCount = 0;
@@ -329,19 +367,66 @@ struct SpatialMixer {
     }
     return true;
   }
-  void applyDrc(uint64_t start, const NspFrameLoudness *loudness) {
+  void resetDrcState(uint64_t at) {
+    drcFromGain = 1.;
+    drcGain = 1.;
+    drcAt = int64_t(at);
+    drcRamp = 0;
+  }
+  void startDrcRamp(int64_t at, float gain, uint32_t ramp) {
+    double current = drcGainAt(at);
+    double target = (gain > 0.f && std::isfinite(gain)) ? double(gain) : 1.;
+    drcFromGain = current;
+    drcGain = target;
+    drcAt = at;
+    drcRamp = ramp;
+  }
+  void applyDrc(uint64_t start, const NspFrameLoudness *loudness,
+                bool newSegment = false) {
     if (!drcEnabled || drcAppliedStart == start)
       return;
-    double current = drcGainAt(int64_t(start));
+    drcAppliedStart = start;
+    drcEventCursor = 0;
+    if (newSegment)
+      resetDrcState(start);
+    if (loudness && (loudness->reserved & NSP_LOUDNESS_FLAG_DRC_HOLD) != 0)
+      return;
     double target = (loudness && loudness->drc_gain > 0.f &&
                      std::isfinite(loudness->drc_gain))
                         ? double(loudness->drc_gain)
                         : 1.;
+    if (target == drcGain)
+      return;
+    double current = drcGainAt(int64_t(start));
     drcFromGain = current;
     drcGain = target;
     drcAt = int64_t(start);
     drcRamp = loudness ? loudness->drc_ramp_duration : 0u;
-    drcAppliedStart = start;
+  }
+  void beginDrcFrame(const NspFrame &f, uint64_t start,
+                     const NspFrameLoudness *loudness,
+                     const NspDrcEvent *drcEvents, uint32_t drcEventCount) {
+    if (!drcEnabled || drcAppliedStart == start)
+      return;
+    bool newSegment = (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0;
+    if (drcEvents && drcEventCount > 0) {
+      drcAppliedStart = start;
+      drcEventCursor = 0;
+      if (newSegment)
+        resetDrcState(start);
+      return;
+    }
+    applyDrc(start, loudness, newSegment);
+  }
+  void applyDrcEvents(const NspDrcEvent *drcEvents, uint32_t drcEventCount,
+                      uint64_t sample) {
+    if (!drcEnabled || !drcEvents)
+      return;
+    while (drcEventCursor < drcEventCount &&
+           drcEvents[drcEventCursor].sample_pos <= sample) {
+      const auto &e = drcEvents[drcEventCursor++];
+      startDrcRamp(int64_t(e.sample_pos), e.gain, e.ramp);
+    }
   }
   static bool hasCompleteLabels(const NspFrame &v) {
     if (!v.labels)
@@ -353,17 +438,23 @@ struct SpatialMixer {
   }
   bool skipFrame(const NspFrame &f, uint64_t start, uint32_t &event,
                  const NspFrameLoudness *loudness = nullptr,
-                 bool alreadyRendered = false) {
+                 bool alreadyRendered = false,
+                 const NspDrcEvent *drcEvents = nullptr,
+                 uint32_t drcEventCount = 0) {
     if (!f.channels || f.channels > maxSignals)
       return false;
     bool unrendered = !alreadyRendered && mappedStart != start;
+    bool newSegment = (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0;
+    bool resetSegmentPoses =
+        unrendered && newSegment && segmentResetStart != start;
     bool nextPendingSegmentBoundary = pendingSegmentBoundary;
-    if (unrendered && (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0)
+    if (unrendered && newSegment)
       nextPendingSegmentBoundary = true;
+    bool completeLabels = hasCompleteLabels(f);
     bool updateLayout = false;
     std::array<uint8_t, maxSignals> nextLabels{};
     std::array<uint32_t, maxSignals> nextIds{};
-    if (hasCompleteLabels(f)) {
+    if (completeLabels) {
       if (f.object_count && !f.objects)
         return false;
       nextIds.fill(UINT32_MAX);
@@ -385,11 +476,39 @@ struct SpatialMixer {
       updateLayout = layoutChanged;
       nextPendingSegmentBoundary = false;
     }
+    if (resetSegmentPoses) {
+      resetPoses();
+      segmentResetStart = start;
+      routesValid = false;
+      mappedStart = UINT64_MAX;
+    } else if (updateLayout) {
+      uint32_t maxCh = std::max(channels, f.channels);
+      for (uint32_t ch = 0; ch < maxCh; ch++) {
+        bool unchangedBed = ch < channels && ch < f.channels &&
+                            knownLabels[ch] != 24 &&
+                            knownLabels[ch] == nextLabels[ch];
+        if (!unchangedBed) {
+          if (auto *p = findPose(NSP_BED_EVENT_ID_FLAG | ch)) {
+            if (pendingSegmentBoundary && ch < f.channels &&
+                nextLabels[ch] != 24 && p->bedLabel == 255) {
+              p->bedLabel = nextLabels[ch];
+            } else {
+              clearBedPose(ch);
+            }
+          }
+        }
+      }
+    }
     if (updateLayout) {
+      uint32_t prevChannels = channels;
       channels = f.channels;
       for (uint32_t ch = 0; ch < channels; ch++) {
         knownLabels[ch] = nextLabels[ch];
         knownIds[ch] = nextIds[ch];
+      }
+      for (uint32_t ch = channels; ch < prevChannels; ch++) {
+        knownLabels[ch] = 0;
+        knownIds[ch] = UINT32_MAX;
       }
       routes.fill(Route{});
       mappedStart = UINT64_MAX;
@@ -397,7 +516,12 @@ struct SpatialMixer {
     }
     if (!apply(f, event, start + f.samples))
       return false;
-    applyDrc(start, loudness);
+    if (completeLabels)
+      bindBedLabels(nextLabels, f.channels);
+    else if (!nextPendingSegmentBoundary && channels == f.channels)
+      bindBedLabels(knownLabels, channels);
+    beginDrcFrame(f, start, loudness, drcEvents, drcEventCount);
+    applyDrcEvents(drcEvents, drcEventCount, start + f.samples);
     pendingSegmentBoundary = nextPendingSegmentBoundary;
     return true;
   }
@@ -420,6 +544,7 @@ struct SpatialMixer {
     const NspFrame *declaration = &f;
     NspFrame lookahead{};
     bool newSegment = (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0;
+    bool resetSegmentPoses = newSegment && segmentResetStart != start;
     bool known = hasCompleteLabels(f);
     if (!known &&
         (newSegment || pendingSegmentBoundary || channels != f.channels)) {
@@ -445,7 +570,7 @@ struct SpatialMixer {
     std::array<uint8_t, maxSignals> nextLabels{};
     std::array<uint32_t, maxSignals> nextIds{};
     nextIds.fill(UINT32_MAX);
-    bool changed = !routesValid || channels != nextChannels;
+    bool changed = !routesValid || channels != nextChannels || resetSegmentPoses;
     if (known) {
       if (declaration->object_count && !declaration->objects)
         return PrepareResult::InvalidMediaType;
@@ -508,13 +633,22 @@ struct SpatialMixer {
         }
         bool isObject = label == 24;
         uint32_t poseId = isObject ? id : (NSP_BED_EVENT_ID_FLAG | ch);
-        PoseEntry *p = findPose(poseId);
-        if (p && p->lastActiveCycle < cycleIndex) {
-          uint32_t idx = uint32_t(p - poses.data());
-          savedPoses[savedPoseCount++] = {idx, *p};
-          p->lastActiveCycle = cycleIndex;
+        PoseEntry *p = nullptr;
+        if (!resetSegmentPoses) {
+          p = findPose(poseId);
+          if (p && !isObject && p->bedLabel != 255 && p->bedLabel != label)
+            p = nullptr;
+          if (p && p->lastActiveCycle < cycleIndex) {
+            uint32_t idx = uint32_t(p - poses.data());
+            savedPoses[savedPoseCount++] = {idx, *p};
+            p->lastActiveCycle = cycleIndex;
+          }
         }
         nextRoutes[ch] = {s, p, windowsPosition(fixed(label)), isObject, 1.f};
+      }
+      if (resetSegmentPoses) {
+        resetPoses();
+        segmentResetStart = start;
       }
       // Pass 2: allocate missing poses now that all existing incoming poses
       // have lastActiveCycle == cycleIndex and cannot be evicted.
@@ -535,9 +669,18 @@ struct SpatialMixer {
             poseCount++;
           poses[idx] = PoseEntry{};
           poses[idx].id = poseId;
+          poses[idx].bedLabel = isObject ? uint8_t(255) : nextLabels[ch];
           poses[idx].inUse = true;
           poses[idx].lastActiveCycle = cycleIndex;
           p = &poses[idx];
+        } else if (!isObject) {
+          uint32_t idx = uint32_t(p - poses.data());
+          savedPoses[savedPoseCount++] = {idx, *p};
+          *p = PoseEntry{};
+          p->id = poseId;
+          p->bedLabel = nextLabels[ch];
+          p->inUse = true;
+          p->lastActiveCycle = cycleIndex;
         }
         nextRoutes[ch].pose = p;
       }
@@ -562,6 +705,7 @@ struct SpatialMixer {
             nextRoutes[ch].scale = 0.5f;
         }
       }
+      uint32_t prevChannels = channels;
       channels = nextChannels;
       for (uint32_t ch = 0; ch < channels; ch++) {
         knownLabels[ch] = nextLabels[ch];
@@ -570,7 +714,21 @@ struct SpatialMixer {
         if (routes[ch].pose) {
           if (routes[ch].dynamicPosition)
             routes[ch].pose->slot = int(routes[ch].slot - slots.data());
+          else
+            routes[ch].pose->bedLabel = knownLabels[ch];
           routes[ch].pose->lastActiveCycle = cycleIndex;
+        }
+      }
+      for (uint32_t ch = channels; ch < prevChannels; ch++) {
+        routes[ch] = Route{};
+        knownLabels[ch] = 0;
+        knownIds[ch] = UINT32_MAX;
+      }
+      if (!resetSegmentPoses) {
+        uint32_t maxCh = std::max(prevChannels, channels);
+        for (uint32_t ch = 0; ch < maxCh; ch++) {
+          if (ch >= channels || knownLabels[ch] == 24)
+            clearBedPose(ch);
         }
       }
       routesValid = true;
@@ -582,17 +740,24 @@ struct SpatialMixer {
   }
   bool render(const NspFrame &f, uint64_t start, uint32_t &event,
               uint32_t sourceOffset, uint32_t count, uint32_t destination,
-              uint64_t &nonzero, const NspFrameLoudness *loudness = nullptr) {
-    applyDrc(start, loudness);
+              uint64_t &nonzero, const NspFrameLoudness *loudness = nullptr,
+              const NspDrcEvent *drcEvents = nullptr,
+              uint32_t drcEventCount = 0) {
+    beginDrcFrame(f, start, loudness, drcEvents, drcEventCount);
     uint32_t done = 0;
     while (done < count) {
       uint64_t at = start + sourceOffset + done;
       if (!apply(f, event, at))
         return false;
+      applyDrcEvents(drcEvents, drcEventCount, at);
       uint32_t span = count - done;
       if (event < f.event_count && f.events[event].sample_pos > at)
         span =
             uint32_t(std::min<uint64_t>(span, f.events[event].sample_pos - at));
+      if (drcEnabled && drcEvents && drcEventCursor < drcEventCount &&
+          drcEvents[drcEventCursor].sample_pos > at)
+        span = uint32_t(
+            std::min<uint64_t>(span, drcEvents[drcEventCursor].sample_pos - at));
       for (uint32_t ch = 0; ch < f.channels; ch++) {
         auto &r = routes[ch];
         auto &s = *r.slot;
