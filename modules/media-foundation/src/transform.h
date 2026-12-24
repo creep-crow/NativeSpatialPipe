@@ -499,8 +499,8 @@ struct TransformBase {
       return;
     HRESULT hr = spatial ? spatial->error.load() : S_OK;
     if (FAILED(hr)) {
-      async->event(MEError, hr);
-      async->errorSent = true;
+      if (SUCCEEDED(async->event(MEError, hr)))
+        async->errorSent = true;
       return;
     }
     if (!async->streaming && !draining)
@@ -525,8 +525,8 @@ struct TransformBase {
       return;
     }
     if (ready < 0) {
-      async->event(MEError, E_FAIL);
-      async->errorSent = true;
+      if (SUCCEEDED(async->event(MEError, E_FAIL)))
+        async->errorSent = true;
       return;
     }
     while (!async->markers.empty()) {
@@ -541,8 +541,8 @@ struct TransformBase {
     }
     if (draining) {
       if (!async->drainSent) {
-        async->event(METransformDrainComplete);
-        async->drainSent = true;
+        if (SUCCEEDED(async->event(METransformDrainComplete)))
+          async->drainSent = true;
       }
       return;
     }
