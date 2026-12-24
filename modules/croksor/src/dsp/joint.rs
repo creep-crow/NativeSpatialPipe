@@ -342,6 +342,41 @@ impl Joint {
 }
 
 #[cfg(test)]
+impl Joint {
+    pub(crate) fn test_stub() -> Self {
+        unsafe extern "C" fn submit(_: *mut c_void, _: *const f32, _: u32, _: u32) -> u64 {
+            1
+        }
+        unsafe extern "C" fn read(_: *mut c_void, _: u64, _: u32, _: *mut f32, _: u32) -> i32 {
+            1
+        }
+        unsafe extern "C" fn stats(_: *mut c_void, _: *mut c_char, _: u32) {}
+        unsafe extern "C" fn close(_: *mut c_void) {}
+        Self {
+            session: Arc::new(Session {
+                backend: "test",
+                libraries: Vec::new(),
+                handle: std::ptr::null_mut(),
+                split: (submit, read),
+                readiness: None,
+                faulted: None,
+                stats,
+                close,
+            }),
+            fallback: None,
+            using_fallback: Arc::new(AtomicBool::new(false)),
+            epoch: 1,
+            input: vec![0.; 480 * 2],
+            output: vec![0.; 480 * 12],
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> u32 {
+        self.epoch
+    }
+}
+
+#[cfg(test)]
 mod runtime_selection_tests {
     use super::*;
     #[test]
