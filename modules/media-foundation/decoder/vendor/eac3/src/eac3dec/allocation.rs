@@ -105,6 +105,70 @@ const INT24_MAX: f32 = ((1 << 23) - 1) as f32;
 const FROM_INT24: f32 = 1.0 / INT24_MAX;
 const FROM_INT32: f32 = 1.0 / i32::MAX as f32;
 
+/// ATSC A/52 §7.3.4 dither peak scale factors: `0.70710678 * 2^(-shift)` for `shift` in `0..32`.
+const DITHER_SCALE: [f32; 32] = {
+    let mut table = [0.0f32; 32];
+    let mut scale = std::f32::consts::FRAC_1_SQRT_2;
+    let mut shift = 0;
+    while shift < 32 {
+        table[shift] = scale;
+        scale *= 0.5;
+        shift += 1;
+    }
+    table
+};
+
+/// Step size scaling an exact 24-bit signed integer (`[-2^23, 2^23 - 1]`) into
+/// `[-0.70710678, +0.70710678) * 2^(-shift)` per ATSC A/52 §7.3.4.
+const DITHER_STEP: [f32; 32] = {
+    let mut table = [0.0f32; 32];
+    let inv_i24 = 1.0 / (1u32 << 23) as f32;
+    let mut shift = 0;
+    while shift < 32 {
+        table[shift] = DITHER_SCALE[shift] * inv_i24;
+        shift += 1;
+    }
+    table
+};
+
+/// Deterministic PRNG for ATSC A/52 §7.3.4 `bap == 0` transform-bin dithering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DitherRng {
+    state: u32,
+}
+
+impl Default for DitherRng {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DitherRng {
+    const SEED: u32 = 0x5A3C_96E1;
+
+    pub(crate) const fn new() -> Self {
+        Self { state: Self::SEED }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.state = Self::SEED;
+    }
+
+    /// Generate one exponent-scaled bipolar uniform dither sample in
+    /// `[-0.70710678, +0.70710678) * 2^(-shift)` per ATSC A/52 §7.3.4
+    /// (peak `1/sqrt(2) * 2^(-shift)`, RMS `1/sqrt(6) * 2^(-shift)`).
+    #[inline(always)]
+    pub(crate) fn next_dither(&mut self, shift: u8) -> f32 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.state = x;
+        let sample = ((x as i32) >> 8) as f32;
+        sample * DITHER_STEP[(shift as usize).min(DITHER_STEP.len() - 1)]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeltaBitAllocationMode {
     Reuse = 0,
@@ -311,6 +375,14 @@ impl AllocationState {
         self.mantissa_counts = None;
         self.forget_plan();
         self.bap_is_clear = true;
+    }
+
+    pub(crate) fn bap(&self) -> &[u8] {
+        &self.bap
+    }
+
+    pub(crate) fn shifts(&self) -> &[u8] {
+        &self.shifts
     }
 
     /// `bap` is about to change: what was sorted out of it no longer holds.
@@ -667,6 +739,7 @@ impl AllocationState {
         start: usize,
         end: usize,
         state: &mut MantissaDecodeState,
+        dither: Option<&mut DitherRng>,
     ) -> Result<(), ParseError> {
         let (Some(baps), Ok(shifts)) = (
             self.bap.get(start..end),
@@ -677,6 +750,11 @@ impl AllocationState {
         };
         if self.bap_is_clear {
             target.fill(0.0);
+            if let Some(rng) = dither {
+                for (slot, &shift) in target[start..end].iter_mut().zip(&shifts[start..end]) {
+                    *slot = rng.next_dither(shift);
+                }
+            }
             return Ok(());
         }
         let phases = state.phases();
@@ -687,7 +765,7 @@ impl AllocationState {
             plan.build(baps, start, end, phases);
         }
         if !plan.fits {
-            return self.decode_mantissas_in_order(reader, target, start, end, state);
+            return self.decode_mantissas_in_order(reader, target, start, end, state, dither);
         }
         let Some(plan) = self.plan.as_deref() else {
             return Ok(());
@@ -714,7 +792,7 @@ impl AllocationState {
         };
 
         target.fill(0.0);
-        plan.decode(data, base, shifts, target, state);
+        plan.decode(data, base, shifts, target, state, dither);
         reader.set_position(after);
         Ok(())
     }
@@ -728,6 +806,7 @@ impl AllocationState {
         start: usize,
         end: usize,
         state: &mut MantissaDecodeState,
+        mut dither: Option<&mut DitherRng>,
     ) -> Result<(), ParseError> {
         let (Some(baps), Some(shifts)) = (self.bap.get(start..end), self.shifts.get(start..end))
         else {
@@ -784,7 +863,13 @@ impl AllocationState {
         // bounds checks.
         for ((slot, &bap), &shift) in target.iter_mut().zip(baps).zip(shifts) {
             let symmetric = match bap {
-                0 => 0,
+                0 => {
+                    *slot = match dither.as_deref_mut() {
+                        Some(rng) => rng.next_dither(shift),
+                        None => 0.0,
+                    };
+                    continue;
+                }
                 1 => {
                     group1 += 1;
                     if group1 & 3 == 3 {
@@ -1230,6 +1315,7 @@ impl MantissaPlan {
         shifts: &[u8; MAX_ALLOCATION_SIZE],
         target: &mut [f32; MAX_ALLOCATION_SIZE],
         state: &mut MantissaDecodeState,
+        dither: Option<&mut DitherRng>,
     ) {
         // The bits of an entry's field, at the top of a word.
         let field = |entry: u32| -> u64 {
@@ -1241,6 +1327,13 @@ impl MantissaPlan {
             word << (offset & 7)
         };
         let list = |class: usize| &self.lists[class * LIST..class * LIST + self.ends[class]];
+
+        if let Some(rng) = dither {
+            for &entry in list(0) {
+                let bin = entry as usize & 0xff;
+                target[bin] = rng.next_dither(shifts[bin]);
+            }
+        }
 
         for &entry in list(ASYMMETRIC) {
             let (bin, bap) = (entry as usize & 0xff, (entry as usize >> 8) & 15);
@@ -1858,6 +1951,7 @@ mod tests {
                     start,
                     end,
                     &mut state,
+                    None,
                 );
                 let Some(expected) = expected else {
                     assert!(decoded.is_err(), "round {round} channel {channel}");
@@ -1889,7 +1983,7 @@ mod tests {
         let mut state = MantissaDecodeState::new_block();
         let mut target = [f32::NAN; MAX_ALLOCATION_SIZE];
         allocation
-            .decode_transform_coeffs(&mut reader, &mut target, 0, 20, &mut state)
+            .decode_transform_coeffs(&mut reader, &mut target, 0, 20, &mut state, None)
             .unwrap();
         assert_eq!(reader.position(), 3 + 20 * BAP_BITS[7]);
 
@@ -1897,10 +1991,252 @@ mod tests {
         let before = reader.position();
         let mut target = [f32::NAN; MAX_ALLOCATION_SIZE];
         allocation
-            .decode_transform_coeffs(&mut reader, &mut target, 0, 20, &mut state)
+            .decode_transform_coeffs(&mut reader, &mut target, 0, 20, &mut state, None)
             .unwrap();
         assert_eq!(reader.position(), before);
         assert!(target.iter().all(|value| value.to_bits() == 0));
+    }
+
+    #[test]
+    fn bap_zero_dither_covers_clear_plan_and_in_order_paths() {
+        let data = [0x5Au8; 512];
+
+        // 1. bap_is_clear fast path: only bins in start..end receive exponent-scaled dither.
+        let mut clear_alloc = AllocationState::new();
+        for bin in 0..MAX_ALLOCATION_SIZE {
+            clear_alloc.shifts[bin] = (bin % 12) as u8;
+        }
+        clear_alloc.clear_bap();
+        let (start, end) = (12, 80);
+
+        let mut reader = BitReader::new(&data);
+        let mut state = MantissaDecodeState::new_block();
+        let mut dithered = [f32::NAN; MAX_ALLOCATION_SIZE];
+        let mut rng = DitherRng::new();
+        clear_alloc
+            .decode_transform_coeffs(
+                &mut reader,
+                &mut dithered,
+                start,
+                end,
+                &mut state,
+                Some(&mut rng),
+            )
+            .unwrap();
+        assert_eq!(reader.position(), 0);
+        assert!(dithered[..start].iter().all(|v| v.to_bits() == 0));
+        assert!(dithered[end..].iter().all(|v| v.to_bits() == 0));
+        let mut pos_count = 0usize;
+        let mut neg_count = 0usize;
+        let mut below_half_scale = 0usize;
+        for bin in start..end {
+            let max_mag = DITHER_SCALE[clear_alloc.shifts[bin] as usize];
+            assert!(
+                dithered[bin].abs() <= max_mag,
+                "bin {bin}: {} exceeds peak bound {max_mag}",
+                dithered[bin]
+            );
+            if dithered[bin].abs() < 0.5 * max_mag {
+                below_half_scale += 1;
+            }
+            if dithered[bin] > 0.0 {
+                pos_count += 1;
+            } else if dithered[bin] < 0.0 {
+                neg_count += 1;
+            }
+        }
+        assert!(pos_count > 0 && neg_count > 0);
+        assert!(
+            below_half_scale > 0,
+            "expected continuous bipolar uniform magnitudes, not constant ±scale"
+        );
+
+        let mut undithered = [f32::NAN; MAX_ALLOCATION_SIZE];
+        clear_alloc
+            .decode_transform_coeffs(&mut reader, &mut undithered, start, end, &mut state, None)
+            .unwrap();
+        assert!(undithered.iter().all(|v| v.to_bits() == 0));
+
+        // 2. MantissaPlan::decode path (end <= 253) vs decode_mantissas_in_order path:
+        // mixed bap == 0 and non-zero bap bins.
+        let mut alloc = AllocationState::new();
+        for bin in 0..MAX_ALLOCATION_SIZE {
+            alloc.bap[bin] = if bin % 3 == 0 { 0 } else { 7 };
+            alloc.shifts[bin] = (bin % 10) as u8;
+        }
+        alloc.forget_plan();
+
+        let (plan_start, plan_end) = (10, 120);
+        let mut r_plan_on = BitReader::new(&data);
+        let mut s_plan_on = MantissaDecodeState::new_block();
+        let mut out_plan_on = [f32::NAN; MAX_ALLOCATION_SIZE];
+        let mut rng_plan = DitherRng::new();
+        alloc
+            .decode_transform_coeffs(
+                &mut r_plan_on,
+                &mut out_plan_on,
+                plan_start,
+                plan_end,
+                &mut s_plan_on,
+                Some(&mut rng_plan),
+            )
+            .unwrap();
+
+        let mut r_plan_off = BitReader::new(&data);
+        let mut s_plan_off = MantissaDecodeState::new_block();
+        let mut out_plan_off = [f32::NAN; MAX_ALLOCATION_SIZE];
+        alloc
+            .decode_transform_coeffs(
+                &mut r_plan_off,
+                &mut out_plan_off,
+                plan_start,
+                plan_end,
+                &mut s_plan_off,
+                None,
+            )
+            .unwrap();
+
+        assert!(out_plan_on[..plan_start].iter().all(|v| v.to_bits() == 0));
+        assert!(out_plan_on[plan_end..].iter().all(|v| v.to_bits() == 0));
+        for bin in plan_start..plan_end {
+            if alloc.bap[bin] == 0 {
+                let max_mag = DITHER_SCALE[alloc.shifts[bin] as usize];
+                assert!(out_plan_on[bin].abs() <= max_mag);
+                assert_eq!(out_plan_off[bin].to_bits(), 0);
+            } else {
+                assert_eq!(out_plan_on[bin].to_bits(), out_plan_off[bin].to_bits());
+            }
+        }
+
+        // Direct in-order decode on the same range must match MantissaPlan bit-for-bit.
+        let mut r_inorder_same = BitReader::new(&data);
+        let mut s_inorder_same = MantissaDecodeState::new_block();
+        let mut out_inorder_same = [f32::NAN; MAX_ALLOCATION_SIZE];
+        let mut rng_inorder_same = DitherRng::new();
+        alloc
+            .decode_mantissas_in_order(
+                &mut r_inorder_same,
+                &mut out_inorder_same,
+                plan_start,
+                plan_end,
+                &mut s_inorder_same,
+                Some(&mut rng_inorder_same),
+            )
+            .unwrap();
+        for bin in 0..MAX_ALLOCATION_SIZE {
+            assert_eq!(
+                out_plan_on[bin].to_bits(),
+                out_inorder_same[bin].to_bits(),
+                "bin {bin}"
+            );
+        }
+
+        // 3. Full 0..256 range forces !plan.fits -> decode_mantissas_in_order through decode_transform_coeffs.
+        let mut r_wide_on = BitReader::new(&data);
+        let mut s_wide_on = MantissaDecodeState::new_block();
+        let mut out_wide_on = [f32::NAN; MAX_ALLOCATION_SIZE];
+        let mut rng_wide = DitherRng::new();
+        alloc
+            .decode_transform_coeffs(
+                &mut r_wide_on,
+                &mut out_wide_on,
+                0,
+                MAX_ALLOCATION_SIZE,
+                &mut s_wide_on,
+                Some(&mut rng_wide),
+            )
+            .unwrap();
+
+        let mut r_wide_off = BitReader::new(&data);
+        let mut s_wide_off = MantissaDecodeState::new_block();
+        let mut out_wide_off = [f32::NAN; MAX_ALLOCATION_SIZE];
+        alloc
+            .decode_transform_coeffs(
+                &mut r_wide_off,
+                &mut out_wide_off,
+                0,
+                MAX_ALLOCATION_SIZE,
+                &mut s_wide_off,
+                None,
+            )
+            .unwrap();
+
+        for bin in 0..MAX_ALLOCATION_SIZE {
+            if alloc.bap[bin] == 0 {
+                let max_mag = DITHER_SCALE[alloc.shifts[bin] as usize];
+                assert!(out_wide_on[bin].abs() <= max_mag);
+                assert_eq!(out_wide_off[bin].to_bits(), 0);
+            } else {
+                assert_eq!(out_wide_on[bin].to_bits(), out_wide_off[bin].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn bap_zero_dither_matches_a52_uniform_peak_and_rms() {
+        // ATSC A/52 §7.3.4 / liba52 0.7.4 / FFmpeg libavcodec reference regression:
+        // With exp = 4 (2^4 = 16) and bap = 0, bipolar uniform dither in
+        // [-1/sqrt(2), +1/sqrt(2)) * 2^-4 has:
+        //   peak * 16 -> 1/sqrt(2) = 0.707107 (liba52 0.7.4 N=2190: 0.706718)
+        //   RMS  * 16 -> 1/sqrt(6) = 0.408248 (liba52 0.7.4 N=2190: 0.411947)
+        const SHIFT: u8 = 4;
+        const EXP_SCALE: f64 = 16.0;
+        const BINS_PER_BLOCK: usize = 146;
+        const BLOCKS: usize = 15; // 2,190 pre-IMDCT coefficients
+        const EXPECTED_PEAK: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        const EXPECTED_RMS: f64 = std::f64::consts::FRAC_1_SQRT_2 / 1.732_050_807_568_877_2;
+
+        let mut alloc = AllocationState::new();
+        alloc.shifts.fill(SHIFT);
+        alloc.clear_bap();
+
+        let data = [0u8; 16];
+        let mut rng = DitherRng::new();
+        let mut peak = 0.0f64;
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut count = 0usize;
+
+        for _ in 0..BLOCKS {
+            let mut reader = BitReader::new(&data);
+            let mut state = MantissaDecodeState::new_block();
+            let mut coeffs = [0.0f32; MAX_ALLOCATION_SIZE];
+            alloc
+                .decode_transform_coeffs(
+                    &mut reader,
+                    &mut coeffs,
+                    0,
+                    BINS_PER_BLOCK,
+                    &mut state,
+                    Some(&mut rng),
+                )
+                .unwrap();
+            for &c in &coeffs[..BINS_PER_BLOCK] {
+                let scaled = (c as f64) * EXP_SCALE;
+                peak = peak.max(scaled.abs());
+                sum += scaled;
+                sum_sq += scaled * scaled;
+                count += 1;
+            }
+        }
+
+        assert_eq!(count, 2_190);
+        let rms = (sum_sq / count as f64).sqrt();
+        let mean = sum / count as f64;
+        let rms_db_error = 20.0 * (rms / EXPECTED_RMS).log10();
+
+        assert!(
+            (EXPECTED_PEAK - 0.01..=EXPECTED_PEAK + 1e-6).contains(&peak),
+            "expected peak * 16 near {EXPECTED_PEAK:.6}, got {peak:.6}"
+        );
+        assert!(
+            rms_db_error.abs() <= 0.5,
+            "expected RMS * 16 near {EXPECTED_RMS:.6}, got {rms:.6} ({rms_db_error:+.3} dB)"
+        );
+        assert!(
+            mean.abs() < 0.05,
+            "expected zero-mean bipolar dither, got mean * 16 = {mean:+.6}"
+        );
     }
 
     /// Each strategy's runs against the running sum they stand for.

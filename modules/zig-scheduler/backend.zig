@@ -699,6 +699,12 @@ pub const Controller = struct {
                 defer previous.deinit();
                 revision = @max(revision, (try u.number(u.field(previous.value, "revision"))) + 1);
             }
+            var eq_channel_slices: [32][]const @import("output_processing.zig").EqBand = undefined;
+            for (0..dsp.channels) |ch| {
+                const ccount = @min(@as(usize, dsp.eq_channel_counts[ch]), @import("output_processing.zig").max_eq_bands);
+                eq_channel_slices[ch] = dsp.eq_channel_bands[ch][0..ccount];
+            }
+            const gcount = @min(@as(usize, dsp.eq_global_count), @import("output_processing.zig").max_eq_bands);
             try u.writeJson(path, .{
                 .revision = revision,
                 .configRevision = config_revision,
@@ -713,6 +719,12 @@ pub const Controller = struct {
                     .lookaheadFrames = dsp.lookahead_frames,
                     .trim = dsp.trim[0..dsp.channels],
                     .delayFrames = dsp.delay_frames[0..dsp.channels],
+                    .eq = .{
+                        .enabled = dsp.eq_enabled,
+                        .preampDb = dsp.eq_preamp_db,
+                        .globalBands = dsp.eq_global_bands[0..gcount],
+                        .channelBands = eq_channel_slices[0..dsp.channels],
+                    },
                 },
             });
             if (self.pending_playback_owner) |*prior_pending| prior_pending.deinit();

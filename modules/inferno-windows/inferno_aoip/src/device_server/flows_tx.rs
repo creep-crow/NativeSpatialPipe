@@ -46,6 +46,7 @@ const BUFFERED_SAMPLES_PER_CHANNEL: usize = 65536;
 pub const SELECT_THRESHOLD: Duration = Duration::from_millis(100);
 pub const PROCESS_EVENTS_INTERVAL: Duration = Duration::from_millis(33);
 pub const MIN_SLEEP: Duration = Duration::from_millis(0); // to save CPU cycles, TODO: make it configurable via some "eco mode" flag
+const PREPARE_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 // it's better to have the clock in the past than in the future - otherwise Dante devices receiving from us go mad and fart
 
@@ -56,7 +57,7 @@ mod native_packet_tests {
   use crate::device_server::AtomicSample;
   struct Source { commits:Arc<AtomicUsize>, ready:bool }
   impl super::super::PacketSource for Source {
-    fn prepare(&mut self,_:usize,ts:u64,frames:usize,mapping:&[Option<usize>],bytes:usize,out:&mut[u8])->Result<bool,String> {
+    fn prepare(&mut self,_:usize,ts:u64,frames:usize,mapping:&[Option<usize>],bytes:usize,out:&mut[u8])->Result<bool,super::super::PacketSourceError> {
       assert_eq!((ts,frames,bytes),(1000,32,3));assert_eq!(mapping,&[Some(0),Some(1)]);
       out.fill(0x33);Ok(self.ready)
     }
@@ -104,11 +105,259 @@ mod native_packet_tests {
     assert_eq!(s.diagnostics.send_errors,1);
   }
   #[test]
+  fn native_prepare_error_keeps_flow_attached_and_recovers_with_rate_limited_logging() {
+    struct FlakySource {
+      fail_remaining: usize,
+      commits: Arc<AtomicUsize>,
+      removes: Arc<AtomicUsize>,
+    }
+    impl super::super::PacketSource for FlakySource {
+      fn prepare(&mut self, _: usize, _: u64, _: usize, _: &[Option<usize>], _: usize, out: &mut [u8]) -> Result<bool, super::super::PacketSourceError> {
+        if self.fail_remaining > 0 {
+          self.fail_remaining -= 1;
+          return Err(super::super::PacketSourceError::Recoverable("transient prepare fault".into()));
+        }
+        out.fill(0x5a);
+        Ok(true)
+      }
+      fn commit(&mut self, _: usize) { self.commits.fetch_add(1, Ordering::Relaxed); }
+      fn remove(&mut self, _: usize) { self.removes.fetch_add(1, Ordering::Relaxed); }
+    }
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(peer.local_addr().unwrap()).unwrap();
+    let (_, commands_receiver) = mpsc::channel(1);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let removes = Arc::new(AtomicUsize::new(0));
+    let mut s = FlowsTransmitterInternal::<OwnedBuffer<AtomicSample>> {
+      commands_receiver,
+      clock_recv,
+      sample_rate: 48000,
+      flows: vec![Some(Flow {
+        socket,
+        channel_indices: vec![Some(0), Some(1)],
+        next_ts: 1000,
+        fpp: 32,
+        bytes_per_sample: 3,
+        expires: None,
+        expired: Arc::new(AtomicBool::new(false)),
+      })],
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(FlakySource {
+        fail_remaining: 3,
+        commits: commits.clone(),
+        removes: removes.clone(),
+      })),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+    let mut rng = SmallRng::seed_from_u64(1);
+    for step in 0..3u64 {
+      let now = 1000 + step * 32;
+      s.transmit(&mut rng, now, false);
+      let flow = s.flows[0].as_ref().unwrap();
+      assert!(!flow.expired.load(Ordering::Acquire), "prepare error must not expire flow");
+      assert_eq!(removes.load(Ordering::Relaxed), 0, "prepare error must not remove flow");
+      assert_eq!(flow.next_ts, now + (32 - (now % 32)));
+    }
+    assert_eq!(s.diagnostics.prepare_errors, 3);
+    assert_eq!(s.diagnostics.suppressed_prepare_errors, 2);
+    assert_eq!(commits.load(Ordering::Relaxed), 0);
+
+    // Once prepare succeeds again, the still-attached flow resumes sending immediately.
+    let next_ts = s.flows[0].as_ref().unwrap().next_ts;
+    s.transmit(&mut rng, next_ts, false);
+    let mut bytes = [0u8; 256];
+    let n = peer.recv(&mut bytes).unwrap();
+    assert_eq!(n, 9 + 32 * 2 * 3);
+    assert!(bytes[9..n].iter().all(|&b| b == 0x5a));
+    assert_eq!(commits.load(Ordering::Relaxed), 1);
+    assert_eq!(removes.load(Ordering::Relaxed), 0);
+  }
+
+  #[test]
+  fn native_invalid_configuration_error_detaches_and_expires_only_offending_flow() {
+    struct RejectFlowZero {
+      commits: Arc<AtomicUsize>,
+      removes: Arc<AtomicUsize>,
+    }
+    impl super::super::PacketSource for RejectFlowZero {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        _: u64,
+        _: usize,
+        _: &[Option<usize>],
+        _: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        if flow == 0 {
+          return Err(super::super::PacketSourceError::InvalidConfiguration(
+            "invalid mapping".into(),
+          ));
+        }
+        out.fill(0x42);
+        Ok(true)
+      }
+      fn commit(&mut self, _: usize) {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+      }
+      fn remove(&mut self, _: usize) {
+        self.removes.fetch_add(1, Ordering::Relaxed);
+      }
+    }
+    let peer0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer0.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+    let sock0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock0.connect(peer0.local_addr().unwrap()).unwrap();
+    let peer1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer1.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+    let sock1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock1.connect(peer1.local_addr().unwrap()).unwrap();
+    let (_, commands_receiver) = mpsc::channel(1);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let removes = Arc::new(AtomicUsize::new(0));
+    let mut s = FlowsTransmitterInternal::<OwnedBuffer<AtomicSample>> {
+      commands_receiver,
+      clock_recv,
+      sample_rate: 48000,
+      flows: vec![
+        Some(Flow {
+          socket: sock0,
+          channel_indices: vec![Some(0), Some(1)],
+          next_ts: 1000,
+          fpp: 32,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+        Some(Flow {
+          socket: sock1,
+          channel_indices: vec![Some(0), Some(1)],
+          next_ts: 1000,
+          fpp: 32,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+      ],
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(RejectFlowZero {
+        commits: commits.clone(),
+        removes: removes.clone(),
+      })),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+    let mut rng = SmallRng::seed_from_u64(1);
+    s.transmit(&mut rng, 1000, false);
+
+    assert!(s.flows[0].as_ref().unwrap().expired.load(Ordering::Acquire));
+    assert!(!s.flows[1].as_ref().unwrap().expired.load(Ordering::Acquire));
+    assert_eq!(removes.load(Ordering::Relaxed), 1);
+    assert!(peer0.recv(&mut [0u8; 256]).is_err());
+    let mut bytes = [0u8; 256];
+    let n = peer1.recv(&mut bytes).unwrap();
+    assert_eq!(n, 9 + 32 * 2 * 3);
+    assert!(bytes[9..n].iter().all(|&b| b == 0x42));
+    assert_eq!(commits.load(Ordering::Relaxed), 1);
+  }
+
+  #[test]
+  fn set_channels_validates_mapping_and_pauses_empty_flow() {
+    struct CountingSource {
+      prepares: Arc<AtomicUsize>,
+      removes: Arc<AtomicUsize>,
+    }
+    impl super::super::PacketSource for CountingSource {
+      fn prepare(
+        &mut self,
+        _: usize,
+        _: u64,
+        _: usize,
+        channels: &[Option<usize>],
+        _: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        assert!(!channels.is_empty(), "empty paused flow must never invoke prepare");
+        self.prepares.fetch_add(1, Ordering::Relaxed);
+        out.fill(0x21);
+        Ok(true)
+      }
+      fn commit(&mut self, _: usize) {}
+      fn remove(&mut self, _: usize) {
+        self.removes.fetch_add(1, Ordering::Relaxed);
+      }
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      let prepares = Arc::new(AtomicUsize::new(0));
+      let removes = Arc::new(AtomicUsize::new(0));
+      let mut harness = LoopbackTransmitterHarness::new(
+        48000,
+        2,
+        Box::new(CountingSource { prepares: prepares.clone(), removes: removes.clone() }),
+      );
+      let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+      peer.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+      let idx = harness
+        .add_unicast_flow(peer.local_addr().unwrap().port(), vec![Some(0), Some(1)], 32)
+        .await
+        .unwrap();
+      let handle = harness.flow_handle(idx).unwrap();
+      harness.set_flow_next_ts(idx, 1000);
+
+      // Out-of-range channel index must be rejected with InvalidInput.
+      let err = harness.set_channels(handle, vec![Some(0), Some(2)]).await.unwrap_err();
+      assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+      // More than MAX_CHANNELS_IN_FLOW must be rejected with InvalidInput.
+      let err = harness
+        .set_channels(handle, vec![Some(0); MAX_CHANNELS_IN_FLOW as usize + 1])
+        .await
+        .unwrap_err();
+      assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+      // Empty mapping is accepted as paused: removes flow from source and skips prepare/send.
+      harness.set_channels(handle, vec![]).await.unwrap();
+      assert_eq!(removes.load(Ordering::Relaxed), 2); // 1 on AddFlow + 1 on SetChannels
+      harness.transmit(1000);
+      assert_eq!(prepares.load(Ordering::Relaxed), 0);
+      assert!(peer.recv(&mut [0u8; 256]).is_err());
+      assert_eq!(harness.flow_expired(idx), Some(false));
+
+      // Restoring a valid mapping resumes transmission cleanly.
+      harness.set_channels(handle, vec![Some(0), Some(1)]).await.unwrap();
+      harness.set_flow_next_ts(idx, 1032);
+      harness.transmit(1032);
+      assert_eq!(prepares.load(Ordering::Relaxed), 1);
+      let mut bytes = [0u8; 256];
+      let n = peer.recv(&mut bytes).unwrap();
+      assert_eq!(n, 9 + 32 * 2 * 3);
+      assert!(bytes[9..n].iter().all(|&b| b == 0x21));
+    });
+  }
+
+  #[test]
   fn native_multiflow_catchup_schedules_in_timestamp_order() {
     use std::sync::Mutex;
     struct TraceSource { events: Arc<Mutex<Vec<(usize, u64)>>> }
     impl super::super::PacketSource for TraceSource {
-      fn prepare(&mut self, flow: usize, ts: u64, _frames: usize, _mapping: &[Option<usize>], _bytes: usize, out: &mut [u8]) -> Result<bool, String> {
+      fn prepare(&mut self, flow: usize, ts: u64, _frames: usize, _mapping: &[Option<usize>], _bytes: usize, out: &mut [u8]) -> Result<bool, super::super::PacketSourceError> {
         self.events.lock().unwrap().push((flow, ts));
         out.fill(0x22);
         Ok(true)
@@ -165,6 +414,109 @@ mod native_packet_tests {
     assert_eq!(*events.lock().unwrap(), vec![(0, 48), (1, 48), (0, 96), (1, 96)]);
     assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 144);
     assert_eq!(s.flows[1].as_ref().unwrap().next_ts, 144);
+  }
+
+  #[test]
+  fn native_multiflow_catchup_skips_paused_flow_and_schedules_healthy_flows_in_timestamp_order() {
+    use std::sync::Mutex;
+    struct TraceSource {
+      events: Arc<Mutex<Vec<(usize, u64)>>>,
+    }
+    impl super::super::PacketSource for TraceSource {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        ts: u64,
+        _frames: usize,
+        mapping: &[Option<usize>],
+        _bytes: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        assert!(!mapping.is_empty(), "paused flow must never be selected or prepared");
+        self.events.lock().unwrap().push((flow, ts));
+        out.fill(0x33);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {}
+      fn remove(&mut self, _flow: usize) {}
+    }
+    let peer0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer0.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+    let sock0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock0.connect(peer0.local_addr().unwrap()).unwrap();
+    let peer1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer1.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let sock1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock1.connect(peer1.local_addr().unwrap()).unwrap();
+    let peer2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer2.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let sock2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock2.connect(peer2.local_addr().unwrap()).unwrap();
+    let (_, commands_receiver) = mpsc::channel(1);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut s = FlowsTransmitterInternal::<OwnedBuffer<AtomicSample>> {
+      commands_receiver,
+      clock_recv,
+      sample_rate: 48000,
+      flows: vec![
+        Some(Flow {
+          socket: sock0,
+          channel_indices: vec![],
+          // Earlier timestamp than both healthy flows; must be filtered out during selection.
+          next_ts: 0,
+          fpp: 48,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+        Some(Flow {
+          socket: sock1,
+          channel_indices: vec![Some(0), Some(1)],
+          next_ts: 48,
+          fpp: 48,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+        Some(Flow {
+          socket: sock2,
+          channel_indices: vec![Some(2), Some(3)],
+          next_ts: 48,
+          fpp: 48,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+      ],
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(TraceSource { events: events.clone() })),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+    let mut rng = SmallRng::seed_from_u64(1);
+    s.transmit(&mut rng, 96, false);
+
+    assert_eq!(*events.lock().unwrap(), vec![(1, 48), (2, 48), (1, 96), (2, 96)]);
+    assert!(!s.flows[0].as_ref().unwrap().expired.load(Ordering::Acquire));
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 144);
+    assert_eq!(s.flows[1].as_ref().unwrap().next_ts, 144);
+    assert_eq!(s.flows[2].as_ref().unwrap().next_ts, 144);
+    assert!(peer0.recv(&mut [0u8; 512]).is_err());
+    for peer in [&peer1, &peer2] {
+      for _ in 0..2 {
+        let mut buf = [0u8; 512];
+        let n = peer.recv(&mut buf).unwrap();
+        assert_eq!(n, 9 + 48 * 2 * 3);
+        assert!(buf[9..n].iter().all(|&b| b == 0x33));
+      }
+    }
   }
 }
 
@@ -265,6 +617,9 @@ struct FlowsTransmitterInternal<P: ProxyToSamplesBuffer> {
 struct TxDiagnostics {
   packets: u64,
   send_errors: u64,
+  prepare_errors: u64,
+  last_prepare_error_log: Option<Instant>,
+  suppressed_prepare_errors: u64,
   keepalives: u64,
   last_send: Option<Instant>,
   max_gap: Duration,
@@ -297,6 +652,10 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         if let Some(source) = self.packet_source.as_mut() { source.remove(flow_index); }
         continue;
       }
+      if flow.channel_indices.is_empty() {
+        flow.bootstrap_next_ts(now);
+        continue;
+      }
       let lag = wrapped_diff(now as Clock, flow.next_ts as Clock);
       if lag > max_lag_samples as ClockDiff {
         error!("tx lag of {} samples detected, or media clock jumped, dropout occurs!", lag);
@@ -314,7 +673,7 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         if flow_index < 32 && (blocked_mask & (1u32 << flow_index)) != 0 {
           continue;
         }
-        if flow.expired.load(Ordering::Relaxed) {
+        if flow.expired.load(Ordering::Relaxed) || flow.channel_indices.is_empty() {
           continue;
         }
         let ts = flow.next_ts as Clock;
@@ -352,8 +711,32 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
             if flow_index < 32 { blocked_mask |= 1u32 << flow_index; }
             continue;
           },
-          Err(error) => {
-            error!("native packet source failed: {error}");
+          Err(super::PacketSourceError::Recoverable(error)) => {
+            self.diagnostics.prepare_errors += 1;
+            let log_now = Instant::now();
+            if self
+              .diagnostics
+              .last_prepare_error_log
+              .is_none_or(|last| log_now.duration_since(last) >= PREPARE_ERROR_LOG_INTERVAL)
+            {
+              let suppressed = std::mem::take(&mut self.diagnostics.suppressed_prepare_errors);
+              if suppressed > 0 {
+                error!("native packet source failed (suppressed {suppressed} similar errors): {error}");
+              } else {
+                error!("native packet source failed: {error}");
+              }
+              self.diagnostics.last_prepare_error_log = Some(log_now);
+            } else {
+              self.diagnostics.suppressed_prepare_errors += 1;
+            }
+            flow.bootstrap_next_ts(now);
+            if flow_index < 32 { blocked_mask |= 1u32 << flow_index; }
+            continue;
+          }
+          Err(super::PacketSourceError::InvalidConfiguration(error)) => {
+            error!(
+              "native packet source rejected invalid flow configuration (flow={flow_index}): {error}"
+            );
             source.remove(flow_index);
             flow.expired.store(true, Ordering::Release);
             if flow_index < 32 { blocked_mask |= 1u32 << flow_index; }
@@ -531,7 +914,7 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         .flows
         .iter()
         .filter_map(|opt| opt.as_ref())
-        .filter(|flow| !flow.expired.load(Ordering::Relaxed))
+        .filter(|flow| !flow.expired.load(Ordering::Relaxed) && !flow.channel_indices.is_empty())
         .map(|&ref flow| flow.next_ts as Clock)
         .min_by(|&a, &b| wrapped_diff(a, b).cmp(&0));
 
@@ -690,6 +1073,9 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         self.flows[index] = None; // TODO is freeing memory in realtime thread safe???
       }
       Command::SetChannels { index, channel_indices } => {
+        let was_empty = self.flows[index]
+          .as_ref()
+          .is_some_and(|f| f.channel_indices.is_empty());
         if self.flows[index].as_ref().is_some_and(|f|
             f.channel_indices != channel_indices || f.expired.load(Ordering::Relaxed)) {
           if let Some(source) = self.packet_source.as_mut() { source.remove(index); }
@@ -704,6 +1090,10 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
             flow.bootstrap_next_ts(now);
           }
           flow.expired.store(false, Ordering::Release);
+        } else if was_empty && !flow.channel_indices.is_empty() {
+          if let Some(now) = now_opt {
+            flow.bootstrap_next_ts(now);
+          }
         }
       }
       Command::NoOp => {}
@@ -716,6 +1106,8 @@ struct FlowData {
   cookie: u16,
   remote: SocketAddr,
   expired: Arc<AtomicBool>,
+  fpp: usize,
+  bytes_per_sample: usize,
 }
 
 #[derive(Debug)]
@@ -930,6 +1322,8 @@ impl FlowsTransmitter {
           remote: dst_addr.clone(),
           // we're adding multicast flow as 'expired' to give it grace period for multicast address collission detection
           expired: Arc::new(AtomicBool::new(is_multicast)),
+          fpp,
+          bytes_per_sample,
         };
 
         let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(self.self_info.ip_address), 0))?;
@@ -1031,13 +1425,25 @@ impl FlowsTransmitter {
     handle: FlowHandle,
     channel_indices: impl IntoIterator<Item = Option<usize>>,
   ) -> Result<usize, std::io::Error> {
-    if let Some((index, _)) = self.get_flow(handle) {
+    if let Some((index, flow)) = self.get_flow(handle) {
       let channel_indices = channel_indices.into_iter().collect_vec();
+      if channel_indices.len() > MAX_CHANNELS_IN_FLOW as usize
+        || 9 + flow.fpp * channel_indices.len() * flow.bytes_per_sample > MTU
+        || channel_indices
+          .iter()
+          .flatten()
+          .any(|&i| i >= self.self_info.tx_channels.len())
+      {
+        return Err(std::io::Error::new(
+          std::io::ErrorKind::InvalidInput,
+          "unsupported packet format or mapping",
+        ));
+      }
       self
         .commands_sender
         .send(Command::SetChannels { index: index as usize, channel_indices: channel_indices.clone() })
         .await
-        .unwrap();
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
 
       self.flows_info[index as usize].as_mut().unwrap().local_channel_indices = channel_indices;
       Ok(index as usize)
@@ -1069,5 +1475,185 @@ impl FlowsTransmitter {
   }
   pub fn get_flows_info(&self) -> &Vec<Option<FlowInfo>> {
     &self.flows_info
+  }
+}
+
+/// Deterministic loopback harness pairing `FlowsTransmitter` and `FlowsTransmitterInternal`
+/// over real loopback UDP sockets for integration testing without wall-clock PTP dependencies.
+#[doc(hidden)]
+pub struct LoopbackTransmitterHarness {
+  transmitter: FlowsTransmitter,
+  internal: FlowsTransmitterInternal<crate::ring_buffer::OwnedBuffer<super::AtomicSample>>,
+  rng: SmallRng,
+}
+
+impl LoopbackTransmitterHarness {
+  pub fn new(sample_rate: u32, channels: usize, packet_source: Box<dyn super::PacketSource>) -> Self {
+    let mut settings_map = BTreeMap::new();
+    settings_map.insert("SAMPLE_RATE".into(), sample_rate.to_string());
+    let mut settings = super::settings::Settings::new(
+      "NSP Loopback Test",
+      "NSPLoop",
+      Some(Ipv4Addr::LOCALHOST),
+      &settings_map,
+    );
+    settings.make_tx_channels(channels);
+    let self_info = Arc::new(settings.self_info);
+    let (tx, rx) = mpsc::channel(64);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let transmitter = FlowsTransmitter {
+      native_packets: true,
+      commands_sender: tx,
+      self_info,
+      flow_seq_id: 0.into(),
+      flows: BTreeMap::new(),
+      ip_port_to_id: BTreeMap::new(),
+      flows_info: (0..MAX_FLOWS).map(|_| None).collect_vec(),
+    };
+    let internal = FlowsTransmitterInternal {
+      commands_receiver: rx,
+      clock_recv,
+      sample_rate,
+      flows: (0..MAX_FLOWS).map(|_| None).collect_vec(),
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(packet_source),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+    Self { transmitter, internal, rng: SmallRng::seed_from_u64(1) }
+  }
+
+  pub async fn add_unicast_flow(
+    &mut self,
+    dst_port: u16,
+    channels: Vec<Option<usize>>,
+    fpp: usize,
+  ) -> Result<usize, std::io::Error> {
+    let (index, _) = self
+      .transmitter
+      .add_flow(
+        FlowInfo {
+          rx_hostname: Some("rx-host".into()),
+          rx_flow_name: Some("unicast".into()),
+          dst_addr: Ipv4Addr::LOCALHOST,
+          dst_port,
+          local_channel_indices: channels,
+        },
+        fpp,
+        3,
+        None,
+        false,
+      )
+      .await?;
+    self.drain_commands();
+    Ok(index)
+  }
+
+  pub async fn add_multicast_flow(
+    &mut self,
+    dst_port: u16,
+    channels: Vec<Option<usize>>,
+    fpp: usize,
+  ) -> Result<usize, std::io::Error> {
+    let (index, _) = self
+      .transmitter
+      .add_flow(
+        FlowInfo {
+          rx_hostname: None,
+          rx_flow_name: None,
+          dst_addr: Ipv4Addr::LOCALHOST,
+          dst_port,
+          local_channel_indices: channels,
+        },
+        fpp,
+        3,
+        None,
+        true,
+      )
+      .await?;
+    self.transmitter.activate_multicast_flow(index as u32);
+    self.drain_commands();
+    Ok(index)
+  }
+
+  pub fn drain_commands(&mut self) {
+    while let Ok(command) = self.internal.commands_receiver.try_recv() {
+      if !self.internal.handle_command(command) {
+        break;
+      }
+    }
+  }
+
+  pub fn flow_handle(&self, flow_index: usize) -> Option<FlowHandle> {
+    let flow = self.transmitter.flows.get(&(flow_index as u32))?;
+    let mut handle = [0u8; 6];
+    handle[0..4].copy_from_slice(&(flow_index as u32).to_be_bytes());
+    handle[4..6].copy_from_slice(&flow.cookie.to_be_bytes());
+    Some(handle)
+  }
+
+  pub async fn set_channels(
+    &mut self,
+    handle: FlowHandle,
+    channels: Vec<Option<usize>>,
+  ) -> Result<usize, std::io::Error> {
+    let index = self.transmitter.set_channels(handle, channels).await?;
+    self.drain_commands();
+    Ok(index)
+  }
+
+  pub fn set_flow_bytes_per_sample(&mut self, flow_index: usize, bytes_per_sample: usize) {
+    if let Some(flow) = self.internal.flows[flow_index].as_mut() {
+      flow.bytes_per_sample = bytes_per_sample;
+    }
+  }
+
+  pub fn set_flow_next_ts(&mut self, flow_index: usize, next_ts: u64) {
+    if let Some(flow) = self.internal.flows[flow_index].as_mut() {
+      flow.next_ts = next_ts;
+    }
+  }
+
+  pub fn transmit(&mut self, now: u64) {
+    self.internal.transmit(&mut self.rng, now, false);
+  }
+
+  pub fn poll_keepalives(&mut self, now: Instant) -> u64 {
+    let mut total = 0;
+    for flow in self.internal.flows.iter_mut().flatten() {
+      total += flow.poll_keepalives(now);
+    }
+    total
+  }
+
+  pub async fn scan_expired(&mut self) {
+    self.transmitter.scan_expired().await;
+    self.drain_commands();
+  }
+
+  pub fn flow_expired(&self, flow_index: usize) -> Option<bool> {
+    self.internal.flows[flow_index].as_ref().map(|f| f.expired.load(Ordering::Acquire))
+  }
+
+  pub fn has_flow(&self, flow_index: usize) -> bool {
+    self.transmitter.flows.contains_key(&(flow_index as u32))
+      && self.transmitter.flows_info[flow_index].is_some()
+      && self.internal.flows[flow_index].is_some()
+  }
+
+  pub fn remove_all_flows(&mut self) {
+    for index in 0..self.internal.flows.len() {
+      if self.internal.flows[index].take().is_some() {
+        if let Some(source) = self.internal.packet_source.as_mut() {
+          source.remove(index);
+        }
+      }
+    }
   }
 }
