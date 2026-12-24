@@ -256,7 +256,10 @@ impl PriorityRoutes {
             if d.capture_qpc_ns < route.last_ns {
                 return Err("Source clock moved backwards".into());
             }
-            if route.last.is_some_and(|last| d.sequence <= last) {
+            if route
+                .last
+                .is_some_and(|last| d.sequence <= last && !route.is_restart(d))
+            {
                 self.live.stale_source_drops.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -1625,7 +1628,7 @@ mod tests {
     }
 
     #[test]
-    fn non_leased_route_guards_sequence_regression_and_preserves_backwards_clock_error() {
+    fn non_leased_route_reanchors_restarts_and_guards_duplicates_and_backwards_clock() {
         let select_packet = |routes: &mut PriorityRoutes, block: u64, seq: u64, time: u64| {
             let wire = format!(
                 r#"{{"block":"0x{block:x}","sequence":{seq},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
@@ -1637,55 +1640,99 @@ mod tests {
             routes.select(&descriptor, &payload, 480)
         };
 
-        let mut routes = PriorityRoutes::new([1; 16], 4, 1_000_000);
+        let mut routes = PriorityRoutes::new([1; 16], 4, 1_000_000_000);
         routes.submit_all = true;
         assert!(!routes.allow_recycling);
 
-        for seq in 0u64..=5 {
+        let step_ns = 10_000_000u64; // 480 frames @ 48 kHz = 10 ms
+        let n = 100u64;
+        let mut accepted = 0usize;
+        for seq in 0..=n {
             assert_eq!(
-                select_packet(&mut routes, 0x100, seq, 100 + seq * 10),
+                select_packet(&mut routes, 0x100, seq, 1_000 + seq * step_ns),
                 Ok(Some((0, true)))
             );
+            accepted += 1;
         }
+        let old_last_ns = 1_000 + n * step_ns;
         assert_eq!(routes.routes[0].lease, 1);
-        assert_eq!(routes.routes[0].last, Some(5));
-        assert_eq!(routes.routes[0].last_ns, 150);
+        assert_eq!(routes.routes[0].last, Some(n));
+        assert_eq!(routes.routes[0].last_ns, old_last_ns);
 
-        // Non-advancing sequences (duplicate, regression, seq 0) with monotonic capture_qpc_ns
-        // are dropped as stale without regressing route.last or triggering discontinuities.
-        assert_eq!(select_packet(&mut routes, 0x100, 5, 160), Ok(None));
-        assert_eq!(select_packet(&mut routes, 0x100, 2, 170), Ok(None));
-        assert_eq!(select_packet(&mut routes, 0x100, 0, 180), Ok(None));
+        // Same-block restart at 1..=100 (lost packet 0) with strictly increasing QPC
+        // must re-anchor immediately with discontinuity rather than dropping until catch-up.
+        let restart_base_ns = old_last_ns + step_ns;
+        for seq in 1..=n {
+            assert_eq!(
+                select_packet(&mut routes, 0x100, seq, restart_base_ns + seq * step_ns),
+                Ok(Some((0, true)))
+            );
+            accepted += 1;
+        }
+        let restarted_last_ns = restart_base_ns + n * step_ns;
+        assert_eq!(accepted, 201);
         assert_eq!(routes.routes[0].lease, 1);
-        assert_eq!(routes.routes[0].last, Some(5));
-        assert_eq!(routes.routes[0].last_ns, 150);
+        assert_eq!(routes.recycled_routes, 0);
+        assert_eq!(routes.routes[0].last, Some(n));
+        assert_eq!(routes.routes[0].last_ns, restarted_last_ns);
+        assert_eq!(routes.live.stale_source_drops.load(Ordering::Acquire), 0);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+
+        // Duplicate sequence (last > 0) and non-increasing timestamp regressions are dropped as stale.
+        assert_eq!(
+            select_packet(&mut routes, 0x100, n, restarted_last_ns + step_ns),
+            Ok(None)
+        );
+        assert_eq!(
+            select_packet(&mut routes, 0x100, 1, restarted_last_ns),
+            Ok(None)
+        );
+        assert_eq!(
+            select_packet(&mut routes, 0x100, 0, restarted_last_ns),
+            Ok(None)
+        );
+        assert_eq!(routes.routes[0].lease, 1);
+        assert_eq!(routes.routes[0].last, Some(n));
+        assert_eq!(routes.routes[0].last_ns, restarted_last_ns);
         assert_eq!(routes.live.stale_source_drops.load(Ordering::Acquire), 3);
-        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 0);
-        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 0);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
 
         // Backwards clock must still fail with Err("Source clock moved backwards") for both
         // advancing and non-advancing sequence numbers.
         assert_eq!(
-            select_packet(&mut routes, 0x100, 6, 149),
+            select_packet(&mut routes, 0x100, n + 1, restarted_last_ns - 1),
             Err("Source clock moved backwards".into())
         );
         assert_eq!(
-            select_packet(&mut routes, 0x100, 3, 149),
+            select_packet(&mut routes, 0x100, 3, restarted_last_ns - 1),
             Err("Source clock moved backwards".into())
         );
-        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 0);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+
+        // Restart at sequence 0 with strictly increasing QPC also re-anchors with discontinuity.
+        let zero_restart_ns = restarted_last_ns + step_ns;
+        assert_eq!(
+            select_packet(&mut routes, 0x100, 0, zero_restart_ns),
+            Ok(Some((0, true)))
+        );
+        assert_eq!(routes.routes[0].last, Some(0));
+        assert_eq!(routes.routes[0].last_ns, zero_restart_ns);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 2);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 2);
 
         // Forward sequence gap still advances route.last and records a discontinuity.
         assert_eq!(
-            select_packet(&mut routes, 0x100, 8, 200),
+            select_packet(&mut routes, 0x100, 3, zero_restart_ns + step_ns),
             Ok(Some((0, true)))
         );
         assert_eq!(routes.routes[0].lease, 1);
-        assert_eq!(routes.routes[0].last, Some(8));
-        assert_eq!(routes.routes[0].last_ns, 200);
+        assert_eq!(routes.routes[0].last, Some(3));
+        assert_eq!(routes.routes[0].last_ns, zero_restart_ns + step_ns);
         assert!(routes.routes[0].discontinuity_pending);
-        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
-        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 3);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 3);
     }
 
     #[test]
@@ -1913,6 +1960,64 @@ mod tests {
             assert_eq!(routes.routes[0].submitted, 4);
             assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
             assert_eq!(*sink.accepted_seqs.lock().unwrap(), vec![0, 2, 5, 6]);
+        }
+
+        // Same-block producer restart with lost packet 0 on Plain and Timed modes
+        // must re-anchor and forward restarted packets with a discontinuity rather than dropping.
+        for mode in [Submission::Plain(stub_plain), Submission::Timed(stub_timed)] {
+            let seqs = [0u64, 1, 2, 3, 1, 2, 3];
+            for (idx, &seq) in seqs.iter().enumerate() {
+                write_slot(&mut ring, idx, seq, 100 + idx as u64 * 10_000_000);
+            }
+            let sink = RecordSink {
+                calls: AtomicU64::new(2), // skip the -2 backpressure drop on call 1
+                accepted_seqs: std::sync::Mutex::new(Vec::new()),
+            };
+            let mut pool = [0usize; 16];
+            pool[0] = std::ptr::from_ref(&sink) as usize;
+            pool[1] = pool[0] + 1;
+            let mut routes = PriorityRoutes::new(pool, 2, 1_000_000_000);
+            routes.submit_all = true;
+            let mut init_stats = Statistics::new();
+            init_stats.routes = Some(routes);
+
+            let map = Arc::new(Mapping {
+                handle: 0,
+                event: 0,
+                view: ring.as_ptr() as usize,
+            });
+            let received = Arc::new(AtomicU64::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let stats = run(
+                Arc::new(AtomicI32::new(-1)),
+                Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+                map,
+                Arc::new(AtomicBool::new(true)),
+                received.clone(),
+                failed.clone(),
+                pool[0],
+                mode,
+                480,
+                1_000_000_000,
+                false,
+                false,
+                init_stats,
+            );
+            assert!(stats.error.is_none(), "unexpected error: {:?}", stats.error);
+            assert!(!failed.load(Ordering::Acquire));
+            assert_eq!(received.load(Ordering::Acquire), 7);
+            assert_eq!(stats.backpressure_drops.load(Ordering::Acquire), 0);
+            let routes = stats.routes.as_ref().unwrap();
+            assert_eq!(routes.routes[0].submitted, 7);
+            assert_eq!(routes.routes[0].lease, 1);
+            assert_eq!(routes.recycled_routes, 0);
+            assert_eq!(routes.live.stale_source_drops.load(Ordering::Acquire), 0);
+            assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+            assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+            assert_eq!(
+                *sink.accepted_seqs.lock().unwrap(),
+                vec![0, 1, 2, 3, 1, 2, 3]
+            );
         }
     }
 
