@@ -13,7 +13,7 @@ use truehd::structs::access_unit::AccessUnit;
 use crate::dolby::{DolbyPipeline, DrcMode};
 use crate::labels::{channel_label_to_r, oamd_speaker_to_label};
 use crate::logging::{bridge_diag_log, bridge_log, drc_diag_log_enabled, panic_message};
-use crate::metadata::{OamdWarnings, build_metadata_frame_from_oamd};
+use crate::metadata::{OamdWarnings, build_metadata_frames_from_oamd};
 use crate::perf::PerfStats;
 use crate::shared::{AfterPush, SharedState};
 
@@ -580,7 +580,7 @@ fn build_thd_frame(
     #[cfg(feature = "bridge-perf")]
     ctx.perf.record_build_pcm(pcm_started.elapsed());
 
-    // Metadata: one RMetadataFrame per parsed OAMD payload.
+    // Metadata: one RMetadataFrame per update block across parsed OAMD payloads.
     #[cfg(feature = "bridge-perf")]
     let metadata_started = Instant::now();
     let mut metadata: RVec<RMetadataFrame> = RVec::new();
@@ -610,7 +610,7 @@ fn build_thd_frame(
         if ctx.spatial_labels.as_ref() != Some(&labels) {
             *ctx.spatial_labels = Some(labels);
         }
-        let meta = build_metadata_frame_from_oamd(
+        let frames = build_metadata_frames_from_oamd(
             oamd,
             evo_base,
             ctx.declared_object_channels,
@@ -620,9 +620,9 @@ fn build_thd_frame(
         );
         #[cfg(feature = "bridge-perf")]
         {
-            metadata_events += meta.events.len();
+            metadata_events += frames.iter().map(|m| m.events.len()).sum::<usize>();
         }
-        metadata.push(meta);
+        metadata.extend(frames);
     }
     #[cfg(feature = "bridge-perf")]
     {
