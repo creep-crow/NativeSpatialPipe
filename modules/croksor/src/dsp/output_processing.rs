@@ -1584,6 +1584,373 @@ mod tests {
         );
         assert_eq!(p.bypass_mix, 0.0);
     }
+
+    fn hot_sine_block(
+        start_frame: usize,
+        frames: usize,
+        channels: usize,
+        freq_hz: f64,
+        amp: f64,
+        phase_rad: f64,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0_f32; frames * channels];
+        for f in 0..frames {
+            let t = (start_frame + f) as f64 / 48_000.0;
+            let s = (amp * (2.0 * std::f64::consts::PI * freq_hz * t + phase_rad).sin()) as f32;
+            for ch in 0..channels {
+                out[f * channels + ch] = s;
+            }
+        }
+        out
+    }
+
+    fn max_abs_d2_ch0(samples: &[f32], channels: usize) -> f64 {
+        let frames = samples.len() / channels;
+        let mut max_d2 = 0.0_f64;
+        for f in 2..frames {
+            let x0 = samples[(f - 2) * channels] as f64;
+            let x1 = samples[(f - 1) * channels] as f64;
+            let x2 = samples[f * channels] as f64;
+            max_d2 = max_d2.max((x2 - 2.0 * x1 + x0).abs());
+        }
+        max_d2
+    }
+
+    #[test]
+    fn live_limiter_enable_primes_state_and_isolates_crossfade_on_hot_1khz_and_750hz() {
+        let amp = 10f64.powf(3.0 / 20.0); // +3 dBFS (~1.412538)
+        let ceiling = 0.99_f64;
+        let channels = 2_usize;
+
+        // 1 kHz peak phase (phase = pi/2 so frame 0 of transition is a peak) and
+        // zero-crossing phase (phase = 0.0 so frame 0 of transition is a zero-crossing).
+        for (label, phase_rad) in [
+            ("1khz_peak", std::f64::consts::FRAC_PI_2),
+            ("1khz_zero", 0.0_f64),
+        ] {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: 0,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 480; // exact 10 cycles of 1 kHz
+            let mut warm = hot_sine_block(0, warm_frames, channels, 1000.0, amp, phase_rad);
+            p.process(&mut warm).unwrap();
+            let pre_last = warm[(warm_frames - 1) * channels] as f64;
+
+            let mut next = cfg;
+            next.limiter = 1;
+            live.publish(next).unwrap();
+
+            let post_frames = 512;
+            let mut post =
+                hot_sine_block(warm_frames, post_frames, channels, 1000.0, amp, phase_rad);
+            p.process(&mut post).unwrap();
+
+            // Check frame-0 step against natural sine step (~0.185 at zero crossing, ~0.012 at peak).
+            let expected_natural_step = (amp
+                * (2.0 * std::f64::consts::PI * 1000.0 * warm_frames as f64 / 48_000.0
+                    + phase_rad)
+                    .sin()
+                - pre_last)
+                .abs();
+            let frame0_step = (post[0] as f64 - pre_last).abs();
+            assert!(
+                (frame0_step - expected_natural_step).abs() < 0.01,
+                "{label}: frame-0 snap too large: step={frame0_step:.6}, natural={expected_natural_step:.6}"
+            );
+
+            // Stitch last 2 warmup frames + post frames to measure curvature across boundary.
+            let mut stitched = Vec::with_capacity((2 + post_frames) * channels);
+            stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+            stitched.extend_from_slice(&post);
+            let d2 = max_abs_d2_ch0(&stitched, channels);
+            assert!(
+                d2 < 0.035,
+                "{label}: excessive curvature across limiter enable (max |d2|={d2:.6})"
+            );
+
+            // Post-crossfade output must strictly obey ceiling.
+            let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                post_xfade_peak <= ceiling + 1e-4,
+                "{label}: post-crossfade peak {post_xfade_peak:.6} exceeded ceiling {ceiling}"
+            );
+            assert_eq!(p.lookahead_xfade_left, 0);
+        }
+
+        // 750 Hz quadrature sine: period = 64 frames, lookahead = 48 frames (270 deg quadrature).
+        {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: 0,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 512; // exact 8 cycles of 750 Hz
+            let mut warm = hot_sine_block(0, warm_frames, channels, 750.0, amp, 0.0);
+            p.process(&mut warm).unwrap();
+
+            let mut next = cfg;
+            next.limiter = 1;
+            live.publish(next).unwrap();
+
+            let post_frames = 512;
+            let mut post = hot_sine_block(warm_frames, post_frames, channels, 750.0, amp, 0.0);
+            p.process(&mut post).unwrap();
+
+            let mut stitched = Vec::with_capacity((2 + post_frames) * channels);
+            stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+            stitched.extend_from_slice(&post);
+            let d2 = max_abs_d2_ch0(&stitched, channels);
+            assert!(
+                d2 < 0.025,
+                "750hz_quadrature: excessive curvature across limiter enable (max |d2|={d2:.6})"
+            );
+
+            let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                post_xfade_peak <= ceiling + 1e-4,
+                "750hz_quadrature: post-crossfade peak {post_xfade_peak:.6} exceeded ceiling {ceiling}"
+            );
+        }
+
+        // Zero-lookahead limiter: 0 -> 1 must still crossfade smoothly over XFADE_FRAMES.
+        {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: 0,
+                ceiling,
+                lookahead_frames: 0,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 480;
+            let mut warm = hot_sine_block(
+                0,
+                warm_frames,
+                channels,
+                1000.0,
+                amp,
+                std::f64::consts::FRAC_PI_2,
+            );
+            p.process(&mut warm).unwrap();
+            let pre_last = warm[(warm_frames - 1) * channels] as f64;
+
+            let mut next = cfg;
+            next.limiter = 1;
+            live.publish(next).unwrap();
+
+            let post_frames = 512;
+            let mut post = hot_sine_block(
+                warm_frames,
+                post_frames,
+                channels,
+                1000.0,
+                amp,
+                std::f64::consts::FRAC_PI_2,
+            );
+            p.process(&mut post).unwrap();
+
+            let frame0_step = (post[0] as f64 - pre_last).abs();
+            assert!(
+                frame0_step < 0.025,
+                "lookahead0_enable: frame-0 snap too large: {frame0_step:.6}"
+            );
+            let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                post_xfade_peak <= ceiling + 1e-4,
+                "lookahead0_enable: post-crossfade peak {post_xfade_peak:.6} exceeded ceiling {ceiling}"
+            );
+            assert_eq!(p.lookahead_xfade_left, 0);
+        }
+    }
+
+    #[test]
+    fn live_bypass_exit_and_mid_crossfade_toggle_stay_smooth_and_ceiling_compliant_on_hot_1khz() {
+        let amp = 10f64.powf(3.0 / 20.0); // +3 dBFS
+        let ceiling = 0.99_f64;
+        let channels = 2_usize;
+
+        // Full bypass: 1 -> 0 on +3 dBFS 1 kHz (peak and zero-crossing phases).
+        for (label, phase_rad) in [
+            ("bypass_exit_peak", std::f64::consts::FRAC_PI_2),
+            ("bypass_exit_zero", 0.0_f64),
+        ] {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 1,
+                master: 1.0,
+                limiter: 1,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 480;
+            let mut warm = hot_sine_block(0, warm_frames, channels, 1000.0, amp, phase_rad);
+            let expected_dry = warm.clone();
+            p.process(&mut warm).unwrap();
+            assert_eq!(
+                warm, expected_dry,
+                "{label}: full bypass must stay bit-exact"
+            );
+            let pre_last = warm[(warm_frames - 1) * channels] as f64;
+
+            let mut active = cfg;
+            active.bypass = 0;
+            live.publish(active).unwrap();
+
+            let post_frames = 512;
+            let mut post =
+                hot_sine_block(warm_frames, post_frames, channels, 1000.0, amp, phase_rad);
+            p.process(&mut post).unwrap();
+
+            let expected_natural_step = (amp
+                * (2.0 * std::f64::consts::PI * 1000.0 * warm_frames as f64 / 48_000.0
+                    + phase_rad)
+                    .sin()
+                - pre_last)
+                .abs();
+            let frame0_step = (post[0] as f64 - pre_last).abs();
+            assert!(
+                (frame0_step - expected_natural_step).abs() < 0.01,
+                "{label}: frame-0 snap too large: step={frame0_step:.6}, natural={expected_natural_step:.6}"
+            );
+
+            let mut stitched = Vec::with_capacity((2 + post_frames) * channels);
+            stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+            stitched.extend_from_slice(&post);
+            let d2 = max_abs_d2_ch0(&stitched, channels);
+            assert!(
+                d2 < 0.035,
+                "{label}: excessive curvature across full bypass exit (max |d2|={d2:.6})"
+            );
+
+            let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                post_xfade_peak <= ceiling + 1e-4,
+                "{label}: post-crossfade peak {post_xfade_peak:.6} exceeded ceiling {ceiling}"
+            );
+            assert_eq!(p.bypass_mix, 0.0);
+        }
+
+        // Mid-crossfade bypass: 0 -> 1 -> 0 toggle on +3 dBFS 1 kHz.
+        {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: 1,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 480;
+            let mut warm = hot_sine_block(
+                0,
+                warm_frames,
+                channels,
+                1000.0,
+                amp,
+                std::f64::consts::FRAC_PI_2,
+            );
+            p.process(&mut warm).unwrap();
+
+            // Enter bypass for half of XFADE_FRAMES (128 frames), then toggle back to active.
+            let mut bypassed = cfg;
+            bypassed.bypass = 1;
+            live.publish(bypassed).unwrap();
+
+            let half_xfade = (XFADE_FRAMES / 2) as usize;
+            let mut mid = hot_sine_block(
+                warm_frames,
+                half_xfade,
+                channels,
+                1000.0,
+                amp,
+                std::f64::consts::FRAC_PI_2,
+            );
+            p.process(&mut mid).unwrap();
+            assert!(
+                p.bypass_mix > 0.0 && p.bypass_mix < 1.0,
+                "expected mid-crossfade bypass_mix, got {}",
+                p.bypass_mix
+            );
+
+            live.publish(cfg).unwrap();
+            let recover_frames = 512;
+            let mut recover = hot_sine_block(
+                warm_frames + half_xfade,
+                recover_frames,
+                channels,
+                1000.0,
+                amp,
+                std::f64::consts::FRAC_PI_2,
+            );
+            p.process(&mut recover).unwrap();
+
+            let mut stitched = Vec::with_capacity((2 + half_xfade + recover_frames) * channels);
+            stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+            stitched.extend_from_slice(&mid);
+            stitched.extend_from_slice(&recover);
+            let d2 = max_abs_d2_ch0(&stitched, channels);
+            assert!(
+                d2 < 0.035,
+                "mid_crossfade_bypass_toggle: excessive curvature (max |d2|={d2:.6})"
+            );
+
+            let settled_peak = recover[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                settled_peak <= ceiling + 1e-4,
+                "mid_crossfade_bypass_toggle: settled peak {settled_peak:.6} exceeded ceiling {ceiling}"
+            );
+            assert_eq!(p.bypass_mix, 0.0);
+            assert_eq!(p.lookahead_xfade_left, 0);
+        }
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -1882,6 +2249,7 @@ pub struct Processor {
     delay_xfade_left: u32,
     delay_valid_frames: u64,
     prev_lookahead: u32,
+    prev_limiter_active: bool,
     lookahead_xfade_left: u32,
     pending_valid_frames: u64,
     serial_pending_valid_frames: u64,
@@ -1940,6 +2308,7 @@ impl Processor {
             delay_xfade_left: 0,
             delay_valid_frames: 0,
             prev_lookahead: derived.lookahead,
+            prev_limiter_active: derived.limiter_active,
             lookahead_xfade_left: 0,
             pending_valid_frames: 0,
             serial_pending_valid_frames: 0,
@@ -2063,7 +2432,13 @@ impl Processor {
         self.apply_live_config(next);
     }
 
-    fn reset_limiter_state(&mut self, smooth_len: usize, preserve_release_gain: bool) {
+    fn prime_limiter_state_from_pending(
+        &mut self,
+        derived: DerivedOutputParams,
+        ceiling: f64,
+        holding_full_bypass: bool,
+        preserve_release_gain: bool,
+    ) {
         self.peak_head = 0;
         self.peak_count = 0;
         self.tp_history.fill(0.0);
@@ -2074,9 +2449,102 @@ impl Processor {
             self.envelope = 1.0;
             1.0
         };
+        let smooth_len = derived.smooth_len;
         self.smooth_buf[..smooth_len].fill(smooth_seed);
         self.smooth_pos = 0;
         self.smooth_sum = smooth_seed * smooth_len as f64;
+        self.envelope = if smooth_len == 0 {
+            self.release_gain.clamp(0.0, 1.0)
+        } else {
+            smooth_seed
+        };
+
+        if !derived.limiter_active || derived.lookahead == 0 {
+            return;
+        }
+        let channels = self.channels();
+        if self.pending.is_empty() || self.peaks.is_empty() {
+            return;
+        }
+        let pending_len = self.pending.len() / channels;
+        if pending_len == 0 {
+            return;
+        }
+        let valid_frames = if holding_full_bypass {
+            self.serial_pending_valid_frames
+        } else {
+            self.pending_valid_frames
+        };
+        let max_avail = (valid_frames.min(self.frame) as usize).min(pending_len);
+        if max_avail == 0 {
+            return;
+        }
+        let tp_warm = if derived.use_true_peak {
+            TRUE_PEAK_TAPS_PER_PHASE
+        } else {
+            0
+        };
+        let replay_frames =
+            max_avail.min(derived.peak_window as usize + smooth_len.max(1) + tp_warm);
+        let start_frame = self.frame - replay_frames as u64;
+        for f in start_frame..self.frame {
+            let read = (f % pending_len as u64) as usize * channels;
+            let peak = if derived.use_true_peak {
+                let mut tp = 0.0_f64;
+                for ch in 0..channels {
+                    let sample = self.pending[read + ch] as f64;
+                    let base = ch * TRUE_PEAK_TAPS_PER_PHASE;
+                    let hist = &mut self.tp_history[base..base + TRUE_PEAK_TAPS_PER_PHASE];
+                    tp = tp.max(true_peak_4x_sample(hist, sample));
+                }
+                tp
+            } else {
+                self.pending[read..read + channels]
+                    .iter()
+                    .map(|&x| (x as f64).abs())
+                    .fold(0.0_f64, f64::max)
+            };
+            let oldest = f.saturating_sub(derived.peak_window as u64);
+            while self.peak_count > 0 && self.peaks[self.peak_head].index < oldest {
+                self.peak_head = (self.peak_head + 1) % self.peaks.len();
+                self.peak_count -= 1;
+            }
+            while self.peak_count > 0 {
+                let back = (self.peak_head + self.peak_count - 1) % self.peaks.len();
+                if self.peaks[back].value > peak {
+                    break;
+                }
+                self.peak_count -= 1;
+            }
+            let next = (self.peak_head + self.peak_count) % self.peaks.len();
+            self.peaks[next] = Peak {
+                index: f,
+                value: peak,
+            };
+            self.peak_count += 1;
+            let maximum = self.peaks[self.peak_head].value;
+            let target = if maximum > ceiling {
+                ceiling / maximum
+            } else {
+                1.0
+            };
+            self.release_gain =
+                target.min(derived.release * self.release_gain + (1.0 - derived.release));
+            if smooth_len > 0 {
+                let old = self.smooth_buf[self.smooth_pos];
+                self.smooth_buf[self.smooth_pos] = self.release_gain;
+                self.smooth_pos += 1;
+                if self.smooth_pos == smooth_len {
+                    self.smooth_pos = 0;
+                    self.smooth_sum = self.smooth_buf[..smooth_len].iter().sum();
+                } else {
+                    self.smooth_sum += self.release_gain - old;
+                }
+                self.envelope = (self.smooth_sum / smooth_len as f64).clamp(0.0, 1.0);
+            } else {
+                self.envelope = self.release_gain;
+            }
+        }
     }
 
     fn apply_live_config(&mut self, mut next: Config) {
@@ -2100,6 +2568,7 @@ impl Processor {
         let now_bypassed = next.bypass != 0;
         let was_limiter_active = self.config.limiter != 0 && !was_bypassed;
         let holding_full_bypass = self.bypass_mix == 1.0;
+        let wet_limiter_was_running = self.config.limiter != 0 && !holding_full_bypass;
         let derived = DerivedOutputParams::from_config(
             &next,
             Some(LiveBufferLimits {
@@ -2110,10 +2579,6 @@ impl Processor {
         );
         if was_bypassed != now_bypassed {
             self.target_bypass_mix = if now_bypassed { 1.0 } else { 0.0 };
-            if was_bypassed && !now_bypassed {
-                // Entering active DSP from bypass: preserve warm ring history, reset limiter state.
-                self.reset_limiter_state(derived.smooth_len, false);
-            }
         }
 
         if next.master != self.current_master {
@@ -2175,6 +2640,7 @@ impl Processor {
 
         if derived.lookahead != self.lookahead
             || next.limiter != self.config.limiter
+            || derived.limiter_active != was_limiter_active
             || derived.use_true_peak != self.use_true_peak
             || derived.peak_window != self.peak_window
             || derived.smooth_len != self.smooth_len
@@ -2183,18 +2649,22 @@ impl Processor {
                 // Exiting full bypass: bypass_mix holds dry until delay and pending are primed,
                 // then crossfades directly to the primed wet tap without a redundant lookahead xfade.
                 self.prev_lookahead = derived.lookahead;
+                self.prev_limiter_active = derived.limiter_active;
                 self.lookahead_xfade_left = 0;
             } else {
                 let still_deferring_la = self.lookahead_xfade_left == XFADE_FRAMES
                     && self.pending_valid_frames < self.lookahead as u64;
                 if !still_deferring_la {
                     self.prev_lookahead = self.lookahead;
+                    self.prev_limiter_active = wet_limiter_was_running;
                 }
                 self.lookahead_xfade_left = XFADE_FRAMES;
             }
-            self.reset_limiter_state(
-                derived.smooth_len,
-                derived.limiter_active && was_limiter_active,
+            self.prime_limiter_state_from_pending(
+                derived,
+                next.ceiling,
+                holding_full_bypass,
+                wet_limiter_was_running && next.limiter != 0,
             );
         }
 
@@ -2687,33 +3157,43 @@ impl Processor {
                         if la_xfade_active {
                             defer_la_xfade = true;
                             if self.prev_lookahead == 0 {
-                                let tap_peak = aligned[..channels]
-                                    .iter()
-                                    .map(|x| (*x as f64).abs())
-                                    .fold(0f64, f64::max);
-                                let tap_env = self
-                                    .envelope
-                                    .min(self.config.ceiling / tap_peak.max(self.config.ceiling));
-                                for ch in 0..channels {
-                                    output[ch] = (aligned[ch] as f64 * tap_env) as f32;
+                                if self.prev_limiter_active {
+                                    let tap_peak = aligned[..channels]
+                                        .iter()
+                                        .map(|x| (*x as f64).abs())
+                                        .fold(0f64, f64::max);
+                                    let tap_env = self.envelope.min(
+                                        self.config.ceiling / tap_peak.max(self.config.ceiling),
+                                    );
+                                    for ch in 0..channels {
+                                        output[ch] = (aligned[ch] as f64 * tap_env) as f32;
+                                    }
+                                } else {
+                                    output.copy_from_slice(&aligned[..channels]);
                                 }
                             } else if self.pending_valid_frames >= self.prev_lookahead as u64 {
                                 let old_read = ((self.frame - self.prev_lookahead as u64)
                                     % pending_len as u64)
                                     as usize
                                     * channels;
-                                let tap_peak = self.pending[old_read..old_read + channels]
-                                    .iter()
-                                    .map(|x| (*x as f64).abs())
-                                    .fold(0f64, f64::max);
-                                let tap_env = self
-                                    .envelope
-                                    .min(self.config.ceiling / tap_peak.max(self.config.ceiling));
-                                for (out, &prev_sample) in output
-                                    .iter_mut()
-                                    .zip(&self.pending[old_read..old_read + channels])
-                                {
-                                    *out = (prev_sample as f64 * tap_env) as f32;
+                                if self.prev_limiter_active {
+                                    let tap_peak = self.pending[old_read..old_read + channels]
+                                        .iter()
+                                        .map(|x| (*x as f64).abs())
+                                        .fold(0f64, f64::max);
+                                    let tap_env = self.envelope.min(
+                                        self.config.ceiling / tap_peak.max(self.config.ceiling),
+                                    );
+                                    for (out, &prev_sample) in output
+                                        .iter_mut()
+                                        .zip(&self.pending[old_read..old_read + channels])
+                                    {
+                                        *out = (prev_sample as f64 * tap_env) as f32;
+                                    }
+                                } else {
+                                    output.copy_from_slice(
+                                        &self.pending[old_read..old_read + channels],
+                                    );
                                 }
                             } else {
                                 output.fill(0.);
@@ -2732,6 +3212,11 @@ impl Processor {
                         self.envelope = self
                             .envelope
                             .min(self.config.ceiling / delayed_peak.max(self.config.ceiling));
+                        let old_gain = if self.prev_limiter_active {
+                            self.envelope
+                        } else {
+                            1.0
+                        };
                         for (ch, (out, &pending_sample)) in output
                             .iter_mut()
                             .zip(&self.pending[read..read + channels])
@@ -2740,13 +3225,13 @@ impl Processor {
                             let new_s = pending_sample as f64 * self.envelope;
                             if la_xfade_active {
                                 let old_s = if self.prev_lookahead == 0 {
-                                    aligned[ch] as f64 * self.envelope
+                                    aligned[ch] as f64 * old_gain
                                 } else if self.pending_valid_frames >= self.prev_lookahead as u64 {
                                     let old_read = ((self.frame - self.prev_lookahead as u64)
                                         % pending_len as u64)
                                         as usize
                                         * channels;
-                                    self.pending[old_read + ch] as f64 * self.envelope
+                                    self.pending[old_read + ch] as f64 * old_gain
                                 } else {
                                     0.0
                                 };
@@ -2757,15 +3242,24 @@ impl Processor {
                         }
                     }
                 } else {
+                    let old_gain = if self.prev_limiter_active {
+                        self.envelope
+                    } else {
+                        1.0
+                    };
                     for ch in 0..channels {
                         let new_s = aligned[ch] as f64 * self.envelope;
-                        if la_xfade_active && use_pending_ring && self.prev_lookahead > 0 {
-                            let old_s = if self.pending_valid_frames >= self.prev_lookahead as u64 {
+                        if la_xfade_active {
+                            let old_s = if self.prev_lookahead == 0 {
+                                aligned[ch] as f64 * old_gain
+                            } else if use_pending_ring
+                                && self.pending_valid_frames >= self.prev_lookahead as u64
+                            {
                                 let old_read = ((self.frame - self.prev_lookahead as u64)
                                     % pending_len as u64)
                                     as usize
                                     * channels;
-                                self.pending[old_read + ch] as f64 * self.envelope
+                                self.pending[old_read + ch] as f64 * old_gain
                             } else {
                                 0.0
                             };
@@ -2814,6 +3308,7 @@ impl Processor {
                     self.prev_delay_frames = self.config.delay_frames;
                     self.lookahead_xfade_left = 0;
                     self.prev_lookahead = self.lookahead;
+                    self.prev_limiter_active = false;
                     self.reprime_pending_on_dry = false;
                 }
             }
