@@ -4803,13 +4803,13 @@
       "path": "modules/visualization-frontend/configuration.html",
       "sourcePath": "modules/visualization-frontend/configuration.html",
       "sourceSha256": "d5e7eda51e6737fbb52919c5bec0daf76c4467eb6e7ff74f86b1126794548cf7",
-      "sha256": "e6edacd816002eb32d76d78bee66228387b961e73bdb7d031777c479417cc7e6"
+      "sha256": "b029af4e90d10d8351bc17ba2a8f99b68a280665685e9091641891ba614a27d1"
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "ba7fb6a9f33643349f3fc6381f1ee978a6b4325aee5d2f9ac52594fbae1cb5b9"
+      "sha256": "de850c515ec1e50e2bb769a35307927e285ebcb6d8ae369d875f43929e736d20"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4833,7 +4833,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "15ed76951d404901cae50690bde917057528493b1dfce6ae2534223ca6cf7def"
+      "sha256": "a597b66e8e88bc95fa313c03a0395e059ca8f8b532883e616dba17c99849c2f3"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4956,7 +4956,7 @@
       "path": "modules/visualization-frontend/test-a11y.js",
       "sourcePath": "modules/visualization-frontend/test-a11y.js",
       "sourceSha256": "578e39ea0adc96c35b9f1c43170ab2bec73b44886c6f4a1ad9898d089e8e589c",
-      "sha256": "7170efaad004c6d7230e16b8f6220cc76c98b72f92cf3d7a6441c4bbf3ef7668"
+      "sha256": "1a5ef9c67c10a9dad17cca916f047abd64e330f3b84469b6a98c91169245766c"
     },
     {
       "path": "modules/visualization-frontend/test-cloud-field.js",
@@ -4968,7 +4968,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "5556b29a80519498ee4b7c6ec53598d38dc049131d5847758da0f470ce0307b7",
+      "sha256": "a4efab495a1bcee8c5c2cbd5f8d7559fe2cc2ca65bfc78611b9942b330614e74",
       "bytes": 65691
     },
     {
