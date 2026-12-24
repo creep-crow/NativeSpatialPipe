@@ -21,6 +21,7 @@ struct SpatialMixer {
     uint32_t id = 0;
     Pose value{};
     int slot = -1;
+    uint8_t bedLabel = 255;
     bool inUse = false;
     uint64_t lastActiveCycle = 0;
   };
@@ -56,7 +57,8 @@ struct SpatialMixer {
   std::array<uint8_t, maxSignals> knownLabels{};
   std::array<uint32_t, maxSignals> knownIds{};
   uint32_t slotCount = 0, poseCount = 0, channels = 0;
-  uint64_t mappedStart = UINT64_MAX, cycleIndex = 0;
+  uint64_t mappedStart = UINT64_MAX, segmentResetStart = UINT64_MAX,
+           cycleIndex = 0;
   uint64_t mappingChecks = 0, routeBuilds = 0, positionCalculations = 0;
   bool routesValid = false;
   bool pendingSegmentBoundary = false;
@@ -295,6 +297,20 @@ struct SpatialMixer {
       if (slots[i].inUse)
         finishPosition(slots[i]);
   }
+  void resetPoses() {
+    for (uint32_t i = 0; i < slotCount; i++) {
+      if (!slots[i].inUse)
+        continue;
+      if (slots[i].positionPending)
+        finishPosition(slots[i]);
+      slots[i].pendingPose = nullptr;
+      slots[i].positionPending = false;
+    }
+    poses.fill(PoseEntry{});
+    poseCount = 0;
+    for (uint32_t ch = 0; ch < maxSignals; ch++)
+      routes[ch].pose = nullptr;
+  }
   void resetForDeviceRecovery() {
     slots.fill(Slot{});
     slotCount = 0;
@@ -357,8 +373,11 @@ struct SpatialMixer {
     if (!f.channels || f.channels > maxSignals)
       return false;
     bool unrendered = !alreadyRendered && mappedStart != start;
+    bool newSegment = (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0;
+    bool resetSegmentPoses =
+        unrendered && newSegment && segmentResetStart != start;
     bool nextPendingSegmentBoundary = pendingSegmentBoundary;
-    if (unrendered && (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0)
+    if (unrendered && newSegment)
       nextPendingSegmentBoundary = true;
     bool updateLayout = false;
     std::array<uint8_t, maxSignals> nextLabels{};
@@ -384,6 +403,31 @@ struct SpatialMixer {
       }
       updateLayout = layoutChanged;
       nextPendingSegmentBoundary = false;
+    }
+    if (resetSegmentPoses) {
+      resetPoses();
+      segmentResetStart = start;
+      routesValid = false;
+      mappedStart = UINT64_MAX;
+    } else if (updateLayout) {
+      uint32_t maxCh = std::max(channels, f.channels);
+      for (uint32_t ch = 0; ch < maxCh; ch++) {
+        bool unchangedBed = ch < channels && ch < f.channels &&
+                            knownLabels[ch] != 24 &&
+                            knownLabels[ch] == nextLabels[ch];
+        if (!unchangedBed) {
+          if (auto *p = findPose(NSP_BED_EVENT_ID_FLAG | ch)) {
+            for (uint32_t i = 0; i < slotCount; i++)
+              if (slots[i].inUse && slots[i].pendingPose == p) {
+                if (slots[i].positionPending)
+                  finishPosition(slots[i]);
+                slots[i].pendingPose = nullptr;
+                slots[i].positionPending = false;
+              }
+            *p = PoseEntry{};
+          }
+        }
+      }
     }
     if (updateLayout) {
       channels = f.channels;
@@ -415,6 +459,7 @@ struct SpatialMixer {
     const NspFrame *declaration = &f;
     NspFrame lookahead{};
     bool newSegment = (f.reserved & NSP_FRAME_FLAG_NEW_SEGMENT) != 0;
+    bool resetSegmentPoses = newSegment && segmentResetStart != start;
     bool known = hasCompleteLabels(f);
     if (!known &&
         (newSegment || pendingSegmentBoundary || channels != f.channels)) {
@@ -436,7 +481,7 @@ struct SpatialMixer {
     std::array<uint8_t, maxSignals> nextLabels{};
     std::array<uint32_t, maxSignals> nextIds{};
     nextIds.fill(UINT32_MAX);
-    bool changed = !routesValid || channels != nextChannels;
+    bool changed = !routesValid || channels != nextChannels || resetSegmentPoses;
     if (known) {
       if (declaration->object_count && !declaration->objects)
         return false;
@@ -499,13 +544,22 @@ struct SpatialMixer {
         }
         bool isObject = label == 24;
         uint32_t poseId = isObject ? id : (NSP_BED_EVENT_ID_FLAG | ch);
-        PoseEntry *p = findPose(poseId);
-        if (p && p->lastActiveCycle < cycleIndex) {
-          uint32_t idx = uint32_t(p - poses.data());
-          savedPoses[savedPoseCount++] = {idx, *p};
-          p->lastActiveCycle = cycleIndex;
+        PoseEntry *p = nullptr;
+        if (!resetSegmentPoses) {
+          p = findPose(poseId);
+          if (p && !isObject && p->bedLabel != 255 && p->bedLabel != label)
+            p = nullptr;
+          if (p && p->lastActiveCycle < cycleIndex) {
+            uint32_t idx = uint32_t(p - poses.data());
+            savedPoses[savedPoseCount++] = {idx, *p};
+            p->lastActiveCycle = cycleIndex;
+          }
         }
         nextRoutes[ch] = {s, p, windowsPosition(fixed(label)), isObject, 1.f};
+      }
+      if (resetSegmentPoses) {
+        resetPoses();
+        segmentResetStart = start;
       }
       // Pass 2: allocate missing poses now that all existing incoming poses
       // have lastActiveCycle == cycleIndex and cannot be evicted.
@@ -526,9 +580,18 @@ struct SpatialMixer {
             poseCount++;
           poses[idx] = PoseEntry{};
           poses[idx].id = poseId;
+          poses[idx].bedLabel = isObject ? uint8_t(255) : nextLabels[ch];
           poses[idx].inUse = true;
           poses[idx].lastActiveCycle = cycleIndex;
           p = &poses[idx];
+        } else if (!isObject) {
+          uint32_t idx = uint32_t(p - poses.data());
+          savedPoses[savedPoseCount++] = {idx, *p};
+          *p = PoseEntry{};
+          p->id = poseId;
+          p->bedLabel = nextLabels[ch];
+          p->inUse = true;
+          p->lastActiveCycle = cycleIndex;
         }
         nextRoutes[ch].pose = p;
       }
@@ -561,6 +624,8 @@ struct SpatialMixer {
         if (routes[ch].pose) {
           if (routes[ch].dynamicPosition)
             routes[ch].pose->slot = int(routes[ch].slot - slots.data());
+          else
+            routes[ch].pose->bedLabel = knownLabels[ch];
           routes[ch].pose->lastActiveCycle = cycleIndex;
         }
       }
