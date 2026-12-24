@@ -235,12 +235,16 @@ impl PrimaryIngress {
         let lane = packet.lane;
         if lane == self.lane {
             // A primary block is never dropped/relabelled by QPC rounding. Its
-            // accepted sequence must remain contiguous for this pipeline's life.
-            if self.failure.is_some()
-                || self
-                    .last_enqueued
-                    .is_some_and(|last| last.checked_add(1) != Some(packet.seq))
-            {
+            // accepted sequence must remain contiguous unless an explicit
+            // discontinuity advances the sequence forward.
+            let invalid_sequence = self.last_enqueued.is_some_and(|last| {
+                if packet.discontinuity {
+                    packet.seq <= last
+                } else {
+                    last.checked_add(1) != Some(packet.seq)
+                }
+            });
+            if self.failure.is_some() || invalid_sequence {
                 self.failure.get_or_insert(13); // ERROR_INVALID_DATA
                 self.discard(packet, recycle, trace, discarded);
                 return false;
@@ -562,14 +566,23 @@ impl Ingress {
             packets
                 .sort_unstable_by_key(|packet| (packet.lane != lane, packet.seq, packet.received));
             let mut pcm_evicted = false;
-            for packet in packets {
+            for mut packet in packets {
                 let packet_lane = packet.lane;
                 if packet_lane == lane && packet.seq < first_sequence.unwrap() {
                     primary.discard(packet, recycle, trace, &mut self.discarded);
-                } else if primary.enqueue(packet, recycle, trace, &mut self.discarded)
-                    && packet_lane == PCM
-                {
-                    pcm_evicted = true;
+                } else {
+                    if packet_lane == lane
+                        && primary.last_enqueued.is_some_and(|last| {
+                            packet.seq > last && last.checked_add(1) != Some(packet.seq)
+                        })
+                    {
+                        packet.discontinuity = true;
+                    }
+                    if primary.enqueue(packet, recycle, trace, &mut self.discarded)
+                        && packet_lane == PCM
+                    {
+                        pcm_evicted = true;
+                    }
                 }
             }
             if pcm_evicted && let Some(upmix) = &mut self.upmix {
@@ -1659,6 +1672,229 @@ mod tests {
         ));
         assert_eq!(ingress.primary_same[0], 1);
         assert_eq!(ingress.primary_dropped[0], 1);
+    }
+
+    #[test]
+    fn primary_discontinuity_rejects_duplicate_and_backward_sequences() {
+        let start = Instant::now();
+        for bad_seq in [10u64, 9u64] {
+            let (recycle, pool) = sync_channel(64);
+            let mut ingress = primary_ingress(0);
+            ingress.enqueue(leased_packet(0, 1, 10, start, 100_000_000), &recycle, None);
+            let mut bad = discontinuous_leased_packet(0, 1, bad_seq, start + PERIOD, 110_000_000);
+            bad.data = vec![1, 2, 3];
+            ingress.enqueue(bad, &recycle, None);
+            assert!(matches!(
+                ingress.poll_at(start + PERIOD, &recycle, None),
+                Poll::Failed(13)
+            ));
+            assert_eq!(ingress.primary_dropped[0], 1);
+            assert_eq!(ingress.discarded, 1);
+            assert!(pool.try_recv().is_ok());
+        }
+    }
+
+    #[test]
+    fn primary_handoff_from_legacy_contiguous_delivers_without_drops() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(packet(0, 10, start, 100_000_000), &recycle, None);
+        ingress.enqueue(packet(0, 11, start + PERIOD, 110_000_000), &recycle, None);
+        ingress.set_primary_lane(Some(0)).unwrap();
+
+        let first = batch(&mut ingress, start + PERIOD, &recycle);
+        assert_eq!(ingress.primary_lane, Some(0));
+        assert_eq!(first[0].as_ref().unwrap().seq, 10);
+        assert!(!first[0].as_ref().unwrap().discontinuity);
+
+        let second = batch(&mut ingress, start + PERIOD, &recycle);
+        assert_eq!(second[0].as_ref().unwrap().seq, 11);
+        assert!(!second[0].as_ref().unwrap().discontinuity);
+
+        assert_eq!(ingress.discarded, 0);
+        assert_eq!(ingress.primary_dropped[0], 0);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+    }
+
+    #[test]
+    fn primary_handoff_from_legacy_reanchors_unflagged_queued_gap() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(packet(0, 10, start, 100_000_000), &recycle, None);
+        ingress.enqueue(packet(1, 10, start, 100_000_000), &recycle, None);
+        ingress.enqueue(
+            packet(0, 12, start + PERIOD * 2, 120_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            packet(1, 12, start + PERIOD * 2, 120_000_000),
+            &recycle,
+            None,
+        );
+        ingress.set_primary_lane(Some(0)).unwrap();
+
+        let first = batch(&mut ingress, start + PERIOD * 2, &recycle);
+        assert_eq!(ingress.primary_lane, Some(0));
+        assert_eq!(first[0].as_ref().unwrap().seq, 10);
+        assert!(!first[0].as_ref().unwrap().discontinuity);
+        assert_eq!(first[1].as_ref().unwrap().seq, 10);
+        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(10));
+        assert_eq!(
+            ingress
+                .primary
+                .as_ref()
+                .unwrap()
+                .clock
+                .as_ref()
+                .unwrap()
+                .capture_origin,
+            Some(100_000_000)
+        );
+
+        let second = batch(&mut ingress, start + PERIOD * 2, &recycle);
+        assert_eq!(second[0].as_ref().unwrap().seq, 12);
+        assert!(second[0].as_ref().unwrap().discontinuity);
+        assert_eq!(second[1].as_ref().unwrap().seq, 12);
+        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(12));
+        assert_eq!(
+            ingress
+                .primary
+                .as_ref()
+                .unwrap()
+                .clock
+                .as_ref()
+                .unwrap()
+                .capture_origin,
+            Some(120_000_000)
+        );
+        assert_eq!(ingress.discarded, 0);
+        assert_eq!(ingress.primary_dropped[0], 0);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+    }
+
+    #[test]
+    fn primary_handoff_from_legacy_after_qpc_slot_collision_reanchors_flagged_gap() {
+        let start = Instant::now();
+        let (recycle, pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(leased_packet(0, 1, 10, start, 100_000_000), &recycle, None);
+        // 4 ms QPC delta rounds into slot 0 and is discarded as a legacy duplicate.
+        let mut colliding = leased_packet(0, 1, 11, start + Duration::from_millis(4), 104_000_000);
+        colliding.data = vec![9, 9];
+        ingress.enqueue(colliding, &recycle, None);
+        assert_eq!(ingress.spatial_duplicates, 1);
+        assert!(pool.try_recv().is_ok());
+
+        ingress.enqueue(
+            discontinuous_leased_packet(0, 1, 12, start + PERIOD * 2, 120_000_000),
+            &recycle,
+            None,
+        );
+        ingress.set_primary_lane(Some(0)).unwrap();
+
+        let first = batch(&mut ingress, start + PERIOD * 2, &recycle);
+        assert_eq!(first[0].as_ref().unwrap().seq, 10);
+        let second = batch(&mut ingress, start + PERIOD * 2, &recycle);
+        assert_eq!(second[0].as_ref().unwrap().seq, 12);
+        assert!(second[0].as_ref().unwrap().discontinuity);
+        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(12));
+        assert_eq!(
+            ingress
+                .primary
+                .as_ref()
+                .unwrap()
+                .clock
+                .as_ref()
+                .unwrap()
+                .capture_origin,
+            Some(120_000_000)
+        );
+        assert_eq!(ingress.primary_dropped[0], 0);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+    }
+
+    #[test]
+    fn primary_handoff_between_primary_lanes_reanchors_auxiliary_gap() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = primary_ingress(0);
+
+        // Establish active playback on primary lane 0 at slot 0.
+        ingress.enqueue(leased_packet(0, 1, 0, start, 100_000_000), &recycle, None);
+        batch(&mut ingress, start, &recycle);
+
+        // Queue non-contiguous future packets on auxiliary lane 1 plus aligned packets on lane 0 & PCM.
+        ingress.enqueue(
+            leased_packet(1, 1, 10, start + PERIOD, 110_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            discontinuous_leased_packet(1, 1, 12, start + PERIOD * 3, 130_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            leased_packet(0, 1, 1, start + PERIOD, 110_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            leased_packet(0, 1, 2, start + PERIOD * 3, 130_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            leased_packet(PCM, 1, 100, start + PERIOD, 110_000_000),
+            &recycle,
+            None,
+        );
+        ingress.enqueue(
+            leased_packet(PCM, 1, 101, start + PERIOD * 3, 130_000_000),
+            &recycle,
+            None,
+        );
+
+        ingress.set_primary_lane(Some(1)).unwrap();
+
+        let first = batch(&mut ingress, start + PERIOD * 3, &recycle);
+        assert_eq!(ingress.primary_lane, Some(1));
+        assert_eq!(first[1].as_ref().unwrap().seq, 10);
+        assert_eq!(first[0].as_ref().unwrap().seq, 1);
+        assert_eq!(first[PCM].as_ref().unwrap().seq, 100);
+        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(10));
+
+        let second = batch(&mut ingress, start + PERIOD * 3, &recycle);
+        assert_eq!(second[1].as_ref().unwrap().seq, 12);
+        assert!(second[1].as_ref().unwrap().discontinuity);
+        assert_eq!(second[0].as_ref().unwrap().seq, 2);
+        assert_eq!(second[PCM].as_ref().unwrap().seq, 101);
+        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(12));
+        assert_eq!(
+            ingress
+                .primary
+                .as_ref()
+                .unwrap()
+                .clock
+                .as_ref()
+                .unwrap()
+                .capture_origin,
+            Some(130_000_000)
+        );
+
+        // Next contiguous packet on new primary lane 1 continues cleanly.
+        ingress.enqueue(
+            leased_packet(1, 1, 13, start + PERIOD * 4, 140_000_000),
+            &recycle,
+            None,
+        );
+        let third = batch(&mut ingress, start + PERIOD * 4, &recycle);
+        assert_eq!(third[1].as_ref().unwrap().seq, 13);
+        assert_eq!(ingress.primary_dropped[1], 0);
+        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
     }
 
     #[test]
