@@ -21,6 +21,25 @@ const PI_KP: f64 = 2.0 * PI_ZETA * PI_OMEGA_N / SAMPLE_RATE_HZ;
 const PI_KI: f64 = PI_OMEGA_N * PI_OMEGA_N / SAMPLE_RATE_HZ;
 const ASRC_SKEW_HEADROOM: usize = 64;
 
+/// Error returned by [`Adapter::prepare`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepareError {
+    /// Recoverable source/input error: caller should keep the flow attached.
+    Recoverable(String),
+    /// Permanent flow configuration or channel mapping violation: caller should detach/expire the flow.
+    InvalidConfiguration(String),
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Recoverable(msg) | Self::InvalidConfiguration(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PrepareError {}
+
 pub enum Message {
     Block {
         first: u64,
@@ -489,12 +508,19 @@ impl Adapter {
             .drained
             .store(self.source.drained(), Ordering::Release);
     }
-    fn fail<T>(&mut self, code: u32, message: &str) -> Result<T, String> {
+    fn fail<T>(&mut self, code: u32, message: &str) -> Result<T, PrepareError> {
         self.metrics.fail(code);
         self.source.abort();
         self.faulted = true;
         self.update();
-        Err(message.into())
+        Err(PrepareError::Recoverable(message.into()))
+    }
+    fn fail_invalid_config<T>(&mut self, code: u32, message: &str) -> Result<T, PrepareError> {
+        self.metrics.fail(code);
+        self.source.abort();
+        self.faulted = true;
+        self.update();
+        Err(PrepareError::InvalidConfiguration(message.into()))
     }
     pub fn poll(&mut self) {
         for _ in 0..256 {
@@ -573,7 +599,7 @@ impl Adapter {
         channels: &[Option<usize>],
         bytes: usize,
         payload: &mut [u8],
-    ) -> Result<bool, String> {
+    ) -> Result<bool, PrepareError> {
         self.poll();
         if flow >= MAX_FLOWS
             || bytes != 3
@@ -583,7 +609,7 @@ impl Adapter {
             || channels.iter().flatten().any(|c| *c >= self.channels)
             || payload.len() < frames * channels.len() * 3
         {
-            return self.fail(5, "Native AoIP requires valid 24-bit packet mapping");
+            return self.fail_invalid_config(5, "Native AoIP requires valid 24-bit packet mapping");
         }
         if self.faulted || self.metrics.fault.load(Ordering::Acquire) != 0 {
             self.faulted = true;
@@ -593,7 +619,7 @@ impl Adapter {
             let index = self
                 .source
                 .add_flow(self.source.next_frame())
-                .map_err(|e| format!("{e:?}"))?;
+                .map_err(|e| PrepareError::Recoverable(format!("{e:?}")))?;
             self.flows[flow] = Some(Flow {
                 index,
                 started: false,
@@ -614,7 +640,10 @@ impl Adapter {
             return self.silence(flow, timestamp, frames, payload);
         }
         if !f.started {
-            let available = self.source.available(index).map_err(|e| format!("{e:?}"))?;
+            let available = self
+                .source
+                .available(index)
+                .map_err(|e| PrepareError::Recoverable(format!("{e:?}")))?;
             let asrc_active = (self.asrc_ratio - 1.0).abs() != 0.0
                 || self.anchor.is_some()
                     && self
@@ -706,7 +735,7 @@ impl Adapter {
         timestamp: u64,
         frames: usize,
         payload: &mut [u8],
-    ) -> Result<bool, String> {
+    ) -> Result<bool, PrepareError> {
         payload.fill(0);
         self.prepared[flow] = Some((None, timestamp + frames as u64));
         Ok(true)
@@ -801,7 +830,7 @@ mod tests {
             recycle: tx.clone(),
         })
     }
-    fn prepare(a: &mut Adapter, flow: usize, ts: u64, frames: usize) -> Result<bool, String> {
+    fn prepare(a: &mut Adapter, flow: usize, ts: u64, frames: usize) -> Result<bool, PrepareError> {
         a.prepare(flow, ts, frames, &[Some(0), Some(1)], 3, &mut [0; 1536])
     }
     #[test]
@@ -2081,20 +2110,20 @@ mod tests {
         let (p, mut a, _tx, _rx) = setup();
         let mut pcm = [0u8; 32 * 2 * 3];
 
-        // Invalid sample width (bytes != 3) must fail with Fault 5.
+        // Invalid sample width (bytes != 3) must fail with Fault 5 and InvalidConfiguration.
         let err = a.prepare(0, 0, 32, &[Some(0), Some(1)], 2, &mut pcm);
-        assert!(err.is_err());
+        assert!(matches!(err, Err(PrepareError::InvalidConfiguration(_))));
         assert_eq!(p.metrics.fault.load(Ordering::Acquire), 5);
 
-        // Out-of-range channel mapping must also return Err even when already faulted.
+        // Out-of-range channel mapping must also return InvalidConfiguration even when already faulted.
         let err = a.prepare(0, 32, 32, &[Some(0), Some(99)], 3, &mut pcm);
-        assert!(err.is_err());
+        assert!(matches!(err, Err(PrepareError::InvalidConfiguration(_))));
         assert_eq!(p.metrics.fault.load(Ordering::Acquire), 5);
 
         // Fresh adapter with out-of-range channel mapping sets Fault 5 directly.
         let (p2, mut a2, _tx2, _rx2) = setup();
         let err = a2.prepare(0, 0, 32, &[Some(0), Some(2)], 3, &mut pcm);
-        assert!(err.is_err());
+        assert!(matches!(err, Err(PrepareError::InvalidConfiguration(_))));
         assert_eq!(p2.metrics.fault.load(Ordering::Acquire), 5);
     }
 }

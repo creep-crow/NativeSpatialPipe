@@ -276,12 +276,19 @@ pub async fn run_server(
             };
             tx.set_channels(parsed.handle, parsed.channel_indices.clone()).await
           };
-          if set_res.is_ok() {
-            info!("set channels {:?} in flow {:?}", parsed.channel_indices, parsed.handle);
-            conn.respond(&[]).await;
-          } else {
-            warn!("received update flow request for unknown handle {:?}", parsed.handle);
-            conn.respond_with_code(FlowControlError::FlowNotFound as u16, &[]).await;
+          match set_res {
+            Ok(_) => {
+              info!("set channels {:?} in flow {:?}", parsed.channel_indices, parsed.handle);
+              conn.respond(&[]).await;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+              error!("invalid channel mapping in update flow {:?}: {e}", parsed.handle);
+              conn.respond_with_code(0x0302u16 /* ??? TODO */, &[]).await;
+            }
+            Err(_) => {
+              warn!("received update flow request for unknown handle {:?}", parsed.handle);
+              conn.respond_with_code(FlowControlError::FlowNotFound as u16, &[]).await;
+            }
           }
         }
 
