@@ -683,9 +683,42 @@ struct BlockSyntaxState {
     /// One past the last extension bin (used for the noise-blend ratio).
     spx_dst_end_freq: usize,
     /// Per-channel, per-band signal scale: SPX coordinate times the signal
-    /// blending factor. The matching noise term is deliberately not modeled
-    /// (this decoder never injects dither noise).
+    /// blending factor `sqrt(1 - nratio)`.
     spx_signal_blend: Vec<Vec<f32>>,
+    /// Per-channel, per-band noise scale: SPX coordinate times the ATSC A/52
+    /// Annex E noise blending factor `sqrt(3 * nratio)`.
+    spx_noise_blend: Vec<Vec<f32>>,
+    /// Deterministic per-decoder PRNG for SPX RMS-scaled noise injection.
+    /// Preserved across `clear_spx` and reseeded on `BlockSyntaxState::new`
+    /// (`CoreDecodeState::reset` / `reconfigure`).
+    spx_noise_prng: SpxNoisePrng,
+}
+
+/// Deterministic zero-dependency SplitMix64 PRNG for E-AC-3 SPX noise
+/// blending, producing uniform zero-mean samples in `[-1.0, 1.0]` (variance
+/// `1/3`, matching the `sqrt(3 * nratio)` ATSC A/52 Annex E noise factor).
+#[derive(Debug, Clone)]
+struct SpxNoisePrng(u64);
+
+impl SpxNoisePrng {
+    const INITIAL_SEED: u64 = 0x5350_584E_4F49_5345; // "SPXNOISE"
+
+    fn new() -> Self {
+        Self(Self::INITIAL_SEED)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_uniform_bipolar(&mut self) -> f32 {
+        let bits = (self.next_u64() >> 40) as u32;
+        (bits as f32 / ((1u32 << 24) - 1) as f32) * 2.0 - 1.0
+    }
 }
 
 /// One block's transform coefficients: a fullband channel's (two in 2/0
@@ -779,6 +812,8 @@ impl BlockSyntaxState {
             spx_dst_start_freq: 0,
             spx_dst_end_freq: 0,
             spx_signal_blend: Vec::new(),
+            spx_noise_blend: Vec::new(),
+            spx_noise_prng: SpxNoisePrng::new(),
         }
     }
 
@@ -792,6 +827,7 @@ impl BlockSyntaxState {
         self.spx_dst_start_freq = 0;
         self.spx_dst_end_freq = 0;
         self.spx_signal_blend.clear();
+        self.spx_noise_blend.clear();
         for in_use in &mut self.chinspx {
             *in_use = false;
         }
@@ -2683,20 +2719,26 @@ fn read_spx(
                     while state.spx_signal_blend.len() <= channel {
                         state.spx_signal_blend.push(Vec::new());
                     }
+                    while state.spx_noise_blend.len() <= channel {
+                        state.spx_noise_blend.push(Vec::new());
+                    }
                     let mut blends = std::mem::take(&mut state.spx_signal_blend[channel]);
                     blends.clear();
                     blends.reserve(state.nspxbnds);
+                    let mut noise_blends = std::mem::take(&mut state.spx_noise_blend[channel]);
+                    noise_blends.clear();
+                    noise_blends.reserve(state.nspxbnds);
                     let mut bin = state.spx_begin_subbnd * 12 + 25;
                     for band in 0..state.nspxbnds {
                         let band_size = state.spx_band_sizes.get(band).copied().unwrap_or_default();
-                        // Signal blending factor: sqrt(1 - nratio), the
-                        // counterpart noise term sqrt(3 * nratio) is not
-                        // modeled (no dither noise in this decoder).
+                        // ATSC A/52 Annex E signal and noise blending factors:
+                        // sblend = sqrt(1 - nratio), nblend = sqrt(3 * nratio).
                         let nratio = ((bin + (band_size >> 1)) as f32
                             / state.spx_dst_end_freq.max(1) as f32
                             - spx_blend)
                             .clamp(0.0, 1.0);
                         let sblend = (1.0 - nratio).sqrt();
+                        let nblend = (3.0 * nratio).sqrt();
                         bin += band_size;
 
                         let exponent = reader.read_bits(4).ok_or(ParseError::ShortPacket)? as usize;
@@ -2710,8 +2752,10 @@ fn read_spx(
                         mantissa <<= 25 - exponent - master;
                         let spx_coord = mantissa as f32 / (1 << 23) as f32;
                         blends.push(sblend * spx_coord);
+                        noise_blends.push(nblend * spx_coord);
                     }
                     state.spx_signal_blend[channel] = blends;
+                    state.spx_noise_blend[channel] = noise_blends;
                 }
             } else {
                 state.first_spx_coords[channel] = true;
@@ -4274,14 +4318,15 @@ fn apply_rematrixing(
 /// After mantissa decode, SPX channels only carry transform coefficients up to
 /// the extension start. The extension region is synthesized by repeatedly
 /// copying the low-frequency copy region `[spx_dst_start_freq,
-/// spx_src_start_freq)`, wrapping at band boundaries that do not fit, applying
-/// an optional notch attenuation at each wrap point, and scaling every band by
-/// its signal-blend coordinate. Mirrors FFmpeg
-/// `ff_eac3_apply_spectral_extension`, minus the injected dither noise (this
-/// decoder never models dither).
+/// spx_src_start_freq)`, wrapping at band boundaries that do not fit, measuring
+/// each copied band's RMS energy prior to seam attenuation, applying an
+/// optional notch attenuation at each wrap point, and scaling every band by its
+/// signal-blend coordinate plus deterministic RMS-scaled uniform noise
+/// (`nblend * spx_coord * rms_energy * u`, `u` in `[-1, 1]`). Mirrors ATSC A/52
+/// Annex E and FFmpeg `ff_eac3_apply_spectral_extension`.
 fn apply_spx_extension(
     coeffs: &mut [f32; 256],
-    state: &BlockSyntaxState,
+    state: &mut BlockSyntaxState,
     channel: usize,
     attenuation_code: Option<u8>,
 ) {
@@ -4293,6 +4338,11 @@ fn apply_spx_extension(
         ));
         return;
     };
+    let noise_blends = state
+        .spx_noise_blend
+        .get(channel)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let src_start = state.spx_begin_subbnd * 12 + 25;
     let dst_start = state.spx_dst_start_freq;
     if dst_start >= src_start || state.nspxbnds == 0 || blends.len() < state.nspxbnds {
@@ -4329,6 +4379,26 @@ fn apply_spx_extension(
         }
     }
 
+    // Measure each copied band's RMS energy before seam notch attenuation,
+    // matching ATSC A/52 Annex E (and FFmpeg ff_eac3_apply_spectral_extension)
+    // so seam attenuation does not depress the noise floor across the band.
+    let mut rms_energy = [0.0f32; SPX_MAX_SUBBANDS];
+    let mut bin = src_start;
+    for band in 0..state.nspxbnds {
+        let band_size = state.spx_band_sizes.get(band).copied().unwrap_or_default();
+        let start = bin.min(256);
+        let end = (bin + band_size).min(256);
+        let noise_blend = noise_blends.get(band).copied().unwrap_or(0.0);
+        if noise_blend != 0.0 && start < end {
+            let band_slice = &coeffs[start..end];
+            let sum_sq: f32 = band_slice.iter().map(|&c| c * c).sum();
+            if let Some(slot) = rms_energy.get_mut(band) {
+                *slot = (sum_sq / band_slice.len() as f32).sqrt();
+            }
+        }
+        bin = end;
+    }
+
     // Notch filter around the extension start and every wrap point.
     if let Some(code) = attenuation_code {
         let atten = spx_attenuation_factors(code);
@@ -4345,15 +4415,26 @@ fn apply_spx_extension(
         }
     }
 
-    // Scale each band by its signal-blend coordinate. The reference decoder
-    // additionally adds RMS-scaled noise here; deliberately omitted.
+    // Scale each band by its signal-blend coordinate and inject RMS-scaled
+    // uniform zero-mean noise when the noise blend factor is nonzero.
     let mut bin = src_start;
     for band in 0..state.nspxbnds {
         let band_size = state.spx_band_sizes.get(band).copied().unwrap_or_default();
         let scale = blends[band];
+        let noise_blend = noise_blends.get(band).copied().unwrap_or(0.0);
+        let start = bin.min(256);
         let end = (bin + band_size).min(256);
-        for coeff in &mut coeffs[bin.min(256)..end] {
-            *coeff *= scale;
+        let band_slice = &mut coeffs[start..end];
+        let noise_scale = noise_blend * rms_energy.get(band).copied().unwrap_or(0.0);
+        if noise_scale != 0.0 {
+            for coeff in band_slice {
+                let u = state.spx_noise_prng.next_uniform_bipolar();
+                *coeff = *coeff * scale + noise_scale * u;
+            }
+        } else {
+            for coeff in band_slice {
+                *coeff *= scale;
+            }
         }
         bin = end;
     }
@@ -5268,6 +5349,7 @@ mod tests {
         state.spx_band_sizes = vec![12; 6];
         state.nspxbnds = 6;
         state.spx_signal_blend = vec![BLENDS.to_vec()];
+        state.spx_noise_blend = vec![vec![0.0; 6]];
         state.chinspx = vec![true];
 
         // src_start = 8 * 12 + 25; the copy region [25, 121) holds 96 bins,
@@ -5278,7 +5360,7 @@ mod tests {
             coeffs[bin] = bin as f32;
         }
 
-        apply_spx_extension(&mut coeffs, &state, 0, None);
+        apply_spx_extension(&mut coeffs, &mut state, 0, None);
 
         for (band, scale) in BLENDS.iter().enumerate() {
             for offset in 0..12 {
@@ -5301,6 +5383,533 @@ mod tests {
         for bin in (14 * 12 + 25)..256 {
             assert!(coeffs[bin].abs() < 1e-6, "bin {bin} should stay zero");
         }
+    }
+
+    fn push_spx_block_bits(bits: &mut Vec<bool>, spxblnd: u8) {
+        // Mono (acmod=1) block 0 SPX strategy + coordinates:
+        // dst_start_code=0 (25), spxbegf=4 (subbnd 6, bin 97),
+        // spxendf=6 (subbnd 15, bin 205), 9 bands of 12 bins,
+        // mstrspxco=0, spxcoexp=4, spxcomant=0 => spx_coord = 1.0.
+        push_bits(bits, 1, 1); // spxinu
+        push_bits(bits, 0, 2); // spxcopystrt = 0 -> dst_start = 25
+        push_bits(bits, 4, 3); // spxbegf = 4 -> begin_subbnd = 6 (bin 97)
+        push_bits(bits, 6, 3); // spxendf = 6 -> end_subbnd = 15 (bin 205)
+        push_bits(bits, 1, 1); // spxbndstrce = 1
+        for _ in 7..15 {
+            push_bits(bits, 0, 1); // 9 distinct 12-bin bands
+        }
+        push_bits(bits, u32::from(spxblnd), 5); // spxblnd
+        push_bits(bits, 0, 2); // mstrspxco = 0
+        for _ in 0..9 {
+            push_bits(bits, 4, 4); // spxcoexp = 4
+            push_bits(bits, 0, 2); // spxcomant = 0 -> (0 + 4) << 21 / 2^23 = 1.0
+        }
+    }
+
+    fn build_single_block_spx_eac3_frame(spxblnd: u8) -> Vec<u8> {
+        const FRAME_SIZE: usize = 512;
+        let mut bits = Vec::new();
+        let frmsiz = ((FRAME_SIZE / 2) - 1) as u32;
+
+        // Syncframe header: 48 kHz, 1 block, mono (acmod=1), no LFE, bsid=16.
+        push_bits(&mut bits, 0x0B77, 16); // syncword
+        push_bits(&mut bits, 0, 2); // strmtyp = Independent
+        push_bits(&mut bits, 0, 3); // substreamid = 0
+        push_bits(&mut bits, frmsiz, 11); // frmsiz
+        push_bits(&mut bits, 0, 2); // fscod = 48 kHz
+        push_bits(&mut bits, 0, 2); // numblkscod = 0 (1 block)
+        push_bits(&mut bits, 1, 3); // acmod = 1 (1/0 Mono)
+        push_bits(&mut bits, 0, 1); // lfeon = 0
+        push_bits(&mut bits, 16, 5); // bsid = 16 (E-AC-3)
+        push_bits(&mut bits, 0, 5); // dialnorm
+        push_bits(&mut bits, 0, 1); // compre
+        push_bits(&mut bits, 0, 1); // mixmdate
+        push_bits(&mut bits, 0, 1); // infomdate
+        push_bits(&mut bits, 0, 1); // convsync (Independent && num_blocks != 6)
+        push_bits(&mut bits, 0, 1); // addbsie
+
+        // Audio frame header (num_blocks = 1).
+        push_bits(&mut bits, 0, 2); // snroffststr = 0 (frame SNR)
+        push_bits(&mut bits, 0, 1); // transproce
+        push_bits(&mut bits, 0, 1); // blkswe
+        push_bits(&mut bits, 0, 1); // dithflag
+        push_bits(&mut bits, 0, 1); // bamode
+        push_bits(&mut bits, 0, 1); // frmfgaincode
+        push_bits(&mut bits, 0, 1); // dbaflde
+        push_bits(&mut bits, 0, 1); // skipflde
+        push_bits(&mut bits, 0, 1); // spxattene
+        push_bits(&mut bits, 1, 2); // chexpstr[0][0] = D15
+        push_bits(&mut bits, 0, 1); // convexpstre = 0
+        push_bits(&mut bits, 45, 6); // frame csnr offset (high bit allocation)
+        push_bits(&mut bits, 15, 4); // frame fsnr offset
+
+        // Audio block 0.
+        push_bits(&mut bits, 0, 1); // dynrnge = 0
+        push_spx_block_bits(&mut bits, spxblnd);
+
+        // Channel 0 exponents (D15, end_mantissa = 97 -> 32 groups, all exp = 6).
+        let groups =
+            super::grouped_exponent_count(97, ExpStrategy::D15).expect("D15 exponent group count");
+        push_bits(&mut bits, 6, 4); // absexp = 6
+        for _ in 0..groups {
+            push_bits(&mut bits, 62, 7); // differential code (0, 0, 0)
+        }
+        push_bits(&mut bits, 0, 2); // gainrng = 0
+
+        push_bits(&mut bits, 0, 1); // convsnroffste = 0
+
+        let mut bytes = bits_to_bytes(&bits, FRAME_SIZE);
+        let payload_start = bits.len().div_ceil(8);
+        // Deterministic non-zero mantissa payload so the copy region [25, 97)
+        // carries broadband energy for SPX synthesis.
+        for (i, byte) in bytes[payload_start..FRAME_SIZE - 2].iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(73).wrapping_add(0x5A)) & 0xFF) as u8;
+        }
+        bytes
+    }
+
+    #[test]
+    fn read_spx_computes_signal_and_noise_blend_factors() {
+        for spxblnd in [0u8, 8, 16, 31] {
+            let mut bits = Vec::new();
+            push_spx_block_bits(&mut bits, spxblnd);
+            let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+
+            let mut reader = super::BitReader::new(&bytes);
+            let mut state = BlockSyntaxState::new(1, false, 0);
+            super::read_spx(&mut reader, 0, 1, 1, &mut state).expect("read_spx should parse");
+
+            assert!(state.spx_in_use);
+            assert_eq!(state.nspxbnds, 9);
+            assert_eq!(state.spx_signal_blend[0].len(), 9);
+            assert_eq!(state.spx_noise_blend[0].len(), 9);
+
+            let spx_blend = f32::from(spxblnd) / 32.0;
+            let mut bin = state.spx_begin_subbnd * 12 + 25;
+            for band in 0..state.nspxbnds {
+                let band_size = state.spx_band_sizes[band];
+                let nratio = ((bin + (band_size >> 1)) as f32 / state.spx_dst_end_freq as f32
+                    - spx_blend)
+                    .clamp(0.0, 1.0);
+                let expected_s = (1.0 - nratio).sqrt();
+                let expected_n = (3.0 * nratio).sqrt();
+                let s = state.spx_signal_blend[0][band];
+                let n = state.spx_noise_blend[0][band];
+                assert!(
+                    (s - expected_s).abs() < 1e-6,
+                    "spxblnd={spxblnd} band={band}: expected sblend {expected_s}, got {s}"
+                );
+                assert!(
+                    (n - expected_n).abs() < 1e-6,
+                    "spxblnd={spxblnd} band={band}: expected nblend {expected_n}, got {n}"
+                );
+                // Energy conservation identity: sblend^2 + nblend^2 / 3 == 1.0.
+                let total_power = s * s + (n * n) / 3.0;
+                assert!(
+                    (total_power - 1.0).abs() < 1e-5,
+                    "spxblnd={spxblnd} band={band}: power sum {total_power} != 1.0"
+                );
+                bin += band_size;
+            }
+
+            // clear_spx clears spx_noise_blend without resetting the PRNG seed.
+            let _ = state.spx_noise_prng.next_uniform_bipolar();
+            let prng_before = state.spx_noise_prng.0;
+            state.clear_spx();
+            assert!(state.spx_noise_blend.is_empty());
+            assert!(state.spx_signal_blend.is_empty());
+            assert_eq!(state.spx_noise_prng.0, prng_before);
+        }
+    }
+
+    #[test]
+    fn spx_extension_preserves_band_rms_energy_and_is_deterministic() {
+        const BLOCKS: usize = 512;
+
+        for spxblnd in [0u8, 8, 16, 31] {
+            let mut bits = Vec::new();
+            push_spx_block_bits(&mut bits, spxblnd);
+            let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+
+            let mut reader_a = super::BitReader::new(&bytes);
+            let mut state_a = BlockSyntaxState::new(1, false, 0);
+            super::read_spx(&mut reader_a, 0, 1, 1, &mut state_a).expect("read_spx should parse");
+
+            let mut reader_b = super::BitReader::new(&bytes);
+            let mut state_b = BlockSyntaxState::new(1, false, 0);
+            super::read_spx(&mut reader_b, 0, 1, 1, &mut state_b).expect("read_spx should parse");
+
+            let src_start = state_a.spx_begin_subbnd * 12 + 25;
+            let mut base_coeffs = [0.0f32; 256];
+            for bin in 0..src_start {
+                let phase = bin as f32 * 0.37;
+                base_coeffs[bin] = 0.25 * phase.sin() + 0.15 * (phase * 2.1).cos();
+            }
+
+            // Measure pre-scale copied band RMS directly from a zero-noise copy.
+            let mut ref_state = state_a.clone();
+            ref_state.spx_signal_blend[0].fill(1.0);
+            ref_state.spx_noise_blend[0].fill(0.0);
+            let mut ref_coeffs = base_coeffs;
+            apply_spx_extension(&mut ref_coeffs, &mut ref_state, 0, None);
+
+            let mut expected_band_power = vec![0.0f64; state_a.nspxbnds];
+            let mut bin = src_start;
+            for (band, &band_size) in state_a.spx_band_sizes.iter().enumerate() {
+                let sum_sq: f64 = ref_coeffs[bin..bin + band_size]
+                    .iter()
+                    .map(|&c| f64::from(c) * f64::from(c))
+                    .sum();
+                expected_band_power[band] = sum_sq / band_size as f64;
+                bin += band_size;
+            }
+
+            let mut measured_band_power = vec![0.0f64; state_a.nspxbnds];
+            for _ in 0..BLOCKS {
+                let mut coeffs_a = base_coeffs;
+                let mut coeffs_b = base_coeffs;
+                apply_spx_extension(&mut coeffs_a, &mut state_a, 0, None);
+                apply_spx_extension(&mut coeffs_b, &mut state_b, 0, None);
+
+                // Deterministic repeatability across fresh decoder states.
+                assert_eq!(
+                    coeffs_a, coeffs_b,
+                    "spxblnd={spxblnd} must be deterministic"
+                );
+
+                let mut b_bin = src_start;
+                for (band, &band_size) in state_a.spx_band_sizes.iter().enumerate() {
+                    let sum_sq: f64 = coeffs_a[b_bin..b_bin + band_size]
+                        .iter()
+                        .map(|&c| f64::from(c) * f64::from(c))
+                        .sum();
+                    measured_band_power[band] += sum_sq / band_size as f64;
+                    b_bin += band_size;
+                }
+            }
+
+            for band in 0..state_a.nspxbnds {
+                let avg_power = measured_band_power[band] / BLOCKS as f64;
+                let db_err = 10.0 * (avg_power / expected_band_power[band]).log10();
+                assert!(
+                    db_err.abs() < 0.35,
+                    "spxblnd={spxblnd} band={band}: RMS energy error {db_err:.3} dB exceeds +/-0.35 dB"
+                );
+            }
+        }
+
+        // Guard edge cases: empty band (band_len == 0) and missing/short spx_noise_blend.
+        let mut edge_state = BlockSyntaxState::new(1, false, 0);
+        edge_state.spx_in_use = true;
+        edge_state.spx_begin_subbnd = 8;
+        edge_state.spx_end_subbnd = 10;
+        edge_state.spx_dst_start_freq = 25;
+        edge_state.spx_dst_end_freq = 10 * 12 + 25;
+        edge_state.spx_band_sizes = vec![0, 12];
+        edge_state.nspxbnds = 2;
+        edge_state.spx_signal_blend = vec![vec![0.5, 0.75]];
+        edge_state.spx_noise_blend = vec![vec![1.0]]; // shorter than nspxbnds
+        edge_state.chinspx = vec![true];
+
+        let mut coeffs = [0.0f32; 256];
+        for (i, coeff) in coeffs.iter_mut().enumerate().take(8 * 12 + 25) {
+            *coeff = i as f32 * 0.01;
+        }
+        apply_spx_extension(&mut coeffs, &mut edge_state, 0, None);
+        assert!(coeffs.iter().all(|c| c.is_finite()));
+        for offset in 0..12 {
+            let expected = (25 + offset) as f32 * 0.01 * 0.75;
+            assert!((coeffs[8 * 12 + 25 + offset] - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn spx_extension_measures_band_rms_before_seam_attenuation() {
+        // Isolated 12-bin band with only the first copied coefficient nonzero:
+        // seam notch attenuation (code 31) attenuates the wrap bin by atten[2]
+        // (~0.011842, -38.53 dB), but ATSC A/52 Annex E measures copied-band
+        // RMS before seam attenuation so the noise contribution across the band
+        // is unaffected by seam notching.
+        let nratio = 0.75f32;
+        let sblend = (1.0 - nratio).sqrt();
+        let nblend = (3.0 * nratio).sqrt();
+        let mut state_no_atten = BlockSyntaxState::new(1, false, 0);
+        state_no_atten.spx_in_use = true;
+        state_no_atten.spx_begin_subbnd = 2; // src_start = 49
+        state_no_atten.spx_end_subbnd = 3; // dst_end = 61
+        state_no_atten.spx_dst_start_freq = 25;
+        state_no_atten.spx_dst_end_freq = 61;
+        state_no_atten.spx_band_sizes = vec![12];
+        state_no_atten.nspxbnds = 1;
+        state_no_atten.spx_signal_blend = vec![vec![sblend]];
+        state_no_atten.spx_noise_blend = vec![vec![nblend]];
+        state_no_atten.chinspx = vec![true];
+        let mut state_atten = state_no_atten.clone();
+
+        let src_start = 49usize;
+        let mut coeffs_no_atten = [0.0f32; 256];
+        coeffs_no_atten[25] = 1.0; // only the first copied bin is nonzero
+        let mut coeffs_atten = coeffs_no_atten;
+
+        apply_spx_extension(&mut coeffs_no_atten, &mut state_no_atten, 0, None);
+        apply_spx_extension(&mut coeffs_atten, &mut state_atten, 0, Some(31));
+
+        let atten = super::spx_attenuation_factors(31);
+        let expected_rms = (1.0f32 / 12.0f32).sqrt();
+        let expected_noise_scale = nblend * expected_rms;
+        let mut expected_prng = super::SpxNoisePrng::new();
+        for offset in 0..12 {
+            let bin = src_start + offset;
+            let u = expected_prng.next_uniform_bipolar();
+            let expected_signal_atten = if offset == 0 {
+                1.0 * atten[2] * sblend
+            } else {
+                0.0
+            };
+            let expected_val = expected_signal_atten + expected_noise_scale * u;
+            assert!(
+                (coeffs_atten[bin] - expected_val).abs() < 1e-6,
+                "isolated seam bin offset={offset}: expected {expected_val}, got {}",
+                coeffs_atten[bin]
+            );
+            if offset > 0 {
+                assert_eq!(
+                    coeffs_atten[bin].to_bits(),
+                    coeffs_no_atten[bin].to_bits(),
+                    "noise-only bin offset={offset} must not be depressed by seam attenuation"
+                );
+            }
+        }
+
+        // Multi-band broadband independent expected-value regression covering
+        // nonzero attenuation codes (including an interior wrap seam at band 6).
+        const BLOCKS: usize = 512;
+        let mut bits = Vec::new();
+        push_spx_block_bits(&mut bits, 0); // spxblnd = 0 -> strong noise blending
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        let mut template_state = BlockSyntaxState::new(1, false, 0);
+        super::read_spx(&mut reader, 0, 1, 1, &mut template_state).expect("read_spx should parse");
+
+        let src_start = template_state.spx_begin_subbnd * 12 + 25; // 97
+        let dst_start = template_state.spx_dst_start_freq; // 25
+        let mut base_coeffs = [0.0f32; 256];
+        for bin in 0..src_start {
+            let phase = bin as f32 * 0.37;
+            base_coeffs[bin] = 0.25 * phase.sin() + 0.15 * (phase * 2.1).cos();
+        }
+
+        for code in [15u8, 31u8] {
+            let atten = super::spx_attenuation_factors(code);
+
+            // Independently compute copied bins, pre-attenuation band RMS, and
+            // post-attenuation scaled signal component without calling
+            // apply_spx_extension.
+            let mut copied = base_coeffs;
+            let mut wrap_flags = vec![false; template_state.nspxbnds];
+            wrap_flags[0] = true;
+            let mut src = dst_start;
+            let mut dst = src_start;
+            for (band, &band_size) in template_state.spx_band_sizes.iter().enumerate() {
+                if src + band_size > src_start {
+                    src = dst_start;
+                    wrap_flags[band] = true;
+                }
+                for _ in 0..band_size {
+                    if src == src_start {
+                        src = dst_start;
+                    }
+                    copied[dst] = copied[src];
+                    dst += 1;
+                    src += 1;
+                }
+            }
+            assert!(
+                wrap_flags[0] && wrap_flags[6],
+                "expected wrap seams at bands 0 and 6"
+            );
+
+            let mut expected_rms = vec![0.0f64; template_state.nspxbnds];
+            let mut bin = src_start;
+            for (band, &band_size) in template_state.spx_band_sizes.iter().enumerate() {
+                let sum_sq: f64 = copied[bin..bin + band_size]
+                    .iter()
+                    .map(|&c| f64::from(c) * f64::from(c))
+                    .sum();
+                expected_rms[band] = (sum_sq / band_size as f64).sqrt();
+                bin += band_size;
+            }
+
+            let mut notched = copied;
+            let mut nbin = src_start - 2;
+            for (band, &band_size) in template_state.spx_band_sizes.iter().enumerate() {
+                if wrap_flags[band] {
+                    notched[nbin] *= atten[0];
+                    notched[nbin + 1] *= atten[1];
+                    notched[nbin + 2] *= atten[2];
+                    notched[nbin + 3] *= atten[1];
+                    notched[nbin + 4] *= atten[0];
+                }
+                nbin += band_size;
+            }
+
+            // Analytical expected power per band:
+            // E[coeff^2] = mean((notched * sblend)^2) + (nblend * pre_atten_rms)^2 / 3.
+            let mut expected_band_power = vec![0.0f64; template_state.nspxbnds];
+            let mut bin = src_start;
+            for (band, &band_size) in template_state.spx_band_sizes.iter().enumerate() {
+                let s = f64::from(template_state.spx_signal_blend[0][band]);
+                let n = f64::from(template_state.spx_noise_blend[0][band]);
+                let sig_power: f64 = notched[bin..bin + band_size]
+                    .iter()
+                    .map(|&c| {
+                        let v = f64::from(c) * s;
+                        v * v
+                    })
+                    .sum::<f64>()
+                    / band_size as f64;
+                let noise_power = (n * expected_rms[band]).powi(2) / 3.0;
+                expected_band_power[band] = sig_power + noise_power;
+                bin += band_size;
+            }
+
+            let mut state = template_state.clone();
+            let mut measured_band_power = vec![0.0f64; template_state.nspxbnds];
+            for _ in 0..BLOCKS {
+                let mut coeffs = base_coeffs;
+                apply_spx_extension(&mut coeffs, &mut state, 0, Some(code));
+                let mut b_bin = src_start;
+                for (band, &band_size) in template_state.spx_band_sizes.iter().enumerate() {
+                    let sum_sq: f64 = coeffs[b_bin..b_bin + band_size]
+                        .iter()
+                        .map(|&c| f64::from(c) * f64::from(c))
+                        .sum();
+                    measured_band_power[band] += sum_sq / band_size as f64;
+                    b_bin += band_size;
+                }
+            }
+
+            for band in 0..template_state.nspxbnds {
+                let avg_power = measured_band_power[band] / BLOCKS as f64;
+                let db_err = 10.0 * (avg_power / expected_band_power[band]).log10();
+                assert!(
+                    db_err.abs() < 0.35,
+                    "atten_code={code} band={band}: RMS energy error {db_err:.3} dB vs independent expected value exceeds +/-0.35 dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pcm_decoder_spx_preserves_high_band_energy_and_repeats_deterministically() {
+        use rustfft::{FftPlanner, num_complex::Complex};
+
+        const WARMUP_FRAMES: usize = 4;
+        const MEASURE_FRAMES: usize = 128;
+        const FFT_LEN: usize = 512;
+
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_LEN);
+
+        // Compute steady-state high-frequency energy in the SPX extension range
+        // [97, 205) (corresponding to 512-point FFT bins [97, 205) at 48 kHz)
+        // by averaging Hann-windowed 512-sample FFT frames across decoded PCM.
+        let measure_high_band_energy = |spxblnd: u8| -> (f64, Vec<f32>) {
+            let frame = build_single_block_spx_eac3_frame(spxblnd);
+            let mut decoder = crate::PcmDecoder::new();
+            let mut all_samples = Vec::with_capacity((WARMUP_FRAMES + MEASURE_FRAMES) * 256);
+
+            for _ in 0..(WARMUP_FRAMES + MEASURE_FRAMES) {
+                let res = decoder
+                    .push_access_unit(&frame)
+                    .expect("synthetic SPX E-AC-3 frame should decode");
+                assert_eq!(res.pcm.fullband_channels.len(), 1);
+                assert_eq!(res.pcm.fullband_channels[0].len(), 256);
+                all_samples.extend_from_slice(&res.pcm.fullband_channels[0]);
+            }
+
+            let mut high_band_power = 0.0f64;
+            let mut windows = 0usize;
+            let start = WARMUP_FRAMES * 256;
+            let mut offset = start;
+            while offset + FFT_LEN <= all_samples.len() {
+                let mut buf: Vec<Complex<f32>> = (0..FFT_LEN)
+                    .map(|k| {
+                        let w = 0.5
+                            * (1.0
+                                - (2.0 * std::f32::consts::PI * k as f32 / FFT_LEN as f32).cos());
+                        Complex::new(all_samples[offset + k] * w, 0.0)
+                    })
+                    .collect();
+                fft.process(&mut buf);
+                for bin in 97..205 {
+                    high_band_power += f64::from(buf[bin].norm_sqr());
+                }
+                windows += 1;
+                offset += 256;
+            }
+            assert!(windows > 0);
+            (high_band_power / windows as f64, all_samples)
+        };
+
+        let (control_power, control_pcm) = measure_high_band_energy(31);
+        assert!(
+            control_power > 1e-6,
+            "control spxblnd=31 must have non-trivial high-band energy, got {control_power}"
+        );
+
+        for spxblnd in [0u8, 8, 16, 31] {
+            let (power, pcm_run_1) = measure_high_band_energy(spxblnd);
+            let db_diff = 10.0 * (power / control_power).log10();
+            assert!(
+                db_diff.abs() < 0.75,
+                "PcmDecoder spxblnd={spxblnd}: high-band energy diff {db_diff:.3} dB vs spxblnd=31 control exceeds +/-0.75 dB"
+            );
+
+            // Deterministic repeatability across fresh and reset PcmDecoder instances.
+            let (_, pcm_run_2) = measure_high_band_energy(spxblnd);
+            assert_eq!(
+                pcm_run_1.len(),
+                pcm_run_2.len(),
+                "spxblnd={spxblnd} PCM length mismatch"
+            );
+            assert!(
+                pcm_run_1
+                    .iter()
+                    .zip(pcm_run_2.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "spxblnd={spxblnd} PcmDecoder output must be bit-identical across runs"
+            );
+
+            let frame = build_single_block_spx_eac3_frame(spxblnd);
+            let mut reset_decoder = crate::PcmDecoder::new();
+            let first = reset_decoder
+                .push_access_unit(&frame)
+                .expect("first decode")
+                .pcm
+                .fullband_channels[0]
+                .clone();
+            let _ = reset_decoder
+                .push_access_unit(&frame)
+                .expect("second decode");
+            reset_decoder.reset();
+            let after_reset = reset_decoder
+                .push_access_unit(&frame)
+                .expect("post-reset decode")
+                .pcm
+                .fullband_channels[0]
+                .clone();
+            assert!(
+                first
+                    .iter()
+                    .zip(after_reset.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "spxblnd={spxblnd} PcmDecoder::reset must reseed SPX PRNG deterministically"
+            );
+        }
+
+        // Sanity check control run is non-silent.
+        assert!(control_pcm.iter().any(|&s| s.abs() > 1e-4));
     }
 
     /// The coupled subband range is [cplbegf, cplendf + 3), so `cplendf <
