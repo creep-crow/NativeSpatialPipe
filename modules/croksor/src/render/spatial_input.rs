@@ -192,14 +192,6 @@ impl Spatial {
             return Err("Nonfinite rendered output".into());
         }
         if discontinuity {
-            let fade = self.n.min(64);
-            for frame in 0..fade {
-                let gain = frame as f32 / fade as f32;
-                let base = frame * self.channels;
-                for sample in &mut output[base..base + self.channels] {
-                    *sample *= gain;
-                }
-            }
             self.resync_count.fetch_add(1, Ordering::Relaxed);
         }
         self.last = Some(seq);
@@ -293,14 +285,8 @@ mod tests {
                 .process_into(seq, 1, &packet, &mut output)
                 .unwrap_or_else(|e| panic!("seq {seq} should recover cleanly: {e}"));
             assert!(output.iter().all(|s| s.is_finite()));
-            if seq == 11 {
-                // Fade-in starts at 0.0 and reaches full amplitude well within 1 block (<= 20 ms).
-                assert_eq!(output[0], 0.0);
-                assert!((output[64 * 12] - 0.5).abs() < 1e-6);
-            } else {
-                assert!((output[0] - 0.5).abs() < 1e-6);
-                assert!((output[479 * 12] - 0.5).abs() < 1e-6);
-            }
+            assert!((output[0] - 0.5).abs() < 1e-6);
+            assert!((output[479 * 12] - 0.5).abs() < 1e-6);
         }
         assert_eq!(spatial.discontinuities(), 1);
         assert_eq!(spatial.resync_count(), 1);
@@ -455,6 +441,58 @@ mod tests {
             .expect("flush should succeed after recoverable discontinuity");
         assert_eq!(tail.len(), 512 * 12);
         assert!(tail.iter().all(|s| s.is_finite()));
+
+        // 1b. Steady flags == 0 continuation packets (FL bed + dynamic point object) recover
+        //     across a dropped packet via C API checkpoints and fade in smoothly starting at
+        //     frame 32 of the post-gap block (after 512 frames of reset priming).
+        let mut steady =
+            Spatial::new_layout(480, path_str, 714).expect("real spatial renderer should load");
+        let make_steady_fl_packet = |flags: u32| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(32 + 480 * 4);
+            for field in [1u32, 480u32, 2u32, flags] {
+                bytes.extend(field.to_le_bytes());
+            }
+            for field in [0.0f32, 0.0, 0.0, 0.5] {
+                bytes.extend(field.to_le_bytes());
+            }
+            for _ in 0..480 {
+                bytes.extend(0.8f32.to_le_bytes());
+            }
+            bytes
+        };
+        let init_pkt = make_steady_fl_packet(3);
+        let cont_pkt = make_steady_fl_packet(0);
+        for seq in (0u64..4).chain(5u64..=8) {
+            let pkt = if seq == 0 { &init_pkt } else { &cont_pkt };
+            steady
+                .process_into(seq, 1, pkt, &mut output)
+                .unwrap_or_else(|e| panic!("steady seq {seq} should succeed: {e}"));
+            assert!(output.iter().all(|s| s.is_finite()));
+            if seq == 5 {
+                assert!(output.iter().all(|&s| s == 0.0));
+            } else if seq == 6 {
+                // Frames 0..32 are priming silence, frame 32 is faded by 0/64, and frames 33..96
+                // ramp linearly by (f - 32) / 64 toward the steady 0.4 FL level.
+                for frame in 0..=32 {
+                    assert_eq!(output[frame * 12], 0.0);
+                }
+                for k in 0..64 {
+                    let expected = 0.4 * (k as f32 / 64.0);
+                    let got = output[(32 + k) * 12];
+                    assert!(
+                        (got - expected).abs() < 1e-5,
+                        "frame {} expected {expected}, got {got}",
+                        32 + k
+                    );
+                }
+                assert!((output[96 * 12] - 0.4).abs() < 1e-5);
+            } else if seq >= 7 {
+                assert!((output[0] - 0.4).abs() < 1e-5);
+                assert!((output[479 * 12] - 0.4).abs() < 1e-5);
+            }
+        }
+        assert_eq!(steady.discontinuities(), 1);
+        assert_eq!(steady.resync_count(), 1);
 
         // 2. Truly invalid input (negative gain) on a discontinuity must fail fatally in C++
         //    without incrementing resync_count, and must latch r->failed = true.
