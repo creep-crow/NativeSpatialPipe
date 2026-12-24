@@ -141,5 +141,13 @@ assert.ok(indexHtml.includes('data-window="600" aria-pressed="false"'),'10m wind
 assert.ok(indexHtml.includes('data-window="3600" aria-pressed="false"'),'1h window button has initial aria-pressed="false"');
 assert.ok(indexHtml.includes('<div id="pausedBadge" role="status" aria-live="polite"></div>'),'#pausedBadge is a persistent polite live region');
 assert.ok(configHtml.includes('<span id="dirtyState" role="status" aria-live="polite"></span>'),'#dirtyState is a persistent polite live region');
+const presetSelectTag=configHtml.match(/<select\b[^>]*\bid="presetSelect"[^>]*>/);
+assert.ok(presetSelectTag,'configuration.html defines #presetSelect');
+assert.doesNotMatch(presetSelectTag[0],/\baria-label=/,'#presetSelect omits overriding aria-label so <label for="presetSelect"> names it');
+assert.ok(!configHtml.includes('config.preset.selectAria'),'configuration.html omits unused config.preset.selectAria');
+const savePresetAsTag=configHtml.match(/<button\b[^>]*\bid="savePresetAs"[^>]*>/);
+assert.ok(savePresetAsTag,'configuration.html defines #savePresetAs');
+assert.ok(savePresetAsTag[0].includes('aria-expanded="false"'),'#savePresetAs declares initial aria-expanded="false"');
+assert.ok(savePresetAsTag[0].includes('aria-controls="savePresetInline"'),'#savePresetAs declares aria-controls="savePresetInline"');
 
 console.log('PASS shared a11y helpers, mock-DOM compatibility, toggle synchronization, live status translation, and HTML/CSS contracts');

@@ -224,7 +224,6 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
   }
   const bool applyCenterImage = (idxFL >= 0 && idxFC >= 0 && idxFR >= 0);
   const float centerGain = m_CenterImage;
-  const float sideGain = static_cast<float>(sqrt(Max(0.0, 1.0 - sqr(static_cast<double>(m_CenterImage)))) * 0.7071067811865475244);
   const alloc_lut &alloc = chn_alloc[m_ChannelSetup];
   const std::vector<float> &xsf = chn_xsf[m_ChannelSetup];
   const std::vector<float> &ysf = chn_ysf[m_ChannelSetup];
@@ -277,56 +276,152 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
     }
 
     const double invWeightNorm = (weightEnergy > epsilon) ? (1.0 / sqrt(weightEnergy)) : 1.0;
-    double maxSurroundAmp = 0.0;
+    double amps[17];
     for (unsigned c = 0; c < activeChannels; ++c)
     {
       weights[c] *= invWeightNorm;
-      if (c < ysf.size() && ysf[c] <= 0.0f)
-      {
-        const double chAmp = amp_total * weights[c];
-        if (chAmp > maxSurroundAmp)
-          maxSurroundAmp = chAmp;
-      }
+      amps[c] = amp_total * weights[c];
     }
 
     const double maxSurroundCeiling = maxInputAmp * (1.0 - 1e-5);
-    const double surroundScale =
-        (maxSurroundAmp > maxSurroundCeiling && maxSurroundAmp > 0.0) ? (maxSurroundCeiling / maxSurroundAmp) : 1.0;
+    const double maxSurroundCeilingSq = maxSurroundCeiling * maxSurroundCeiling;
+    const double energyEps = Max(1e-30, maxSurroundCeilingSq * 1e-12);
+    double excessBySide[3] = {0.0, 0.0, 0.0};
+    for (unsigned c = 0; c < activeChannels; ++c)
+    {
+      if (c < ysf.size() && ysf[c] <= 0.0f && amps[c] > maxSurroundCeiling)
+      {
+        const int sideIdx = (c < xsf.size()) ? (1 + static_cast<int>(sign(xsf[c]))) : 1;
+        excessBySide[sideIdx] += Max(0.0, amps[c] * amps[c] - maxSurroundCeilingSq);
+        amps[c] = maxSurroundCeiling;
+      }
+    }
+
+    auto redistributeExcess = [&](double &excess, auto isEligible)
+    {
+      while (excess > energyEps)
+      {
+        unsigned eligibleCount = 0;
+        double totalHeadroom = 0.0;
+        for (unsigned c = 0; c < activeChannels; ++c)
+        {
+          if (!isEligible(c))
+            continue;
+          const double headroom = maxSurroundCeilingSq - amps[c] * amps[c];
+          if (headroom > energyEps)
+          {
+            ++eligibleCount;
+            totalHeadroom += headroom;
+          }
+        }
+        if (eligibleCount == 0 || totalHeadroom <= energyEps)
+          break;
+
+        if (excess >= totalHeadroom)
+        {
+          for (unsigned c = 0; c < activeChannels; ++c)
+          {
+            if (!isEligible(c))
+              continue;
+            const double headroom = maxSurroundCeilingSq - amps[c] * amps[c];
+            if (headroom > energyEps)
+              amps[c] = maxSurroundCeiling;
+          }
+          excess = Max(0.0, excess - totalHeadroom);
+          break;
+        }
+
+        const double share = excess / static_cast<double>(eligibleCount);
+        double distributed = 0.0;
+        for (unsigned c = 0; c < activeChannels; ++c)
+        {
+          if (!isEligible(c))
+            continue;
+          const double currentSq = amps[c] * amps[c];
+          const double headroom = maxSurroundCeilingSq - currentSq;
+          if (headroom > energyEps)
+          {
+            const double add = Min(share, headroom);
+            amps[c] = Min(maxSurroundCeiling, sqrt(currentSq + add));
+            distributed += add;
+          }
+        }
+        if (distributed <= energyEps)
+          break;
+        excess = Max(0.0, excess - distributed);
+      }
+    };
+
+    for (int sideIdx = 0; sideIdx < 3; ++sideIdx)
+    {
+      if (excessBySide[sideIdx] <= energyEps)
+        continue;
+      const int targetSide = sideIdx - 1;
+      redistributeExcess(excessBySide[sideIdx], [&](unsigned c) {
+        return c < ysf.size() && ysf[c] <= 0.0f &&
+               c < xsf.size() && static_cast<int>(sign(xsf[c])) == targetSide;
+      });
+      redistributeExcess(excessBySide[sideIdx], [&](unsigned c) {
+        return c < ysf.size() && ysf[c] > 0.0f &&
+               c < xsf.size() && static_cast<int>(sign(xsf[c])) == targetSide;
+      });
+      redistributeExcess(excessBySide[sideIdx], [&](unsigned c) {
+        return c < ysf.size() && ysf[c] <= 0.0f;
+      });
+    }
 
     for (unsigned c = 0; c < activeChannels; ++c)
     {
-      const double chScale = (c < ysf.size() && ysf[c] <= 0.0f) ? surroundScale : 1.0;
-      m_Signal[c][f] = polar(amp_total * weights[c] * chScale, phase_of[1+(int)sign(xsf[c])]);
+      m_Signal[c][f] = polar(amps[c], phase_of[1+(int)sign(xsf[c])]);
     }
 
-    //! apply center image redistribution before LFE redirection
-    if (applyCenterImage && centerGain < 1.0f)
+    //! apply center image redistribution and FC headroom clamping before LFE redirection
+    if (applyCenterImage)
     {
       const cplx flBefore = m_Signal[idxFL][f];
       const cplx centerBin = m_Signal[idxFC][f];
       const cplx frBefore = m_Signal[idxFR][f];
+      const double flBeforeEnergy = sqr(static_cast<double>(flBefore.real())) + sqr(static_cast<double>(flBefore.imag()));
+      const double frBeforeEnergy = sqr(static_cast<double>(frBefore.real())) + sqr(static_cast<double>(frBefore.imag()));
       const double centerEnergy = sqr(static_cast<double>(centerBin.real())) + sqr(static_cast<double>(centerBin.imag()));
-      const double targetSideEnergy =
-          sqr(static_cast<double>(flBefore.real())) + sqr(static_cast<double>(flBefore.imag())) +
-          sqr(static_cast<double>(frBefore.real())) + sqr(static_cast<double>(frBefore.imag())) +
-          Max(0.0, 1.0 - sqr(static_cast<double>(centerGain))) * centerEnergy;
+      const double maxFrontCeiling = maxInputAmp * (1.0 - 1e-4);
 
-      m_Signal[idxFC][f] = centerBin * centerGain;
-      m_Signal[idxFL][f] += centerBin * sideGain;
-      m_Signal[idxFR][f] += centerBin * sideGain;
+      cplx fcSignal = centerBin * centerGain;
+      const double fcBeforeClampEnergy = sqr(static_cast<double>(fcSignal.real())) + sqr(static_cast<double>(fcSignal.imag()));
+      const double fcAmp = sqrt(fcBeforeClampEnergy);
+      double clippedCenterEnergy = 0.0;
+      if (fcAmp > maxFrontCeiling && fcAmp > 0.0)
+      {
+        const double fcClampScale = maxFrontCeiling / fcAmp;
+        fcSignal *= static_cast<float>(fcClampScale);
+        clippedCenterEnergy = Max(0.0, fcBeforeClampEnergy - sqr(maxFrontCeiling));
+      }
+      m_Signal[idxFC][f] = fcSignal;
+
+      const double routedCenterEnergy =
+          Max(0.0, 1.0 - sqr(static_cast<double>(centerGain))) * centerEnergy + clippedCenterEnergy;
+      const double targetSideEnergy = flBeforeEnergy + frBeforeEnergy + routedCenterEnergy;
+
+      if (routedCenterEnergy > 0.0 && centerEnergy > 0.0)
+      {
+        const float totalSideGain = static_cast<float>(sqrt(0.5 * routedCenterEnergy / centerEnergy));
+        m_Signal[idxFL][f] += centerBin * totalSideGain;
+        m_Signal[idxFR][f] += centerBin * totalSideGain;
+      }
 
       const double flEnergy = sqr(static_cast<double>(m_Signal[idxFL][f].real())) + sqr(static_cast<double>(m_Signal[idxFL][f].imag()));
       const double frEnergy = sqr(static_cast<double>(m_Signal[idxFR][f].real())) + sqr(static_cast<double>(m_Signal[idxFR][f].imag()));
       const double actualSideEnergy = flEnergy + frEnergy;
-      const double maxSideEnergy = targetSideEnergy * 1.18;
+      // Allow a 1.05x (+0.21 dB) cap to offset STFT overlap-add decorrelation on broadband
+      // uncorrelated signals while keeping steady-state 2D stereo energy swing within +-0.2 dB.
+      const double maxSideEnergy = targetSideEnergy * 1.05;
       double sideScale = 1.0;
-      if (actualSideEnergy > maxSideEnergy && actualSideEnergy > epsilon * epsilon)
+      if (actualSideEnergy > maxSideEnergy && actualSideEnergy > 0.0)
         sideScale = sqrt(maxSideEnergy / actualSideEnergy);
 
       if (centerEnergy > epsilon * epsilon)
       {
         const double maxSideAmp = sqrt(Max(flEnergy, frEnergy)) * sideScale;
-        const double maxFrontCeiling = maxInputAmp * (1.0 - 1e-4);
         if (maxSideAmp > maxFrontCeiling && maxSideAmp > 0.0)
           sideScale *= maxFrontCeiling / maxSideAmp;
       }
