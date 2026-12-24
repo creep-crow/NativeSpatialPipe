@@ -575,3 +575,304 @@ pub unsafe extern "C" fn nsp_aoip_standby_status_v2(
         )
     }
 }
+
+#[cfg(test)]
+mod loopback_recovery_tests {
+    use super::super::output_route::Router;
+    use super::*;
+    use inferno_aoip::device_server::{KEEPALIVE_TIMEOUT_SECONDS, LoopbackTransmitterHarness};
+    use std::net::UdpSocket;
+
+    const CHANNELS: usize = 2;
+    const FPP: usize = 32;
+    const SAMPLE_RATE: u32 = 48_000;
+    const PACKET_LEN: usize = 9 + FPP * CHANNELS * 3;
+    const POOL_SIZE: usize = 16;
+
+    fn make_pool() -> (mpsc::SyncSender<Box<Block>>, mpsc::Receiver<Box<Block>>) {
+        let (free_tx, free_rx) = mpsc::sync_channel(POOL_SIZE);
+        for _ in 0..POOL_SIZE {
+            free_tx
+                .send(Box::new(Block {
+                    channels: CHANNELS,
+                    data: vec![0.25; FPP * CHANNELS],
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+        (free_tx, free_rx)
+    }
+
+    fn bind_loopback_peer() -> UdpSocket {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        sock
+    }
+
+    fn recv_pcm_packet(peer: &UdpSocket) -> Vec<u8> {
+        let mut buf = vec![0u8; 512];
+        let n = peer
+            .recv(&mut buf)
+            .expect("expected loopback UDP AoIP packet");
+        assert_eq!(n, PACKET_LEN);
+        buf.truncate(n);
+        buf[9..].to_vec()
+    }
+
+    fn count_returned_blocks(free_rx: &mpsc::Receiver<Box<Block>>) -> usize {
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        returned
+    }
+
+    #[test]
+    fn loopback_router_select_recovers_unicast_and_multicast_after_nonfinite_fault() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = mpsc::sync_channel(32);
+            let metrics = Arc::new(Metrics::default());
+            let publisher = Publisher {
+                tx,
+                metrics: metrics.clone(),
+            };
+            let router = Router::new(publisher);
+            let adapter = Adapter::new(CHANNELS, 16, FPP, rx, metrics.clone()).unwrap();
+            let (_free_tx, free_rx) = make_pool();
+
+            let mut harness = LoopbackTransmitterHarness::new(
+                SAMPLE_RATE,
+                CHANNELS,
+                Box::new(NativeSource(adapter)),
+            );
+            let unicast_peer = bind_loopback_peer();
+            let multicast_peer = bind_loopback_peer();
+            let unicast_idx = harness
+                .add_unicast_flow(
+                    unicast_peer.local_addr().unwrap().port(),
+                    vec![Some(0), Some(1)],
+                    FPP,
+                )
+                .await
+                .unwrap();
+            let multicast_idx = harness
+                .add_multicast_flow(
+                    multicast_peer.local_addr().unwrap().port(),
+                    vec![Some(0), Some(1)],
+                    FPP,
+                )
+                .await
+                .unwrap();
+            let mut now = 0u64;
+            harness.set_flow_next_ts(unicast_idx, now);
+            harness.set_flow_next_ts(multicast_idx, now);
+
+            // Register both flows on Adapter before streaming.
+            harness.transmit(now);
+            assert!(recv_pcm_packet(&unicast_peer).iter().all(|&b| b == 0));
+            assert!(recv_pcm_packet(&multicast_peer).iter().all(|&b| b == 0));
+            now += FPP as u64;
+
+            // Pre-fault: select source 0 and verify 10 / 10 non-zero UDP packets on both flows.
+            router.select(Some(0)).unwrap();
+            let mut src0_frame = 0u64;
+            for _ in 0..10 {
+                let mut blk = free_rx.try_recv().unwrap();
+                blk.data.fill(0.25);
+                router.publish(0, src0_frame, FPP, false, blk).unwrap();
+                src0_frame += FPP as u64;
+                harness.transmit(now);
+                let u_pcm = recv_pcm_packet(&unicast_peer);
+                let m_pcm = recv_pcm_packet(&multicast_peer);
+                assert_eq!(&u_pcm[..3], &[0x20, 0, 0]);
+                assert_eq!(&m_pcm[..3], &[0x20, 0, 0]);
+                now += FPP as u64;
+            }
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+            // Fault window: inject a NonFinite block -> Fault 2, flows stay attached and emit silence.
+            let mut bad = free_rx.try_recv().unwrap();
+            bad.data.fill(0.25);
+            bad.data[0] = f32::NAN;
+            router.publish(0, src0_frame, FPP, false, bad).unwrap();
+            for _ in 0..3 {
+                harness.transmit(now);
+                assert_eq!(metrics.fault.load(Ordering::Acquire), 2);
+                assert_eq!(harness.flow_expired(unicast_idx), Some(false));
+                assert_eq!(harness.flow_expired(multicast_idx), Some(false));
+                let u_pcm = recv_pcm_packet(&unicast_peer);
+                let m_pcm = recv_pcm_packet(&multicast_peer);
+                assert!(u_pcm.iter().all(|&b| b == 0));
+                assert!(m_pcm.iter().all(|&b| b == 0));
+                now += FPP as u64;
+            }
+
+            // Calling scan_expired after recoverable fault must retain both flows.
+            harness.scan_expired().await;
+            assert!(harness.has_flow(unicast_idx));
+            assert!(harness.has_flow(multicast_idx));
+            assert_eq!(harness.flow_expired(unicast_idx), Some(false));
+            assert_eq!(harness.flow_expired(multicast_idx), Some(false));
+
+            // Recovery via Router::select(Some(1)): 10 / 10 unicast and 10 / 10 multicast UDP packets.
+            router.select(Some(1)).unwrap();
+            let mut src1_frame = 0u64;
+            let mut unicast_recovered = 0usize;
+            let mut multicast_recovered = 0usize;
+            for _ in 0..10 {
+                let mut blk = free_rx.try_recv().unwrap();
+                blk.data.fill(0.5);
+                router.publish(1, src1_frame, FPP, false, blk).unwrap();
+                src1_frame += FPP as u64;
+                harness.transmit(now);
+                let u_pcm = recv_pcm_packet(&unicast_peer);
+                let m_pcm = recv_pcm_packet(&multicast_peer);
+                assert_eq!(&u_pcm[..3], &[0x40, 0, 0]);
+                assert_eq!(&m_pcm[..3], &[0x40, 0, 0]);
+                unicast_recovered += 1;
+                multicast_recovered += 1;
+                now += FPP as u64;
+            }
+            assert_eq!(unicast_recovered, 10);
+            assert_eq!(multicast_recovered, 10);
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+            // Unicast keepalive timeout still expires and removes unicast while retaining multicast.
+            let future = Instant::now() + Duration::from_secs(KEEPALIVE_TIMEOUT_SECONDS as u64 + 1);
+            harness.poll_keepalives(future);
+            assert_eq!(harness.flow_expired(unicast_idx), Some(true));
+            assert_eq!(harness.flow_expired(multicast_idx), Some(false));
+            harness.scan_expired().await;
+            assert!(!harness.has_flow(unicast_idx));
+            assert!(harness.has_flow(multicast_idx));
+
+            // Teardown and verify zero leaked blocks.
+            harness.remove_all_flows();
+            assert_eq!(count_returned_blocks(&free_rx), POOL_SIZE);
+        });
+    }
+
+    #[test]
+    fn loopback_send_reset_recovers_unicast_and_multicast_after_discontinuity_fault() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = mpsc::sync_channel(32);
+            let metrics = Arc::new(Metrics::default());
+            let publisher = Publisher {
+                tx,
+                metrics: metrics.clone(),
+            };
+            let adapter = Adapter::new(CHANNELS, 16, FPP, rx, metrics.clone()).unwrap();
+            let (_free_tx, free_rx) = make_pool();
+
+            let mut harness = LoopbackTransmitterHarness::new(
+                SAMPLE_RATE,
+                CHANNELS,
+                Box::new(NativeSource(adapter)),
+            );
+            let unicast_peer = bind_loopback_peer();
+            let multicast_peer = bind_loopback_peer();
+            let unicast_idx = harness
+                .add_unicast_flow(
+                    unicast_peer.local_addr().unwrap().port(),
+                    vec![Some(0), Some(1)],
+                    FPP,
+                )
+                .await
+                .unwrap();
+            let multicast_idx = harness
+                .add_multicast_flow(
+                    multicast_peer.local_addr().unwrap().port(),
+                    vec![Some(0), Some(1)],
+                    FPP,
+                )
+                .await
+                .unwrap();
+            let mut now = 0u64;
+            harness.set_flow_next_ts(unicast_idx, now);
+            harness.set_flow_next_ts(multicast_idx, now);
+
+            // Register both flows on Adapter before streaming.
+            harness.transmit(now);
+            assert!(recv_pcm_packet(&unicast_peer).iter().all(|&b| b == 0));
+            assert!(recv_pcm_packet(&multicast_peer).iter().all(|&b| b == 0));
+            now += FPP as u64;
+
+            // Pre-fault: publish 10 contiguous blocks and verify 10 / 10 packets on both flows.
+            let mut next_frame = 0u64;
+            for _ in 0..10 {
+                let mut blk = free_rx.try_recv().unwrap();
+                blk.data.fill(0.25);
+                publisher.publish(next_frame, FPP, false, blk).unwrap();
+                next_frame += FPP as u64;
+                harness.transmit(now);
+                let u_pcm = recv_pcm_packet(&unicast_peer);
+                let m_pcm = recv_pcm_packet(&multicast_peer);
+                assert_eq!(&u_pcm[..3], &[0x20, 0, 0]);
+                assert_eq!(&m_pcm[..3], &[0x20, 0, 0]);
+                now += FPP as u64;
+            }
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+            // Fault window: inject a discontinuous block -> Fault 2, flows stay attached and emit silence.
+            let mut gap_blk = free_rx.try_recv().unwrap();
+            gap_blk.data.fill(0.25);
+            publisher
+                .publish(next_frame + 5 * FPP as u64, FPP, false, gap_blk)
+                .unwrap();
+            for _ in 0..3 {
+                harness.transmit(now);
+                assert_eq!(metrics.fault.load(Ordering::Acquire), 2);
+                assert_eq!(harness.flow_expired(unicast_idx), Some(false));
+                assert_eq!(harness.flow_expired(multicast_idx), Some(false));
+                let u_pcm = recv_pcm_packet(&unicast_peer);
+                let m_pcm = recv_pcm_packet(&multicast_peer);
+                assert!(u_pcm.iter().all(|&b| b == 0));
+                assert!(m_pcm.iter().all(|&b| b == 0));
+                now += FPP as u64;
+            }
+
+            // Calling scan_expired after recoverable fault must retain both flows.
+            harness.scan_expired().await;
+            assert!(harness.has_flow(unicast_idx));
+            assert!(harness.has_flow(multicast_idx));
+            assert_eq!(harness.flow_expired(unicast_idx), Some(false));
+            assert_eq!(harness.flow_expired(multicast_idx), Some(false));
+
+            // Recovery via Publisher::send_reset(): 10 / 10 unicast and 10 / 10 multicast UDP packets.
+            publisher.send_reset().unwrap();
+            let mut reset_frame = 0u64;
+            let mut unicast_recovered = 0usize;
+            let mut multicast_recovered = 0usize;
+            for _ in 0..10 {
+                let mut blk = free_rx.try_recv().unwrap();
+                blk.data.fill(0.5);
+                publisher.publish(reset_frame, FPP, false, blk).unwrap();
+                reset_frame += FPP as u64;
+                harness.transmit(now);
+                let u_pcm = recv_pcm_packet(&unicast_peer);
+                let m_pcm = recv_pcm_packet(&multicast_peer);
+                assert_eq!(&u_pcm[..3], &[0x40, 0, 0]);
+                assert_eq!(&m_pcm[..3], &[0x40, 0, 0]);
+                unicast_recovered += 1;
+                multicast_recovered += 1;
+                now += FPP as u64;
+            }
+            assert_eq!(unicast_recovered, 10);
+            assert_eq!(multicast_recovered, 10);
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+            // Teardown and verify zero leaked blocks.
+            harness.remove_all_flows();
+            assert_eq!(count_returned_blocks(&free_rx), POOL_SIZE);
+        });
+    }
+}

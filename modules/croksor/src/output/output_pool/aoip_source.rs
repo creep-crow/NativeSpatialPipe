@@ -575,9 +575,6 @@ impl Adapter {
         payload: &mut [u8],
     ) -> Result<bool, String> {
         self.poll();
-        if self.faulted || self.metrics.fault.load(Ordering::Acquire) != 0 {
-            return Err("AoIP source fault".into());
-        }
         if flow >= MAX_FLOWS
             || bytes != 3
             || !(2..=256).contains(&frames)
@@ -587,6 +584,10 @@ impl Adapter {
             || payload.len() < frames * channels.len() * 3
         {
             return self.fail(5, "Native AoIP requires valid 24-bit packet mapping");
+        }
+        if self.faulted || self.metrics.fault.load(Ordering::Acquire) != 0 {
+            self.faulted = true;
+            return self.silence(flow, timestamp, frames, payload);
         }
         if self.flows[flow].is_none() {
             let index = self
@@ -678,7 +679,14 @@ impl Adapter {
                 self.update();
                 return self.silence(flow, timestamp, frames, payload);
             }
-            Err(_) => return self.fail(2, "AoIP packet mapping or PCM invalid"),
+            Err(_) => {
+                self.metrics.fail(2);
+                self.source.abort();
+                self.prepared.fill(None);
+                self.faulted = true;
+                self.update();
+                return self.silence(flow, timestamp, frames, payload);
+            }
         };
         if is_new_segment {
             self.record_segment(TimelineSegment {
@@ -1987,5 +1995,106 @@ mod tests {
         assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
         assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
         assert_eq!(silence_after_resume, 0);
+    }
+
+    #[test]
+    fn faulted_adapter_emits_silence_while_preserving_fault_metric_and_attached_flows() {
+        const POOL_SIZE: usize = 8;
+        let (tx, rx) = sync_channel(8);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(2, 8, 32, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        for _ in 0..POOL_SIZE {
+            free_tx
+                .send(Box::new(Block {
+                    channels: 2,
+                    data: vec![0.25; 32 * 2],
+                    recycle: free_tx.clone(),
+                }))
+                .unwrap();
+        }
+        let mut pcm = [0xffu8; 32 * 2 * 3];
+        assert!(
+            adapter
+                .prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap()
+        );
+        adapter.commit(0);
+
+        // Publish a NonFinite block to trigger Fault 2 inside prepare_s24_resampled.
+        let mut bad = free_rx.try_recv().unwrap();
+        bad.data[0] = f32::NAN;
+        publisher.publish(0, 32, false, bad).unwrap();
+
+        pcm.fill(0xff);
+        assert!(
+            adapter
+                .prepare(0, 32, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap()
+        );
+        assert!(pcm.iter().all(|&b| b == 0));
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 2);
+        assert!(adapter.flows[0].is_some());
+        adapter.commit(0);
+
+        // Subsequent prepare calls while still faulted continue emitting zeroed 24-bit silence.
+        pcm.fill(0xaa);
+        assert!(
+            adapter
+                .prepare(0, 64, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap()
+        );
+        assert!(pcm.iter().all(|&b| b == 0));
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 2);
+        assert!(adapter.flows[0].is_some());
+        adapter.commit(0);
+
+        // Recovery via send_reset resumes non-zero PCM on the attached flow.
+        publisher.send_reset().unwrap();
+        let mut healthy = free_rx.try_recv().unwrap();
+        healthy.data.fill(0.5);
+        publisher.publish(0, 32, false, healthy).unwrap();
+
+        pcm.fill(0);
+        assert!(
+            adapter
+                .prepare(0, 96, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap()
+        );
+        assert_eq!(&pcm[..3], &[0x40, 0, 0]);
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        adapter.commit(0);
+
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, POOL_SIZE);
+    }
+
+    #[test]
+    fn fatal_configuration_violations_still_return_error_and_set_fault_five() {
+        let (p, mut a, _tx, _rx) = setup();
+        let mut pcm = [0u8; 32 * 2 * 3];
+
+        // Invalid sample width (bytes != 3) must fail with Fault 5.
+        let err = a.prepare(0, 0, 32, &[Some(0), Some(1)], 2, &mut pcm);
+        assert!(err.is_err());
+        assert_eq!(p.metrics.fault.load(Ordering::Acquire), 5);
+
+        // Out-of-range channel mapping must also return Err even when already faulted.
+        let err = a.prepare(0, 32, 32, &[Some(0), Some(99)], 3, &mut pcm);
+        assert!(err.is_err());
+        assert_eq!(p.metrics.fault.load(Ordering::Acquire), 5);
+
+        // Fresh adapter with out-of-range channel mapping sets Fault 5 directly.
+        let (p2, mut a2, _tx2, _rx2) = setup();
+        let err = a2.prepare(0, 0, 32, &[Some(0), Some(2)], 3, &mut pcm);
+        assert!(err.is_err());
+        assert_eq!(p2.metrics.fault.load(Ordering::Acquire), 5);
     }
 }

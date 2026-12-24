@@ -47,6 +47,8 @@ pub use crate::common::{Clock, ClockDiff, Sample};
 pub use crate::media_clock::{MediaClock, RealTimeClockReceiver};
 pub use crate::ring_buffer::{new_owned, ExternalBufferParameters, PositionReportDestination, RBInput};
 pub use settings::Settings;
+#[doc(hidden)]
+pub use flows_tx::{LoopbackTransmitterHarness, KEEPALIVE_TIMEOUT_SECONDS};
 /// Owned, interleaved datagram payload source; invoked only on the TX thread.
 /// prepare must not consume samples. commit follows a complete successful send.
 pub trait PacketSource: Send + 'static {
