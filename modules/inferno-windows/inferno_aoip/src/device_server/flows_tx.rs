@@ -351,6 +351,70 @@ mod native_packet_tests {
       assert!(bytes[9..n].iter().all(|&b| b == 0x21));
     });
   }
+
+  #[test]
+  fn native_multiflow_catchup_schedules_in_timestamp_order() {
+    use std::sync::Mutex;
+    struct TraceSource { events: Arc<Mutex<Vec<(usize, u64)>>> }
+    impl super::super::PacketSource for TraceSource {
+      fn prepare(&mut self, flow: usize, ts: u64, _frames: usize, _mapping: &[Option<usize>], _bytes: usize, out: &mut [u8]) -> Result<bool, super::super::PacketSourceError> {
+        self.events.lock().unwrap().push((flow, ts));
+        out.fill(0x22);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {}
+      fn remove(&mut self, _flow: usize) {}
+    }
+    let peer0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock0.connect(peer0.local_addr().unwrap()).unwrap();
+    let peer1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock1.connect(peer1.local_addr().unwrap()).unwrap();
+    let (_, commands_receiver) = mpsc::channel(1);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut s = FlowsTransmitterInternal::<OwnedBuffer<AtomicSample>> {
+      commands_receiver,
+      clock_recv,
+      sample_rate: 48000,
+      flows: vec![
+        Some(Flow {
+          socket: sock0,
+          channel_indices: (0..8).map(Some).collect(),
+          next_ts: 48,
+          fpp: 48,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+        Some(Flow {
+          socket: sock1,
+          channel_indices: (8..12).map(Some).collect(),
+          next_ts: 48,
+          fpp: 48,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+      ],
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(TraceSource { events: events.clone() })),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+    let mut rng = SmallRng::seed_from_u64(1);
+    s.transmit(&mut rng, 96, false);
+    assert_eq!(*events.lock().unwrap(), vec![(0, 48), (1, 48), (0, 96), (1, 96)]);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 144);
+    assert_eq!(s.flows[1].as_ref().unwrap().next_ts, 144);
+  }
 }
 
 pub type SamplesRequestCallback = Box<dyn FnMut(Clock, usize, &mut [Sample]) + Send + 'static>;
@@ -489,8 +553,6 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         flow.bootstrap_next_ts(now);
         continue;
       }
-      let channels_in_flow = flow.channel_indices.len();
-      let stride = channels_in_flow * flow.bytes_per_sample;
       let lag = wrapped_diff(now as Clock, flow.next_ts as Clock);
       if lag > max_lag_samples as ClockDiff {
         error!("tx lag of {} samples detected, or media clock jumped, dropout occurs!", lag);
@@ -500,51 +562,85 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         error!("media clock jumped: {}", lag);
         flow.bootstrap_next_ts(now);
       }
+    }
+    let mut blocked_mask: u32 = 0;
+    loop {
+      let mut next_flow: Option<(usize, Clock)> = None;
+      for (flow_index, flow) in self.flows.iter().enumerate().filter_map(|(i, f)| f.as_ref().map(|f| (i, f))) {
+        if flow_index < 32 && (blocked_mask & (1u32 << flow_index)) != 0 {
+          continue;
+        }
+        if flow.expired.load(Ordering::Relaxed) || flow.channel_indices.is_empty() {
+          continue;
+        }
+        let ts = flow.next_ts as Clock;
+        if wrapped_diff(now as Clock, ts) < 0 {
+          continue;
+        }
+        let is_earlier = match next_flow {
+          None => true,
+          Some((_, best_ts)) => wrapped_diff(best_ts, ts) > 0,
+        };
+        if is_earlier {
+          next_flow = Some((flow_index, ts));
+        }
+      }
+      let Some((flow_index, _)) = next_flow else {
+        break;
+      };
+      let flow = self.flows[flow_index].as_mut().unwrap();
+      let channels_in_flow = flow.channel_indices.len();
+      let stride = channels_in_flow * flow.bytes_per_sample;
       pbuff[9..9 + stride * flow.fpp].fill(0);
-      while wrapped_diff(now as Clock, flow.next_ts as Clock) >= 0 {
-        pbuff[0] = 2u8; // ???
-        let packet_ts = flow.next_ts;
-        let seconds = packet_ts / (sample_rate as LongClock);
-        let subsec_samples = packet_ts % (sample_rate as LongClock);
-        pbuff[1..5].copy_from_slice(&(seconds as u32).to_be_bytes());
-        pbuff[5..9].copy_from_slice(&(subsec_samples as u32).to_be_bytes());
-        let start_ts = (flow.next_ts as Clock).wrapping_add_signed(self.timestamp_shift);
-        if let Some(source) = self.packet_source.as_mut() {
-          match source.prepare(flow_index, flow.next_ts, flow.fpp, &flow.channel_indices, flow.bytes_per_sample,
-                               &mut pbuff[9..9 + stride * flow.fpp]) {
-            Ok(true) => {},
-            Ok(false) => { flow.bootstrap_next_ts(now); break; },
-            Err(super::PacketSourceError::Recoverable(error)) => {
-              self.diagnostics.prepare_errors += 1;
-              let log_now = Instant::now();
-              if self
-                .diagnostics
-                .last_prepare_error_log
-                .is_none_or(|last| log_now.duration_since(last) >= PREPARE_ERROR_LOG_INTERVAL)
-              {
-                let suppressed = std::mem::take(&mut self.diagnostics.suppressed_prepare_errors);
-                if suppressed > 0 {
-                  error!("native packet source failed (suppressed {suppressed} similar errors): {error}");
-                } else {
-                  error!("native packet source failed: {error}");
-                }
-                self.diagnostics.last_prepare_error_log = Some(log_now);
+      pbuff[0] = 2u8; // ???
+      let packet_ts = flow.next_ts;
+      let seconds = packet_ts / (sample_rate as LongClock);
+      let subsec_samples = packet_ts % (sample_rate as LongClock);
+      pbuff[1..5].copy_from_slice(&(seconds as u32).to_be_bytes());
+      pbuff[5..9].copy_from_slice(&(subsec_samples as u32).to_be_bytes());
+      let start_ts = (flow.next_ts as Clock).wrapping_add_signed(self.timestamp_shift);
+      if let Some(source) = self.packet_source.as_mut() {
+        match source.prepare(flow_index, flow.next_ts, flow.fpp, &flow.channel_indices, flow.bytes_per_sample,
+                             &mut pbuff[9..9 + stride * flow.fpp]) {
+          Ok(true) => {},
+          Ok(false) => {
+            flow.bootstrap_next_ts(now);
+            if flow_index < 32 { blocked_mask |= 1u32 << flow_index; }
+            continue;
+          },
+          Err(super::PacketSourceError::Recoverable(error)) => {
+            self.diagnostics.prepare_errors += 1;
+            let log_now = Instant::now();
+            if self
+              .diagnostics
+              .last_prepare_error_log
+              .is_none_or(|last| log_now.duration_since(last) >= PREPARE_ERROR_LOG_INTERVAL)
+            {
+              let suppressed = std::mem::take(&mut self.diagnostics.suppressed_prepare_errors);
+              if suppressed > 0 {
+                error!("native packet source failed (suppressed {suppressed} similar errors): {error}");
               } else {
-                self.diagnostics.suppressed_prepare_errors += 1;
+                error!("native packet source failed: {error}");
               }
-              flow.bootstrap_next_ts(now);
-              break;
+              self.diagnostics.last_prepare_error_log = Some(log_now);
+            } else {
+              self.diagnostics.suppressed_prepare_errors += 1;
             }
-            Err(super::PacketSourceError::InvalidConfiguration(error)) => {
-              error!(
-                "native packet source rejected invalid flow configuration (flow={flow_index}): {error}"
-              );
-              source.remove(flow_index);
-              flow.expired.store(true, Ordering::Release);
-              break;
-            }
+            flow.bootstrap_next_ts(now);
+            if flow_index < 32 { blocked_mask |= 1u32 << flow_index; }
+            continue;
           }
-        } else {
+          Err(super::PacketSourceError::InvalidConfiguration(error)) => {
+            error!(
+              "native packet source rejected invalid flow configuration (flow={flow_index}): {error}"
+            );
+            source.remove(flow_index);
+            flow.expired.store(true, Ordering::Release);
+            if flow_index < 32 { blocked_mask |= 1u32 << flow_index; }
+            continue;
+          }
+        }
+      } else {
         for (index_in_flow, &ch_opt) in flow.channel_indices.iter().enumerate() {
           if let Some(ch_index) = ch_opt {
             //(self.callback)(flow.next_ts, ch_index, &mut tmp_samples[0..flow.fpp]);
@@ -588,37 +684,38 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
             }
           }
         }
-        } // legacy ring source
-        let to_send = 9 + stride * flow.fpp;
-        if let Ok(written) = flow.socket.send(&pbuff[0..to_send]) {
-          if written == to_send {
-            let sent = Instant::now();
-            if let Some(previous) = self.diagnostics.last_send {
-              self.diagnostics.max_gap = self.diagnostics.max_gap.max(sent - previous);
-            }
-            self.diagnostics.last_send = Some(sent);
-            self.diagnostics.packets += 1;
-            if let Some(source) = self.packet_source.as_mut() { source.commit(flow_index); }
-            flow.next_ts = flow.next_ts.wrapping_add(flow.fpp.try_into().unwrap());
-          } else {
-            self.diagnostics.send_errors += 1;
-            warn!("written {written}, should have {to_send}");
+      } // legacy ring source
+      let to_send = 9 + stride * flow.fpp;
+      if let Ok(written) = flow.socket.send(&pbuff[0..to_send]) {
+        if written == to_send {
+          let sent = Instant::now();
+          if let Some(previous) = self.diagnostics.last_send {
+            self.diagnostics.max_gap = self.diagnostics.max_gap.max(sent - previous);
           }
+          self.diagnostics.last_send = Some(sent);
+          self.diagnostics.packets += 1;
+          if let Some(source) = self.packet_source.as_mut() { source.commit(flow_index); }
+          flow.next_ts = flow.next_ts.wrapping_add(flow.fpp.try_into().unwrap());
         } else {
           self.diagnostics.send_errors += 1;
-          warn!("send returned error");
-          // Native source retains this exact payload/cursor for the next wake.
-          if self.packet_source.is_some() { break; }
+          warn!("written {written}, should have {to_send}");
         }
-        iterations += 1;
-        if (iterations % 16) == 0 {
-          if let Some(real_now) = self.clock.wrapping_now_in_timebase(self.sample_rate as u64) {
-            let diff = wrapped_diff(real_now.try_into().unwrap(), now as Clock);
-            if diff > max_awake_time_samples {
-              warn!("blocked for {diff} samples, yielding to avoid CPU lockup");
-              std::thread::sleep(Duration::from_micros(2000));
-              return;
-            }
+      } else {
+        self.diagnostics.send_errors += 1;
+        warn!("send returned error");
+        // Native source retains this exact payload/cursor for the next wake.
+        if self.packet_source.is_some() && flow_index < 32 {
+          blocked_mask |= 1u32 << flow_index;
+        }
+      }
+      iterations += 1;
+      if (iterations % 16) == 0 {
+        if let Some(real_now) = self.clock.wrapping_now_in_timebase(self.sample_rate as u64) {
+          let diff = wrapped_diff(real_now.try_into().unwrap(), now as Clock);
+          if diff > max_awake_time_samples {
+            warn!("blocked for {diff} samples, yielding to avoid CPU lockup");
+            std::thread::sleep(Duration::from_micros(2000));
+            return;
           }
         }
       }

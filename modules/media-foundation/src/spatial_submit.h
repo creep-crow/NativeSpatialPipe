@@ -28,6 +28,7 @@ struct SpatialSubmitter {
   };
   static constexpr UINT64 maxSamples = 96000;
   static constexpr size_t maxFrames = 8192;
+  static constexpr UINT64 kLabelWaitMaxSamples = 9600;
   Decoder &decoder;
   std::mutex startupLock;
   std::condition_variable ready;

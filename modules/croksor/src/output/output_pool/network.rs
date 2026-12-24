@@ -303,6 +303,10 @@ impl Source {
         self.blocks.front().map_or(self.next_frame, |b| b.first)
     }
 
+    pub fn is_full(&self) -> bool {
+        self.blocks.len() >= self.capacity
+    }
+
     pub fn counts(&self) -> (u64, u64, usize) {
         (self.accepted, self.recycled, self.blocks.len())
     }

@@ -45,6 +45,38 @@ int main() {
                 Expect(frame[1]==-frame[0]/2&&frame[2]==0,"Gap fade-in split channels");previous=frame[0];
             }
             Expect(frame[0]==.25f,"Gap ramp did not return to exact healthy PCM");
+            // ResetPrimedSilent primes the 2 ms smoothstep fade-in from zero immediately
+            // on resume, and stays silent across post-reopen underruns until PCM arrives.
+            ramp.ResetPrimedSilent(rate);
+            Expect(ramp.InGap(),"ResetPrimedSilent did not enter primed silent gap state");
+            previous=0.f;
+            for(unsigned n=0;n<length+5;++n){
+                frame={.25f,-.125f,0.f};
+                Expect(ramp.Process(frame,true),"ResetPrimedSilent fade-in reported inactive");
+                if(n==0){
+                    const double x=1.0/double(length);
+                    const double w=x*x*(3.0-2.0*x);
+                    Expect(std::abs(frame[0]-float(.25*w))<1e-6f,"ResetPrimedSilent frame 0 did not match smoothstep weight");
+                }
+                Expect(frame[0]>=previous&&frame[0]<=.25f&&frame[0]-previous<.4f/length,"ResetPrimedSilent fade-in has a hard edge");
+                Expect(frame[1]==-frame[0]/2&&frame[2]==0,"ResetPrimedSilent fade-in split channels");
+                previous=frame[0];
+            }
+            Expect(frame[0]==.25f,"ResetPrimedSilent did not return to exact healthy PCM");
+            ramp.ResetPrimedSilent(rate);
+            for(unsigned n=0;n<8;++n){
+                frame={.25f,-.125f,0.f};
+                Expect(!ramp.Process(frame,false)&&frame[0]==0&&frame[1]==0&&frame[2]==0,"ResetPrimedSilent post-reopen underrun was not silent");
+            }
+            previous=0.f;
+            for(unsigned n=0;n<length+5;++n){
+                frame={.25f,-.125f,0.f};
+                Expect(ramp.Process(frame,true),"ResetPrimedSilent underrun-then-resume reported inactive");
+                Expect(frame[0]>=previous&&frame[0]<=.25f&&frame[0]-previous<.4f/length,"ResetPrimedSilent underrun-then-resume has a hard edge");
+                Expect(frame[1]==-frame[0]/2&&frame[2]==0,"ResetPrimedSilent underrun-then-resume split channels");
+                previous=frame[0];
+            }
+            Expect(frame[0]==.25f,"ResetPrimedSilent underrun-then-resume did not return to exact healthy PCM");
         }
         InterleavedPcmQueue precision(2);
         precision.AppendFloat({1e-8F, -1e-8F});
@@ -194,6 +226,48 @@ int main() {
             driver.Pause();testClockNs=0;
             std::cout<<"HQ ASIO "<<rate<<" Hz: EOF frames="<<nonzero<<", buffer reset passed\n"<<std::flush;
         }
+        {
+            // Verify ASIO reopen on buffer-size reset primes AudioGapRamp into silence
+            // so frame 0 fades in via the 2 ms smoothstep instead of jumping to 100% FS.
+            preferred=128;driverRate=48000;testClockNs=0;
+            AsioDeviceConfig resetCfg;
+            resetCfg.name=L"ResetRampCheck";resetCfg.endpointFilter=L"asio:test";
+            resetCfg.sourceChannels=2;resetCfg.sourceChannelIndices={0,1};resetCfg.physicalChannels={0,1};
+            resetCfg.asioSampleRate=48000;resetCfg.asioBufferFrames=128;
+            resetCfg.reopenOnReset=true;resetCfg.legacyOutputClamp=false;
+            AsioRenderer driver(resetCfg);
+            InterleavedPcmQueue pcm(2);
+            std::vector<float> dc(4096*2);
+            for(unsigned f=0;f<4096;++f){dc[f*2]=.25f;dc[f*2+1]=-.25f;}
+            pcm.AppendFloat(std::move(dc));
+            driver.Prime(pcm);driver.Start();
+            driver.Service(pcm,true,0);current->Tick();
+            Expect(current->memory[0][0]==.25f&&current->memory[2][0]==-.25f,"Initial ASIO playback was not bit-exact");
+            preferred=64;
+            Expect(current->callbacks.asioMessage(kAsioBufferSizeChange,64,nullptr,nullptr)==1,"Reset ramp buffer change rejected");
+            driver.Service(pcm,true,0);
+            const unsigned rampLength=96;
+            float prev=0.f;
+            for(unsigned tick=0;tick<2;++tick){
+                if(tick>0)driver.Service(pcm,true,0);
+                current->Tick();
+                for(unsigned f=0;f<64;++f){
+                    const unsigned idx=tick*64+f;
+                    const float v=current->memory[0][f];
+                    if(idx==0){
+                        const double x=1.0/double(rampLength);
+                        const double w=x*x*(3.0-2.0*x);
+                        Expect(std::abs(v-float(.25*w))<1e-6f,"ASIO reset frame 0 jumped instead of fading in from zero");
+                    }
+                    Expect(v>=prev&&v<=.25f&&v-prev<.4f/rampLength,"ASIO reset fade-in had a hard edge");
+                    Expect(current->memory[2][f]==-v,"ASIO reset fade-in split channel polarity");
+                    if(idx>=rampLength-1)Expect(std::abs(v-.25f)<1e-6f,"ASIO reset fade-in did not reach steady PCM");
+                    prev=v;
+                }
+            }
+            driver.Pause();
+            preferred=128;driverRate=48000;
+        }
         Expect(opens==releases,"HQ reset/EOF leaked driver");
         LogStage("asio-legacy", "stage 5/10: legacy calibration and direct ClockRateServo verification");
         {
@@ -279,6 +353,78 @@ int main() {
             Expect(maxAbsPpm<=50.0,"MarkDiscontinuity recovery exceeded 50 ppm bound");
             Expect(std::abs(gapServo.Ppm())<=10.0,"MarkDiscontinuity end ppm exceeded 10 ppm");
             Expect(std::abs(gapServo.PhaseMs())<=1.0,"MarkDiscontinuity end phase exceeded 1 ms");
+
+            // Seqlock clockGapEpoch race rejection: if starvation increments clockGapEpoch
+            // and a subsequent normal callback advances clockSequence between the initial
+            // gapEpoch load and the post-seqlock recheck, Fill() must call MarkDiscontinuity()
+            // and discard the raced sample with zero false ppm drift.
+            {
+                ClockRateServo raceServo;
+                std::atomic<std::uint64_t> seq{0}, ns{0}, epoch{0};
+                std::atomic<double> cons{0};
+                std::uint64_t seenSeq = 0, seenEpoch = 0, cbIndex = 0;
+                double simCons = 0.0;
+                auto publishNormal = [&]() {
+                    ++cbIndex;
+                    const auto simNs = 1'000'000'000ULL + static_cast<std::uint64_t>(std::llround(double(cbIndex) * periodNs));
+                    simCons += 128.0;
+                    seq.fetch_add(1, std::memory_order_acq_rel);
+                    ns.store(simNs, std::memory_order_relaxed);
+                    cons.store(simCons, std::memory_order_relaxed);
+                    seq.fetch_add(1, std::memory_order_release);
+                };
+                auto readSeqlock = [&](bool injectRaceAfterInitialLoad) {
+                    const auto gapEpoch = epoch.load(std::memory_order_acquire);
+                    if (gapEpoch != seenEpoch) {
+                        raceServo.MarkDiscontinuity();
+                        seenEpoch = gapEpoch;
+                        seenSeq = seq.load(std::memory_order_acquire);
+                    } else {
+                        if (injectRaceAfterInitialLoad) {
+                            // 90 starved periods (~240 ms) followed by 1 normal callback.
+                            for (unsigned s = 0; s < 90; ++s) {
+                                ++cbIndex;
+                                epoch.fetch_add(1, std::memory_order_release);
+                            }
+                            publishNormal();
+                        }
+                        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+                            const auto sequence = seq.load(std::memory_order_acquire);
+                            if (sequence & 1) continue;
+                            const auto stamp = ns.load(std::memory_order_relaxed);
+                            const auto frame = cons.load(std::memory_order_relaxed);
+                            if (sequence != seq.load(std::memory_order_acquire)) continue;
+                            const auto latestGapEpoch = epoch.load(std::memory_order_acquire);
+                            if (latestGapEpoch != gapEpoch) {
+                                raceServo.MarkDiscontinuity();
+                                seenEpoch = latestGapEpoch;
+                                seenSeq = seq.load(std::memory_order_acquire);
+                                break;
+                            }
+                            if (sequence != seenSeq) {
+                                raceServo.Observe(stamp, frame);
+                                seenSeq = sequence;
+                            }
+                            break;
+                        }
+                    }
+                };
+                for (unsigned i = 0; i < 200; ++i) {
+                    publishNormal();
+                    readSeqlock(false);
+                }
+                const double ppmBeforeRace = raceServo.Ppm();
+                Expect(raceServo.Resets() == 0 && std::abs(ppmBeforeRace) < 1e-3, "Seqlock race warmup drifted");
+                readSeqlock(true);
+                Expect(raceServo.Resets() == 1, "Seqlock race did not trigger MarkDiscontinuity");
+                Expect(raceServo.Ppm() == ppmBeforeRace, "Seqlock race injected false ppm drift");
+                for (unsigned i = 0; i < 200; ++i) {
+                    publishNormal();
+                    readSeqlock(false);
+                }
+                Expect(raceServo.Resets() == 1, "Post-race normal callbacks triggered extra resets");
+                Expect(std::abs(raceServo.Ppm()) < 1e-3, "Post-race normal callbacks showed residual ppm drift");
+            }
         }
         // Synthetic-signal AsioRenderer matrix: 1 kHz sine and linear ramp,
         // 48 kHz and 96 kHz, 64/128/256 buffer frames, full (50.67 ms) and
