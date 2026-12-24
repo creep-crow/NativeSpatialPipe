@@ -415,6 +415,109 @@ mod native_packet_tests {
     assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 144);
     assert_eq!(s.flows[1].as_ref().unwrap().next_ts, 144);
   }
+
+  #[test]
+  fn native_multiflow_catchup_skips_paused_flow_and_schedules_healthy_flows_in_timestamp_order() {
+    use std::sync::Mutex;
+    struct TraceSource {
+      events: Arc<Mutex<Vec<(usize, u64)>>>,
+    }
+    impl super::super::PacketSource for TraceSource {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        ts: u64,
+        _frames: usize,
+        mapping: &[Option<usize>],
+        _bytes: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        assert!(!mapping.is_empty(), "paused flow must never be selected or prepared");
+        self.events.lock().unwrap().push((flow, ts));
+        out.fill(0x33);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {}
+      fn remove(&mut self, _flow: usize) {}
+    }
+    let peer0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer0.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+    let sock0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock0.connect(peer0.local_addr().unwrap()).unwrap();
+    let peer1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer1.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let sock1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock1.connect(peer1.local_addr().unwrap()).unwrap();
+    let peer2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer2.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let sock2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock2.connect(peer2.local_addr().unwrap()).unwrap();
+    let (_, commands_receiver) = mpsc::channel(1);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut s = FlowsTransmitterInternal::<OwnedBuffer<AtomicSample>> {
+      commands_receiver,
+      clock_recv,
+      sample_rate: 48000,
+      flows: vec![
+        Some(Flow {
+          socket: sock0,
+          channel_indices: vec![],
+          // Earlier timestamp than both healthy flows; must be filtered out during selection.
+          next_ts: 0,
+          fpp: 48,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+        Some(Flow {
+          socket: sock1,
+          channel_indices: vec![Some(0), Some(1)],
+          next_ts: 48,
+          fpp: 48,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+        Some(Flow {
+          socket: sock2,
+          channel_indices: vec![Some(2), Some(3)],
+          next_ts: 48,
+          fpp: 48,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+      ],
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(TraceSource { events: events.clone() })),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+    let mut rng = SmallRng::seed_from_u64(1);
+    s.transmit(&mut rng, 96, false);
+
+    assert_eq!(*events.lock().unwrap(), vec![(1, 48), (2, 48), (1, 96), (2, 96)]);
+    assert!(!s.flows[0].as_ref().unwrap().expired.load(Ordering::Acquire));
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 144);
+    assert_eq!(s.flows[1].as_ref().unwrap().next_ts, 144);
+    assert_eq!(s.flows[2].as_ref().unwrap().next_ts, 144);
+    assert!(peer0.recv(&mut [0u8; 512]).is_err());
+    for peer in [&peer1, &peer2] {
+      for _ in 0..2 {
+        let mut buf = [0u8; 512];
+        let n = peer.recv(&mut buf).unwrap();
+        assert_eq!(n, 9 + 48 * 2 * 3);
+        assert!(buf[9..n].iter().all(|&b| b == 0x33));
+      }
+    }
+  }
 }
 
 pub type SamplesRequestCallback = Box<dyn FnMut(Clock, usize, &mut [Sample]) + Send + 'static>;

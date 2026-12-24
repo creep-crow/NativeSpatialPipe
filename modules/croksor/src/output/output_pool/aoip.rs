@@ -1098,4 +1098,149 @@ mod loopback_recovery_tests {
             assert_eq!(count_returned_blocks(&free_rx), POOL_SIZE);
         });
     }
+
+    #[test]
+    fn loopback_mixed_paused_and_healthy_flows_catchup_and_deferred_queue() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = mpsc::sync_channel(32);
+            let metrics = Arc::new(Metrics::default());
+            let publisher = Publisher {
+                tx,
+                metrics: metrics.clone(),
+            };
+            // Use a tight queue depth (2 blocks) so publishing 3 blocks exercises #99's deferred
+            // queue handling (pending_msg) across in-flight multi-flow RTP catch-up rounds.
+            let adapter = Adapter::new(CHANNELS, 2, FPP, rx, metrics.clone()).unwrap();
+            let (_free_tx, free_rx) = make_pool();
+
+            let mut harness = LoopbackTransmitterHarness::new(
+                SAMPLE_RATE,
+                CHANNELS,
+                Box::new(NativeSource(adapter)),
+            );
+            let paused_peer = bind_loopback_peer();
+            paused_peer
+                .set_read_timeout(Some(Duration::from_millis(30)))
+                .unwrap();
+            let healthy_peer1 = bind_loopback_peer();
+            let healthy_peer2 = bind_loopback_peer();
+
+            let paused_idx = harness
+                .add_unicast_flow(
+                    paused_peer.local_addr().unwrap().port(),
+                    vec![Some(0), Some(1)],
+                    FPP,
+                )
+                .await
+                .unwrap();
+            let healthy1_idx = harness
+                .add_unicast_flow(
+                    healthy_peer1.local_addr().unwrap().port(),
+                    vec![Some(0), Some(1)],
+                    FPP,
+                )
+                .await
+                .unwrap();
+            let healthy2_idx = harness
+                .add_multicast_flow(
+                    healthy_peer2.local_addr().unwrap().port(),
+                    vec![Some(0), Some(1)],
+                    FPP,
+                )
+                .await
+                .unwrap();
+            let paused_handle = harness.flow_handle(paused_idx).unwrap();
+            let mut now = 0u64;
+            harness.set_flow_next_ts(paused_idx, now);
+            harness.set_flow_next_ts(healthy1_idx, now);
+            harness.set_flow_next_ts(healthy2_idx, now);
+
+            // Register all 3 flows, then pause flow 0 (empty channel mapping).
+            harness.transmit(now);
+            assert!(recv_pcm_packet(&paused_peer).iter().all(|&b| b == 0));
+            assert!(recv_pcm_packet(&healthy_peer1).iter().all(|&b| b == 0));
+            assert!(recv_pcm_packet(&healthy_peer2).iter().all(|&b| b == 0));
+            now += FPP as u64;
+
+            harness.set_channels(paused_handle, vec![]).await.unwrap();
+            // Give the paused flow an earlier next_ts than healthy flows to verify selection skips it.
+            harness.set_flow_next_ts(paused_idx, 0);
+
+            // Publish 2 distinct blocks into a depth-2 queue and catch up 2 RTP timestamps
+            // in a single transmit() call while flow 0 is paused with an earlier next_ts.
+            let amplitudes = [0.25f32, 0.5f32, 0.75f32];
+            let expected_hi = [0x20u8, 0x40u8, 0x60u8];
+            for idx in 0..2 {
+                let mut blk = free_rx.try_recv().unwrap();
+                blk.data.fill(amplitudes[idx]);
+                publisher
+                    .publish(idx as u64 * FPP as u64, FPP, false, blk)
+                    .unwrap();
+            }
+
+            // Advance now by 2 * FPP so healthy1 and healthy2 each catch up 2 rounds in timestamp order.
+            now += FPP as u64;
+            harness.transmit(now);
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+            assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+            assert_eq!(harness.flow_expired(paused_idx), Some(false));
+            assert_eq!(harness.flow_expired(healthy1_idx), Some(false));
+            assert_eq!(harness.flow_expired(healthy2_idx), Some(false));
+            assert!(paused_peer.recv(&mut [0u8; 512]).is_err());
+
+            for &hi in &expected_hi[..2] {
+                let pcm1 = recv_pcm_packet(&healthy_peer1);
+                let pcm2 = recv_pcm_packet(&healthy_peer2);
+                assert_eq!(&pcm1[..3], &[hi, 0, 0]);
+                assert_eq!(&pcm2[..3], &[hi, 0, 0]);
+            }
+
+            // Publish and transmit the 3rd block cleanly to both healthy flows while flow 0 stays paused.
+            let mut blk = free_rx.try_recv().unwrap();
+            blk.data.fill(amplitudes[2]);
+            publisher.publish(2 * FPP as u64, FPP, false, blk).unwrap();
+            now += FPP as u64;
+            harness.transmit(now);
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+            assert!(paused_peer.recv(&mut [0u8; 512]).is_err());
+            assert_eq!(
+                &recv_pcm_packet(&healthy_peer1)[..3],
+                &[expected_hi[2], 0, 0]
+            );
+            assert_eq!(
+                &recv_pcm_packet(&healthy_peer2)[..3],
+                &[expected_hi[2], 0, 0]
+            );
+
+            // Unpause flow 0 and verify all 3 flows stream cleanly after reset with zero leaked blocks.
+            harness
+                .set_channels(paused_handle, vec![Some(0), Some(1)])
+                .await
+                .unwrap();
+            now += FPP as u64;
+            harness.set_flow_next_ts(paused_idx, now);
+            harness.transmit(now);
+            assert!(recv_pcm_packet(&paused_peer).iter().all(|&b| b == 0));
+            assert!(recv_pcm_packet(&healthy_peer1).iter().all(|&b| b == 0));
+            assert!(recv_pcm_packet(&healthy_peer2).iter().all(|&b| b == 0));
+
+            publisher.send_reset().unwrap();
+            let mut blk = free_rx.try_recv().unwrap();
+            blk.data.fill(0.5);
+            publisher.publish(0, FPP, false, blk).unwrap();
+            now += FPP as u64;
+            harness.transmit(now);
+            assert_eq!(&recv_pcm_packet(&paused_peer)[..3], &[0x40, 0, 0]);
+            assert_eq!(&recv_pcm_packet(&healthy_peer1)[..3], &[0x40, 0, 0]);
+            assert_eq!(&recv_pcm_packet(&healthy_peer2)[..3], &[0x40, 0, 0]);
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+            harness.remove_all_flows();
+            assert_eq!(count_returned_blocks(&free_rx), POOL_SIZE);
+        });
+    }
 }

@@ -586,6 +586,9 @@ impl Adapter {
                         recycle(retry.block);
                         self.metrics.fail(2);
                         self.source.abort();
+                        self.prepared.fill(None);
+                        self.clear_round();
+                        self.recycle_pending_msg();
                         self.faulted = true;
                     } else if !tail {
                         self.block_frames = self.block_frames.max(frames);
@@ -596,6 +599,9 @@ impl Adapter {
                     recycle(rejected.block);
                     self.metrics.fail(2);
                     self.source.abort();
+                    self.prepared.fill(None);
+                    self.clear_round();
+                    self.recycle_pending_msg();
                     self.faulted = true;
                 }
             }
@@ -603,6 +609,9 @@ impl Adapter {
                 recycle(rejected.block);
                 self.metrics.fail(2);
                 self.source.abort();
+                self.prepared.fill(None);
+                self.clear_round();
+                self.recycle_pending_msg();
                 self.faulted = true;
             }
         }
@@ -615,9 +624,19 @@ impl Adapter {
             .drained
             .store(self.source.drained(), Ordering::Release);
     }
+    fn recycle_pending_msg(&mut self) {
+        if let Some(Message::Block { block, .. } | Message::RoutedBlock { block, .. }) =
+            self.pending_msg.take()
+        {
+            recycle(block);
+        }
+    }
     fn fail<T>(&mut self, code: u32, message: &str) -> Result<T, PrepareError> {
         self.metrics.fail(code);
         self.source.abort();
+        self.prepared.fill(None);
+        self.clear_round();
+        self.recycle_pending_msg();
         self.faulted = true;
         self.update();
         Err(PrepareError::Recoverable(message.into()))
@@ -625,6 +644,9 @@ impl Adapter {
     fn fail_invalid_config<T>(&mut self, code: u32, message: &str) -> Result<T, PrepareError> {
         self.metrics.fail(code);
         self.source.abort();
+        self.prepared.fill(None);
+        self.clear_round();
+        self.recycle_pending_msg();
         self.faulted = true;
         self.update();
         Err(PrepareError::InvalidConfiguration(message.into()))
@@ -712,11 +734,7 @@ impl Adapter {
         self.source.reset_in_place();
         self.prepared.fill(None);
         self.clear_round();
-        if let Some(Message::Block { block, .. } | Message::RoutedBlock { block, .. }) =
-            self.pending_msg.take()
-        {
-            recycle(block);
-        }
+        self.recycle_pending_msg();
         self.anchor = None;
         self.block_frames = 0;
         self.reset_asrc_state();
@@ -854,11 +872,7 @@ impl Adapter {
                 self.source.abort();
                 self.prepared.fill(None);
                 self.clear_round();
-                if let Some(Message::Block { block, .. } | Message::RoutedBlock { block, .. }) =
-                    self.pending_msg.take()
-                {
-                    recycle(block);
-                }
+                self.recycle_pending_msg();
                 self.faulted = true;
                 self.update();
                 return self.silence(flow, timestamp, frames, payload);
@@ -921,6 +935,9 @@ impl Adapter {
             {
                 self.metrics.fail(2);
                 self.source.abort();
+                self.prepared.fill(None);
+                self.clear_round();
+                self.recycle_pending_msg();
                 self.faulted = true;
             } else {
                 if slot.silence {
