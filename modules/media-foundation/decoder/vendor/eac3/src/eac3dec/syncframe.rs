@@ -4245,9 +4245,10 @@ fn apply_rematrixing(
 /// After mantissa decode, SPX channels only carry transform coefficients up to
 /// the extension start. The extension region is synthesized by repeatedly
 /// copying the low-frequency copy region `[spx_dst_start_freq,
-/// spx_src_start_freq)`, wrapping at band boundaries that do not fit, applying
-/// an optional notch attenuation at each wrap point, and scaling every band by
-/// its signal-blend coordinate plus deterministic RMS-scaled uniform noise
+/// spx_src_start_freq)`, wrapping at band boundaries that do not fit, measuring
+/// each copied band's RMS energy prior to seam attenuation, applying an
+/// optional notch attenuation at each wrap point, and scaling every band by its
+/// signal-blend coordinate plus deterministic RMS-scaled uniform noise
 /// (`nblend * spx_coord * rms_energy * u`, `u` in `[-1, 1]`). Mirrors ATSC A/52
 /// Annex E and FFmpeg `ff_eac3_apply_spectral_extension`.
 fn apply_spx_extension(
@@ -4305,6 +4306,26 @@ fn apply_spx_extension(
         }
     }
 
+    // Measure each copied band's RMS energy before seam notch attenuation,
+    // matching ATSC A/52 Annex E (and FFmpeg ff_eac3_apply_spectral_extension)
+    // so seam attenuation does not depress the noise floor across the band.
+    let mut rms_energy = [0.0f32; SPX_MAX_SUBBANDS];
+    let mut bin = src_start;
+    for band in 0..state.nspxbnds {
+        let band_size = state.spx_band_sizes.get(band).copied().unwrap_or_default();
+        let start = bin.min(256);
+        let end = (bin + band_size).min(256);
+        let noise_blend = noise_blends.get(band).copied().unwrap_or(0.0);
+        if noise_blend != 0.0 && start < end {
+            let band_slice = &coeffs[start..end];
+            let sum_sq: f32 = band_slice.iter().map(|&c| c * c).sum();
+            if let Some(slot) = rms_energy.get_mut(band) {
+                *slot = (sum_sq / band_slice.len() as f32).sqrt();
+            }
+        }
+        bin = end;
+    }
+
     // Notch filter around the extension start and every wrap point.
     if let Some(code) = attenuation_code {
         let atten = spx_attenuation_factors(code);
@@ -4331,14 +4352,7 @@ fn apply_spx_extension(
         let start = bin.min(256);
         let end = (bin + band_size).min(256);
         let band_slice = &mut coeffs[start..end];
-        let band_len = band_slice.len();
-        let noise_scale = if band_len > 0 && noise_blend != 0.0 {
-            let sum_sq: f32 = band_slice.iter().map(|&c| c * c).sum();
-            let rms_energy = (sum_sq / band_len as f32).sqrt();
-            noise_blend * rms_energy
-        } else {
-            0.0
-        };
+        let noise_scale = noise_blend * rms_energy.get(band).copied().unwrap_or(0.0);
         if noise_scale != 0.0 {
             for coeff in band_slice {
                 let u = state.spx_noise_prng.next_uniform_bipolar();
@@ -5410,6 +5424,183 @@ mod tests {
         for offset in 0..12 {
             let expected = (25 + offset) as f32 * 0.01 * 0.75;
             assert!((coeffs[8 * 12 + 25 + offset] - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn spx_extension_measures_band_rms_before_seam_attenuation() {
+        // Isolated 12-bin band with only the first copied coefficient nonzero:
+        // seam notch attenuation (code 31) attenuates the wrap bin by atten[2]
+        // (~0.011842, -38.53 dB), but ATSC A/52 Annex E measures copied-band
+        // RMS before seam attenuation so the noise contribution across the band
+        // is unaffected by seam notching.
+        let nratio = 0.75f32;
+        let sblend = (1.0 - nratio).sqrt();
+        let nblend = (3.0 * nratio).sqrt();
+        let mut state_no_atten = BlockSyntaxState::new(1, false, 0);
+        state_no_atten.spx_in_use = true;
+        state_no_atten.spx_begin_subbnd = 2; // src_start = 49
+        state_no_atten.spx_end_subbnd = 3; // dst_end = 61
+        state_no_atten.spx_dst_start_freq = 25;
+        state_no_atten.spx_dst_end_freq = 61;
+        state_no_atten.spx_band_sizes = vec![12];
+        state_no_atten.nspxbnds = 1;
+        state_no_atten.spx_signal_blend = vec![vec![sblend]];
+        state_no_atten.spx_noise_blend = vec![vec![nblend]];
+        state_no_atten.chinspx = vec![true];
+        let mut state_atten = state_no_atten.clone();
+
+        let src_start = 49usize;
+        let mut coeffs_no_atten = [0.0f32; 256];
+        coeffs_no_atten[25] = 1.0; // only the first copied bin is nonzero
+        let mut coeffs_atten = coeffs_no_atten;
+
+        apply_spx_extension(&mut coeffs_no_atten, &mut state_no_atten, 0, None);
+        apply_spx_extension(&mut coeffs_atten, &mut state_atten, 0, Some(31));
+
+        let atten = super::spx_attenuation_factors(31);
+        let expected_rms = (1.0f32 / 12.0f32).sqrt();
+        let expected_noise_scale = nblend * expected_rms;
+        let mut expected_prng = super::SpxNoisePrng::new();
+        for offset in 0..12 {
+            let bin = src_start + offset;
+            let u = expected_prng.next_uniform_bipolar();
+            let expected_signal_atten = if offset == 0 {
+                1.0 * atten[2] * sblend
+            } else {
+                0.0
+            };
+            let expected_val = expected_signal_atten + expected_noise_scale * u;
+            assert!(
+                (coeffs_atten[bin] - expected_val).abs() < 1e-6,
+                "isolated seam bin offset={offset}: expected {expected_val}, got {}",
+                coeffs_atten[bin]
+            );
+            if offset > 0 {
+                assert_eq!(
+                    coeffs_atten[bin].to_bits(),
+                    coeffs_no_atten[bin].to_bits(),
+                    "noise-only bin offset={offset} must not be depressed by seam attenuation"
+                );
+            }
+        }
+
+        // Multi-band broadband independent expected-value regression covering
+        // nonzero attenuation codes (including an interior wrap seam at band 6).
+        const BLOCKS: usize = 512;
+        let mut bits = Vec::new();
+        push_spx_block_bits(&mut bits, 0); // spxblnd = 0 -> strong noise blending
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        let mut template_state = BlockSyntaxState::new(1, false, 0);
+        super::read_spx(&mut reader, 0, 1, 1, &mut template_state).expect("read_spx should parse");
+
+        let src_start = template_state.spx_begin_subbnd * 12 + 25; // 97
+        let dst_start = template_state.spx_dst_start_freq; // 25
+        let mut base_coeffs = [0.0f32; 256];
+        for bin in 0..src_start {
+            let phase = bin as f32 * 0.37;
+            base_coeffs[bin] = 0.25 * phase.sin() + 0.15 * (phase * 2.1).cos();
+        }
+
+        for code in [15u8, 31u8] {
+            let atten = super::spx_attenuation_factors(code);
+
+            // Independently compute copied bins, pre-attenuation band RMS, and
+            // post-attenuation scaled signal component without calling
+            // apply_spx_extension.
+            let mut copied = base_coeffs;
+            let mut wrap_flags = vec![false; template_state.nspxbnds];
+            wrap_flags[0] = true;
+            let mut src = dst_start;
+            let mut dst = src_start;
+            for (band, &band_size) in template_state.spx_band_sizes.iter().enumerate() {
+                if src + band_size > src_start {
+                    src = dst_start;
+                    wrap_flags[band] = true;
+                }
+                for _ in 0..band_size {
+                    if src == src_start {
+                        src = dst_start;
+                    }
+                    copied[dst] = copied[src];
+                    dst += 1;
+                    src += 1;
+                }
+            }
+            assert!(
+                wrap_flags[0] && wrap_flags[6],
+                "expected wrap seams at bands 0 and 6"
+            );
+
+            let mut expected_rms = vec![0.0f64; template_state.nspxbnds];
+            let mut bin = src_start;
+            for (band, &band_size) in template_state.spx_band_sizes.iter().enumerate() {
+                let sum_sq: f64 = copied[bin..bin + band_size]
+                    .iter()
+                    .map(|&c| f64::from(c) * f64::from(c))
+                    .sum();
+                expected_rms[band] = (sum_sq / band_size as f64).sqrt();
+                bin += band_size;
+            }
+
+            let mut notched = copied;
+            let mut nbin = src_start - 2;
+            for (band, &band_size) in template_state.spx_band_sizes.iter().enumerate() {
+                if wrap_flags[band] {
+                    notched[nbin] *= atten[0];
+                    notched[nbin + 1] *= atten[1];
+                    notched[nbin + 2] *= atten[2];
+                    notched[nbin + 3] *= atten[1];
+                    notched[nbin + 4] *= atten[0];
+                }
+                nbin += band_size;
+            }
+
+            // Analytical expected power per band:
+            // E[coeff^2] = mean((notched * sblend)^2) + (nblend * pre_atten_rms)^2 / 3.
+            let mut expected_band_power = vec![0.0f64; template_state.nspxbnds];
+            let mut bin = src_start;
+            for (band, &band_size) in template_state.spx_band_sizes.iter().enumerate() {
+                let s = f64::from(template_state.spx_signal_blend[0][band]);
+                let n = f64::from(template_state.spx_noise_blend[0][band]);
+                let sig_power: f64 = notched[bin..bin + band_size]
+                    .iter()
+                    .map(|&c| {
+                        let v = f64::from(c) * s;
+                        v * v
+                    })
+                    .sum::<f64>()
+                    / band_size as f64;
+                let noise_power = (n * expected_rms[band]).powi(2) / 3.0;
+                expected_band_power[band] = sig_power + noise_power;
+                bin += band_size;
+            }
+
+            let mut state = template_state.clone();
+            let mut measured_band_power = vec![0.0f64; template_state.nspxbnds];
+            for _ in 0..BLOCKS {
+                let mut coeffs = base_coeffs;
+                apply_spx_extension(&mut coeffs, &mut state, 0, Some(code));
+                let mut b_bin = src_start;
+                for (band, &band_size) in template_state.spx_band_sizes.iter().enumerate() {
+                    let sum_sq: f64 = coeffs[b_bin..b_bin + band_size]
+                        .iter()
+                        .map(|&c| f64::from(c) * f64::from(c))
+                        .sum();
+                    measured_band_power[band] += sum_sq / band_size as f64;
+                    b_bin += band_size;
+                }
+            }
+
+            for band in 0..template_state.nspxbnds {
+                let avg_power = measured_band_power[band] / BLOCKS as f64;
+                let db_err = 10.0 * (avg_power / expected_band_power[band]).log10();
+                assert!(
+                    db_err.abs() < 0.35,
+                    "atten_code={code} band={band}: RMS energy error {db_err:.3} dB vs independent expected value exceeds +/-0.35 dB"
+                );
+            }
         }
     }
 
