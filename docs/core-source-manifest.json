@@ -3635,7 +3635,7 @@
       "path": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/truehd_pipeline.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/bridge-family-dolby/src/truehd_pipeline.rs",
       "sourceSha256": "df2e73197caae3319b73f1c95cdea3c7b624ef357aa925a4d273857e82f162a2",
-      "sha256": "0255376ae33692d99cb8b6e2c5059deb55a702ab6ea1f4b7a2c501d410054b11"
+      "sha256": "9e9247e1c222cccabcb7acc3739f511ea8a13d88cfe952fe55765f60eaa7f8dd"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/bridge_api/Cargo.toml",
