@@ -642,16 +642,7 @@ impl Adapter {
         }
         let block = self.block_frames.max(max_fpp);
         let cadence_required = block.saturating_add(Self::min_sinc_trough(max_fpp));
-        let queue_block = if self.block_frames > 0 {
-            self.block_frames
-        } else {
-            max_fpp
-        };
-        let queue_budget = self
-            .capacity
-            .saturating_sub(1)
-            .max(1)
-            .saturating_mul(queue_block);
+        let queue_budget = self.capacity.saturating_sub(1).max(1).saturating_mul(block);
         let effective = self.prebuffer.max(cadence_required.min(queue_budget));
         if asrc_active {
             effective.max(max_fpp + SINC_HALF_WIDTH + 1) as u64
@@ -3682,8 +3673,9 @@ mod tests {
     #[test]
     fn finish_at_queue_head_with_full_source_delivers_final_partial_packet_without_underflow() {
         // 12ch, capacity=2, prebuffer=48; A(ts48, FPP48) and B(ts0, FPP96) -> both next at ts96.
-        // Publish 48 frames + 12-frame tail, commit A96, send only Finish, then B96.
-        // B96 must deliver 60 frames + 36 zero-padded frames with 0 underflows and 0 evictions.
+        // Publish 144 frames + 12-frame tail (satisfies max-FPP=96 start headroom), commit A96,
+        // B96, A144, then commit A192, send only Finish, then B192 and A240.
+        // B192 must deliver 60 valid frames + 36 zero-padded frames with 0 underflows and 0 evictions.
         const CHANNELS: usize = 12;
         const CAPACITY: usize = 2;
         const PREBUFFER: usize = 48;
@@ -3715,27 +3707,45 @@ mod tests {
         adapter.commit(1);
         let initial_silence = metrics.silence_packets.load(Ordering::Relaxed);
 
-        // Publish 48 frames and a 12-frame tail (fills capacity=2).
+        // Publish 144 frames and a 12-frame tail (fills capacity=2).
         publisher
             .publish(
                 0,
-                48,
+                144,
                 false,
-                make_frame_indexed_block(0, 48, CHANNELS, &free_tx),
+                make_frame_indexed_block(0, 144, CHANNELS, &free_tx),
             )
             .unwrap();
         publisher
             .publish(
-                48,
+                144,
                 12,
                 true,
-                make_frame_indexed_block(48, 12, CHANNELS, &free_tx),
+                make_frame_indexed_block(144, 12, CHANNELS, &free_tx),
             )
             .unwrap();
 
-        // Commit A96: source is now full (2 blocks) and round 96 is active waiting for B96.
+        // Advance both flows to frame 96 (A96, B96, A144) while keeping block 0 pinned.
         adapter
             .prepare(0, 96, FPP_A, &map_a, 3, &mut payload_a)
+            .unwrap();
+        assert!(payload_a.iter().any(|&b| b != 0));
+        adapter.commit(0);
+        adapter
+            .prepare(1, 96, FPP_B, &map_b, 3, &mut payload_b)
+            .unwrap();
+        assert_flows_aligned(&payload_a, 8, &payload_b, 4, FPP_A);
+        adapter.commit(1);
+        adapter
+            .prepare(0, 144, FPP_A, &map_a, 3, &mut payload_a)
+            .unwrap();
+        assert_flows_aligned(&payload_a, 8, &payload_b[FPP_A * 4 * 3..], 4, FPP_A);
+        adapter.commit(0);
+        assert!(adapter.source.is_full());
+
+        // Commit A192: source is still full (2 blocks) and round 192 is active waiting for B192.
+        adapter
+            .prepare(0, 192, FPP_A, &map_a, 3, &mut payload_a)
             .unwrap();
         assert!(payload_a.iter().any(|&b| b != 0));
         adapter.commit(0);
@@ -3744,10 +3754,10 @@ mod tests {
         // Send only Finish (no overflowing data block ahead of it).
         publisher.tx.send(Message::Finish).unwrap();
 
-        // B96 must see Finish immediately and deliver 60 frames + 36 zero-padded frames with 0 underflows.
+        // B192 must see Finish immediately and deliver 60 frames + 36 zero-padded frames with 0 underflows.
         payload_b.fill(0xff);
         adapter
-            .prepare(1, 96, FPP_B, &map_b, 3, &mut payload_b)
+            .prepare(1, 192, FPP_B, &map_b, 3, &mut payload_b)
             .unwrap();
         assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
         assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
@@ -3771,17 +3781,17 @@ mod tests {
             initial_silence
         );
 
-        // A144 delivers the remaining 12-frame tail + 36 zero-padded frames and drains cleanly.
-        let mut payload_a144 = vec![0xffu8; FPP_A * 8 * 3];
+        // A240 delivers the remaining 12-frame tail + 36 zero-padded frames and drains cleanly.
+        let mut payload_a240 = vec![0xffu8; FPP_A * 8 * 3];
         adapter
-            .prepare(0, 144, FPP_A, &map_a, 3, &mut payload_a144)
+            .prepare(0, 240, FPP_A, &map_a, 3, &mut payload_a240)
             .unwrap();
         for frame_idx in 0..12 {
-            let sa = decode_s24(&payload_a144[frame_idx * 8 * 3..]);
+            let sa = decode_s24(&payload_a240[frame_idx * 8 * 3..]);
             let sb = decode_s24(&payload_b[(48 + frame_idx) * 4 * 3..]);
             assert_eq!(sa, sb, "tail mismatch at frame {}", 48 + frame_idx);
         }
-        assert!(payload_a144[12 * 8 * 3..].iter().all(|&b| b == 0));
+        assert!(payload_a240[12 * 8 * 3..].iter().all(|&b| b == 0));
         adapter.commit(0);
 
         assert!(metrics.drained.load(Ordering::Acquire));
