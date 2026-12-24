@@ -11,9 +11,9 @@
 <div class="status-meta"><p id="endpointInfo"></p><p id="sessionRevision" class="session-revision" role="status" aria-live="polite"></p></div>
 <details id="runtimeRawDetails" class="runtime-raw-details"><summary data-i18n="config.status.viewRawJson">查看原始运行时 JSON</summary><pre id="runtimeRawJson" class="runtime-raw-json" data-i18n-preserve></pre></details>
 </section>
-<div class="config-tabs" role="group" aria-label="配置类型" data-i18n-attr="aria-label:config.tabs.aria"><button id="playbackTab" type="button" aria-pressed="true" data-i18n="config.tabs.playback">播放与公共 DSP</button><button id="backendTab" type="button" aria-pressed="false" data-i18n="config.tabs.backend">后端默认配置</button></div>
-<section class="config-editor"><div class="editor-header"><h2 id="configTitle" data-i18n="config.tabs.playback">播放与公共 DSP</h2><p id="applyInfo" data-i18n="config.applyInfo.playback">公共 DSP 与声道校准修改可实时生效，不中断音频。输出方式与 AoIP 参数修改后需重启会话。</p></div><p id="fileInfo" class="config-path" data-i18n-preserve></p><p id="revisionInfo" class="config-path"></p>
-<section id="presetBar" class="preset-bar" aria-label="DSP 预设切换" data-i18n-attr="aria-label:config.preset.barAria">
+<div id="configTabs" class="config-tabs" role="group" aria-label="配置类型" data-i18n-attr="aria-label:config.tabs.aria" hidden><button id="playbackTab" type="button" aria-pressed="true" data-i18n="config.tabs.playback">播放与公共 DSP</button><button id="backendTab" type="button" aria-pressed="false" data-i18n="config.tabs.backend">后端默认配置</button></div>
+<section id="configEditor" class="config-editor" data-offline="true"><div id="editorHeader" class="editor-header" hidden><h2 id="configTitle" data-i18n="config.tabs.playback">播放与公共 DSP</h2><p id="applyInfo" data-i18n="config.applyInfo.playback">公共 DSP 与声道校准修改可实时生效，不中断音频。输出方式与 AoIP 参数修改后需重启会话。</p></div><p id="fileInfo" class="config-path" data-i18n-preserve hidden></p><p id="revisionInfo" class="config-path" hidden></p>
+<section id="presetBar" class="preset-bar" aria-label="DSP 预设切换" data-i18n-attr="aria-label:config.preset.barAria" hidden>
 <div class="preset-bar-main">
 <label class="preset-label" for="presetSelect" data-i18n="config.preset.activeLabel">当前预设</label>
 <select id="presetSelect" aria-label="选择 DSP 预设" data-i18n-attr="aria-label:config.preset.selectAria"></select>
@@ -38,9 +38,9 @@
 </div>
 </div>
 </section>
-<form id="configForm"><div id="fields"></div><div class="config-actions"><div class="config-actions-buttons"><button type="button" id="saveApply" class="btn-primary" disabled data-i18n="config.actions.saveApply">保存并实时应用</button><button type="submit" id="save" disabled data-i18n="config.actions.saveOnly">仅保存</button><button type="button" id="reload" data-i18n="config.actions.reload">重新读取文件</button></div><span id="dirtyState" role="status" aria-live="polite"></span></div></form>
+<form id="configForm"><div id="fields"></div><div id="configActions" class="config-actions" hidden><div class="config-actions-buttons"><button type="button" id="saveApply" class="btn-primary" disabled data-i18n="config.actions.saveApply">保存并实时应用</button><button type="submit" id="save" disabled data-i18n="config.actions.saveOnly">仅保存</button><button type="button" id="reload" data-i18n="config.actions.reload">重新读取文件</button></div><span id="dirtyState" role="status" aria-live="polite"></span></div></form>
 <p id="result" role="status" aria-live="polite"></p>
-<details id="fullJsonDetails" class="config-disclosure"><summary data-i18n="config.fullJson.summary">高级：完整 JSON</summary><div class="disclosure-body"><p data-i18n="config.fullJson.note">保留已暴露字段；未知字段由后端拒绝。应用到表单后，再点“保存并实时应用”或“仅保存”。</p><textarea id="rawConfig" spellcheck="false" aria-label="完整 JSON 配置" data-i18n-attr="aria-label:config.fullJson.aria"></textarea><div class="config-actions"><button type="button" id="toJson" data-i18n="config.fullJson.toJson">将表单同步到 JSON</button><button type="button" id="fromJson" data-i18n="config.fullJson.fromJson">将 JSON 应用到表单</button></div></div></details>
+<details id="fullJsonDetails" class="config-disclosure" hidden><summary data-i18n="config.fullJson.summary">高级：完整 JSON</summary><div class="disclosure-body"><p data-i18n="config.fullJson.note">保留已暴露字段；未知字段由后端拒绝。应用到表单后，再点“保存并实时应用”或“仅保存”。</p><textarea id="rawConfig" spellcheck="false" aria-label="完整 JSON 配置" data-i18n-attr="aria-label:config.fullJson.aria"></textarea><div class="config-actions"><button type="button" id="toJson" data-i18n="config.fullJson.toJson">将表单同步到 JSON</button><button type="button" id="fromJson" data-i18n="config.fullJson.fromJson">将 JSON 应用到表单</button></div></div></details>
 </section>
 <p class="config-footnote" data-i18n="config.footnote">在“输出与设备”中选择原生 AoIP、外挂 ASIO 或 WASAPI；高级音频与开发者路径位于下方折叠区。AoIP 随 FSA 常驻，ASIO 随会话运行；无输入时输出静音。公共 DSP 与声道校准支持实时生效，结构性修改保存后不会自动重启。</p>
 </main><datalist id="asioDrivers"></datalist><script type="module" src="configuration.js"></script>

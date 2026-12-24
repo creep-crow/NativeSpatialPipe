@@ -1043,6 +1043,27 @@ for(const expected of [
   assert.ok(retryBtn,`[${expected.locale}] #fields renders inline Retry connection button`);
   assert.equal(retryBtn.textContent,expected.retryLabel,`[${expected.locale}] retry button uses localized label`);
   assert.equal(offlineNextPoll,null,`[${expected.locale}] poll() does not run while bootstrap is offline`);
+  // Offline startup must hide unloaded editor chrome and disable interactive controls.
+  assert.equal(offlineEl('configTabs').hidden,true,`[${expected.locale}] #configTabs hidden while offline`);
+  assert.equal(offlineEl('presetBar').hidden,true,`[${expected.locale}] #presetBar hidden while offline`);
+  assert.equal(offlineEl('configActions').hidden,true,`[${expected.locale}] #configActions hidden while offline`);
+  assert.equal(offlineEl('fullJsonDetails').hidden,true,`[${expected.locale}] #fullJsonDetails hidden while offline`);
+  assert.equal(offlineEl('editorHeader').hidden,true,`[${expected.locale}] #editorHeader hidden while offline`);
+  assert.equal(offlineEl('configEditor').dataset.offline,'true',`[${expected.locale}] #configEditor marked offline`);
+  assert.equal(offlineEl('playbackTab').disabled,true,`[${expected.locale}] #playbackTab disabled while offline`);
+  assert.equal(offlineEl('backendTab').disabled,true,`[${expected.locale}] #backendTab disabled while offline`);
+  assert.equal(offlineEl('toJson').disabled,true,`[${expected.locale}] #toJson disabled while offline`);
+  assert.equal(offlineEl('fromJson').disabled,true,`[${expected.locale}] #fromJson disabled while offline`);
+  // Programmatic clicks on unloaded controls while offline must be safe no-ops and preserve the offline card.
+  offlineEl('rawConfig').value='{"master":0.5}';
+  offlineEl('playbackTab').onclick();
+  offlineEl('backendTab').onclick();
+  offlineEl('savePresetAs').onclick();
+  offlineEl('importPreset').onclick();
+  await offlineEl('exportPreset').onclick();
+  offlineEl('toJson').onclick();
+  offlineEl('fromJson').onclick();
+  assert.ok(offlineEl('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),`[${expected.locale}] unloaded clicks must not overwrite offline recovery card`);
 
   // Bring host online and click Retry connection.
   offlineHostUp=true;
@@ -1050,9 +1071,224 @@ for(const expected of [
   assert.ok(offlineEl('fields').querySelectorAll('[data-path]').some(el=>el.dataset.path==='outputBackend'),`[${expected.locale}] Retry connection reloads configuration form`);
   assert.notEqual(offlineEl('statusDot').dataset.state,'offline',`[${expected.locale}] #statusDot recovers after Retry connection`);
   assert.ok(statusPolls>=1&&offlineNextPoll!==null,`[${expected.locale}] Retry connection starts status polling`);
+  assert.equal(offlineEl('configTabs').hidden,false,`[${expected.locale}] #configTabs restored after Retry connection`);
+  assert.equal(offlineEl('presetBar').hidden,false,`[${expected.locale}] #presetBar restored after Retry connection`);
+  assert.equal(offlineEl('configActions').hidden,false,`[${expected.locale}] #configActions restored after Retry connection`);
+  assert.equal(offlineEl('fullJsonDetails').hidden,false,`[${expected.locale}] #fullJsonDetails restored after Retry connection`);
+  assert.equal(offlineEl('editorHeader').hidden,false,`[${expected.locale}] #editorHeader restored after Retry connection`);
+  assert.equal(offlineEl('configEditor').dataset.offline,undefined,`[${expected.locale}] #configEditor offline marker cleared`);
+  assert.equal(offlineEl('playbackTab').disabled,false,`[${expected.locale}] #playbackTab enabled after Retry connection`);
+  assert.equal(offlineEl('backendTab').disabled,false,`[${expected.locale}] #backendTab enabled after Retry connection`);
+  assert.equal(offlineEl('toJson').disabled,false,`[${expected.locale}] #toJson enabled after Retry connection`);
+  assert.equal(offlineEl('fromJson').disabled,false,`[${expected.locale}] #fromJson enabled after Retry connection`);
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;
  }
 }
 console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry connection recovery (en & zh)');
+
+// Mid-session host restart token rotation: poll() background refresh, single retry on all 5 write routes,
+// RevisionConflict preservation, and localized EN/ZH guidance on persistent 403 WriteAuthorizationRequired.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const restartElements=new Map();
+ const el=id=>{if(!restartElements.has(id))restartElements.set(id,new Element());return restartElements.get(id);};
+ el('configForm').append(el('fields'));
+ let restartNextPoll=null;
+ let hostOnline=true;
+ let serverToken='tok-1';
+ let rejectAllWrites=false;
+ let bootstrapCalls=0;
+ let writeCalls=0;
+ let rev='restart-rev-1';
+ let cfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},
+  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
+ };
+ const store=new Map();
+ const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ globalThis.confirm=()=>true;
+ globalThis.setTimeout=fn=>{restartNextPoll=fn;return 1;};
+ globalThis.clearTimeout=()=>{};
+ globalThis.fetch=async(url,options={})=>{
+  if(!hostOnline){
+   throw new TypeError('Failed to fetch');
+  }
+  const method=options.method??'GET';
+  const hdrs=options.headers??{};
+  const reqToken=hdrs['X-NSP-Token']??'';
+  if(url.endsWith('/bootstrap')){
+   bootstrapCalls++;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:serverToken})};
+  }
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep',playback:structuredClone(cfg)}},activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+  if(url.endsWith('/presets')&&method==='GET'){
+   const list=[...store.entries()].map(([name,entry])=>({name,revision:entry.revision,modifiedMs:1,active:entry.revision===rev,liveCompatible:true,valid:true}));
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:list,sessionRunning:true,activeRevision:rev})};
+  }
+  if(url.endsWith('/config/playback')&&method==='GET'){
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
+  }
+  // Enforce X-NSP-Token on all 5 write routes.
+  writeCalls++;
+  if(rejectAllWrites||reqToken!==serverToken){
+   return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
+  }
+  if(url.endsWith('/config/playback')&&method==='PUT'){
+   const body=JSON.parse(options.body);
+   if(body.revision!==rev)return {ok:false,status:409,headers:jsonHeaders,json:async()=>({error:'RevisionConflict'})};
+   cfg=body.config;
+   rev='restart-rev-put-'+writeCalls;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
+  }
+  if(url.endsWith('/dsp/apply')&&method==='POST'){
+   const body=JSON.parse(options.body);
+   if(body.revision!==rev)return {ok:false,status:409,headers:jsonHeaders,json:async()=>({error:'RevisionConflict'})};
+   cfg=body.config;
+   rev='restart-rev-live-'+writeCalls;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+  }
+  if(url.includes('/presets/')){
+   const after=url.slice(url.indexOf('/presets/')+'/presets/'.length);
+   const isActivate=after.endsWith('/activate');
+   const name=decodeURIComponent(isActivate?after.slice(0,-'/activate'.length):after);
+   if(isActivate&&method==='POST'){
+    const body=JSON.parse(options.body);
+    if(body.revision!==rev)return {ok:false,status:409,headers:jsonHeaders,json:async()=>({error:'RevisionConflict'})};
+    const entry=store.get(name);
+    cfg=structuredClone(entry.config);
+    rev=entry.revision;
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,apply:'live-applied',appliedLive:true,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+   }
+   if(method==='PUT'){
+    const body=JSON.parse(options.body);
+    const presetRev='preset-rev-'+writeCalls;
+    store.set(name,{config:structuredClone(body.config),revision:presetRev});
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name,path:`D:/presets/${name}.json`,revision:presetRev,modifiedMs:1,config:structuredClone(body.config)})};
+   }
+   if(method==='DELETE'){
+    store.delete(name);
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({deleted:true,name})};
+   }
+  }
+  throw Error(`Unexpected restart-fixture API ${method} ${url}`);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?restart-fixture=${Date.now()}`);
+  const find=path=>el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
+  assert.equal(bootstrapCalls,1,'Initial bootstrap called once');
+
+  // 1. poll() offline-to-online recovery refreshes token in background without resetting working, dirty, or rawDirty.
+  find('master').value='0.77';find('master').listeners.input();
+  el('rawConfig').value='{"unsaved":true}';el('rawConfig').listeners.input();
+  assert.equal(el('dirtyState').dataset.tone,'dirty');
+  hostOnline=false;
+  await restartNextPoll();
+  assert.equal(el('statusDot').dataset.state,'offline');
+  // Host restarts with a rotated token.
+  serverToken='tok-2';
+  hostOnline=true;
+  await restartNextPoll();
+  assert.equal(bootstrapCalls,2,'poll() refreshes token from /api/web/bootstrap on offline-to-online recovery');
+  assert.equal(find('master').value,'0.77','Background token refresh preserves unsaved form input');
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Background token refresh preserves dirty state');
+  // rawDirty must also still be preserved (submitting fails with applyRawFirst rather than silently saving).
+  const writesBeforeRawCheck=writeCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(writeCalls,writesBeforeRawCheck,'rawDirty remained set across background token refresh');
+  // Sync form to JSON to clear rawDirty, then save succeeds on first attempt with tok-2.
+  el('toJson').onclick();
+  const writesBeforePollSave=writeCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(writeCalls,writesBeforePollSave+1,'Save succeeded immediately with background-refreshed token');
+  assert.equal(cfg.master,0.77);
+
+  // 2. Silent mid-session token rotation (before poll notices): all 5 write routes auto-refresh once and succeed.
+  // 2a. PUT /api/web/config/playback (Save Only)
+  serverToken='tok-3';
+  find('master').value='0.64';find('master').listeners.input();
+  const bsBeforePut=bootstrapCalls,wBeforePut=writeCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(bootstrapCalls,bsBeforePut+1,'Save Only refreshed token once on 403');
+  assert.equal(writeCalls,wBeforePut+2,'Save Only retried exact write once');
+  assert.equal(cfg.master,0.64,'Save Only preserved unsaved edit across retry');
+  assert.equal(el('result').dataset.error,'false');
+
+  // 2b. POST /api/web/dsp/apply (Save & Apply Live)
+  serverToken='tok-4';
+  find('master').value='0.68';find('master').listeners.input();
+  const bsBeforeLive=bootstrapCalls,wBeforeLive=writeCalls;
+  await el('saveApply').onclick();
+  assert.equal(bootstrapCalls,bsBeforeLive+1,'Save & Apply Live refreshed token once on 403');
+  assert.equal(writeCalls,wBeforeLive+2,'Save & Apply Live retried exact write once');
+  assert.equal(cfg.master,0.68,'Save & Apply Live preserved unsaved edit across retry');
+  assert.equal(el('result').dataset.error,'false');
+
+  // 2c. PUT /api/web/presets/* (Save Preset As)
+  serverToken='tok-5';
+  el('savePresetAs').onclick();
+  el('presetNameInput').value='Rotated Preset';
+  const bsBeforePresetPut=bootstrapCalls,wBeforePresetPut=writeCalls;
+  await el('confirmSavePreset').onclick();
+  assert.equal(bootstrapCalls,bsBeforePresetPut+1,'Preset PUT refreshed token once on 403');
+  assert.equal(writeCalls,wBeforePresetPut+2,'Preset PUT retried once');
+  assert.equal(store.has('Rotated Preset'),true);
+
+  // 2d. POST /api/web/presets/*/activate (Apply Preset)
+  serverToken='tok-6';
+  el('presetSelect').value='Rotated Preset';el('presetSelect').listeners.change();
+  const bsBeforeActivate=bootstrapCalls,wBeforeActivate=writeCalls;
+  await el('applyPreset').onclick();
+  assert.equal(bootstrapCalls,bsBeforeActivate+1,'Preset activate refreshed token once on 403');
+  assert.equal(writeCalls,wBeforeActivate+2,'Preset activate retried once');
+  assert.equal(el('result').dataset.error,'false');
+
+  // 2e. DELETE /api/web/presets/* (Delete Preset)
+  serverToken='tok-7';
+  const bsBeforeDelete=bootstrapCalls,wBeforeDelete=writeCalls;
+  await el('deletePreset').onclick();
+  assert.equal(bootstrapCalls,bsBeforeDelete+1,'Preset DELETE refreshed token once on 403');
+  assert.equal(writeCalls,wBeforeDelete+2,'Preset DELETE retried once');
+  assert.equal(store.has('Rotated Preset'),false);
+
+  // 3. RevisionConflict is preserved when both token rotated and disk revision changed.
+  serverToken='tok-8';
+  rev='external-disk-change-rev';
+  find('master').value='0.55';find('master').listeners.input();
+  const bsBeforeConflict=bootstrapCalls,wBeforeConflict=writeCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(bootstrapCalls,bsBeforeConflict+1,'Token refreshed once before hitting RevisionConflict');
+  assert.equal(writeCalls,wBeforeConflict+2,'Retry ran once and surfaced 409 RevisionConflict');
+  assert.equal(el('result').dataset.error,'true');
+  assert.ok(!el('result').textContent.includes('RevisionConflict'),'Localized RevisionConflict guidance shown');
+  assert.ok(el('result').textContent.toLowerCase().includes('reload'),'RevisionConflict prompts user to reload');
+
+  // 4. Persistent 403 WriteAuthorizationRequired stops after one retry and shows localized EN & ZH guidance.
+  rejectAllWrites=true;
+  for(const [locale,expectedSubstr] of [['en','FSA'],['zh','FSA']]){
+   setLanguage(locale);
+   const bsBeforeFail=bootstrapCalls,wBeforeFail=writeCalls;
+   await el('configForm').listeners.submit({preventDefault(){}});
+   assert.equal(bootstrapCalls,bsBeforeFail+1,`[${locale}] Only one bootstrap refresh attempted per write action`);
+   assert.equal(writeCalls,wBeforeFail+2,`[${locale}] Only one write retry attempted (no infinite loop)`);
+   assert.equal(el('result').dataset.error,'true',`[${locale}] #result marked as error`);
+   assert.ok(!el('result').textContent.includes('WriteAuthorizationRequired'),`[${locale}] #result must not show raw WriteAuthorizationRequired`);
+   assert.ok(el('result').textContent.includes(expectedSubstr),`[${locale}] #result shows localized FSA recovery guidance`);
+  }
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page mid-session host restart token refresh, single retry on all 5 write routes, RevisionConflict preservation, and EN/ZH WriteAuthorizationRequired guidance');
