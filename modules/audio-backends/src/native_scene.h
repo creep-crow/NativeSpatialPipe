@@ -29,23 +29,16 @@ struct NativePacket {
     std::vector<float> planar;
     // Optional trailer: witnessed metadata, never a replacement for raw evidence.
     std::vector<NativeProperty> checkpoint;
-    // Local receiver telemetry; not part of the NSP1 wire format.
-    std::uint64_t receivedNs{}, enqueuedNs{};
-    std::uint32_t receiverDepth{};
 };
 void ValidateNativeHeader(const NativePacketHeader& header);
-NativePacket DecodeNativePacket(const NativePacketHeader& header, std::span<const std::uint8_t> bytes);
 struct NativeSpatialStats {
     std::uint64_t packets{}, frames{}, creates{}, retires{}, updates{}, gaps{};
     std::uint64_t unknownStateBlocks{}, unknownTypes{}, unknownFlagBlocks{}, nonzeroDynamicBlocks{};
-    std::uint64_t lateFrames{}, silentFrames{}, clippedSamples{}, expiredStreams{};
+    std::uint64_t clippedSamples{};
     std::uint64_t identityCollisionPackets{}, ambiguousObjects{}, silentCollisionBlocks{};
     std::uint64_t collisionSnapshotBlocks{}, ambiguousStateBlocks{};
     std::uint64_t checkpointRestores{};
     std::uint64_t parkedObjectBlocks{}, parkedObjectRestarts{};
-    std::uint64_t clockDiscontinuities{};
-    double lastClockJumpMs{};
-    double clockMaxAbsPpm{},clockMaxAbsPhaseMs{};
 };
 class NativeSpatialScene {
 public:
@@ -58,8 +51,6 @@ public:
     std::vector<float> Render(const NativePacket& packet);
     std::vector<float> FlushStream(std::uint64_t stream);
     std::vector<float> BreakRendering(std::uint64_t stream);
-    void RetireStream(std::uint64_t stream);
-    void Reset();
     const NativeSpatialStats& Stats() const { return stats_; }
 private:
     struct Slot {
