@@ -94,7 +94,7 @@
       "path": "THIRD_PARTY_NOTICES.md",
       "sourcePath": "THIRD_PARTY_NOTICES.md",
       "sourceSha256": "f5bedd12df968dfd8dcf93d3fd67b4f1a3353b0ed065acaf120bf74de5188ad4",
-      "sha256": "f5bedd12df968dfd8dcf93d3fd67b4f1a3353b0ed065acaf120bf74de5188ad4"
+      "sha256": "cbea9b57283a0bb80ab3b6822b17d792b9c41df11dc35a1e72806da04e4ff8c1"
     },
     {
       "path": "contracts/output-layouts.json",
@@ -4771,21 +4771,9 @@
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
-      "sha256": "89f4cae7f74f6d4e242000243d5f2dcb2dd27b9baf141ef8ede2ddae3418725a",
+      "sha256": "ee9358d15fbcf12f6496ba8c7e2dc21ecfbca8be36528075d3d0ef4a72ea9318",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
-    },
-    {
-      "path": "modules/visualization-frontend/assets/build-toilet-wire.py",
-      "sourcePath": "modules/visualization-frontend/assets/build-toilet-wire.py",
-      "sourceSha256": "d61b52af64591bcdffb054df6fc1755838f9503514d8af937a388dabf823b03f",
-      "sha256": "d598da14cfedda9a49ce5830897fcfac1bc6bca449b635ba27439359bc74b9ea"
-    },
-    {
-      "path": "modules/visualization-frontend/assets/toilet-kenney.glb",
-      "sourcePath": "modules/visualization-frontend/assets/toilet-kenney.glb",
-      "sourceSha256": "16165cfd03c56c2cb443b800570810a22ef770f65e7a468f6761d9dc14eaaeae",
-      "sha256": "16165cfd03c56c2cb443b800570810a22ef770f65e7a468f6761d9dc14eaaeae"
     },
     {
       "path": "modules/visualization-frontend/assets/toilet-wire.js",
