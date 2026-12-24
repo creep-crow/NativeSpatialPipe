@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
-import {prepare,numeric,finish,setPath,orders,updateSourceSelection} from './configuration-model.js';
+import {
+ prepare,numeric,finish,setPath,orders,updateSourceSelection,
+ outputLayouts,migrateLayout,layoutFor,hasStructuralChanges,
+ DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
+ linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
+ parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS
+} from './configuration-model.js';
 const original={renderer:'roar',bridgeDll:'C:/bridge.dll',asioDll:'C:/asio.dll',driver:'asio:{test}',startupTimeoutMs:120000};
 const prepared=prepare(original,'playback');
 assert.equal(original.outputProcessing,undefined);
@@ -32,7 +38,6 @@ assert.throws(()=>numeric('1.5',true));
 assert.equal(JSON.stringify(prepare({version:1,fullTiming:false},'backend')),JSON.stringify({version:1,fullTiming:false}));
 console.log('PASS configuration form defaults, optional fields, renderer/routing conversion and numeric validation');
 
-const {outputLayouts,migrateLayout,layoutFor}=await import('./configuration-model.js');
 for(const layout of outputLayouts){
  const value=prepare({...original,outputLayout:layout.id},'playback');
  assert.equal(value.outputProcessing.trim.length,layout.channels.length);
@@ -102,7 +107,6 @@ assert.equal(finish(structuredClone(preservedWasapi)).preservedOutputLayout,'9.1
 assert.equal(finish({...structuredClone(preservedWasapi),outputBackend:'asio'}).preservedOutputLayout,undefined);
 console.log('PASS backend source selection, PCM disable, session endpoint following and dependent settings');
 
-const {hasStructuralChanges}=await import('./configuration-model.js');
 const dspBase=finish(prepare(original,'playback'));
 const dspEdited=structuredClone(dspBase);
 dspEdited.master=0.72;
@@ -147,10 +151,6 @@ for(const mutate of [
 }
 console.log('PASS live DSP vs structural configuration change classification');
 
-const {
- DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
- linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput
-}=await import('./configuration-model.js');
 assert.equal(DSP_SAMPLE_RATE,48000);
 assert.equal(MIN_LINEAR_GAIN,0);
 assert.equal(MAX_LINEAR_GAIN,16);
@@ -235,3 +235,95 @@ for(const bad of ['',' ','-1','1.5','48001','NaN','Infinity']){
  assert.throws(()=>parseDelayInput(bad,'frames'),`Invalid frames delay "${bad}" must throw`);
 }
 console.log('PASS calibration unit conversions (dB/linear, ms/frames), zero-gain mute handling, and boundary validation');
+
+assert.deepEqual(EQ_FILTER_TYPES,['PK','LS','HS','LP','HP','NO','AP']);
+assert.equal(EQ_MAX_BANDS,16);
+const rewSample=`
+# Room EQ Wizard export
+Preamp: -3.5 dB
+Filter 1: ON PK Fc 63 Hz Gain -6.2 dB Q 4.50
+Filter 2: ON LSC Fc 120 Hz Gain +2.5 dB Q 0.71
+Filter 3: ON HSC Fc 8000 Hz Gain -1.5 dB Q 0.71
+Filter 4: OFF PK Fc 500 Hz Gain -3.0 dB Q 2.0
+Filter 5: ON LPQ Fc 18000 Hz Q 0.707
+Filter 6: ON HP Fc 25 Hz
+Filter 7: ON NO Fc 1000 Hz Q 8.0
+Filter 8: ON AP Fc 400 Hz Q 1.0
+`;
+const parsedEq=parseEqFilterText(rewSample);
+assert.equal(parsedEq.preampDb,-3.5);
+assert.equal(parsedEq.bands.length,8);
+assert.equal(parsedEq.hasChannelDirectives,false);
+assert.equal(parsedEq.skipped,0);
+assert.equal(parsedEq.truncated,0);
+assert.deepEqual(parsedEq.unsupportedDirectives,[]);
+assert.deepEqual(parsedEq.bands[0],{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5});
+assert.deepEqual(parsedEq.bands[1],{enabled:true,type:'LS',frequencyHz:120,gainDb:2.5,q:0.71});
+assert.deepEqual(parsedEq.bands[2],{enabled:true,type:'HS',frequencyHz:8000,gainDb:-1.5,q:0.71});
+assert.equal(parsedEq.bands[3].enabled,false);
+assert.equal(parsedEq.bands[4].type,'LP');
+assert.equal(parsedEq.bands[5].type,'HP');
+assert.equal(parsedEq.bands[6].type,'NO');
+assert.equal(parsedEq.bands[7].type,'AP');
+// Regression: explicit Channel: directives must preserve per-channel scopes rather than flattening.
+const multiChannelSample='Channel: L\nFilter 1: ON PK Fc 200 Hz Gain -4 dB Q 1\nChannel: R\nFilter 2: ON PK Fc 400 Hz Gain 3 dB Q 1';
+const parsedMultiCh=parseEqFilterText(multiChannelSample);
+assert.equal(parsedMultiCh.hasChannelDirectives,true);
+assert.deepEqual(parsedMultiCh.bands,[]);
+assert.deepEqual(parsedMultiCh.globalBands,[]);
+assert.equal(parsedMultiCh.skipped,0);
+assert.equal(parsedMultiCh.truncated,0);
+assert.deepEqual(parsedMultiCh.unsupportedDirectives,[]);
+assert.deepEqual(parsedMultiCh.channelBands,{
+ L:[{enabled:true,type:'PK',frequencyHz:200,gainDb:-4,q:1}],
+ R:[{enabled:true,type:'PK',frequencyHz:400,gainDb:3,q:1}]
+});
+// Mixed global + multi-channel target (Channel: L R) + Channel: all.
+const mixedScopeSample='Preamp: -2 dB\nFilter 1: ON HP Fc 30 Hz Q 0.707\nChannel: L R\nFilter 2: ON PK Fc 100 Hz Gain -3 dB Q 2\nChannel: all\nFilter 3: ON HS Fc 10000 Hz Gain -1 dB Q 0.71';
+const parsedMixed=parseEqFilterText(mixedScopeSample);
+assert.equal(parsedMixed.hasChannelDirectives,true);
+assert.equal(parsedMixed.preampDb,-2);
+assert.equal(parsedMixed.globalBands.length,2);
+assert.equal(parsedMixed.channelBands.L.length,1);
+assert.equal(parsedMixed.channelBands.R.length,1);
+assert.equal(parsedMixed.skipped,0);
+assert.deepEqual(parsedMixed.unsupportedDirectives,[]);
+// Regression: malformed numeric tokens like 1,000 Hz must not truncate to 1 -> 10 Hz.
+const commaFreqSample='Filter 1: ON PK Fc 1,000 Hz Gain -4 dB Q 1\nFilter 2: ON PK Fc 500 Hz Gain -2,5 dB Q 1\nFilter 3: ON PK Fc 800 Hz Gain -1 dB Q 1.2.3\nFilter 4: ON PK Fc 250 Hz Gain -3 dB Q 2';
+const parsedComma=parseEqFilterText(commaFreqSample);
+assert.equal(parsedComma.bands.length,1);
+assert.equal(parsedComma.bands[0].frequencyHz,250);
+assert.equal(parsedComma.skipped,3);
+assert.equal(parsedComma.truncated,0);
+// Regression: unsupported directives and per-channel Preamp must be flagged, not silently ignored.
+const unsupportedSample='Include: other.txt\nChannel: L\nPreamp: -3 dB\nChannel: UNKNOWN_CH\nGraphicEQ: 25 0; 40 -2\nFilter 1: ON PK Fc 200 Hz Gain -2 dB Q 1';
+const parsedUnsupported=parseEqFilterText(unsupportedSample);
+assert.equal(parsedUnsupported.unsupportedDirectives.length,4);
+// Regression: filters exceeding EQ_MAX_BANDS (16) are reported as truncated separately from skipped.
+const overLimitLines=Array.from({length:18},(_,i)=>`Filter ${i+1}: ON PK Fc ${100+i*100} Hz Gain -1 dB Q 2`).join('\n');
+const parsedOverLimit=parseEqFilterText(overLimitLines);
+assert.equal(parsedOverLimit.bands.length,EQ_MAX_BANDS);
+assert.equal(parsedOverLimit.truncated,2);
+assert.equal(parsedOverLimit.skipped,0);
+const peakMag=evaluateEqMagnitudeDb([{enabled:true,type:'PK',frequencyHz:1000,gainDb:6,q:2}],1000,-3.5,DSP_SAMPLE_RATE);
+assert.ok(Math.abs(peakMag-2.5)<0.05,`Expected +2.5 dB at 1 kHz (+6 dB peak - 3.5 dB preamp), got ${peakMag}`);
+const lp15kDsp=evaluateEqMagnitudeDb([{enabled:true,type:'LP',frequencyHz:15000,gainDb:0,q:0.7}],20000);
+const lp15k96k=evaluateEqMagnitudeDb([{enabled:true,type:'LP',frequencyHz:15000,gainDb:0,q:0.7}],20000,0,96000);
+assert.ok(Math.abs(lp15kDsp-(-16.01))<0.05,`Expected ~-16.01 dB at 20 kHz for 15 kHz LP Q=0.7 at DSP 48 kHz, got ${lp15kDsp}`);
+assert.ok(Math.abs(lp15k96k-(-7.27))<0.05,`Expected ~-7.27 dB at 20 kHz for 15 kHz LP Q=0.7 at 96 kHz, got ${lp15k96k}`);
+const flatMag=evaluateEqMagnitudeDb([{enabled:false,type:'PK',frequencyHz:1000,gainDb:12,q:2}],1000,0,DSP_SAMPLE_RATE);
+assert.ok(Math.abs(flatMag)<1e-6);
+const eqPrepared=prepare({...original,outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[parsedEq.bands[0]],channelBands:{L:[parsedEq.bands[2]]}}}},'playback');
+assert.equal(eqPrepared.outputProcessing.eq.enabled,true);
+assert.equal(eqPrepared.outputProcessing.eq.preampDb,-3.5);
+assert.equal(eqPrepared.outputProcessing.eq.globalBands.length,1);
+assert.equal(eqPrepared.outputProcessing.eq.channelBands.L.length,1);
+const eqFinished=finish(structuredClone(eqPrepared));
+assert.equal(eqFinished.outputProcessing.eq.enabled,true);
+assert.equal(eqFinished.outputProcessing.eq.preampDb,-3.5);
+assert.deepEqual(eqFinished.outputProcessing.eq.globalBands,[parsedEq.bands[0]]);
+assert.deepEqual(eqFinished.outputProcessing.eq.channelBands,{L:[parsedEq.bands[2]]});
+const eqLiveEdited=structuredClone(dspBase);
+eqLiveEdited.outputProcessing.eq={enabled:true,preampDb:-2.0,globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:-4,q:3}],channelBands:{R:[{enabled:true,type:'HS',frequencyHz:8000,gainDb:-1.5,q:0.71}]}};
+assert.equal(hasStructuralChanges(dspBase,eqLiveEdited),false);
+console.log('PASS parametric EQ REW/APO parser, frequency response evaluator, config round-trip and live-DSP classification');

@@ -1183,6 +1183,263 @@ try{
  assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) — 默认');
  assert.equal(endpointWarning('pcmCapture.inputEndpointId').hidden,false);
  assert.ok(endpointWarning('pcmCapture.inputEndpointId').textContent.includes('WASAPI'));
+ // Parametric EQ live-apply UI: scope switching, band add/edit/delete, REW/APO import, live apply, and preset preservation.
+ setLanguage('en');
+ sessionState='stopped';
+ await nextPoll();
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false}
+ };
+ sessionState='running';
+ currentRevision='eq-live-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ const eqToggle=()=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqToggle==='true');
+ const eqPreamp=()=>element('fields').querySelectorAll('input').find(i=>i.dataset.eqPreamp==='true');
+ const eqAdd=()=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqAddBand==='true');
+ const eqImport=()=>element('fields').querySelectorAll('input').find(i=>i.id==='eqImportFile');
+ const eqScopeBtn=scope=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqScope===scope);
+ assert.ok(eqToggle()&&eqPreamp()&&eqAdd()&&eqImport(),'Parametric EQ controls render');
+ assert.equal(eqToggle().attrs['aria-checked'],'false');
+ assert.ok(eqScopeBtn('Global')&&eqScopeBtn('L')&&eqScopeBtn('R'),'Global and channel scope pills render');
+ // Toggle EQ enabled, set preamp, add a Global band.
+ eqToggle().listeners.click();
+ assert.equal(eqToggle().attrs['aria-checked'],'true');
+ eqPreamp().value='-2.5';eqPreamp().listeners.input();
+ eqAdd().listeners.click();
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz').length,1);
+ // Switch scope to L and import REW / Equalizer APO text.
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true');
+ eqImport().files=[{text:async()=>'Preamp: -3.5 dB\nFilter 1: ON PK Fc 63 Hz Gain -6.2 dB Q 4.5\nFilter 2: ON HS Fc 8000 Hz Gain -1.5 dB Q 0.71\n'}];
+ await eqImport().listeners.change();
+ const eqFreqInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
+ assert.equal(eqFreqInputs.length,2,'Imported 2 bands into L scope');
+ assert.equal(eqFreqInputs[0].value,'63');
+ assert.equal(eqFreqInputs[1].value,'8000');
+ assert.equal(eqPreamp().value,'-3.5');
+ assert.equal(element('saveApply').dataset.structural,'false','EQ edits are live-reloadable without restart');
+ assert.equal(element('saveApply').disabled,false);
+ const liveAppliesBeforeEq=liveApplies;
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeEq+1,'Save & Apply Live posts EQ via /api/web/dsp/apply');
+ assert.equal(playback.outputProcessing.eq.enabled,true);
+ assert.equal(playback.outputProcessing.eq.preampDb,-3.5);
+ assert.equal(playback.outputProcessing.eq.globalBands.length,1);
+ assert.equal(playback.outputProcessing.eq.channelBands.L.length,2);
+ // Save EQ preset, disable EQ, then activate EQ preset (A/B) and confirm EQ is preserved.
+ element('savePresetAs').onclick();
+ element('presetNameInput').value='RoomEQ';
+ await element('confirmSavePreset').onclick();
+ assert.equal(presetStore.get('RoomEQ').config.outputProcessing.eq.channelBands.L.length,2);
+ eqToggle().listeners.click();
+ await element('saveApply').onclick();
+ assert.equal(playback.outputProcessing.eq.enabled,false);
+ element('presetSelect').value='RoomEQ';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(playback.outputProcessing.eq.enabled,true,'Preset activation restores EQ enabled state');
+ assert.equal(playback.outputProcessing.eq.preampDb,-3.5,'Preset activation restores EQ preampDb');
+ assert.equal(playback.outputProcessing.eq.channelBands.L.length,2,'Preset activation restores per-channel EQ bands');
+ // Regression: explicit Channel: L / Channel: R import while on Global scope must preserve L and R scopes without clobbering Global.
+ eqScopeBtn('Global').listeners.click();
+ assert.equal(eqScopeBtn('Global').attrs['aria-pressed'],'true');
+ eqImport().files=[{text:async()=>'Channel: L\nFilter 1: ON PK Fc 200 Hz Gain -4 dB Q 1\nChannel: R\nFilter 2: ON PK Fc 400 Hz Gain 3 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false');
+ await element('saveApply').onclick();
+ assert.equal(playback.outputProcessing.eq.globalBands.length,1,'Global bands preserved when importing explicit L/R channel scopes');
+ assert.deepEqual(playback.outputProcessing.eq.channelBands.L,[{enabled:true,type:'PK',frequencyHz:200,gainDb:-4,q:1}]);
+ assert.deepEqual(playback.outputProcessing.eq.channelBands.R,[{enabled:true,type:'PK',frequencyHz:400,gainDb:3,q:1}]);
+ // Regression: unsupported directives and malformed numeric tokens reject before mutating existing EQ state.
+ const eqBeforeRejectedImport=structuredClone(playback.outputProcessing.eq);
+ eqImport().files=[{text:async()=>'Include: extra.txt\nFilter 1: ON PK Fc 250 Hz Gain -2 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'true','Unsupported directive is rejected');
+ eqImport().files=[{text:async()=>'Filter 1: ON PK Fc 1,000 Hz Gain -4 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'true','Malformed 1,000 Hz token is rejected without becoming 10 Hz');
+ assert.ok(element('result').textContent.includes('1'),'Rejected malformed import reports skipped count');
+ // Confirm existing EQ settings were not mutated by either rejected import.
+ assert.equal(element('dirtyState').dataset.tone,'live','Rejected imports do not mark form dirty');
+ assert.deepEqual(playback.outputProcessing.eq,eqBeforeRejectedImport);
+ // Regression: partial import with skipped and truncated filters reports both counts.
+ eqScopeBtn('Global').listeners.click();
+ const partialWithOverflow=[
+  'Filter 1: ON PK Fc 1,000 Hz Gain -4 dB Q 1',
+  ...Array.from({length:18},(_,i)=>`Filter ${i+2}: ON PK Fc ${100+i*100} Hz Gain -1 dB Q 2`)
+ ].join('\n');
+ eqImport().files=[{text:async()=>partialWithOverflow}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false');
+ assert.ok(element('result').textContent.includes('1 skipped')&&element('result').textContent.includes('2 truncated'),`Expected skipped and truncated counts in result: ${element('result').textContent}`);
+ // Regression: blank EQ numeric fields must show invalid state and prevent Save and Save & Apply Live instead of silently submitting stale values.
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5}],channelBands:{}}}
+ };
+ currentRevision='eq-blank-validation-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ eqScopeBtn('Global').listeners.click();
+ const blankEqFreqInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
+ assert.equal(blankEqFreqInputs[0].value,'63');
+ assert.equal(eqPreamp().value,'-3.5');
+ blankEqFreqInputs[0].value='';blankEqFreqInputs[0].listeners.input();
+ eqPreamp().value='';eqPreamp().listeners.input();
+ assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],'true','Cleared EQ frequency input shows aria-invalid');
+ assert.equal(eqPreamp().attrs['aria-invalid'],'true','Cleared EQ preamp input shows aria-invalid');
+ const savesBeforeBlank=saves;
+ const liveAppliesBeforeBlank=liveApplies;
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(saves,savesBeforeBlank,'Save is prevented when EQ numeric fields are blank');
+ assert.equal(element('result').dataset.error,'true','Save reports validation error for blank EQ numeric fields');
+ assert.equal(eqPreamp().attrs['aria-invalid'],'true','Preamp remains aria-invalid after rejected Save');
+ assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],'true','Band frequency remains aria-invalid after rejected Save');
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeBlank,'Save & Apply Live is prevented when EQ numeric fields are blank');
+ assert.equal(element('result').dataset.error,'true','Save & Apply Live reports validation error for blank EQ numeric fields');
+ assert.equal(playback.outputProcessing.eq.preampDb,-3.5);
+ assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,63);
+ // Restoring valid numbers clears invalid state and allows Save & Apply Live.
+ eqPreamp().value='-2.0';eqPreamp().listeners.input();
+ blankEqFreqInputs[0].value='80';blankEqFreqInputs[0].listeners.input();
+ assert.equal(eqPreamp().attrs['aria-invalid'],undefined);
+ assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],undefined);
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeBlank+1,'Save & Apply Live succeeds after restoring valid EQ numbers');
+ assert.equal(playback.outputProcessing.eq.preampDb,-2.0);
+ assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,80);
+ // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, y=212.0, not -7.27 dB / y~161.5).
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:96000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{eq:{enabled:true,preampDb:0,globalBands:[{enabled:true,type:'LP',frequencyHz:15000,gainDb:0,q:0.7}],channelBands:{}}}
+ };
+ currentRevision='eq-96k-dsp-rate-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ const eqSvg=element('fields').querySelector('svg');
+ assert.ok(eqSvg,'EQ SVG graph renders for 96 kHz ASIO device');
+ const curvePath=eqSvg.querySelectorAll('path').find(p=>p.attrs.fill==='none');
+ assert.ok(curvePath,'EQ composite curve path renders');
+ const curveSegments=curvePath.attrs.d.trim().split(/\s+/);
+ const lastCoord=curveSegments[curveSegments.length-1];
+ const [lastX,lastY]=lastCoord.split(',').map(Number);
+ assert.equal(lastX,900,'Last curve point is at 20 kHz right edge (x=900)');
+ assert.equal(lastY,212,'20 kHz magnitude for 15 kHz LP Q=0.7 on 96 kHz ASIO device plots at 48 kHz DSP rate (-16.01 dB clamped to y=212, not 96 kHz y~161.5)');
+ // Regression: manual and automatic EQ scope switches must preserve unsaved form drafts (e.g. master) and block leaving a scope with a blank EQ field instead of silently reverting it.
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[],channelBands:{L:[{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5}]}}}
+ };
+ currentRevision='eq-scope-draft-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true');
+ // Path 1: edit master to 0.734, fire input + change, then manually switch scope L -> R.
+ input('master').value='0.734';
+ input('master').listeners.input();
+ input('master').listeners.change();
+ eqScopeBtn('R').listeners.click();
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Manual scope switch activates R');
+ assert.equal(input('master').value,'0.734','Manual EQ scope switch preserves unsaved master draft');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.734,'Save after manual EQ scope switch writes 0.734 instead of reverting to 1');
+ // Path 2: reset master to 1 on server, edit master to 0.734, then import Channel: R while on L (automatic scope switch).
+ playback.master=1;
+ currentRevision='eq-scope-auto-import-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ eqScopeBtn('L').listeners.click();
+ input('master').value='0.734';
+ input('master').listeners.input();
+ input('master').listeners.change();
+ eqImport().files=[{text:async()=>'Channel: R\nFilter 1: ON PK Fc 400 Hz Gain 3 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false');
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Automatic Channel: R import switches active scope to R');
+ assert.equal(input('master').value,'0.734','Automatic EQ scope switch on import preserves unsaved master draft');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.734,'Save after automatic Channel: R import writes 0.734 instead of reverting to 1');
+ assert.deepEqual(playback.outputProcessing.eq.channelBands.R,[{enabled:true,type:'PK',frequencyHz:400,gainDb:3,q:1}]);
+ // Path 3: blank EQ band field on R must not silently revert to 400 when attempting R -> L (manual or automatic import).
+ const rFreqInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
+ assert.equal(rFreqInputs.length,1);
+ assert.equal(rFreqInputs[0].value,'400');
+ rFreqInputs[0].value='';
+ rFreqInputs[0].listeners.input();
+ assert.equal(rFreqInputs[0].attrs['aria-invalid'],'true');
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Manual R -> L is blocked while R has a blank EQ field');
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'false');
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz')[0].value,'','Blank EQ field on R is preserved instead of reverting to 400');
+ // Automatic import targeting L while R has a blank field is also blocked before mutating L.
+ eqImport().files=[{text:async()=>'Channel: L\nFilter 1: ON PK Fc 250 Hz Gain -2 dB Q 1\n'}];
+ await eqImport().listeners.change();
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'true','Automatic Channel: L import does not leave R while R has a blank EQ field');
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz')[0].value,'');
+ assert.equal(playback.outputProcessing.eq.channelBands.L[0].frequencyHz,63);
+ // Restoring a valid value on R allows switching R -> L cleanly.
+ rFreqInputs[0].value='420';
+ rFreqInputs[0].listeners.input();
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true','R -> L succeeds after restoring valid frequency on R');
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz')[0].value,'63');
+ // Regression: an invalid EQ field and an invalid calibration value together must both stay invalid and block Save / Save & Apply Live until both are fixed.
+ unitToggle('gain','db').onclick();
+ unitToggle('delay','ms').onclick();
+ assert.equal(unitToggle('gain','db').attrs['aria-pressed'],'true');
+ assert.equal(unitToggle('delay','ms').attrs['aria-pressed'],'true');
+ const combinedEqFreq=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz')[0];
+ const combinedDelay=input('outputProcessing.delayFrames.0');
+ combinedDelay.value='1100';combinedDelay.listeners.input();
+ combinedEqFreq.value='';combinedEqFreq.listeners.input();
+ const savesBeforeCombined=saves;
+ const liveAppliesBeforeCombined=liveApplies;
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(saves,savesBeforeCombined,'Save is blocked when both a calibration value and an EQ field are invalid');
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(combinedDelay.attrs['aria-invalid'],'true','Invalid calibration delay remains aria-invalid when submitted with an invalid EQ field');
+ assert.equal(combinedEqFreq.attrs['aria-invalid'],'true','Invalid EQ frequency remains aria-invalid when submitted with an invalid calibration value');
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeCombined,'Save & Apply Live is blocked when both a calibration value and an EQ field are invalid');
+ assert.equal(combinedDelay.attrs['aria-invalid'],'true');
+ assert.equal(combinedEqFreq.attrs['aria-invalid'],'true');
+ // Fixing only the calibration value still blocks Save & Apply Live while the EQ field is invalid.
+ combinedDelay.value='2';combinedDelay.listeners.input();
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeCombined,'Save & Apply Live remains blocked until the invalid EQ field is also fixed');
+ assert.equal(combinedEqFreq.attrs['aria-invalid'],'true');
+ // Re-breaking the calibration value and fixing only the EQ field still blocks Save & Apply Live.
+ combinedDelay.value='1100';combinedDelay.listeners.input();
+ combinedEqFreq.value='90';combinedEqFreq.listeners.input();
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeCombined,'Save & Apply Live remains blocked until the invalid calibration value is also fixed');
+ assert.equal(combinedDelay.attrs['aria-invalid'],'true');
+ // Fixing both persists the converted calibration delay (2 ms -> 96 frames) and updated EQ frequency (90 Hz).
+ combinedDelay.value='2';combinedDelay.listeners.input();
+ await element('saveApply').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeCombined+1,'Save & Apply Live succeeds once both calibration and EQ fields are valid');
+ assert.equal(playback.outputProcessing.delayFrames[0],96);
+ assert.equal(playback.outputProcessing.eq.channelBands.L[0].frequencyHz,90);
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 
