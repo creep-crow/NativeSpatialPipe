@@ -128,4 +128,21 @@ assert.equal(hasStructuralChanges(wasapiPreserved512,restoredAsio512),true);
 const wasapiPreserved916=structuredClone(wasapiPreserved512);
 wasapiPreserved916.preservedOutputLayout='9.1.6';
 assert.equal(hasStructuralChanges(wasapiPreserved512,wasapiPreserved916),true);
+const wasapiBase=finish(prepare({...original,outputBackend:'wasapi',outputLayout:'7.1.4',wasapi:{endpointId:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',mode:'shared',periodFrames:480},lsac:{enabled:true,filterFile:'C:/f.nbf',gain:1,trim:[1,1],delayFrames:[0,0],limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}}},'playback'));
+const wasapiLiveCal=structuredClone(wasapiBase);
+wasapiLiveCal.lsac.trim=[0.85,0.92];
+wasapiLiveCal.lsac.delayFrames=[12,4];
+wasapiLiveCal.lsac.gain=0.88;
+wasapiLiveCal.lsac.limiter={enabled:true,ceiling:0.95,releaseMs:60,lookaheadFrames:48};
+assert.equal(hasStructuralChanges(wasapiBase,wasapiLiveCal),false);
+for(const mutate of [
+ cfg=>{cfg.wasapi.endpointId='{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}';},
+ cfg=>{cfg.wasapi.mode='exclusive';},
+ cfg=>{cfg.wasapi.periodFrames=240;},
+ cfg=>{cfg.lsac.filterFile='C:/other.nbf';}
+]){
+ const structural=structuredClone(wasapiBase);
+ mutate(structural);
+ assert.equal(hasStructuralChanges(wasapiBase,structural),true);
+}
 console.log('PASS live DSP vs structural configuration change classification');

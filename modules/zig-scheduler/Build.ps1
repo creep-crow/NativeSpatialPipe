@@ -8,7 +8,7 @@ $out=if([IO.Path]::IsPathRooted($TargetDirectory)){$TargetDirectory}else{Join-Pa
 New-Item -ItemType Directory -Force $out | Out-Null
 $env:ZIG_GLOBAL_CACHE_DIR=Join-Path $root 'build/zig-cache'
 $env:ZIG_LOCAL_CACHE_DIR=Join-Path $out 'cache'
-$flags=@('-target','x86_64-windows-gnu','-O','ReleaseSafe','-lc','-lws2_32','-ladvapi32','-luser32','-I',"$root/modules/native-capture",'-I',"$root/modules/audio-backends/src")
+$flags=@('-target','x86_64-windows-gnu','-O','ReleaseSafe','-lc','-lws2_32','-ladvapi32','-luser32','-lole32','-I',"$root/modules/native-capture",'-I',"$root/modules/audio-backends/src")
 & $Zig build-exe "$PSScriptRoot/main.zig" @flags "-femit-bin=$out/nsp-scheduler.exe"
 if($LASTEXITCODE){throw 'Zig scheduler build failed'}
 if(-not $SkipTests){

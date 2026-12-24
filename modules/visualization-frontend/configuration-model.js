@@ -118,6 +118,8 @@ function stripLiveDspFields(config){
  if(copy.lsac){
   delete copy.lsac.gain;
   delete copy.lsac.limiter;
+  delete copy.lsac.trim;
+  delete copy.lsac.delayFrames;
  }
  return canonicalize(copy);
 }

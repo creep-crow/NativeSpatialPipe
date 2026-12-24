@@ -5,7 +5,8 @@ await uiReady;
 const $=id=>document.getElementById(id);
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null;
 let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null;
-let registeredDrivers=[],lastStatus=null;
+let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefreshing=false,lastStatus=null;
+const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
 const openDisclosures=new Set();
@@ -130,6 +131,12 @@ function clearFieldError(input){
  const row=input.parentElement;
  if(row){
   if(row.dataset)delete row.dataset.invalid;
+  const sel=row.querySelector?.('select');
+  if(sel&&sel!==input){
+   sel.removeAttribute?.('aria-invalid');
+   sel.removeAttribute?.('aria-describedby');
+   if(sel.attrs){delete sel.attrs['aria-invalid'];delete sel.attrs['aria-describedby'];}
+  }
   const existing=row.querySelector?.('.field-error')??Array.from(row.children??[]).find(c=>c.className==='field-error');
   if(existing){
    if(typeof existing.remove==='function')existing.remove();
@@ -172,6 +179,11 @@ function applyValidationError(detail){
  const errId='err-'+String(targetPath).replace(/[^a-zA-Z0-9_-]/g,'-');
  target.setAttribute('aria-describedby',errId);
  const row=target.parentElement;
+ const focusTarget=(target.hidden&&row?.querySelector?.('select'))||target;
+ if(focusTarget!==target){
+  focusTarget.setAttribute('aria-invalid','true');
+  focusTarget.setAttribute('aria-describedby',errId);
+ }
  if(row){
   if(row.dataset)row.dataset.invalid='true';
   const errEl=document.createElement('p');
@@ -181,9 +193,9 @@ function applyValidationError(detail){
   errEl.textContent=fullText;
   row.append(errEl);
  }
- expandAncestors(target);
- target.scrollIntoView?.({block:'center',behavior:'smooth'});
- target.focus?.();
+ expandAncestors(focusTarget);
+ focusTarget.scrollIntoView?.({block:'center',behavior:'smooth'});
+ focusTarget.focus?.();
 }
 function formatBackendLabel(backend){
  if(backend==='asio')return t('config.backend.asio');
@@ -599,11 +611,12 @@ function field(container,path,label,type='number',options=null,note='',offset=0)
  const value=(configured===undefined||(configured===null&&path!=='wasapiUpmix.cpuFallbackDll')||configured==='')?suggestion??configured:configured;
  if(type==='checkbox')input.checked=value??false;else input.value=value==null?'':offset?value+offset:value;
  if(offset){input.dataset.offset=String(offset);input.min=String(offset);input.max='256';}
- input.addEventListener('input',()=>{clearFieldError(input);markDirty();if(path.startsWith('routing.'))updateRoutePreview();});
+ input.addEventListener('input',()=>{clearFieldError(input);markDirty();if(path.startsWith('routing.'))updateRoutePreview();if(isCalibrationPath(path))updateCalibrationHighlights();});
  input.addEventListener('change',()=>{
   clearFieldError(input);
   if(!['outputBackend','renderer','sourcePolicy','channelOrder','outputLayout'].includes(path)){
    if(path.startsWith('routing.'))updateRoutePreview();
+   if(isCalibrationPath(path))updateCalibrationHighlights();
    updateActionButtons();
    return;
   }
@@ -676,8 +689,257 @@ function driverOptions(){
  }
  return options;
 }
+function normalizeEndpointId(value){return String(value??'').trim().toLowerCase();}
+function activeWasapiOutputEndpointId(){
+ const input=findInput('wasapi.endpointId');
+ if(input)return String(input.value??'').trim();
+ return String(working?.wasapi?.endpointId??'').trim();
+}
+function isCalibrationPath(path){
+ return /^(?:lsac|outputProcessing)\.(?:trim|delayFrames)\.\d+$/.test(String(path??''));
+}
+function updateCalibrationHighlights(){
+ const base=activePlaybackBaseline??loaded?.config;
+ if(!base||id!=='playback')return;
+ const rows=new Set();
+ for(const input of Array.from($('fields').querySelectorAll('[data-path]'))){
+  const path=input.dataset.path;
+  if(!isCalibrationPath(path))continue;
+  const fallback=path.includes('.trim.')?1:0;
+  const rawBase=getPath(base,path);
+  const baseVal=rawBase===undefined||rawBase===null?fallback:Number(rawBase);
+  const current=Number(input.value);
+  const modified=input.value!==''&&Number.isFinite(current)&&Number.isFinite(baseVal)&&current!==baseVal;
+  if(modified)input.dataset.modified='true';
+  else delete input.dataset.modified;
+  const tr=input.parentElement?.parentElement?.parentElement;
+  if(tr&&(tr.tagName==='TR'||tr.tag==='tr'))rows.add(tr);
+ }
+ for(const tr of rows){
+  const anyModified=Array.from(tr.querySelectorAll('[data-path]')).some(item=>item.dataset.modified==='true');
+  if(anyModified)tr.dataset.modified='true';
+  else delete tr.dataset.modified;
+ }
+}
+async function fetchEndpoints(){
+ try{
+  const listing=await api('endpoints');
+  registeredEndpoints=Array.isArray(listing?.endpoints)
+   ?listing.endpoints.filter(item=>item&&typeof item.id==='string'&&item.id.trim())
+   :[];
+ }catch{
+  registeredEndpoints=[];
+ }
+}
+async function refreshEndpoints(){
+ if(endpointsRefreshing)return;
+ endpointsRefreshing=true;
+ for(const picker of endpointPickers)picker.syncRefreshState();
+ try{
+  await fetchEndpoints();
+ }finally{
+  endpointsRefreshing=false;
+  for(const picker of endpointPickers)picker.syncOptions();
+ }
+}
+function syncAllEndpointCollisions(){
+ for(const picker of endpointPickers)picker.syncOptions();
+}
+function endpointField(container,path,label,note='',{checkCollision=false}={}){
+ const row=document.createElement('div');
+ row.className='config-field endpoint-field';
+ const fieldId='field-'+String(path).replace(/[^a-zA-Z0-9_-]/g,'-');
+ const labelEl=document.createElement('label');
+ labelEl.setAttribute('for',fieldId);
+ const title=document.createElement('span');
+ title.textContent=label;
+ labelEl.append(title);
+ row.append(labelEl);
+
+ const controls=document.createElement('div');
+ controls.className='endpoint-picker-row';
+ const select=document.createElement('select');
+ select.id=fieldId;
+ select.dataset.endpointSelect=path;
+ const refreshBtn=document.createElement('button');
+ refreshBtn.type='button';
+ refreshBtn.className='endpoint-refresh';
+ refreshBtn.dataset.endpointRefresh=path;
+ refreshBtn.textContent=t('config.endpoint.refresh');
+ controls.append(select,refreshBtn);
+ row.append(controls);
+
+ const input=document.createElement('input');
+ input.type='text';
+ input.className='endpoint-custom-input';
+ input.dataset.path=path;
+ input.dataset.kind='text';
+ input.placeholder=t('config.endpoint.customPlaceholder');
+ input.setAttribute('aria-label',t('config.endpoint.customAria',{label}));
+ const configured=getPath(working,path);
+ const suggestion=getPath(loaded?.formDefaults,path);
+ const initialValue=(configured===undefined||configured===null||configured==='')?suggestion??configured:configured;
+ input.value=initialValue==null?'':String(initialValue);
+ row.append(input);
+
+ const warningEl=document.createElement('p');
+ warningEl.className='field-warning';
+ warningEl.setAttribute('role','status');
+ warningEl.hidden=true;
+ row.append(warningEl);
+
+ if(note){
+  const small=document.createElement('small');
+  small.textContent=note;
+  row.append(small);
+ }
+ container.append(row);
+
+ let isDisabled=false;
+ let isFollowsSession=false;
+ let customMode=registeredEndpoints.length===0&&!String(input.value||'').trim();
+
+ function syncRefreshState(){
+  refreshBtn.disabled=isDisabled||endpointsRefreshing;
+  refreshBtn.textContent=t(endpointsRefreshing?'config.endpoint.refreshing':'config.endpoint.refresh');
+ }
+ function syncOptions(){
+  syncRefreshState();
+  select.disabled=isDisabled;
+  if(isFollowsSession){
+   select.replaceChildren();
+   const opt=document.createElement('option');
+   opt.value='';
+   opt.textContent=t('config.placeholder.followsSession');
+   select.append(opt);
+   select.value='';
+   input.hidden=true;
+   warningEl.hidden=true;
+   warningEl.textContent='';
+   return;
+  }
+  const currentVal=String(input.value??'').trim();
+  const currentNorm=normalizeEndpointId(currentVal);
+  const blockedNorm=checkCollision?normalizeEndpointId(activeWasapiOutputEndpointId()):'';
+  select.replaceChildren();
+
+  const placeholder=document.createElement('option');
+  placeholder.value='';
+  placeholder.textContent=t('config.endpoint.placeholder');
+  select.append(placeholder);
+
+  let matchedRegisteredId=null;
+  const seen=new Set();
+  for(const item of registeredEndpoints){
+   const itemId=String(item.id).trim();
+   const itemNorm=normalizeEndpointId(itemId);
+   if(!itemNorm||seen.has(itemNorm))continue;
+   seen.add(itemNorm);
+   const isCurrent=Boolean(currentNorm&&itemNorm===currentNorm);
+   if(isCurrent)matchedRegisteredId=itemId;
+   const isBlocked=Boolean(checkCollision&&blockedNorm&&itemNorm===blockedNorm);
+   const baseLabel=item.isDefault?t('config.endpoint.optionDefault',{name:item.name||itemId}):(item.name||itemId);
+   const option=document.createElement('option');
+   option.value=itemId;
+   option.dataset.i18nPreserve='';
+   option.textContent=isBlocked?t('config.endpoint.optionUnavailable',{name:baseLabel}):baseLabel;
+   if(isBlocked&&!isCurrent)option.disabled=true;
+   select.append(option);
+  }
+
+  let hasDisconnectedOption=false;
+  if(currentVal&&!matchedRegisteredId&&!customMode){
+   const disconnected=document.createElement('option');
+   disconnected.value=currentVal;
+   disconnected.dataset.i18nPreserve='';
+   disconnected.textContent=t('config.endpoint.optionDisconnected',{id:currentVal});
+   select.append(disconnected);
+   hasDisconnectedOption=true;
+  }
+
+  const customOpt=document.createElement('option');
+  customOpt.value=CUSTOM_ENDPOINT_VALUE;
+  customOpt.textContent=t('config.endpoint.customOption');
+  select.append(customOpt);
+
+  if(customMode||(registeredEndpoints.length===0&&!currentVal)){
+   customMode=true;
+   select.value=CUSTOM_ENDPOINT_VALUE;
+   input.hidden=false;
+  }else if(matchedRegisteredId){
+   select.value=matchedRegisteredId;
+   input.hidden=true;
+  }else if(hasDisconnectedOption){
+   select.value=currentVal;
+   input.hidden=true;
+  }else{
+   select.value='';
+   input.hidden=true;
+  }
+
+  const hasCollision=Boolean(!isDisabled&&checkCollision&&blockedNorm&&currentNorm&&currentNorm===blockedNorm);
+  if(hasCollision){
+   warningEl.hidden=false;
+   warningEl.textContent=t('config.endpoint.collisionWarning');
+  }else if(!isDisabled&&registeredEndpoints.length===0){
+   warningEl.hidden=false;
+   warningEl.textContent=t('config.endpoint.emptyFallback');
+  }else{
+   warningEl.hidden=true;
+   warningEl.textContent='';
+  }
+ }
+ function setDisabled(nextDisabled,{followsSession=false}={}){
+  isDisabled=Boolean(nextDisabled);
+  isFollowsSession=Boolean(followsSession);
+  input.disabled=isDisabled;
+  if(isFollowsSession){
+   input.value='';
+   input.placeholder=t('config.placeholder.followsSession');
+   customMode=false;
+  }else{
+   input.placeholder=t('config.endpoint.customPlaceholder');
+  }
+  syncOptions();
+ }
+
+ select.addEventListener('change',()=>{
+  clearFieldError(input);
+  if(select.value===CUSTOM_ENDPOINT_VALUE){
+   customMode=true;
+   input.hidden=false;
+   syncOptions();
+   input.focus?.();
+   return;
+  }
+  customMode=false;
+  input.hidden=true;
+  input.value=select.value;
+  markDirty();
+  syncAllEndpointCollisions();
+  updateActionButtons();
+ });
+ input.addEventListener('input',()=>{
+  clearFieldError(input);
+  markDirty();
+  syncAllEndpointCollisions();
+  updateActionButtons();
+ });
+ input.addEventListener('change',()=>{
+  clearFieldError(input);
+  syncAllEndpointCollisions();
+  updateActionButtons();
+ });
+ refreshBtn.onclick=()=>refreshEndpoints();
+
+ const picker={path,input,select,refreshBtn,warningEl,syncOptions,syncRefreshState,setDisabled};
+ endpointPickers.push(picker);
+ input._picker=picker;
+ syncOptions();
+ return input;
+}
 function render(){
- routePreview=null;$('fields').replaceChildren();if(!working)return;
+ routePreview=null;endpointPickers=[];$('fields').replaceChildren();if(!working)return;
  if(id==='backend'){
   const body=group(t('config.group.backendDefaults'));
   field(body,'version',t('config.field.version'),'integer');
@@ -698,7 +960,7 @@ function render(){
   field(body,'driver',t('config.field.driver'),'text',driverOptions(),t('config.note.driver'));
  }
  if(working.outputBackend==='wasapi'){
-  field(body,'wasapi.endpointId',t('config.field.wasapiEndpoint'),'text',null,t('config.note.wasapiEndpoint'));
+  endpointField(body,'wasapi.endpointId',t('config.field.wasapiEndpoint'),t('config.note.wasapiEndpoint'));
   const wasapiMode=field(body,'wasapi.mode',t('config.field.wasapiMode'),'text',[{value:'shared',label:t('config.option.wasapiShared')},{value:'exclusive',label:t('config.option.wasapiExclusive')}]);
   if(!wasapiMode.value)wasapiMode.value='shared';
   const wasapiPeriod=field(body,'wasapi.periodFrames',t('config.field.wasapiPeriod'),'integer',null,t('config.note.wasapiPeriod'));
@@ -797,15 +1059,14 @@ function render(){
 
  body=group(t('config.group.pcmCapture'),false,advancedPanel);
  const pcmEnabled=field(body,'pcmCapture.enabled',t('config.field.pcmEnabled'),'checkbox',null,t('config.note.pcmEnabled'));
- const pcmEndpoint=field(body,'pcmCapture.inputEndpointId',t('config.field.pcmEndpoint'),'text',null,t('config.note.pcmEndpoint'));
+ const pcmEndpoint=endpointField(body,'pcmCapture.inputEndpointId',t('config.field.pcmEndpoint'),t('config.note.pcmEndpoint'),{checkCollision:true});
  const pcmPid=field(body,'pcmCapture.sourcePid',t('config.field.pcmPid'),'integer',null,t('config.note.pcmPid'));
  if(pcmPid.value==='')pcmPid.value='0';
  const pcmCaptureDll=field(body,'pcmCapture.captureDll',t('config.field.pcmCaptureDll'),'text');
  const pcmIngressDll=field(body,'pcmCapture.ingressDll',t('config.field.pcmIngressDll'),'text');
  function updatePcmFields(){
   const followsSession=working.sourcePolicy==='unified';
-  pcmEndpoint.disabled=!pcmEnabled.checked||followsSession;
-  if(followsSession){pcmEndpoint.value='';pcmEndpoint.placeholder=t('config.placeholder.followsSession');}
+  pcmEndpoint._picker.setDisabled(!pcmEnabled.checked||followsSession,{followsSession});
   for(const input of [pcmPid,pcmCaptureDll,pcmIngressDll])input.disabled=!pcmEnabled.checked;
  }
  pcmEnabled.addEventListener('change',updatePcmFields);updatePcmFields();
@@ -867,6 +1128,7 @@ function render(){
  field(body,'rendererDll',t('config.field.rendererDll'),'text');
 
  updateRoutePreview();
+ updateCalibrationHighlights();
  updateActionButtons();
 }
 function updateRoutePreview(){
@@ -968,7 +1230,7 @@ async function applyLive(){
    announceStatus($('dirtyState'),'config.dirty.savedNextSession');
    message(t('config.result.savedOffline'));
   }
-  updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
+  updateSyncStatus();updateCalibrationHighlights();if(lastStatus)renderRuntimeSummary(lastStatus);
   await loadPresets();
  }catch(error){
   if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
@@ -1013,7 +1275,7 @@ $('configForm').addEventListener('submit',async event=>{
    if(targetId==='playback')await loadPresets();
    return;
   }
-  working=prepare(saved.config,targetId);dirty=false;editGeneration++;$('dirtyState').dataset.tone='saved';announceStatus($('dirtyState'),'config.dirty.savedManual');$('fileInfo').textContent=t('config.file.existing',{path:saved.path});$('rawConfig').value=JSON.stringify(saved.config,null,2);updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);if(targetId==='playback')await loadPresets();message(t(targetId==='playback'?'config.result.savedPlayback':'config.result.savedBackend'));
+  working=prepare(saved.config,targetId);dirty=false;editGeneration++;$('dirtyState').dataset.tone='saved';announceStatus($('dirtyState'),'config.dirty.savedManual');$('fileInfo').textContent=t('config.file.existing',{path:saved.path});$('rawConfig').value=JSON.stringify(saved.config,null,2);updateSyncStatus();updateCalibrationHighlights();if(lastStatus)renderRuntimeSummary(lastStatus);if(targetId==='playback')await loadPresets();message(t(targetId==='playback'?'config.result.savedPlayback':'config.result.savedBackend'));
  }catch(error){
   if(id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
  }finally{writeBusy=false;updateActionButtons();}
@@ -1118,6 +1380,7 @@ async function bootstrap(){
   registeredDrivers=Array.isArray(listing.drivers)?listing.drivers:[];
   $('asioDrivers').replaceChildren();
   for(const driver of registeredDrivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}
+  await fetchEndpoints();
   await load();
   if(!pollStarted)await poll();
  }catch(error){
