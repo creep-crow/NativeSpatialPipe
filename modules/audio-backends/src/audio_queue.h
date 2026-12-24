@@ -8,7 +8,6 @@
 #include <string>
 #include <vector>
 namespace spatial {
-enum class RendererLatencyMode { Safe,Balanced,Low };
 struct EndpointRenderStats {
     std::wstring routeName,endpointName;
     bool isMaster{},lowLatencyApi{},mmcssEnabled{};
