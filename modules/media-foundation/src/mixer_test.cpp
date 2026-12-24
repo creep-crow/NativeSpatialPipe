@@ -950,7 +950,8 @@ static void bedPoseEvictionAndAliasingTest() {
       return s;
     };
     const uint32_t bedPoseId = NSP_BED_EVENT_ID_FLAG | 0u;
-    // Cycle 1: establish muted bed channel 0 (lastActiveCycle == 1).
+    // Cycle 1: establish an unrouted muted bed channel 0 pose
+    // (lastActiveCycle == 1, routesValid == false).
     uint8_t bedLabel = 0;
     NspEvent muteBed{};
     muteBed.id = bedPoseId;
@@ -959,14 +960,12 @@ static void bedPoseEvictionAndAliasingTest() {
     NspFrame f1{pcm1.data(), &bedLabel, nullptr, &muteBed, 0, 48000,
                 period,      1,         0,       1,        0};
     mix->beginCycle();
-    assert(mix->prepare(f1, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t ev = 0;
     uint64_t nonzero = 0;
-    assert(mix->render(f1, 0, ev, 0, period, 0, nonzero));
+    assert(mix->apply(f1, ev, 0));
     mix->finishCycle();
-    assert(nonzero == 0);
-    // Cycle 2: switch layout away from bed 0 and fill all 511 remaining pose
-    // entries so bed 0 has the oldest lastActiveCycle (1) and is not routed.
+    // Cycle 2: fill all 511 remaining pose entries while bed 0 stays unrouted
+    // so bed 0 has the oldest lastActiveCycle (1) and is not in routes[].
     uint8_t objLabel = 24;
     NspObject fillerObj{1000, 0};
     for (uint32_t i = 0; i < SpatialMixer::maxPoses - 1; i++) {
@@ -987,12 +986,8 @@ static void bedPoseEvictionAndAliasingTest() {
                 SpatialMixer::maxPoses - 1,
                 0};
     mix->beginCycle();
-    for (uint32_t i = 0; i < mix->slotCount; i++)
-      if (mix->slots[i].inUse)
-        prepareBuffer(mix->slots[i]);
-    assert(mix->prepare(f2, period, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     ev = 0;
-    assert(mix->render(f2, period, ev, 0, period, 0, nonzero));
+    assert(mix->apply(f2, ev, period));
     mix->finishCycle();
     assert(mix->activePoseCount() == SpatialMixer::maxPoses);
     // Cycle 3: prepare() layout with muted bed 0 + brand-new object 0x270f.
@@ -1039,8 +1034,8 @@ static void bedPoseEvictionAndAliasingTest() {
     };
     const uint32_t bed0Id = NSP_BED_EVENT_ID_FLAG | 0u;
     const uint32_t bed1Id = NSP_BED_EVENT_ID_FLAG | 1u;
-    // Cycle 1: labels {24, 1}, object ID 1000 on ch0 and -128 dB bed mute on
-    // ch1 (lastActiveCycle == 1).
+    // Cycle 1: establish an unrouted -128 dB bed mute on ch1
+    // (lastActiveCycle == 1, routesValid == false).
     uint8_t cycle1Labels[2]{24, 1};
     NspObject obj1000{1000u, 0};
     NspEvent muteBed1{};
@@ -1050,15 +1045,12 @@ static void bedPoseEvictionAndAliasingTest() {
     NspFrame f1{pcm2.data(), cycle1Labels, &obj1000, &muteBed1, 0, 48000,
                 period,      2,            1,        1,         0};
     mix->beginCycle();
-    assert(mix->prepare(f1, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t ev = 0;
     uint64_t nonzero = 0;
-    assert(mix->render(f1, 0, ev, 0, period, 0, nonzero));
+    assert(mix->apply(f1, ev, 0));
     mix->finishCycle();
-    for (uint32_t i = 0; i < period; i++)
-      assert(mix->routes[1].slot->buffer[i] == 0.f);
-    // Cycle 2: route object 1000 alone, applying IDs 1000..1510 to fill all
-    // 512 poses so unrouted muted bed 1 has the oldest lastActiveCycle (1).
+    // Cycle 2: apply IDs 1000..1510 to fill all 512 poses so unrouted muted
+    // bed 1 has the oldest lastActiveCycle (1) and is not in routes[].
     uint8_t objLabel = 24;
     for (uint32_t i = 0; i < SpatialMixer::maxPoses - 1; i++) {
       fillEvents[i] = NspEvent{};
@@ -1078,12 +1070,8 @@ static void bedPoseEvictionAndAliasingTest() {
                 SpatialMixer::maxPoses - 1,
                 0};
     mix->beginCycle();
-    for (uint32_t i = 0; i < mix->slotCount; i++)
-      if (mix->slots[i].inUse)
-        prepareBuffer(mix->slots[i]);
-    assert(mix->prepare(f2, period, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     ev = 0;
-    assert(mix->render(f2, period, ev, 0, period, 0, nonzero));
+    assert(mix->apply(f2, ev, period));
     mix->finishCycle();
     assert(mix->activePoseCount() == SpatialMixer::maxPoses);
     // Cycle 3: prepare two beds {0, 1} with no new events. Bed 0 on ch0 must
@@ -1285,10 +1273,10 @@ static void bedPoseEvictionAndAliasingTest() {
     mix->finishCycle();
     assert(mix->findPose(bed0Id) != nullptr);
     assert(mix->findPose(bed1Id) != nullptr);
-    // Cycle 2: shrink layout to bed 0 only, then fill the remaining 510 poses
-    // so unused bed 1 is the unique oldest pose (lastActiveCycle == 1).
+    // Cycle 2: shrink layout to bed 0 only (immediately freeing removed bed 1),
+    // then fill the remaining 511 poses so all 512 entries are full.
     uint8_t oneBed = 0;
-    for (uint32_t i = 0; i < SpatialMixer::maxPoses - 2; i++) {
+    for (uint32_t i = 0; i < SpatialMixer::maxPoses - 1; i++) {
       fillEvents[i] = NspEvent{};
       fillEvents[i].id = 3000u + i;
       fillEvents[i].sample_pos = period;
@@ -1303,13 +1291,14 @@ static void bedPoseEvictionAndAliasingTest() {
                 period,
                 1,
                 0,
-                SpatialMixer::maxPoses - 2,
+                SpatialMixer::maxPoses - 1,
                 0};
     mix->beginCycle();
     for (uint32_t i = 0; i < mix->slotCount; i++)
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
     assert(mix->prepare(f2, period, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->findPose(bed1Id) == nullptr);
     uint32_t ev = 0;
     uint64_t nonzero = 0;
     assert(mix->render(f2, period, ev, 0, period, 0, nonzero));
@@ -3033,6 +3022,625 @@ static void statefulEventDrivenDrcRampsTest() {
   puts("{\"case\":\"stateful-event-driven-drc-ramps\",\"kernelHeapAllocations\":0,"
        "\"passed\":true}");
 }
+static void segmentAndBedPoseResetTest() {
+  constexpr uint32_t samples = 40;
+  std::vector<int32_t> pcm(size_t(2) * samples, 4194304); // 0.50f on all chs
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+
+  auto makePrepare = [&](SpatialMixer &mix, Buffers &buffers) {
+    return [&](SpatialMixer::Slot &s) {
+      s.buffer = buffers.data.data() + size_t(&s - mix.slots.data()) * 4096;
+      memset(s.buffer, 0, samples * 4);
+    };
+  };
+
+  // 1. Atmos-to-stereo NEW_SEGMENT bed mute reset: muted LFE on ch0 must not
+  //    silence L on ch0 in the following NEW_SEGMENT stereo frame.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint8_t atmosLabels[2]{3, 1}; // LFE, R
+    uint8_t stereoLabels[2]{0, 1}; // L, R
+    NspEvent muteLfe{};
+    muteLfe.id = NSP_BED_EVENT_ID_FLAG | 0u;
+    muteLfe.sample_pos = 0;
+    muteLfe.gain_db = -128.f;
+    NspFrame f0{pcm.data(), atmosLabels, nullptr, &muteLfe, 0, 48000,
+                samples,    2,           0,       1,        0};
+    NspFrame f1{pcm.data(),
+                stereoLabels,
+                nullptr,
+                nullptr,
+                0,
+                48000,
+                samples,
+                2,
+                0,
+                0,
+                NSP_FRAME_FLAG_NEW_SEGMENT};
+
+    uint64_t before = allocations.load();
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    mix->beginCycle();
+    assert(mix->prepare(f0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->render(f0, 0, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    auto *lfeSlot = mix->slot(key(3, UINT32_MAX), false, 3);
+    assert(lfeSlot && lfeSlot->buffer[0] == 0.f);
+
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    ev = 0;
+    assert(mix->prepare(f1, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->render(f1, samples, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    auto *leftSlot = mix->slot(key(0, UINT32_MAX), false, 0);
+    auto *rightSlot = mix->slot(key(1, UINT32_MAX), false, 1);
+    assert(leftSlot && rightSlot);
+    for (uint32_t i = 0; i < samples; i++) {
+      assert(std::fabs(leftSlot->buffer[i] - 0.50f) < 1e-6f);
+      assert(std::fabs(rightSlot->buffer[i] - 0.50f) < 1e-6f);
+    }
+    assert(allocations.load() == before);
+  }
+
+  // 2. NEW_SEGMENT object #10 mute reset: muted object #10 must reset to unity
+  //    in a new segment, and a moving object rendered earlier in the same cycle
+  //    must still flush its final position before poses are cleared.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint8_t objLabels[2]{0, 24};
+    NspObject obj10{10u, 1};
+    NspEvent muteObj{};
+    muteObj.id = 10u;
+    muteObj.flags = 1;
+    muteObj.sample_pos = 0;
+    muteObj.pos[0] = 0.5;
+    muteObj.pos[1] = 1.0;
+    muteObj.pos[2] = 0.25;
+    muteObj.gain_db = -128.f;
+    NspFrame f0{pcm.data(), objLabels, &obj10, &muteObj, 0, 48000,
+                samples,    2,         1,      1,        0};
+    NspFrame f1{pcm.data(),
+                objLabels,
+                &obj10,
+                nullptr,
+                0,
+                48000,
+                samples,
+                2,
+                1,
+                0,
+                NSP_FRAME_FLAG_NEW_SEGMENT};
+
+    uint64_t before = allocations.load();
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    mix->beginCycle();
+    assert(mix->prepare(f0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->render(f0, 0, ev, 0, samples, 0, nonzero));
+    auto *objSlot = mix->slot(key(24, 10u), true, 24);
+    assert(objSlot && objSlot->positionPending);
+    assert(objSlot->buffer[0] == 0.f);
+    // Prepare NEW_SEGMENT in the same cycle before finishCycle().
+    assert(mix->prepare(f1, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    // Prior-segment pending position must have been flushed cleanly.
+    const std::array<float, 3> expectedPriorPos{0.5f, 0.25f, -1.0f};
+    assert(objSlot->position == expectedPriorPos);
+    assert(!objSlot->positionPending);
+    prepareBuffer(*objSlot);
+    ev = 0;
+    assert(mix->render(f1, samples, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    for (uint32_t i = 0; i < samples; i++)
+      assert(std::fabs(objSlot->buffer[i] - 0.50f) < 1e-6f);
+    assert(allocations.load() == before);
+  }
+
+  // 3. Identical-layout NEW_SEGMENT gain reset: -12 dB bed attenuation on
+  //    [L, R] must reset to unity when the next NEW_SEGMENT also has [L, R].
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint8_t stereoLabels[2]{0, 1};
+    NspEvent attenL{};
+    attenL.id = NSP_BED_EVENT_ID_FLAG | 0u;
+    attenL.sample_pos = 0;
+    attenL.gain_db = -12.f;
+    NspFrame f0{pcm.data(), stereoLabels, nullptr, &attenL, 0, 48000,
+                samples,    2,            0,       1,       0};
+    NspFrame f1{pcm.data(),
+                stereoLabels,
+                nullptr,
+                nullptr,
+                0,
+                48000,
+                samples,
+                2,
+                0,
+                0,
+                NSP_FRAME_FLAG_NEW_SEGMENT};
+
+    uint64_t before = allocations.load();
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    mix->beginCycle();
+    assert(mix->prepare(f0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->render(f0, 0, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    auto *leftSlot = mix->slot(key(0, UINT32_MAX), false, 0);
+    assert(leftSlot);
+    const float expectedAtten = float(0.5 * std::pow(10.0, -12.0 / 20.0));
+    assert(std::fabs(leftSlot->buffer[0] - expectedAtten) < 1e-5f);
+
+    const uint64_t buildsBefore = mix->routeBuilds;
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    ev = 0;
+    assert(mix->prepare(f1, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->routeBuilds == buildsBefore + 1);
+    assert(mix->render(f1, samples, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    for (uint32_t i = 0; i < samples; i++)
+      assert(std::fabs(leftSlot->buffer[i] - 0.50f) < 1e-6f);
+    assert(allocations.load() == before);
+  }
+
+  // 4. Within-segment bed label reassignment (via prepare() and skipFrame()):
+  //    [LFE (muted), R (-6 dB)] -> [L, R] resets ch0 to unity while keeping
+  //    unchanged R on ch1 at -6 dB.
+  for (bool viaSkipFrame : {false, true}) {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint8_t lfeR[2]{3, 1};
+    uint8_t lr[2]{0, 1};
+    uint8_t unknown[2]{255, 255};
+    NspEvent initEv[2]{};
+    initEv[0].id = NSP_BED_EVENT_ID_FLAG | 0u;
+    initEv[0].sample_pos = 0;
+    initEv[0].gain_db = -128.f;
+    initEv[1].id = NSP_BED_EVENT_ID_FLAG | 1u;
+    initEv[1].sample_pos = 0;
+    initEv[1].gain_db = -6.f;
+    NspFrame f0{pcm.data(), lfeR, nullptr, initEv, 0, 48000,
+                samples,    2,    0,       2,      0};
+    NspFrame f1{pcm.data(), lr, nullptr, nullptr, 0, 48000,
+                samples,    2,  0,       0,       0};
+    NspFrame f2{pcm.data(), unknown, nullptr, nullptr, 0, 48000,
+                samples,    2,       0,       0,       0};
+
+    uint64_t before = allocations.load();
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    mix->beginCycle();
+    assert(mix->prepare(f0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->render(f0, 0, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+
+    const float expectedR = float(0.5 * std::pow(10.0, -6.0 / 20.0));
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    if (viaSkipFrame) {
+      ev = 0;
+      assert(mix->skipFrame(f1, samples, ev, nullptr, false));
+      assert(mix->findPose(NSP_BED_EVENT_ID_FLAG | 0u) == nullptr);
+      assert(mix->findPose(NSP_BED_EVENT_ID_FLAG | 1u) != nullptr);
+      assert(mix->prepare(f2, samples * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+      ev = 0;
+      assert(mix->render(f2, samples * 2, ev, 0, samples, 0, nonzero));
+    } else {
+      assert(mix->prepare(f1, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+      ev = 0;
+      assert(mix->render(f1, samples, ev, 0, samples, 0, nonzero));
+    }
+    mix->finishCycle();
+    auto *leftSlot = mix->slot(key(0, UINT32_MAX), false, 0);
+    auto *rightSlot = mix->slot(key(1, UINT32_MAX), false, 1);
+    assert(leftSlot && rightSlot);
+    for (uint32_t i = 0; i < samples; i++) {
+      assert(std::fabs(leftSlot->buffer[i] - 0.50f) < 1e-6f);
+      assert(std::fabs(rightSlot->buffer[i] - expectedR) < 1e-5f);
+    }
+    assert(allocations.load() == before);
+  }
+
+  // 5. Skipped NEW_SEGMENT openers with new-segment events: prior-segment
+  //    mutes are cleared while the new segment's own events are preserved
+  //    (tested for both unknown-label and complete-label skipped openers).
+  for (bool unknownOpener : {true, false}) {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint8_t seg1Labels[2]{3, 24}; // LFE, Obj #10
+    uint8_t seg2Labels[2]{0, 24}; // L, Obj #10
+    uint8_t unknown[2]{255, 255};
+    NspObject obj10{10u, 1};
+    NspEvent seg1Mutes[2]{};
+    seg1Mutes[0].id = NSP_BED_EVENT_ID_FLAG | 0u;
+    seg1Mutes[0].sample_pos = 0;
+    seg1Mutes[0].gain_db = -128.f;
+    seg1Mutes[1].id = 10u;
+    seg1Mutes[1].flags = 1;
+    seg1Mutes[1].sample_pos = 0;
+    seg1Mutes[1].gain_db = -128.f;
+    NspFrame f0{pcm.data(), seg1Labels, &obj10, seg1Mutes, 0, 48000,
+                samples,    2,          1,      2,         0};
+
+    NspEvent seg2Ev{};
+    seg2Ev.id = NSP_BED_EVENT_ID_FLAG | 0u;
+    seg2Ev.sample_pos = samples;
+    seg2Ev.gain_db = -6.f;
+    NspFrame skippedOpener{pcm.data(),
+                           unknownOpener ? unknown : seg2Labels,
+                           unknownOpener ? nullptr : &obj10,
+                           &seg2Ev,
+                           0,
+                           48000,
+                           samples,
+                           2,
+                           unknownOpener ? 0u : 1u,
+                           1,
+                           NSP_FRAME_FLAG_NEW_SEGMENT};
+    NspFrame seg2Frame{pcm.data(), seg2Labels, &obj10, nullptr, 0, 48000,
+                       samples,    2,          1,      0,       0};
+
+    uint64_t before = allocations.load();
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    mix->beginCycle();
+    assert(mix->prepare(f0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->render(f0, 0, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+
+    ev = 0;
+    assert(mix->skipFrame(skippedOpener, samples, ev, nullptr, false));
+    // Prior-segment Obj #10 mute must be gone; new-segment bed ch0 -6 dB kept.
+    assert(mix->findPose(10u) == nullptr);
+    assert(mix->findPose(NSP_BED_EVENT_ID_FLAG | 0u) != nullptr);
+
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(seg2Frame, samples * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    ev = 0;
+    assert(mix->render(seg2Frame, samples * 2, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    auto *leftSlot = mix->slot(key(0, UINT32_MAX), false, 0);
+    auto *objSlot = mix->slot(key(24, 10u), true, 24);
+    assert(leftSlot && objSlot);
+    const float expectedL = float(0.5 * std::pow(10.0, -6.0 / 20.0));
+    for (uint32_t i = 0; i < samples; i++) {
+      assert(std::fabs(leftSlot->buffer[i] - expectedL) < 1e-5f);
+      assert(std::fabs(objSlot->buffer[i] - 0.50f) < 1e-6f);
+    }
+    assert(allocations.load() == before);
+  }
+
+  // 6. Mid-frame resetForDeviceRecovery() on a NEW_SEGMENT frame must not wipe
+  //    events already applied to that frame on retry prepare() or
+  //    skipFrame(..., alreadyRendered = true).
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint8_t lfeR[2]{3, 1};
+    uint8_t lr[2]{0, 1};
+    NspEvent muteLfe{};
+    muteLfe.id = NSP_BED_EVENT_ID_FLAG | 0u;
+    muteLfe.sample_pos = 0;
+    muteLfe.gain_db = -128.f;
+    NspFrame f0{pcm.data(), lfeR, nullptr, &muteLfe, 0, 48000,
+                samples,    2,    0,       1,        0};
+
+    NspEvent seg2Atten{};
+    seg2Atten.id = NSP_BED_EVENT_ID_FLAG | 0u;
+    seg2Atten.sample_pos = samples;
+    seg2Atten.gain_db = -6.f;
+    NspFrame f1{pcm.data(),
+                lr,
+                nullptr,
+                &seg2Atten,
+                0,
+                48000,
+                samples,
+                2,
+                0,
+                1,
+                NSP_FRAME_FLAG_NEW_SEGMENT};
+
+    uint64_t before = allocations.load();
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    mix->beginCycle();
+    assert(mix->prepare(f0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->render(f0, 0, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+
+    // Render first half of NEW_SEGMENT frame f1 (applies -6 dB at samples).
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(f1, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    ev = 0;
+    assert(mix->render(f1, samples, ev, 0, samples / 2, 0, nonzero));
+    mix->finishCycle();
+    assert(ev == 1);
+
+    // Device recovery mid-frame preserves segmentResetStart == samples.
+    mix->resetForDeviceRecovery();
+    assert(mix->segmentResetStart == samples);
+
+    // Retry prepare() for second half of f1 must preserve the -6 dB pose.
+    mix->beginCycle();
+    assert(mix->prepare(f1, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->render(f1, samples, ev, samples / 2, samples / 2, 0, nonzero));
+    mix->finishCycle();
+    auto *leftSlot = mix->slot(key(0, UINT32_MAX), false, 0);
+    assert(leftSlot);
+    const float expectedL = float(0.5 * std::pow(10.0, -6.0 / 20.0));
+    for (uint32_t i = 0; i < samples / 2; i++)
+      assert(std::fabs(leftSlot->buffer[i] - expectedL) < 1e-5f);
+
+    // Device recovery + skipFrame(..., alreadyRendered = true) must also
+    // preserve the -6 dB pose.
+    mix->resetForDeviceRecovery();
+    assert(mix->skipFrame(f1, samples, ev, nullptr, true));
+    auto *pose0 = mix->findPose(NSP_BED_EVENT_ID_FLAG | 0u);
+    assert(pose0 != nullptr);
+    assert(std::fabs(pose0->value.gain - std::pow(10.0, -6.0 / 20.0)) < 1e-6);
+    assert(allocations.load() == before);
+  }
+
+  // 7. Failed NEW_SEGMENT prepare() (missing lookahead or invalid channel)
+  //    rolls back cleanly without clearing prior poses or segmentResetStart.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint8_t lr[2]{0, 1};
+    uint8_t badLabels[2]{0, 24}; // missing object id
+    NspEvent attenL{};
+    attenL.id = NSP_BED_EVENT_ID_FLAG | 0u;
+    attenL.sample_pos = 0;
+    attenL.gain_db = -12.f;
+    NspFrame f0{pcm.data(), lr, nullptr, &attenL, 0, 48000,
+                samples,    2,  0,       1,       0};
+    NspFrame badNewSeg{pcm.data(),
+                       badLabels,
+                       nullptr,
+                       nullptr,
+                       0,
+                       48000,
+                       samples,
+                       2,
+                       0,
+                       0,
+                       NSP_FRAME_FLAG_NEW_SEGMENT};
+    NspFrame goodNewSeg{pcm.data(),
+                        lr,
+                        nullptr,
+                        nullptr,
+                        0,
+                        48000,
+                        samples,
+                        2,
+                        0,
+                        0,
+                        NSP_FRAME_FLAG_NEW_SEGMENT};
+
+    uint64_t before = allocations.load();
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    mix->beginCycle();
+    assert(mix->prepare(f0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->render(f0, 0, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+
+    mix->beginCycle();
+    assert(mix->prepare(badNewSeg, samples, noFuture, resolve, fixed) ==
+           SpatialMixer::PrepareResult::InvalidMediaType);
+    assert(mix->segmentResetStart == UINT64_MAX);
+    auto *pose0 = mix->findPose(NSP_BED_EVENT_ID_FLAG | 0u);
+    assert(pose0 != nullptr);
+    assert(std::fabs(pose0->value.gain - std::pow(10.0, -12.0 / 20.0)) < 1e-6);
+
+    // Retry with valid NEW_SEGMENT frame at same start resets poses cleanly.
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(goodNewSeg, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->segmentResetStart == samples);
+    assert(mix->routes[0].pose->value.gain == 1.0);
+    assert(allocations.load() == before);
+  }
+
+  // 8. Skipped NEW_SEGMENT with known LFE bed label and a mute event must bind
+  //    bedLabel == LFE (3) on the new pose so a subsequent reassignment to L
+  //    resets ch0 to unity (gain 1) instead of leaking gain 0.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint8_t lfeLabel = 3;
+    uint8_t leftLabel = 0;
+    NspEvent muteLfe{};
+    muteLfe.id = NSP_BED_EVENT_ID_FLAG | 0u;
+    muteLfe.sample_pos = 0;
+    muteLfe.gain_db = -128.f;
+    NspFrame skippedNewSeg{pcm.data(),
+                           &lfeLabel,
+                           nullptr,
+                           &muteLfe,
+                           0,
+                           48000,
+                           samples,
+                           1,
+                           0,
+                           1,
+                           NSP_FRAME_FLAG_NEW_SEGMENT};
+    NspFrame nextLeft{pcm.data(), &leftLabel, nullptr, nullptr, 0, 48000,
+                      samples,    1,          0,       0,       0};
+
+    uint64_t before = allocations.load();
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    assert(mix->skipFrame(skippedNewSeg, 0, ev, nullptr, false));
+    auto *lfePose = mix->findPose(NSP_BED_EVENT_ID_FLAG | 0u);
+    assert(lfePose != nullptr);
+    assert(lfePose->bedLabel == lfeLabel);
+    assert(lfePose->value.gain == 0.0);
+
+    mix->beginCycle();
+    assert(mix->prepare(nextLeft, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->routes[0].pose != nullptr);
+    assert(mix->routes[0].pose->bedLabel == leftLabel);
+    assert(mix->routes[0].pose->value.gain == 1.0);
+    ev = 0;
+    assert(mix->render(nextLeft, samples, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    auto *leftSlot = mix->slot(key(0, UINT32_MAX), false, 0);
+    assert(leftSlot);
+    for (uint32_t i = 0; i < samples; i++)
+      assert(std::fabs(leftSlot->buffer[i] - 0.50f) < 1e-6f);
+    assert(allocations.load() == before);
+  }
+
+  // 9. Mute R in a two-channel bed [L, R], reduce to one channel [L], then
+  //    return to [L, R]: R must reset to unity (gain 1) whether the middle
+  //    frame was prepared normally or skipped via skipFrame().
+  for (bool skipMiddle : {false, true}) {
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto prepareBuffer = makePrepare(*mix, buffers);
+    auto resolve = [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer)
+        prepareBuffer(*s);
+      return s;
+    };
+    uint8_t twoBeds[2]{0, 1};
+    uint8_t oneBed = 0;
+    NspEvent muteR{};
+    muteR.id = NSP_BED_EVENT_ID_FLAG | 1u;
+    muteR.sample_pos = 0;
+    muteR.gain_db = -128.f;
+    NspFrame f0{pcm.data(), twoBeds, nullptr, &muteR, 0, 48000,
+                samples,    2,       0,       1,      0};
+    NspFrame f1{pcm.data(), &oneBed, nullptr, nullptr, 0, 48000,
+                samples,    1,       0,       0,       0};
+    NspFrame f2{pcm.data(), twoBeds, nullptr, nullptr, 0, 48000,
+                samples,    2,       0,       0,       0};
+
+    uint64_t before = allocations.load();
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    mix->beginCycle();
+    assert(mix->prepare(f0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->render(f0, 0, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    auto *rightSlot = mix->slot(key(1, UINT32_MAX), false, 1);
+    assert(rightSlot && rightSlot->buffer[0] == 0.f);
+
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    if (skipMiddle) {
+      ev = 0;
+      assert(mix->skipFrame(f1, samples, ev, nullptr, false));
+    } else {
+      assert(mix->prepare(f1, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+      ev = 0;
+      assert(mix->render(f1, samples, ev, 0, samples, 0, nonzero));
+    }
+    mix->finishCycle();
+    assert(mix->findPose(NSP_BED_EVENT_ID_FLAG | 1u) == nullptr);
+
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse)
+        prepareBuffer(mix->slots[i]);
+    assert(mix->prepare(f2, samples * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
+    assert(mix->routes[1].pose != nullptr);
+    assert(mix->routes[1].pose->bedLabel == 1);
+    assert(mix->routes[1].pose->value.gain == 1.0);
+    ev = 0;
+    assert(mix->render(f2, samples * 2, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    auto *leftSlot = mix->slot(key(0, UINT32_MAX), false, 0);
+    assert(leftSlot && rightSlot);
+    for (uint32_t i = 0; i < samples; i++) {
+      assert(std::fabs(leftSlot->buffer[i] - 0.50f) < 1e-6f);
+      assert(std::fabs(rightSlot->buffer[i] - 0.50f) < 1e-6f);
+    }
+    assert(allocations.load() == before);
+  }
+
+  puts("{\"case\":\"segment-and-bed-pose-reset\",\"kernelHeapAllocations\":0,"
+       "\"passed\":true}");
+}
 static void deferredOamdPrepareTest() {
   constexpr uint32_t samples = 40;
   constexpr uint32_t channels = 12;
@@ -3293,6 +3901,7 @@ static void runAllTests() {
   statefulEventDrivenDrcRampsTest();
   deviceRecoveryResetTest();
   droppedFrameStateContinuityTest();
+  segmentAndBedPoseResetTest();
   deferredOamdPrepareTest();
   drcConfigResolutionTest();
   for (uint32_t channels : {16u, 32u, 128u})
