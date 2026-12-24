@@ -2039,6 +2039,426 @@ void testSkewedClockUnderrunRecovery(double skewPpm) {
   expect(rtAllocs == 0, "Expected zero RT allocations in skewed-clock underrun recovery test");
 }
 
+// Deterministic drain-resume partial-tail test (0 ppm):
+// A short (< 250 ms) nsp_wasapi_drain() ending on a partial-period tail (128 frames in a 480-frame period)
+// followed by immediate resume must re-anchor both the render-thread clock origin and ClockRateServo,
+// keep clockPpm within 0.00 +- 0.01 ppm, keep silenceFrames == 0, and incur zero post-resume underruns.
+void testDrainResumePartialTailZeroSkew() {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 960;
+  cfg.skewPpm = 0.0;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = false;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+  expect(ctx != nullptr, "open_v2 failed for drain-resume zero-skew test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t srcFrame = 0;
+  constexpr uint32_t kPeriod = 480;
+  constexpr uint32_t kTailFrames = 128;
+
+  auto getProducedFrames = [&]() -> uint64_t {
+    const std::string stats = getStatsJson(ctx);
+    return parseJsonUint64(stats, "unityBypassFrames") + parseJsonUint64(stats, "sincResampledFrames");
+  };
+
+  auto getConsumedFrames = [&]() -> uint64_t {
+    const std::string stats = getStatsJson(ctx);
+    return parseJsonUint64(stats, "writtenFrames") + parseJsonUint64(stats, "silenceFrames");
+  };
+
+  auto waitResamplerIdle = [&](uint64_t minIdle) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < minIdle &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= minIdle,
+           "Timed out waiting for resampler idle in drain-resume zero-skew test");
+  };
+
+  auto waitProducedAtLeast = [&](uint64_t minProduced, const char* errMsg) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (getProducedFrames() < minProduced && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(getProducedFrames() >= minProduced, errMsg);
+  };
+
+  auto stepOnePeriod = [&](uint64_t targetPeriod, bool requireFullConsumed) {
+    const uint64_t prevReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    const uint64_t prevConsumed = getConsumedFrames();
+    cfg.grantSimPeriods(1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((cfg.simPeriodsCompleted.load(std::memory_order_acquire) < targetPeriod ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1 ||
+            (requireFullConsumed && getConsumedFrames() < prevConsumed + kPeriod)) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= targetPeriod &&
+               cfg.releaseBufferCalls.load(std::memory_order_acquire) >= prevReleases + 1 &&
+               (!requireFullConsumed || getConsumedFrames() >= prevConsumed + kPeriod),
+           "Timed out waiting for simulated period in drain-resume zero-skew test");
+  };
+
+  for (int i = 0; i < 4; ++i) {
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "preroll publish failed in drain-resume zero-skew test");
+    srcFrame += kPeriod;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+          cfg.releaseBufferCalls.load(std::memory_order_acquire) < 1) &&
+         std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire) &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1,
+         "Device did not start in drain-resume zero-skew test");
+  const uint64_t writtenAtStart = parseJsonUint64(getStatsJson(ctx), "writtenFrames");
+  waitProducedAtLeast(writtenAtStart + kPeriod,
+                      "Timed out waiting for preroll cushion frames in drain-resume zero-skew test");
+
+  uint64_t completed = 0;
+
+  // Run 20 steady periods so ClockRateServo is anchored before the drain.
+  for (int p = 0; p < 20; ++p) {
+    const uint64_t producedBefore = getProducedFrames();
+    stepOnePeriod(++completed, true);
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "steady publish failed in drain-resume zero-skew test");
+    srcFrame += kPeriod;
+    const uint64_t writtenNow = parseJsonUint64(getStatsJson(ctx), "writtenFrames");
+    waitProducedAtLeast((std::max)(producedBefore + kPeriod, writtenNow + kPeriod),
+                        "Timed out waiting for steady block in drain-resume zero-skew test");
+  }
+
+  const uint64_t resetsBefore = parseJsonUint64(getStatsJson(ctx), "clockResets");
+
+  // Publish a 128-frame partial tail so the drain ends on a partial-period boundary.
+  {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    fillSineBlock(block, srcFrame, kTailFrames);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kTailFrames, 2, 0, &tokens, releaseCallback) == 0,
+           "partial tail publish failed in drain-resume zero-skew test");
+    srcFrame += kTailFrames;
+    waitResamplerIdle(prevIdle + 1);
+  }
+
+  // Execute a short (< 250 ms simulated) drain on a helper thread while stepping simulated periods.
+  const uint64_t producedBeforeDrain = getProducedFrames();
+  const uint64_t drainStartSimNs = cfg.simQpcNs.load(std::memory_order_acquire);
+  std::atomic<bool> drainDone{false};
+  int drainRc = -99;
+  std::thread drainThread([&] {
+    drainRc = nsp_wasapi_drain(ctx, 2000);
+    drainDone.store(true, std::memory_order_release);
+  });
+
+  // Wait for draining=true to flush the held-back resampler lookahead frames before stepping periods.
+  waitProducedAtLeast(producedBeforeDrain + 1,
+                      "Timed out waiting for nsp_wasapi_drain to flush resampler lookahead");
+
+  uint64_t drainPeriods = 0;
+  for (; drainPeriods < 20 && !drainDone.load(std::memory_order_acquire); ++drainPeriods) {
+    stepOnePeriod(++completed, false);
+    const auto settleDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (!drainDone.load(std::memory_order_acquire) &&
+           parseJsonUint64(getStatsJson(ctx), "writtenFrames") >= srcFrame &&
+           std::chrono::steady_clock::now() < settleDeadline) {
+      std::this_thread::yield();
+    }
+  }
+  drainThread.join();
+
+  const uint64_t drainSimMs = (cfg.simQpcNs.load(std::memory_order_acquire) - drainStartSimNs) / 1000000ULL;
+  const std::string statsAfterDrain = getStatsJson(ctx);
+  expect(drainRc == 0, "nsp_wasapi_drain failed in drain-resume zero-skew test");
+  expect(drainSimMs < 250, "Expected short (< 250 ms) simulated drain, got " + std::to_string(drainSimMs) + " ms");
+  expect(parseJsonUint64(statsAfterDrain, "writtenFrames") == srcFrame,
+         "Expected all published frames written after drain");
+  expect(parseJsonUint64(statsAfterDrain, "silenceFrames") == 0,
+         "Expected planned drain silence to remain excluded from silenceFrames");
+
+  // Immediately resume with cushion + 500 steady periods (5.0 s).
+  {
+    const uint64_t producedBefore = getProducedFrames();
+    for (int i = 0; i < 4; ++i) {
+      fillSineBlock(block, srcFrame, kPeriod);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+             "resume cushion publish failed in drain-resume zero-skew test");
+      srcFrame += kPeriod;
+    }
+    waitProducedAtLeast(producedBefore + 3ULL * kPeriod,
+                        "Timed out waiting for resume cushion blocks in drain-resume zero-skew test");
+  }
+
+  for (int p = 0; p < 500; ++p) {
+    const uint64_t producedBefore = getProducedFrames();
+    stepOnePeriod(++completed, true);
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "post-drain publish failed in drain-resume zero-skew test");
+    srcFrame += kPeriod;
+    const uint64_t writtenNow = parseJsonUint64(getStatsJson(ctx), "writtenFrames");
+    waitProducedAtLeast((std::max)(producedBefore + kPeriod, writtenNow + kPeriod),
+                        "Timed out waiting for post-drain block in drain-resume zero-skew test");
+  }
+
+  const std::string finalStats = getStatsJson(ctx);
+  const uint64_t resetsAfter = parseJsonUint64(finalStats, "clockResets");
+  const uint64_t finalSilence = parseJsonUint64(finalStats, "silenceFrames");
+  const uint64_t sincFrames = parseJsonUint64(finalStats, "sincResampledFrames");
+  const double finalPpm = parseJsonDouble(finalStats, "clockPpm");
+  const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+  nsp_wasapi_close(ctx);
+
+  std::cout << "[WASAPI Drain-Resume 0ppm] drainSimMs=" << drainSimMs << " drainPeriods=" << drainPeriods
+            << " resets=" << resetsBefore << "->" << resetsAfter << " clockPpm=" << finalPpm
+            << " silenceFrames=" << finalSilence << " sincFrames=" << sincFrames << " rtAllocs=" << rtAllocs << "\n";
+
+  expect(resetsAfter > resetsBefore, "Expected clockServo.Resets() to increment on drain-resume");
+  expect(std::fabs(finalPpm) <= 0.01, "Expected clockPpm within 0.00 +- 0.01 ppm after drain-resume");
+  expect(finalSilence == 0, "Expected silenceFrames == 0 across drain and post-resume playback");
+  expect(sincFrames == 0, "Expected sincResampledFrames == 0 across drain-resume on 0 ppm 48 kHz endpoint");
+  expect(rtAllocs == 0, "Expected zero RT allocations in drain-resume zero-skew test");
+}
+
+// Deterministic skewed-clock drain-resume test (+50 ppm):
+// Verify a short (< 250 ms) partial-tail drain followed by immediate resume preserves learned clockPpm
+// without a +2000 ppm spike or post-resume underruns.
+void testDrainResumePartialTailSkewed(double skewPpm) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 960;
+  cfg.skewPpm = skewPpm;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = false;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+  expect(ctx != nullptr, "open_v2 failed for skewed drain-resume test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t srcFrame = 0;
+  constexpr uint32_t kPeriod = 480;
+  constexpr uint32_t kTailFrames = 128;
+  constexpr uint64_t kCushionFrames = kPeriod * 8ULL;
+  const double expectedClockPpm = -skewPpm;
+
+  auto getProducedFrames = [&]() -> uint64_t {
+    const std::string stats = getStatsJson(ctx);
+    return parseJsonUint64(stats, "unityBypassFrames") + parseJsonUint64(stats, "sincResampledFrames");
+  };
+
+  auto getConsumedFrames = [&]() -> uint64_t {
+    const std::string stats = getStatsJson(ctx);
+    return parseJsonUint64(stats, "writtenFrames") + parseJsonUint64(stats, "silenceFrames");
+  };
+
+  auto waitResamplerIdle = [&](uint64_t minIdle) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < minIdle &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= minIdle,
+           "Timed out waiting for resampler idle in skewed drain-resume test");
+  };
+
+  auto waitProducedAtLeast = [&](uint64_t minProduced, const char* errMsg) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (getProducedFrames() < minProduced && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(getProducedFrames() >= minProduced, errMsg);
+  };
+
+  auto stepOnePeriod = [&](uint64_t targetPeriod, bool requireFullConsumed) {
+    const uint64_t prevReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    const uint64_t prevConsumed = getConsumedFrames();
+    cfg.grantSimPeriods(1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((cfg.simPeriodsCompleted.load(std::memory_order_acquire) < targetPeriod ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1 ||
+            (requireFullConsumed && getConsumedFrames() < prevConsumed + kPeriod)) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= targetPeriod &&
+               cfg.releaseBufferCalls.load(std::memory_order_acquire) >= prevReleases + 1 &&
+               (!requireFullConsumed || getConsumedFrames() >= prevConsumed + kPeriod),
+           "Timed out waiting for simulated period in skewed drain-resume test");
+  };
+
+  for (uint64_t i = 0; i < 8; ++i) {
+    fillSineBlock(block, srcFrame, kPeriod);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+           "preroll publish failed in skewed drain-resume test");
+    srcFrame += kPeriod;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+          cfg.releaseBufferCalls.load(std::memory_order_acquire) < 1) &&
+         std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire) &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1,
+         "Device did not start in skewed drain-resume test");
+  const uint64_t writtenAtStart = parseJsonUint64(getStatsJson(ctx), "writtenFrames");
+  waitProducedAtLeast(writtenAtStart + kPeriod * 4ULL,
+                      "Timed out waiting for preroll cushion frames in skewed drain-resume test");
+
+  const uint64_t simStartNs = cfg.simQpcNs.load(std::memory_order_acquire);
+  uint64_t completed = 0;
+
+  // Phase 1: Converge to true clock skew over 10 simulated seconds (1000 periods).
+  for (uint64_t p = 0; p < 1000; ++p) {
+    const uint64_t producedBefore = getProducedFrames();
+    stepOnePeriod(++completed, true);
+    const uint64_t elapsedSimNs = cfg.simQpcNs.load(std::memory_order_acquire) - simStartNs;
+    const uint64_t targetSrcFrames =
+        static_cast<uint64_t>(static_cast<double>(elapsedSimNs) * kSourceRate / 1e9) + kCushionFrames;
+    bool published = false;
+    while (srcFrame < targetSrcFrames) {
+      fillSineBlock(block, srcFrame, kPeriod);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+             "phase 1 publish failed in skewed drain-resume test");
+      srcFrame += kPeriod;
+      published = true;
+    }
+    const uint64_t writtenNow = parseJsonUint64(getStatsJson(ctx), "writtenFrames");
+    const uint64_t minProduced =
+        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod * 4ULL)
+                  : (writtenNow + kPeriod * 4ULL);
+    waitProducedAtLeast(minProduced, "Timed out waiting for phase 1 frames in skewed drain-resume test");
+  }
+
+  const std::string statsBeforeDrain = getStatsJson(ctx);
+  const double ppmBeforeDrain = parseJsonDouble(statsBeforeDrain, "clockPpm");
+  const uint64_t resetsBefore = parseJsonUint64(statsBeforeDrain, "clockResets");
+  expect(parseJsonUint64(statsBeforeDrain, "silenceFrames") == 0,
+         "Unexpected pre-drain silence in skewed drain-resume test");
+  expect(std::fabs(ppmBeforeDrain - expectedClockPpm) <= 2.0,
+         "Expected servo to converge before drain in skewed test, got ppm=" + std::to_string(ppmBeforeDrain));
+
+  // Phase 2: Publish a 128-frame partial tail and execute a short (< 250 ms) drain.
+  {
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    fillSineBlock(block, srcFrame, kTailFrames);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kTailFrames, 2, 0, &tokens, releaseCallback) == 0,
+           "partial tail publish failed in skewed drain-resume test");
+    srcFrame += kTailFrames;
+    waitResamplerIdle(prevIdle + 1);
+  }
+
+  const uint64_t producedBeforeDrain = getProducedFrames();
+  const uint64_t drainStartSimNs = cfg.simQpcNs.load(std::memory_order_acquire);
+  std::atomic<bool> drainDone{false};
+  int drainRc = -99;
+  std::thread drainThread([&] {
+    drainRc = nsp_wasapi_drain(ctx, 2000);
+    drainDone.store(true, std::memory_order_release);
+  });
+
+  waitProducedAtLeast(producedBeforeDrain + 1,
+                      "Timed out waiting for nsp_wasapi_drain to flush lookahead in skewed drain-resume test");
+
+  uint64_t drainPeriods = 0;
+  for (; drainPeriods < 24 && !drainDone.load(std::memory_order_acquire); ++drainPeriods) {
+    stepOnePeriod(++completed, false);
+    const auto settleDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (!drainDone.load(std::memory_order_acquire) &&
+           parseJsonUint64(getStatsJson(ctx), "writtenFrames") >= getProducedFrames() &&
+           std::chrono::steady_clock::now() < settleDeadline) {
+      std::this_thread::yield();
+    }
+  }
+  drainThread.join();
+
+  const uint64_t drainSimMs = (cfg.simQpcNs.load(std::memory_order_acquire) - drainStartSimNs) / 1000000ULL;
+  expect(drainRc == 0, "nsp_wasapi_drain failed in skewed drain-resume test");
+  expect(drainSimMs < 250, "Expected short (< 250 ms) simulated drain in skewed test, got " + std::to_string(drainSimMs) + " ms");
+  expect(parseJsonUint64(getStatsJson(ctx), "silenceFrames") == 0,
+         "Expected silenceFrames == 0 after skewed partial-tail drain");
+
+  // Phase 3: Immediately resume and run 5.0 s (500 periods), tracking peak |clockPpm|.
+  const uint64_t resumeSimNs = cfg.simQpcNs.load(std::memory_order_acquire);
+  const uint64_t resumeSrcBase = srcFrame;
+  {
+    const uint64_t writtenNow = parseJsonUint64(getStatsJson(ctx), "writtenFrames");
+    for (uint64_t i = 0; i < 8; ++i) {
+      fillSineBlock(block, srcFrame, kPeriod);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+             "resume cushion publish failed in skewed drain-resume test");
+      srcFrame += kPeriod;
+    }
+    waitProducedAtLeast(writtenNow + kPeriod * 4ULL,
+                        "Timed out waiting for resume cushion frames in skewed drain-resume test");
+  }
+
+  double maxAbsPpm = 0.0;
+  for (uint64_t p = 0; p < 500; ++p) {
+    const uint64_t producedBefore = getProducedFrames();
+    stepOnePeriod(++completed, true);
+    const uint64_t elapsedResumeNs = cfg.simQpcNs.load(std::memory_order_acquire) - resumeSimNs;
+    const uint64_t targetSrcFrames =
+        resumeSrcBase + static_cast<uint64_t>(static_cast<double>(elapsedResumeNs) * kSourceRate / 1e9) +
+        kCushionFrames;
+    bool published = false;
+    while (srcFrame < targetSrcFrames) {
+      fillSineBlock(block, srcFrame, kPeriod);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPeriod, 2, 0, &tokens, releaseCallback) == 0,
+             "phase 3 publish failed in skewed drain-resume test");
+      srcFrame += kPeriod;
+      published = true;
+    }
+    const std::string statsNow = getStatsJson(ctx);
+    maxAbsPpm = (std::max)(maxAbsPpm, std::fabs(parseJsonDouble(statsNow, "clockPpm")));
+    const uint64_t writtenNow = parseJsonUint64(statsNow, "writtenFrames");
+    const uint64_t minProduced =
+        published ? (std::max)(producedBefore + kPeriod - 8ULL, writtenNow + kPeriod * 4ULL)
+                  : (writtenNow + kPeriod * 4ULL);
+    waitProducedAtLeast(minProduced, "Timed out waiting for phase 3 frames in skewed drain-resume test");
+  }
+
+  const std::string finalStats = getStatsJson(ctx);
+  const uint64_t resetsAfter = parseJsonUint64(finalStats, "clockResets");
+  const uint64_t finalSilence = parseJsonUint64(finalStats, "silenceFrames");
+  const uint64_t overflow = parseJsonUint64(finalStats, "overflow");
+  const double finalPpm = parseJsonDouble(finalStats, "clockPpm");
+  const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+  nsp_wasapi_close(ctx);
+
+  std::cout << "[WASAPI Drain-Resume skew=" << skewPpm << "ppm] drainSimMs=" << drainSimMs
+            << " ppmBefore=" << ppmBeforeDrain << " finalPpm=" << finalPpm << " maxAbsPpm=" << maxAbsPpm
+            << " resets=" << resetsBefore << "->" << resetsAfter << " silenceFrames=" << finalSilence
+            << " overflow=" << overflow << " rtAllocs=" << rtAllocs << "\n";
+
+  expect(resetsAfter > resetsBefore, "Expected clockServo.Resets() to increment on skewed drain-resume");
+  expect(maxAbsPpm < 100.0, "Expected no +2000 ppm spike after skewed drain-resume, got maxAbsPpm=" + std::to_string(maxAbsPpm));
+  expect(std::fabs(finalPpm - expectedClockPpm) <= 3.0,
+         "Expected learned clockPpm preserved across drain-resume, got " + std::to_string(finalPpm));
+  expect(finalSilence == 0, "Expected zero silenceFrames across skewed drain-resume");
+  expect(overflow == 0, "Expected zero overflow in skewed drain-resume test");
+  expect(rtAllocs == 0, "Expected zero RT allocations in skewed drain-resume test");
+}
+
 }  // namespace
 
 int main() {
@@ -2052,6 +2472,8 @@ int main() {
   testPartialUnderrunServoReanchor();
   testSkewedClockUnderrunRecovery(50.0);
   testSkewedClockUnderrunRecovery(-50.0);
+  testDrainResumePartialTailZeroSkew();
+  testDrainResumePartialTailSkewed(50.0);
   testSingleBlockDrain(128);
   testSingleBlockDrain(480);
   testUnderrunSmoothing(48000);
