@@ -502,7 +502,7 @@
       "path": "modules/audio-backends/source-manifest.json",
       "sourcePath": "modules/audio-backends/source-manifest.json",
       "sourceSha256": "9d72116e528c30070ba5ee754a402a6a953cf677cdaae99e0c39941310eb75fc",
-      "sha256": "c99c7fcd8601c7fa698de853c5289c6190efdb3322ffefb5ab78030655424b50"
+      "sha256": "ed03936aee2edd4fb4307c83667ea0e3f2482de3b03132c8b27999b2a073eb96"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
@@ -628,13 +628,13 @@
       "path": "modules/audio-backends/src/native_scene.cpp",
       "sourcePath": "modules/audio-backends/src/native_scene.cpp",
       "sourceSha256": "1e1887efe68dc66d3674e087d8e5f1956debfd90db382e71fab1aed360c7e288",
-      "sha256": "3b83b74ce94f4c0f6ec7a93c9762f16639689e3a345b965eadfa14d2bca2d90c"
+      "sha256": "14815b750cb93a3b515ef5d817d9490a984533115a1d1cd9a398e97c73221d69"
     },
     {
       "path": "modules/audio-backends/src/native_scene.h",
       "sourcePath": "modules/audio-backends/src/native_scene.h",
       "sourceSha256": "ea96d07cd0db2f7a1d24184170ec1b0d99c67c070ea3538a7701af907eaa77e9",
-      "sha256": "d34f7ab7533dfbcc641d582060169b099e5bee4623e6691c1ce7ba651d9fe084"
+      "sha256": "bd81904275e11c256b655f0a91f0d42ec4e55bf0b4e02dd2b5a509e918642b54"
     },
     {
       "path": "modules/audio-backends/src/output_deadline.h",
@@ -664,7 +664,7 @@
       "path": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourcePath": "modules/audio-backends/src/spatial_renderer_c.cpp",
       "sourceSha256": "9edbefb89a24b61837af7b33bc2c69207f7d2c28caaead18f6f968c83cbd7c9d",
-      "sha256": "79ca288c8bd59083d4d07dae6043e40f0d383bdfc5a7945d8d8acf1a1304f07b"
+      "sha256": "b6c8b7da863b1fad3c135f2e37d8e9028d5d3e7d6a0981cfc8f1c474eb9b676e"
     },
     {
       "path": "modules/audio-backends/src/spatial_renderer_c.h",

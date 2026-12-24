@@ -79,11 +79,11 @@
     },
     {
       "path": "src\\native_scene.cpp",
-      "sha256": "7dc19c9069e48397d81479248ec4be778f972b06916ad402453237ddca536370"
+      "sha256": "14815b750cb93a3b515ef5d817d9490a984533115a1d1cd9a398e97c73221d69"
     },
     {
       "path": "src\\native_scene.h",
-      "sha256": "9d8880fd459357758c42c5c80f7f7fa46eb3b810d5e419096d5d4b53fa44b082"
+      "sha256": "bd81904275e11c256b655f0a91f0d42ec4e55bf0b4e02dd2b5a509e918642b54"
     },
     {
       "path": "src\\output_deadline.h",
@@ -103,7 +103,7 @@
     },
     {
       "path": "src\\spatial_renderer_c.cpp",
-      "sha256": "23882198a04825695a3e59a7ad53f80747ea4bf5a5d18490d7207df87935b89a"
+      "sha256": "b6c8b7da863b1fad3c135f2e37d8e9028d5d3e7d6a0981cfc8f1c474eb9b676e"
     },
     {
       "path": "src\\spatial_renderer_c.h",
