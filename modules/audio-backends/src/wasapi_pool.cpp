@@ -360,6 +360,12 @@ struct WasapiPool {
            FAILED(error.load(std::memory_order_acquire));
   }
 
+  void clearDraining() noexcept {
+    if (draining.exchange(false, std::memory_order_acq_rel)) {
+      clockGapEpoch.fetch_add(1, std::memory_order_release);
+    }
+  }
+
   double hardwareVolumeDb() {
     const double unavailable = std::numeric_limits<double>::quiet_NaN();
     if (!volumeInitialized) {
@@ -784,6 +790,7 @@ struct WasapiPool {
 
       bool started = false;
       bool clockAnchored = false;
+      uint64_t seenRenderGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
       UINT64 devPosOrigin = 0;
       uint64_t totalDeviceFramesWritten = 0;
       uint64_t writtenFramesAtAnchor = 0;
@@ -883,10 +890,11 @@ struct WasapiPool {
           }
         }
 
-        const bool realUnderrun = (at < frames) && !isDrainingNow;
-        if (realUnderrun) {
-          silence.fetch_add(frames - at, std::memory_order_relaxed);
-          clockGapEpoch.fetch_add(1, std::memory_order_release);
+        if (at < frames) {
+          if (!isDrainingNow) {
+            silence.fetch_add(frames - at, std::memory_order_relaxed);
+          }
+          seenRenderGapEpoch = clockGapEpoch.fetch_add(1, std::memory_order_release) + 1;
           clockAnchored = false;
         }
 
@@ -906,6 +914,12 @@ struct WasapiPool {
           hr = ep.client->Start();
           if (FAILED(hr)) break;
           started = true;
+        }
+
+        const uint64_t curRenderGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
+        if (curRenderGapEpoch != seenRenderGapEpoch) {
+          seenRenderGapEpoch = curRenderGapEpoch;
+          clockAnchored = false;
         }
 
         // Sample IAudioClock::GetPosition + QPC and publish to resampler worker via lock-free seqlock.
@@ -1093,7 +1107,7 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_publish(void* context, UINT64 first,
     if (!std::isfinite(pcm[i]) || std::fabs(pcm[i]) > 1.f) return -2;
   }
 
-  p->draining.store(false, std::memory_order_release);
+  p->clearDraining();
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
   while (!p->inputRing.push(first, pcm, frames)) {
@@ -1201,7 +1215,7 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_drain(void* context, UINT32 timeout)
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
   while (true) {
     if (p->isFaulted()) {
-      p->draining.store(false, std::memory_order_release);
+      p->clearDraining();
       return -3;
     }
     const bool allResampled =
@@ -1214,7 +1228,7 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_drain(void* context, UINT32 timeout)
 
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {
-      p->draining.store(false, std::memory_order_release);
+      p->clearDraining();
       return -2;
     }
     const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
@@ -1226,7 +1240,7 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_drain(void* context, UINT32 timeout)
   }
 
   const bool failed = p->isFaulted();
-  p->draining.store(false, std::memory_order_release);
+  p->clearDraining();
   if (!failed && p->exclusive) {
     const UINT32 cap = p->deviceFrames.load(std::memory_order_relaxed);
     const UINT32 rate = p->endpointSampleRate.load(std::memory_order_relaxed);
