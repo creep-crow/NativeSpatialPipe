@@ -1132,7 +1132,7 @@
       "path": "modules/croksor/src/input/unified_input.rs",
       "sourcePath": "modules/croksor/src/input/unified_input.rs",
       "sourceSha256": "f1f93279d9caefdd95711642eb9b01a1efbaec8e4b3affb915cdb8c6249c7d7a",
-      "sha256": "a6fd352256a2895abd67866c52edd020d0747c8a4dd19bf3b6ae31a63b5aeed0"
+      "sha256": "b6abaf66fed1d9876bc7d5e8613d1d75a944deb92000ba09d99348cefba76087"
     },
     {
       "path": "modules/croksor/src/lib.rs",
