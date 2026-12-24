@@ -254,7 +254,7 @@ static void optimizedCycle(SpatialMixer &mix, Buffers &buffers,
         prepare(*s);
       return s;
     };
-    assert(mix.prepare(f, frame.start, future, resolve, fixed));
+    assert(mix.prepare(f, frame.start, future, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t offset = uint32_t(sample - frame.start),
              count = std::min(n - k, f.samples - offset);
     assert(mix.render(f, frame.start, events[index], offset, count, k, nonzero,
@@ -745,7 +745,7 @@ static void churnTest() {
         prepareBuffer(*s);
       return s;
     };
-    assert(mix->prepare(f, start, noFuture, resolve, fixed));
+    assert(mix->prepare(f, start, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t event = 0;
     assert(mix->render(f, start, event, 0, period, 0, nonzero));
     mix->finishCycle();
@@ -782,10 +782,10 @@ static void churnTest() {
                   240,        1,      1,     0,       0};
   before = allocations.load();
   multiMix->beginCycle();
-  assert(multiMix->prepare(frameA, 0, noFuture, multiResolve, fixed));
+  assert(multiMix->prepare(frameA, 0, noFuture, multiResolve, fixed) == SpatialMixer::PrepareResult::Ready);
   uint32_t evA = 0, evB = 0;
   assert(multiMix->render(frameA, 0, evA, 0, 240, 0, nonzero));
-  assert(multiMix->prepare(frameB, 240, noFuture, multiResolve, fixed));
+  assert(multiMix->prepare(frameB, 240, noFuture, multiResolve, fixed) == SpatialMixer::PrepareResult::Ready);
   assert(multiMix->render(frameB, 240, evB, 0, 240, 240, nonzero));
   multiMix->finishCycle();
   multiRetired += multiMix->retireInactive([](SpatialMixer::Slot &s) {
@@ -797,7 +797,7 @@ static void churnTest() {
   for (uint32_t i = 0; i < multiMix->slotCount; i++)
     if (multiMix->slots[i].inUse)
       multiPrepare(multiMix->slots[i]);
-  assert(multiMix->prepare(frameB, 240, noFuture, multiResolve, fixed));
+  assert(multiMix->prepare(frameB, 240, noFuture, multiResolve, fixed) == SpatialMixer::PrepareResult::Ready);
   assert(multiMix->render(frameB, 240, evB, 0, 240, 0, nonzero));
   multiMix->finishCycle();
   multiRetired += multiMix->retireInactive([](SpatialMixer::Slot &s) {
@@ -829,7 +829,7 @@ static void prepareAtomicityTest() {
       prepareBuffer(*s);
     return s;
   };
-  assert(mix->prepare(baseFrame, 100, noFuture, baseResolve, fixed));
+  assert(mix->prepare(baseFrame, 100, noFuture, baseResolve, fixed) == SpatialMixer::PrepareResult::Ready);
   const uint32_t savedChannels = mix->channels;
   const auto savedLabels = mix->knownLabels;
   const auto savedIds = mix->knownIds;
@@ -846,8 +846,9 @@ static void prepareAtomicityTest() {
                           1,          0,               0};
   uint32_t cleaned = 0;
   uint64_t before = allocations.load();
-  assert(!mix->prepare(missingIdFrame, 200, noFuture, baseResolve, fixed,
-                       [&](SpatialMixer::Slot &) { cleaned++; }));
+  assert(mix->prepare(missingIdFrame, 200, noFuture, baseResolve, fixed,
+                      [&](SpatialMixer::Slot &) { cleaned++; }) ==
+         SpatialMixer::PrepareResult::InvalidMediaType);
   assert(allocations.load() == before);
   assert(cleaned == 2);
   assert(mix->channels == savedChannels);
@@ -875,8 +876,9 @@ static void prepareAtomicityTest() {
     return baseResolve(lbl, id);
   };
   before = allocations.load();
-  assert(!mix->prepare(failResolveFrame, 300, noFuture, failingResolve, fixed,
-                       [&](SpatialMixer::Slot &) { cleaned++; }));
+  assert(mix->prepare(failResolveFrame, 300, noFuture, failingResolve, fixed,
+                      [&](SpatialMixer::Slot &) { cleaned++; }) ==
+         SpatialMixer::PrepareResult::InvalidMediaType);
   assert(allocations.load() == before);
   assert(cleaned == 2);
   assert(mix->channels == savedChannels);
@@ -924,7 +926,7 @@ static void bedPoseEvictionAndAliasingTest() {
     NspFrame f1{pcm1.data(), &bedLabel, nullptr, &muteBed, 0, 48000,
                 period,      1,         0,       1,        0};
     mix->beginCycle();
-    assert(mix->prepare(f1, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(f1, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t ev = 0;
     uint64_t nonzero = 0;
     assert(mix->render(f1, 0, ev, 0, period, 0, nonzero));
@@ -955,7 +957,7 @@ static void bedPoseEvictionAndAliasingTest() {
     for (uint32_t i = 0; i < mix->slotCount; i++)
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
-    assert(mix->prepare(f2, period, noFuture, resolve, fixed));
+    assert(mix->prepare(f2, period, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     ev = 0;
     assert(mix->render(f2, period, ev, 0, period, 0, nonzero));
     mix->finishCycle();
@@ -970,7 +972,7 @@ static void bedPoseEvictionAndAliasingTest() {
     for (uint32_t i = 0; i < mix->slotCount; i++)
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
-    assert(mix->prepare(f3, period * 2, noFuture, resolve, fixed));
+    assert(mix->prepare(f3, period * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->routes[0].pose != nullptr);
     assert(mix->routes[1].pose != nullptr);
     assert(mix->routes[0].pose != mix->routes[1].pose);
@@ -1015,7 +1017,7 @@ static void bedPoseEvictionAndAliasingTest() {
     NspFrame f1{pcm2.data(), cycle1Labels, &obj1000, &muteBed1, 0, 48000,
                 period,      2,            1,        1,         0};
     mix->beginCycle();
-    assert(mix->prepare(f1, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(f1, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t ev = 0;
     uint64_t nonzero = 0;
     assert(mix->render(f1, 0, ev, 0, period, 0, nonzero));
@@ -1046,7 +1048,7 @@ static void bedPoseEvictionAndAliasingTest() {
     for (uint32_t i = 0; i < mix->slotCount; i++)
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
-    assert(mix->prepare(f2, period, noFuture, resolve, fixed));
+    assert(mix->prepare(f2, period, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     ev = 0;
     assert(mix->render(f2, period, ev, 0, period, 0, nonzero));
     mix->finishCycle();
@@ -1061,7 +1063,7 @@ static void bedPoseEvictionAndAliasingTest() {
     for (uint32_t i = 0; i < mix->slotCount; i++)
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
-    assert(mix->prepare(f3, period * 2, noFuture, resolve, fixed));
+    assert(mix->prepare(f3, period * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->routes[0].pose != nullptr);
     assert(mix->routes[1].pose != nullptr);
     assert(mix->routes[0].pose != mix->routes[1].pose);
@@ -1103,7 +1105,7 @@ static void bedPoseEvictionAndAliasingTest() {
     NspFrame f1{pcm1.data(), &bedLabel, nullptr, &muteBed, 0, 48000,
                 period,      1,         0,       1,        0};
     mix->beginCycle();
-    assert(mix->prepare(f1, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(f1, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t ev = 0;
     uint64_t nonzero = 0;
     assert(mix->render(f1, 0, ev, 0, period, 0, nonzero));
@@ -1145,7 +1147,7 @@ static void bedPoseEvictionAndAliasingTest() {
     for (uint32_t i = 0; i < mix->slotCount; i++)
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
-    assert(mix->prepare(f3, period * 2, noFuture, resolve, fixed));
+    assert(mix->prepare(f3, period * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     ev = 0;
     nonzero = 0;
     assert(mix->render(f3, period * 2, ev, 0, period, 0, nonzero));
@@ -1176,7 +1178,7 @@ static void bedPoseEvictionAndAliasingTest() {
     NspFrame f1{pcm1.data(), &bedLabel, nullptr, nullptr, 0, 48000,
                 period,      1,         0,       0,       0};
     mix->beginCycle();
-    assert(mix->prepare(f1, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(f1, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     mix->finishCycle();
     auto *bedPose = mix->findPose(bedPoseId);
     assert(bedPose != nullptr);
@@ -1188,7 +1190,7 @@ static void bedPoseEvictionAndAliasingTest() {
     NspFrame badFrame{pcm2.data(), badLabels, nullptr, nullptr, 0, 48000,
                       period,      2,         0,       0,       0};
     uint64_t before = allocations.load();
-    assert(!mix->prepare(badFrame, period, noFuture, resolve, fixed));
+    assert(mix->prepare(badFrame, period, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::InvalidMediaType);
     assert(allocations.load() == before);
     assert(bedPose->lastActiveCycle == priorCycle);
     // Also verify Pass 2 allocation failure rolls back Pass 1 reservations and
@@ -1221,7 +1223,7 @@ static void bedPoseEvictionAndAliasingTest() {
     NspFrame failPass2{pcm2.data(), reversedBeds, nullptr, nullptr, 0, 48000,
                        period,      2,            0,       0,       0};
     before = allocations.load();
-    assert(!mix->prepare(failPass2, period * 2, noFuture, resolve, fixed));
+    assert(mix->prepare(failPass2, period * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::InvalidMediaType);
     assert(allocations.load() == before);
     assert(bedPose->lastActiveCycle == priorCycle);
     assert(mix->activeSlotCount() == slotsBeforePass2Fail);
@@ -1246,7 +1248,7 @@ static void bedPoseEvictionAndAliasingTest() {
     NspFrame f1{pcm2.data(), twoBeds, nullptr, nullptr, 0, 48000,
                 period,      2,       0,       0,       0};
     mix->beginCycle();
-    assert(mix->prepare(f1, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(f1, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     mix->finishCycle();
     assert(mix->findPose(bed0Id) != nullptr);
     assert(mix->findPose(bed1Id) != nullptr);
@@ -1274,7 +1276,7 @@ static void bedPoseEvictionAndAliasingTest() {
     for (uint32_t i = 0; i < mix->slotCount; i++)
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
-    assert(mix->prepare(f2, period, noFuture, resolve, fixed));
+    assert(mix->prepare(f2, period, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t ev = 0;
     uint64_t nonzero = 0;
     assert(mix->render(f2, period, ev, 0, period, 0, nonzero));
@@ -1348,8 +1350,8 @@ static void bedLabelTest() {
     NspFrame f{pcm.data(), &invalid, nullptr, nullptr, 0, 48000,
                480,        1,        0,       0,       0};
     uint64_t before = allocations.load();
-    assert(!mix->prepare(f, invalid, noFuture, resolve,
-                         SpatialMixer::fixedPosition));
+    assert(mix->prepare(f, invalid, noFuture, resolve,
+                         SpatialMixer::fixedPosition) == SpatialMixer::PrepareResult::InvalidMediaType);
     assert(allocations.load() == before);
     assert(!resolved);
     assert(mix->activeSlotCount() == 0);
@@ -1467,7 +1469,9 @@ static void objectToBedShrinkAndResumeTest() {
 
   // Frame 0: 4-channel Atmos (L, R, C, Object id=10 at ch=3).
   mix->beginCycle();
-  bool frame0PrepareOk = mix->prepare(frame0, 0, noFuture, resolve, fixed);
+  bool frame0PrepareOk =
+      mix->prepare(frame0, 0, noFuture, resolve, fixed) ==
+      SpatialMixer::PrepareResult::Ready;
   assert(frame0PrepareOk);
   assert(mix->channels == 4);
   uint32_t ev0 = 0;
@@ -1482,7 +1486,8 @@ static void objectToBedShrinkAndResumeTest() {
     if (mix->slots[i].inUse)
       prepareBuffer(mix->slots[i]);
   bool frame1PrepareOk =
-      mix->prepare(frame1Bed, samples, noFuture, resolve, fixed);
+      mix->prepare(frame1Bed, samples, noFuture, resolve, fixed) ==
+      SpatialMixer::PrepareResult::Ready;
   assert(frame1PrepareOk);
   assert(mix->channels == 3);
   uint32_t ev1 = 0;
@@ -1495,14 +1500,14 @@ static void objectToBedShrinkAndResumeTest() {
   // is rejected without mutating routes.
   NspFrame staleBed{pcm3.data(), labels3, &obj, nullptr, 0, 48000,
                     samples,     3,       1,    0,       0};
-  assert(!mix->prepare(staleBed, samples * 2, noFuture, resolve, fixed));
+  assert(mix->prepare(staleBed, samples * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::InvalidMediaType);
   assert(mix->channels == 3);
 
   // Negative check: 4-channel object frame missing an object ID for label 24
   // is rejected without mutating routes.
   NspFrame missingObjId{pcm4.data(), labels4, nullptr, nullptr, 0, 48000,
                         samples,     4,       0,       0,       0};
-  assert(!mix->prepare(missingObjId, samples * 2, noFuture, resolve, fixed));
+  assert(mix->prepare(missingObjId, samples * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::InvalidMediaType);
   assert(mix->channels == 3);
 
   // Frame 2: resume 4-channel Atmos object layout.
@@ -1511,7 +1516,8 @@ static void objectToBedShrinkAndResumeTest() {
     if (mix->slots[i].inUse)
       prepareBuffer(mix->slots[i]);
   bool frame2PrepareOk =
-      mix->prepare(frame2Resume, samples * 2, noFuture, resolve, fixed);
+      mix->prepare(frame2Resume, samples * 2, noFuture, resolve, fixed) ==
+      SpatialMixer::PrepareResult::Ready;
   assert(frame2PrepareOk);
   assert(mix->channels == 4);
   uint32_t ev2 = 0;
@@ -1582,7 +1588,7 @@ static void sameWidthNewSegmentAndUnknownContinuationTest() {
 
   // Frame 0: [L, Object id=10 muted].
   mix->beginCycle();
-  assert(mix->prepare(frame0Obj, 0, noFuture, resolve, fixed));
+  assert(mix->prepare(frame0Obj, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
   uint32_t ev0 = 0;
   assert(mix->render(frame0Obj, 0, ev0, 0, samples, 0, nonzero));
   mix->finishCycle();
@@ -1614,7 +1620,7 @@ static void sameWidthNewSegmentAndUnknownContinuationTest() {
     if (mix->slots[i].inUse)
       prepareBuffer(mix->slots[i]);
   assert(mix->prepare(frame1SameSegUnknown, samples, queuedBedFuture, resolve,
-                      fixed));
+                      fixed) == SpatialMixer::PrepareResult::Ready);
   assert(sameSegLookaheadCalls == 0);
   assert(mix->knownLabels[0] == 0 && mix->knownLabels[1] == 24);
   assert(mix->knownIds[1] == 10);
@@ -1630,8 +1636,9 @@ static void sameWidthNewSegmentAndUnknownContinuationTest() {
 
   // Negative check: same-width new-segment [Unknown, Unknown] without a
   // same-segment future declaration fails without mutating routes.
-  assert(!mix->prepare(frame2NewSegUnknown, samples * 2, noFuture, resolve,
-                       fixed));
+  assert(mix->prepare(frame2NewSegUnknown, samples * 2, noFuture, resolve,
+                       fixed) ==
+           SpatialMixer::PrepareResult::NeedMoreData);
   assert(mix->knownLabels[1] == 24 && mix->knownIds[1] == 10);
 
   // Negative check: lookahead must not cross another new-segment boundary.
@@ -1644,8 +1651,8 @@ static void sameWidthNewSegmentAndUnknownContinuationTest() {
     }
     return false;
   };
-  assert(!mix->prepare(frame2NewSegUnknown, samples * 2, crossSegFuture,
-                       resolve, fixed));
+  assert(mix->prepare(frame2NewSegUnknown, samples * 2, crossSegFuture,
+                       resolve, fixed) == SpatialMixer::PrepareResult::InvalidMediaType);
   assert(mix->knownLabels[1] == 24 && mix->knownIds[1] == 10);
 
   // Path 2: same-width new-segment [Unknown, Unknown] with queued [L, R]
@@ -1665,7 +1672,7 @@ static void sameWidthNewSegmentAndUnknownContinuationTest() {
     if (mix->slots[i].inUse)
       prepareBuffer(mix->slots[i]);
   assert(mix->prepare(frame2NewSegUnknown, samples * 2, newSegFuture, resolve,
-                      fixed));
+                      fixed) == SpatialMixer::PrepareResult::Ready);
   assert(newSegLookaheadCalls == 1);
   assert(mix->knownLabels[0] == 0 && mix->knownLabels[1] == 1);
   assert(mix->knownIds[1] == UINT32_MAX);
@@ -1765,7 +1772,7 @@ static void droppedNewSegmentBoundaryTest() {
       return s;
     };
     mix.beginCycle();
-    assert(mix.prepare(frameObj, 0, noFuture, resolve, fixed));
+    assert(mix.prepare(frameObj, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t ev = 0;
     assert(mix.render(frameObj, 0, ev, 0, samples, 0, nonzero));
     mix.finishCycle();
@@ -1800,7 +1807,8 @@ static void droppedNewSegmentBoundaryTest() {
 
     // Negative check: without a queued declaration, playable [255, 255] fails
     // and preserves pendingSegmentBoundary and prior routes.
-    assert(!mix->prepare(frameUnknown, samples * 2, noFuture, resolve, fixed));
+    assert(mix->prepare(frameUnknown, samples * 2, noFuture, resolve, fixed) ==
+           SpatialMixer::PrepareResult::NeedMoreData);
     assert(mix->pendingSegmentBoundary);
     assert(mix->knownLabels[1] == 24 && mix->knownIds[1] == 10);
 
@@ -1827,7 +1835,7 @@ static void droppedNewSegmentBoundaryTest() {
     for (uint32_t i = 0; i < mix->slotCount; i++)
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
-    assert(mix->prepare(frameUnknown, samples * 2, queuedBed, resolve, fixed));
+    assert(mix->prepare(frameUnknown, samples * 2, queuedBed, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(droppedOpenerLookaheadCalls == 1);
     assert(!mix->pendingSegmentBoundary);
     assert(mix->knownLabels[0] == 0 && mix->knownLabels[1] == 1);
@@ -1884,7 +1892,7 @@ static void droppedNewSegmentBoundaryTest() {
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
     assert(mix->prepare(frameUnknown, samples * 4, countingNoFuture, resolve,
-                        fixed));
+                        fixed) == SpatialMixer::PrepareResult::Ready);
     assert(droppedDeclLookaheadCalls == 0);
     assert(mix->routesValid);
     uint32_t ev4 = 0;
@@ -1920,7 +1928,7 @@ static void droppedNewSegmentBoundaryTest() {
     for (uint32_t i = 0; i < mix->slotCount; i++)
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
-    assert(mix->prepare(frameUnknown, samples * 2, noFuture, resolve, fixed));
+    assert(mix->prepare(frameUnknown, samples * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t ev2 = 0;
     assert(mix->render(frameUnknown, samples * 2, ev2, 0, samples, 0, nonzero));
     mix->finishCycle();
@@ -1960,7 +1968,7 @@ static void droppedNewSegmentBoundaryTest() {
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
     assert(mix->prepare(frameNewSegUnknown, samples, queuedBed, resolve,
-                        fixed));
+                        fixed) == SpatialMixer::PrepareResult::Ready);
     assert(!mix->pendingSegmentBoundary);
     assert(mix->routesValid);
     assert(mix->mappedStart == samples);
@@ -1997,7 +2005,7 @@ static void droppedNewSegmentBoundaryTest() {
       if (mix->slots[i].inUse)
         prepareBuffer(mix->slots[i]);
     assert(mix->prepare(frameUnknown, samples * 2, countingNoFuture, resolve,
-                        fixed));
+                        fixed) == SpatialMixer::PrepareResult::Ready);
     assert(postPartialLookaheadCalls == 0);
     assert(mix->routesValid);
     uint32_t evNext = 0;
@@ -2031,7 +2039,7 @@ static void droppedNewSegmentBoundaryTest() {
 
     uint64_t before = allocations.load();
     mix->beginCycle();
-    assert(mix->prepare(frameObj, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(frameObj, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     uint32_t ev0 = 0;
     assert(mix->render(frameObj, 0, ev0, 0, samples, 0, nonzero, &loud0));
     mix->finishCycle();
@@ -2053,7 +2061,8 @@ static void droppedNewSegmentBoundaryTest() {
 
     // Without a queued declaration, playable [255, 255] must fail atomically.
     mix->beginCycle();
-    assert(!mix->prepare(frameUnknown, samples * 2, noFuture, resolve, fixed));
+    assert(mix->prepare(frameUnknown, samples * 2, noFuture, resolve, fixed) ==
+           SpatialMixer::PrepareResult::NeedMoreData);
     assert(mix->pendingSegmentBoundary);
     assert(!mix->routesValid);
     assert(mix->knownLabels[1] == 24 && mix->knownIds[1] == 10);
@@ -2069,7 +2078,7 @@ static void droppedNewSegmentBoundaryTest() {
       }
       return false;
     };
-    assert(mix->prepare(frameUnknown, samples * 2, queuedBed, resolve, fixed));
+    assert(mix->prepare(frameUnknown, samples * 2, queuedBed, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(lookaheadCalls == 1);
     assert(!mix->pendingSegmentBoundary);
     assert(mix->routesValid);
@@ -2149,7 +2158,7 @@ static void deviceRecoveryResetTest() {
 
     // Render first half of Frame 0 (samples 0..239).
     mix->beginCycle();
-    assert(mix->prepare(frame0, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(frame0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->routesValid);
     assert(mix->render(frame0, 0, eventCursor, 0, 240, 0, nonzero, &loud0));
     mix->finishCycle();
@@ -2194,8 +2203,9 @@ static void deviceRecoveryResetTest() {
       return resolve(lbl, id);
     };
     mix->beginCycle();
-    assert(!mix->prepare(frame0, 0, noFuture, failingResolve, fixed,
-                         [&](SpatialMixer::Slot &) { cleaned++; }));
+    assert(mix->prepare(frame0, 0, noFuture, failingResolve, fixed,
+                        [&](SpatialMixer::Slot &) { cleaned++; }) ==
+           SpatialMixer::PrepareResult::InvalidMediaType);
     assert(cleaned == 1);
     assert(!mix->routesValid);
     assert(mix->mappedStart == UINT64_MAX);
@@ -2203,7 +2213,7 @@ static void deviceRecoveryResetTest() {
 
     // Retry prepare on the same Frame 0 (same start == 0, events already
     // consumed) and render samples 240..479.
-    assert(mix->prepare(frame0, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(frame0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->routesValid);
     assert(mix->render(frame0, 0, eventCursor, 240, 240, 0, nonzero, &loud0));
     mix->finishCycle();
@@ -2229,7 +2239,7 @@ static void deviceRecoveryResetTest() {
     NspFrameLoudness contLoud{0.5f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
     uint32_t contEvent = 0;
     mix->beginCycle();
-    assert(mix->prepare(contFrame, samples, noFuture, resolve, fixed));
+    assert(mix->prepare(contFrame, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->routesValid);
     assert(mix->activeSlotCount() == 2);
     assert(mix->render(contFrame, samples, contEvent, 0, samples, 0, nonzero,
@@ -2274,7 +2284,7 @@ static void deviceRecoveryResetTest() {
     // Endpoint A: static beds -> LFE and LFE2 share one static slot at 0.5f.
     fallbackBeds = false;
     mix->beginCycle();
-    assert(mix->prepare(frame0, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(frame0, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->activeSlotCount() == 2);
     assert(!mix->routes[1].slot->dynamic && !mix->routes[2].slot->dynamic);
     assert(mix->routes[1].slot == mix->routes[2].slot);
@@ -2288,7 +2298,7 @@ static void deviceRecoveryResetTest() {
     mix->resetForDeviceRecovery();
     fallbackBeds = true;
     mix->beginCycle();
-    assert(mix->prepare(frame1, samples, noFuture, resolve, fixed));
+    assert(mix->prepare(frame1, samples, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->activeSlotCount() == 3);
     assert(mix->routes[0].slot->dynamic && mix->routes[1].slot->dynamic &&
            mix->routes[2].slot->dynamic);
@@ -2303,7 +2313,7 @@ static void deviceRecoveryResetTest() {
     mix->resetForDeviceRecovery();
     fallbackBeds = false;
     mix->beginCycle();
-    assert(mix->prepare(frame1, samples * 2, noFuture, resolve, fixed));
+    assert(mix->prepare(frame1, samples * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->activeSlotCount() == 2);
     assert(mix->routes[1].slot == mix->routes[2].slot);
     assert(mix->routes[1].scale == 0.5f && mix->routes[2].scale == 0.5f);
@@ -2374,7 +2384,7 @@ static void droppedFrameStateContinuityTest() {
 
     // Render A (samples 0..39) at gain 1.0.
     mix->beginCycle();
-    assert(mix->prepare(frameA, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(frameA, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->render(frameA, 0, evCursorA, 0, auSamples, 0, nonzero, &loudA));
     mix->finishCycle();
     for (uint32_t i = 0; i < auSamples; i++) {
@@ -2397,7 +2407,7 @@ static void droppedFrameStateContinuityTest() {
 
     // Resume Unknown-label C (samples 80..119) with 40-sample ramp to 1.0.
     mix->beginCycle();
-    assert(mix->prepare(frameC, auSamples * 2, noFuture, resolve, fixed));
+    assert(mix->prepare(frameC, auSamples * 2, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->routesValid && mix->activeSlotCount() == 3);
     assert(mix->render(frameC, auSamples * 2, evCursorC, 0, auSamples, 0,
                        nonzero, &loudC));
@@ -2458,7 +2468,7 @@ static void droppedFrameStateContinuityTest() {
     uint64_t nonzero = 0;
 
     mix->beginCycle();
-    assert(mix->prepare(frameA, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(frameA, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->routesValid && mix->activeSlotCount() == 2);
     assert(mix->render(frameA, 0, ev, 0, auSamples, 0, nonzero));
     mix->finishCycle();
@@ -2487,7 +2497,7 @@ static void droppedFrameStateContinuityTest() {
     assert(mix->knownLabels[0] == 0 && mix->knownIds[1] == 303);
 
     // Resume Unknown-label C: must rebuild routes for obj 303 and retire 101.
-    assert(mix->prepare(frameC, auSamples * 3, noFuture, resolve, fixed));
+    assert(mix->prepare(frameC, auSamples * 3, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->routesValid);
     assert(mix->routes[1].slot != nullptr && mix->routes[1].slot != slot101);
     assert(mix->routes[1].slot->key == key(24, 303));
@@ -2574,7 +2584,7 @@ static void droppedFrameStateContinuityTest() {
     uint64_t nonzero = 0;
     // Cycle 1: establish obj 101 (-6 dB) and muted bed 1 (-128 dB).
     mix->beginCycle();
-    assert(mix->prepare(frame1, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(frame1, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->render(frame1, 0, ev, 0, auSamples, 0, nonzero));
     mix->finishCycle();
     // Cycle 2: fill the remaining 510 pose entries without rendering frame1 so
@@ -2599,7 +2609,7 @@ static void droppedFrameStateContinuityTest() {
 
     // Prepare reversed/expanded layout: new object 0x6666 on ch0 before
     // existing muted bed 1 on ch1 and existing obj 101 on ch2.
-    assert(mix->prepare(resumeFrame, auSamples * 3, noFuture, resolve, fixed));
+    assert(mix->prepare(resumeFrame, auSamples * 3, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->routes[0].pose != nullptr &&
            mix->routes[0].pose->id == 0x6666u);
     assert(mix->routes[1].pose != nullptr && mix->routes[1].pose->id == bed1Id);
@@ -2688,7 +2698,7 @@ static void droppedFrameStateContinuityTest() {
     uint32_t ev = 0;
     uint64_t nonzero = 0;
     mix->beginCycle();
-    assert(mix->prepare(frame1, 0, noFuture, resolve, fixed));
+    assert(mix->prepare(frame1, 0, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->render(frame1, 0, ev, 0, auSamples, 0, nonzero));
     mix->finishCycle();
     mix->beginCycle();
@@ -2710,7 +2720,7 @@ static void droppedFrameStateContinuityTest() {
     assert(mix->findPose(bed0Id)->value.gain == 0.0);
     assert(mix->findPose(bed1Id) == nullptr);
 
-    assert(mix->prepare(unknownC, auSamples * 3, noFuture, resolve, fixed));
+    assert(mix->prepare(unknownC, auSamples * 3, noFuture, resolve, fixed) == SpatialMixer::PrepareResult::Ready);
     assert(mix->routes[0].pose != nullptr && mix->routes[0].pose->id == bed0Id);
     assert(mix->routes[0].pose->value.gain == 0.0);
     assert(mix->routes[1].pose != nullptr && mix->routes[1].pose->id == 202u);
@@ -2726,6 +2736,163 @@ static void droppedFrameStateContinuityTest() {
   }
 
   puts("{\"case\":\"dropped-frame-state-continuity\",\"kernelHeapAllocations\":0,"
+       "\"passed\":true}");
+}
+static void deferredOamdPrepareTest() {
+  constexpr uint32_t samples = 40;
+  constexpr uint32_t channels = 12;
+  std::vector<int32_t> pcm(size_t(channels) * samples, 4194304); // 0.5f
+  std::vector<uint8_t> unknownLabels(channels, 255);
+  std::vector<uint8_t> declLabels(channels, 24);
+  declLabels[0] = 0; // L
+  declLabels[1] = 1; // R
+  declLabels[2] = 2; // C
+  declLabels[3] = 3; // LFE
+  std::vector<NspObject> declObjs;
+  for (uint32_t ch = 4; ch < channels; ch++)
+    declObjs.push_back({100u + ch, ch});
+
+  NspFrame unknownStartup{pcm.data(), unknownLabels.data(), nullptr, nullptr,
+                          0,          48000,                samples, channels,
+                          0,          0,                    0};
+  NspFrame unknownNewSeg{pcm.data(),
+                         unknownLabels.data(),
+                         nullptr,
+                         nullptr,
+                         0,
+                         48000,
+                         samples,
+                         channels,
+                         0,
+                         0,
+                         NSP_FRAME_FLAG_NEW_SEGMENT};
+  NspFrame oamdDecl{pcm.data(),
+                    declLabels.data(),
+                    declObjs.data(),
+                    nullptr,
+                    0,
+                    48000,
+                    samples,
+                    channels,
+                    uint32_t(declObjs.size()),
+                    0,
+                    0};
+
+  auto noFuture = [](size_t, NspFrame &) { return false; };
+  auto makeResolve = [](SpatialMixer &mix, Buffers &buffers) {
+    return [&](uint8_t lbl, uint32_t id) -> SpatialMixer::Slot * {
+      auto *s = mix.slot(key(lbl, id), lbl == 24, lbl);
+      if (s && !s->buffer) {
+        s->buffer = buffers.data.data() + size_t(s - mix.slots.data()) * 4096;
+        memset(s->buffer, 0, samples * 4);
+      }
+      return s;
+    };
+  };
+
+  Buffers buffers;
+
+  // Case 1: Startup (frame 0) with Unknown labels and empty lookahead returns
+  // NeedMoreData without mutating mixer state, then Ready once 1 declaring OAMD
+  // frame is queued (rendering 480 nonzero samples = 12ch * 40 samples).
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    auto resolve = makeResolve(*mix, buffers);
+    uint64_t before = allocations.load();
+    mix->beginCycle();
+    assert(mix->prepare(unknownStartup, 0, noFuture, resolve, fixed) ==
+           SpatialMixer::PrepareResult::NeedMoreData);
+    assert(mix->channels == 0 && !mix->routesValid &&
+           mix->activeSlotCount() == 0);
+
+    // Second NEW_SEGMENT arriving before any declaration returns
+    // InvalidMediaType.
+    auto secondSegFuture = [&](size_t i, NspFrame &out) {
+      if (i == 0) {
+        out = unknownNewSeg;
+        return true;
+      }
+      return false;
+    };
+    assert(mix->prepare(unknownStartup, 0, secondSegFuture, resolve, fixed) ==
+           SpatialMixer::PrepareResult::InvalidMediaType);
+    assert(mix->channels == 0 && !mix->routesValid);
+
+    // Once the declaring OAMD frame is queued, prepare returns Ready and
+    // render produces 480 nonzero samples.
+    auto oamdFuture = [&](size_t i, NspFrame &out) {
+      if (i == 0) {
+        out = oamdDecl;
+        return true;
+      }
+      return false;
+    };
+    assert(mix->prepare(unknownStartup, 0, oamdFuture, resolve, fixed) ==
+           SpatialMixer::PrepareResult::Ready);
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    assert(mix->render(unknownStartup, 0, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+    assert(nonzero == uint64_t(channels) * samples);
+    assert(allocations.load() == before);
+  }
+
+  // Case 2: Mid-stream substream change (frame 24) with NEW_SEGMENT + Unknown
+  // labels returns NeedMoreData on empty lookahead, InvalidMediaType if a
+  // second NEW_SEGMENT arrives before declaration, and Ready once the declaring
+  // OAMD frame is queued.
+  {
+    auto mix = std::make_unique<SpatialMixer>();
+    auto resolve = makeResolve(*mix, buffers);
+    uint64_t before = allocations.load();
+    mix->beginCycle();
+    assert(mix->prepare(oamdDecl, 0, noFuture, resolve, fixed) ==
+           SpatialMixer::PrepareResult::Ready);
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    assert(mix->render(oamdDecl, 0, ev, 0, samples, 0, nonzero));
+    mix->finishCycle();
+
+    const uint64_t frame24Start = uint64_t(24) * samples;
+    mix->beginCycle();
+    for (uint32_t i = 0; i < mix->slotCount; i++)
+      if (mix->slots[i].inUse) {
+        mix->slots[i].buffer = buffers.data.data() + size_t(i) * 4096;
+        memset(mix->slots[i].buffer, 0, samples * 4);
+      }
+    assert(mix->prepare(unknownNewSeg, frame24Start, noFuture, resolve,
+                        fixed) == SpatialMixer::PrepareResult::NeedMoreData);
+
+    auto secondSegFuture = [&](size_t i, NspFrame &out) {
+      if (i == 0) {
+        out = unknownNewSeg;
+        return true;
+      }
+      return false;
+    };
+    assert(mix->prepare(unknownNewSeg, frame24Start, secondSegFuture, resolve,
+                        fixed) ==
+           SpatialMixer::PrepareResult::InvalidMediaType);
+
+    auto oamdFuture = [&](size_t i, NspFrame &out) {
+      if (i == 0) {
+        out = oamdDecl;
+        return true;
+      }
+      return false;
+    };
+    assert(mix->prepare(unknownNewSeg, frame24Start, oamdFuture, resolve,
+                        fixed) == SpatialMixer::PrepareResult::Ready);
+    ev = 0;
+    nonzero = 0;
+    assert(mix->render(unknownNewSeg, frame24Start, ev, 0, samples, 0,
+                       nonzero));
+    mix->finishCycle();
+    assert(nonzero == uint64_t(channels) * samples);
+    assert(allocations.load() == before);
+  }
+
+  puts("{\"case\":\"deferred-oamd-prepare\",\"kernelHeapAllocations\":0,"
        "\"passed\":true}");
 }
 static void runAllTests() {
@@ -2744,6 +2911,7 @@ static void runAllTests() {
   drcGainRampingTest();
   deviceRecoveryResetTest();
   droppedFrameStateContinuityTest();
+  deferredOamdPrepareTest();
   drcConfigResolutionTest();
   for (uint32_t channels : {16u, 32u, 128u})
     for (uint32_t period : {32u, 480u, 4096u}) {
