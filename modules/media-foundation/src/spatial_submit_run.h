@@ -419,7 +419,8 @@ inline void SpatialSubmitter::run() {
         auto &f = active.view;
         if (active.start + f.samples <= UINT64(sample)) {
           if (!mix.skipFrame(f, active.start, active.event, &active.loudness,
-                             activeRendered)) {
+                             activeRendered, active.drcEvents,
+                             active.drcEventCount)) {
             hr = MF_E_INVALID_STREAM_DATA;
             break;
           }
@@ -475,8 +476,8 @@ inline void SpatialSubmitter::run() {
         UINT32 offset = UINT32(UINT64(sample) - active.start),
                count = std::min(targetCount - rendered, f.samples - offset);
         if (!mix.render(f, active.start, active.event, offset, count,
-                        outputBase + rendered, blockNonzero,
-                        &active.loudness)) {
+                        outputBase + rendered, blockNonzero, &active.loudness,
+                        active.drcEvents, active.drcEventCount)) {
           hr = MF_E_INVALID_STREAM_DATA;
           break;
         }

@@ -1,5 +1,5 @@
 use abi_stable::std_types::RVec;
-use bridge_api::{RChannelLabel, RDecodedFrame, RMetadataFrame};
+use bridge_api::{RChannelLabel, RDecodedFrame, RDrcEvent, RMetadataFrame};
 use eac3::{
     AccessUnitInfo, AccessUnitParseError, BedChannel, CorePcmFrame, FrameType, OamdPayload,
     ObjectPcmPushResult, ParsedEmdfPayloadData, inspect_access_unit,
@@ -900,6 +900,8 @@ fn build_silence_frame(
         metadata: RVec::new(),
         drc_gain: 1.0,
         drc_ramp_duration: 0,
+        drc_events: RVec::new(),
+        drc_hold: false,
         dialogue_level: bridge.current_dialogue_level.into(),
         is_new_segment: false,
     }
@@ -969,7 +971,8 @@ fn build_eac3_frame_from_object(
             .note_built_frame(metadata.len(), metadata_events);
     }
 
-    let (drc_gain, drc_ramp_duration) = eac3_drc_params(bridge, drc_info, sample_count as u32);
+    let (drc_gain, drc_ramp_duration, drc_events) =
+        eac3_drc_events(bridge, drc_info, sample_count as u32);
 
     RDecodedFrame {
         sampling_frequency,
@@ -980,6 +983,8 @@ fn build_eac3_frame_from_object(
         metadata,
         drc_gain,
         drc_ramp_duration,
+        drc_events,
+        drc_hold: false,
         dialogue_level: bridge.current_dialogue_level.into(),
         is_new_segment: false,
     }
@@ -1151,7 +1156,8 @@ pub(crate) fn build_eac3_frame_from_core(
         }
     }
 
-    let (drc_gain, drc_ramp_duration) = eac3_drc_params(bridge, info, sample_count as u32);
+    let (drc_gain, drc_ramp_duration, drc_events) =
+        eac3_drc_events(bridge, info, sample_count as u32);
 
     RDecodedFrame {
         sampling_frequency,
@@ -1162,6 +1168,8 @@ pub(crate) fn build_eac3_frame_from_core(
         metadata,
         drc_gain,
         drc_ramp_duration,
+        drc_events,
+        drc_hold: false,
         dialogue_level: bridge.current_dialogue_level.into(),
         is_new_segment: false,
     }
@@ -1208,9 +1216,9 @@ fn build_eac3_channel_bed_frame(
         channel_labels.push(RChannelLabel::LFE);
     }
 
-    let (drc_gain, drc_ramp_duration) = info
-        .map(|info| eac3_drc_params(bridge, info, sample_count as u32))
-        .unwrap_or((1.0, 0));
+    let (drc_gain, drc_ramp_duration, drc_events) = info
+        .map(|info| eac3_drc_events(bridge, info, sample_count as u32))
+        .unwrap_or_else(|| (1.0, 0, RVec::new()));
 
     RDecodedFrame {
         sampling_frequency: core.sample_rate,
@@ -1221,6 +1229,8 @@ fn build_eac3_channel_bed_frame(
         metadata: RVec::new(),
         drc_gain,
         drc_ramp_duration,
+        drc_events,
+        drc_hold: false,
         dialogue_level: bridge.current_dialogue_level.into(),
         is_new_segment: false,
     }
@@ -1230,37 +1240,80 @@ fn update_eac3_dialogue_level(bridge: &mut DolbyPipeline, info: &AccessUnitInfo)
     bridge.current_dialogue_level = Some(info.dialogue_normalization[0]);
 }
 
-fn eac3_drc_params(bridge: &DolbyPipeline, info: &AccessUnitInfo, sample_count: u32) -> (f32, u32) {
-    match bridge.drc_mode {
-        crate::dolby::DrcMode::Off => (1.0, 0),
-        crate::dolby::DrcMode::Standard => {
-            let gain = info
-                .block_drc
-                .iter()
-                .rev()
-                .find_map(|block| {
-                    block.dynamic_range_exists[0]
-                        .then(|| decode_ac3_dynamic_range_word(block.dynamic_range_word[0]))
-                })
-                .unwrap_or(1.0);
-            let ramp = if gain != 1.0 { sample_count } else { 0 };
-            (gain, ramp)
+fn emit_eac3_standard_block_drc(
+    info: &AccessUnitInfo,
+    sample_count: u32,
+) -> (f32, u32, RVec<RDrcEvent>) {
+    let mut events = RVec::new();
+    let num_blocks = info.block_drc.len() as u32;
+    if num_blocks == 0 {
+        events.push(RDrcEvent {
+            sample_offset: 0,
+            gain: 1.0,
+            ramp_duration: sample_count,
+        });
+        return (1.0, sample_count, events);
+    }
+    let block_len = if sample_count > 0 {
+        (sample_count / num_blocks).max(1)
+    } else {
+        0
+    };
+    for (idx, block) in info.block_drc.iter().enumerate() {
+        let offset = (idx as u32) * block_len;
+        if block.dynamic_range_exists[0] {
+            let gain = decode_ac3_dynamic_range_word(block.dynamic_range_word[0]);
+            events.push(RDrcEvent {
+                sample_offset: offset,
+                gain,
+                ramp_duration: block_len,
+            });
+        } else if idx == 0 {
+            // ETSI TS 102 366: absent dynrng in block 0 resets dynamic range gain
+            // to unity (1.0); ramp across the block length so releases are smooth.
+            events.push(RDrcEvent {
+                sample_offset: 0,
+                gain: 1.0,
+                ramp_duration: block_len,
+            });
         }
+    }
+    let (gain, ramp) = events
+        .last()
+        .map(|e| (e.gain, e.ramp_duration))
+        .unwrap_or((1.0, block_len));
+    (gain, ramp, events)
+}
+
+fn eac3_drc_events(
+    bridge: &DolbyPipeline,
+    info: &AccessUnitInfo,
+    sample_count: u32,
+) -> (f32, u32, RVec<RDrcEvent>) {
+    match bridge.drc_mode {
+        crate::dolby::DrcMode::Off => (1.0, 0, RVec::new()),
+        crate::dolby::DrcMode::Standard => emit_eac3_standard_block_drc(info, sample_count),
         crate::dolby::DrcMode::Heavy => {
-            let gain = if info.heavy_compression_exists[0] {
-                decode_ac3_heavy_range_word(info.heavy_compression_word[0])
+            if info.heavy_compression_exists[0] {
+                let gain = decode_ac3_heavy_range_word(info.heavy_compression_word[0]);
+                let mut events = RVec::new();
+                events.push(RDrcEvent {
+                    sample_offset: 0,
+                    gain,
+                    ramp_duration: sample_count,
+                });
+                (gain, sample_count, events)
+            } else if info.block_drc.iter().any(|b| b.dynamic_range_exists[0]) {
+                emit_eac3_standard_block_drc(info, sample_count)
             } else {
-                info.block_drc
-                    .iter()
-                    .rev()
-                    .find_map(|block| {
-                        block.dynamic_range_exists[0]
-                            .then(|| decode_ac3_dynamic_range_word(block.dynamic_range_word[0]))
-                    })
-                    .unwrap_or(1.0)
-            };
-            let ramp = if gain != 1.0 { sample_count } else { 0 };
-            (gain, ramp)
+                let mut events = RVec::new();
+                events.push(RDrcEvent {
+                    sample_offset: 0,
+                    gain: 1.0,
+                    ramp_duration: sample_count,
+                });
+                (1.0, sample_count, events)
+            }
         }
     }
 }
@@ -1805,29 +1858,81 @@ mod tests {
     }
 
     #[test]
-    fn standard_drc_uses_last_block_dynamic_range_word() {
+    fn standard_drc_emits_all_six_block_events_without_dropping_blocks() {
         let mut bridge = TestBridge::new(false);
         bridge.dolby.drc_mode = crate::dolby::DrcMode::Standard;
+        let words = [0x80u8, 0xA0, 0xC0, 0xE0, 0x20, 0x00];
         let mut info = minimal_access_unit_info();
-        info.block_drc = vec![
-            BlockDrcInfo {
+        info.block_drc = words
+            .iter()
+            .map(|&w| BlockDrcInfo {
                 dynamic_range_exists: [true, false],
-                dynamic_range_word: [0x00, 0x00],
-            },
-            BlockDrcInfo {
-                dynamic_range_exists: [true, false],
-                dynamic_range_word: [0x20, 0x00],
-            },
-        ];
+                dynamic_range_word: [w, 0x00],
+            })
+            .collect();
 
-        let (gain, ramp) = eac3_drc_params(&bridge.dolby, &info, 1536);
+        let (gain, ramp, events) = eac3_drc_events(&bridge.dolby, &info, 1536);
 
-        assert!((gain - decode_ac3_dynamic_range_word(0x20)).abs() < 1e-6);
-        assert_eq!(ramp, 1536);
+        assert_eq!(events.len(), 6);
+        for (idx, &word) in words.iter().enumerate() {
+            assert_eq!(events[idx].sample_offset, (idx as u32) * 256);
+            assert!(
+                (events[idx].gain - decode_ac3_dynamic_range_word(word)).abs() < 1e-6,
+                "block {idx} gain mismatch"
+            );
+            assert_eq!(events[idx].ramp_duration, 256);
+        }
+        // Summary reflects last block, including non-zero release ramp on unity (0x00).
+        assert!((gain - 1.0).abs() < 1e-6);
+        assert_eq!(ramp, 256);
     }
 
     #[test]
-    fn heavy_drc_prefers_heavy_word_and_falls_back_to_standard_word() {
+    fn standard_and_heavy_drc_assign_nonzero_release_ramp_on_unity_return() {
+        let mut bridge = TestBridge::new(false);
+
+        // Standard mode: absent dynrng in block 0 resets to unity with block-length ramp.
+        bridge.dolby.drc_mode = crate::dolby::DrcMode::Standard;
+        let mut standard_unity = minimal_access_unit_info();
+        standard_unity.block_drc = vec![
+            BlockDrcInfo {
+                dynamic_range_exists: [false, false],
+                dynamic_range_word: [0x00, 0x00],
+            };
+            6
+        ];
+        let (std_gain, std_ramp, std_events) =
+            eac3_drc_events(&bridge.dolby, &standard_unity, 1536);
+        assert!((std_gain - 1.0).abs() < 1e-6);
+        assert_eq!(std_ramp, 256);
+        assert_eq!(std_events.len(), 1);
+        assert_eq!(std_events[0].sample_offset, 0);
+        assert!((std_events[0].gain - 1.0).abs() < 1e-6);
+        assert_eq!(std_events[0].ramp_duration, 256);
+
+        // Heavy mode: explicit unity word (0x00) or absent heavy/block words ramp over frame length.
+        bridge.dolby.drc_mode = crate::dolby::DrcMode::Heavy;
+        let mut heavy_unity = minimal_access_unit_info();
+        heavy_unity.heavy_compression_exists = [true, false];
+        heavy_unity.heavy_compression_word = [0x00, 0x00];
+        let (heavy_gain, heavy_ramp, heavy_events) =
+            eac3_drc_events(&bridge.dolby, &heavy_unity, 1536);
+        assert!((heavy_gain - 1.0).abs() < 1e-6);
+        assert_eq!(heavy_ramp, 1536);
+        assert_eq!(heavy_events.len(), 1);
+        assert_eq!(heavy_events[0].ramp_duration, 1536);
+
+        let absent_heavy = minimal_access_unit_info();
+        let (absent_gain, absent_ramp, absent_events) =
+            eac3_drc_events(&bridge.dolby, &absent_heavy, 1536);
+        assert!((absent_gain - 1.0).abs() < 1e-6);
+        assert_eq!(absent_ramp, 1536);
+        assert_eq!(absent_events.len(), 1);
+        assert_eq!(absent_events[0].ramp_duration, 1536);
+    }
+
+    #[test]
+    fn heavy_drc_prefers_heavy_word_and_falls_back_to_per_block_standard_words() {
         let mut bridge = TestBridge::new(false);
         bridge.dolby.drc_mode = crate::dolby::DrcMode::Heavy;
 
@@ -1838,16 +1943,32 @@ mod tests {
             dynamic_range_exists: [true, false],
             dynamic_range_word: [0x40, 0x00],
         }];
-        let (heavy_gain, _) = eac3_drc_params(&bridge.dolby, &heavy_info, 1536);
+        let (heavy_gain, heavy_ramp, heavy_events) =
+            eac3_drc_events(&bridge.dolby, &heavy_info, 1536);
         assert!((heavy_gain - decode_ac3_heavy_range_word(0x20)).abs() < 1e-6);
+        assert_eq!(heavy_ramp, 1536);
+        assert_eq!(heavy_events.len(), 1);
 
         let mut fallback_info = minimal_access_unit_info();
-        fallback_info.block_drc = vec![BlockDrcInfo {
-            dynamic_range_exists: [true, false],
-            dynamic_range_word: [0x40, 0x00],
-        }];
-        let (fallback_gain, _) = eac3_drc_params(&bridge.dolby, &fallback_info, 1536);
+        fallback_info.block_drc = vec![
+            BlockDrcInfo {
+                dynamic_range_exists: [true, false],
+                dynamic_range_word: [0x20, 0x00],
+            },
+            BlockDrcInfo {
+                dynamic_range_exists: [true, false],
+                dynamic_range_word: [0x40, 0x00],
+            },
+        ];
+        let (fallback_gain, fallback_ramp, fallback_events) =
+            eac3_drc_events(&bridge.dolby, &fallback_info, 1536);
+        assert_eq!(fallback_events.len(), 2);
+        assert_eq!(fallback_events[0].sample_offset, 0);
+        assert!((fallback_events[0].gain - decode_ac3_dynamic_range_word(0x20)).abs() < 1e-6);
+        assert_eq!(fallback_events[1].sample_offset, 768);
+        assert!((fallback_events[1].gain - decode_ac3_dynamic_range_word(0x40)).abs() < 1e-6);
         assert!((fallback_gain - decode_ac3_dynamic_range_word(0x40)).abs() < 1e-6);
+        assert_eq!(fallback_ramp, 768);
     }
 
     fn info_with_drc_and_dialnorm(
@@ -2120,10 +2241,24 @@ mod tests {
 
         let core_std = decode_ac3_dynamic_range_word(0xC0);
         let core_heavy = decode_ac3_heavy_range_word(0xD0);
+        let block_len = (samples / block_words.len()) as u32;
+        let expected_std_events: Vec<(u32, f32, u32)> = block_words
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, word)| {
+                word.map(|w| {
+                    (
+                        (idx as u32) * block_len,
+                        decode_ac3_dynamic_range_word(w),
+                        block_len,
+                    )
+                })
+            })
+            .collect();
 
         for (mode, expected_gain, expected_ramp) in [
             (DrcMode::Off, 1.0f32, 0u32),
-            (DrcMode::Standard, core_std, samples as u32),
+            (DrcMode::Standard, core_std, block_len),
             (DrcMode::Heavy, core_heavy, samples as u32),
         ] {
             let mut bridge = TestBridge::new(false);
@@ -2202,6 +2337,35 @@ mod tests {
                 frame.drc_gain
             );
             assert_eq!(frame.drc_ramp_duration, expected_ramp, "mode {mode:?}");
+            match mode {
+                DrcMode::Off => assert!(frame.drc_events.is_empty(), "mode {mode:?}"),
+                DrcMode::Standard => {
+                    assert_eq!(
+                        frame.drc_events.len(),
+                        expected_std_events.len(),
+                        "mode {mode:?}"
+                    );
+                    for (ev, &(exp_off, exp_gain, exp_dur)) in
+                        frame.drc_events.iter().zip(&expected_std_events)
+                    {
+                        assert_eq!(ev.sample_offset, exp_off, "mode {mode:?}");
+                        assert!((ev.gain - exp_gain).abs() < 1e-6, "mode {mode:?}");
+                        assert_eq!(ev.ramp_duration, exp_dur, "mode {mode:?}");
+                    }
+                }
+                DrcMode::Heavy => {
+                    assert_eq!(frame.drc_events.len(), 1, "mode {mode:?}");
+                    assert_eq!(frame.drc_events[0].sample_offset, 0, "mode {mode:?}");
+                    assert!(
+                        (frame.drc_events[0].gain - core_heavy).abs() < 1e-6,
+                        "mode {mode:?}"
+                    );
+                    assert_eq!(
+                        frame.drc_events[0].ramp_duration, samples as u32,
+                        "mode {mode:?}"
+                    );
+                }
+            }
             assert_eq!(
                 frame.dialogue_level,
                 ROption::RSome(-27),
@@ -2234,7 +2398,15 @@ mod tests {
         assert_eq!(out.frames.len(), 1);
         assert_eq!(out.frames[0].channel_count, 6);
         assert!((out.frames[0].drc_gain - core_std).abs() < 1e-6);
-        assert_eq!(out.frames[0].drc_ramp_duration, samples as u32);
+        assert_eq!(out.frames[0].drc_ramp_duration, block_len);
+        assert_eq!(out.frames[0].drc_events.len(), expected_std_events.len());
+        for (ev, &(exp_off, exp_gain, exp_dur)) in
+            out.frames[0].drc_events.iter().zip(&expected_std_events)
+        {
+            assert_eq!(ev.sample_offset, exp_off);
+            assert!((ev.gain - exp_gain).abs() < 1e-6);
+            assert_eq!(ev.ramp_duration, exp_dur);
+        }
         assert_eq!(out.frames[0].dialogue_level, ROption::RSome(-27));
     }
 

@@ -240,6 +240,133 @@
         "bypass": {
           "type": "boolean",
           "default": false
+        },
+        "eq": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "preampDb": {
+              "type": "number",
+              "minimum": -24,
+              "maximum": 24,
+              "default": 0
+            },
+            "globalBands": {
+              "type": "array",
+              "maxItems": 16,
+              "default": [],
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "enabled",
+                  "type",
+                  "frequencyHz",
+                  "gainDb",
+                  "q"
+                ],
+                "properties": {
+                  "enabled": {
+                    "type": "boolean",
+                    "default": true
+                  },
+                  "type": {
+                    "enum": [
+                      "PK",
+                      "LS",
+                      "HS",
+                      "LP",
+                      "HP",
+                      "NO",
+                      "AP"
+                    ],
+                    "default": "PK"
+                  },
+                  "frequencyHz": {
+                    "type": "number",
+                    "minimum": 10,
+                    "maximum": 23900
+                  },
+                  "gainDb": {
+                    "type": "number",
+                    "minimum": -24,
+                    "maximum": 24,
+                    "default": 0
+                  },
+                  "q": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 30,
+                    "default": 1.41
+                  }
+                }
+              }
+            },
+            "channelBands": {
+              "type": "object",
+              "additionalProperties": false,
+              "default": {},
+              "patternProperties": {
+                "^(L|R|C|LFE|Ls|Rs|Lrs|Rrs|Ltf|Rtf|Ltr|Rtr|Lw|Rw|Ltm|Rtm)$": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "enabled",
+                      "type",
+                      "frequencyHz",
+                      "gainDb",
+                      "q"
+                    ],
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean",
+                        "default": true
+                      },
+                      "type": {
+                        "enum": [
+                          "PK",
+                          "LS",
+                          "HS",
+                          "LP",
+                          "HP",
+                          "NO",
+                          "AP"
+                        ],
+                        "default": "PK"
+                      },
+                      "frequencyHz": {
+                        "type": "number",
+                        "minimum": 10,
+                        "maximum": 23900
+                      },
+                      "gainDb": {
+                        "type": "number",
+                        "minimum": -24,
+                        "maximum": 24,
+                        "default": 0
+                      },
+                      "q": {
+                        "type": "number",
+                        "minimum": 0.1,
+                        "maximum": 30,
+                        "default": 1.41
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },

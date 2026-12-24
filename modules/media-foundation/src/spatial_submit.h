@@ -23,6 +23,8 @@ struct SpatialSubmitter {
     NspOwnedFrame *owner = nullptr;
     NspFrame view{};
     NspFrameLoudness loudness{1.f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
+    const NspDrcEvent *drcEvents = nullptr;
+    UINT32 drcEventCount = 0;
     UINT64 start = 0, generation = 0;
     UINT32 event = 0;
   };
@@ -171,7 +173,16 @@ struct SpatialSubmitter {
     NspFrameLoudness loudness{1.f, 0, NSP_DIALOGUE_LEVEL_NONE, 0};
     if (decoder.frameLoudness)
       decoder.frameLoudness(owner, &loudness);
-    Held frame{owner, view, loudness, decoder.frameStart(owner),
+    const NspDrcEvent *drcEvents = nullptr;
+    uint32_t drcEventCount = 0;
+    if (decoder.frameDrcEvents)
+      decoder.frameDrcEvents(owner, &drcEvents, &drcEventCount);
+    Held frame{owner,
+               view,
+               loudness,
+               drcEvents,
+               drcEventCount,
+               decoder.frameStart(owner),
                generation.load(std::memory_order_acquire)};
     if (!queue.push(frame)) {
       queuedSamples.fetch_sub(view.samples, std::memory_order_relaxed);
