@@ -15,7 +15,7 @@ let gainUnit=readStoredUnit(GAIN_UNIT_STORAGE_KEY,['db','linear'],'db');
 let delayUnit=readStoredUnit(DELAY_UNIT_STORAGE_KEY,['ms','frames'],'ms');
 let gainUnitButtons=[],delayUnitButtons=[],unitFieldBindings=[];
 let masterLabelEl=null,trimHeaderEl=null,delayHeaderEl=null;
-let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null;
+let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null,hostConnected=false,tokenRefreshPromise=null;
 let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null;
 let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefreshing=false,lastStatus=null;
 const CUSTOM_ENDPOINT_VALUE='__custom__';
@@ -82,7 +82,8 @@ const errorGuidance={
  InvalidConfigPath:{field:null,key:'config.err.InvalidConfigPath'},
  InvalidPresetName:{field:null,key:'config.err.InvalidPresetName'},
  PresetNotFound:{field:null,key:'config.err.PresetNotFound'},
- PresetAlreadyExists:{field:null,key:'config.err.PresetAlreadyExists'}
+ PresetAlreadyExists:{field:null,key:'config.err.PresetAlreadyExists'},
+ WriteAuthorizationRequired:{field:null,key:'config.err.WriteAuthorizationRequired'}
 };
 function shortRev(rev){return rev?String(rev).slice(0,8):'';}
 function message(text,error=false){$('result').textContent=text;$('result').dataset.error=String(error);}
@@ -133,6 +134,68 @@ async function api(path,options={}){
   error.cause=cause;
   throw error;
  }
+}
+async function refreshWriteToken(){
+ if(tokenRefreshPromise)return tokenRefreshPromise;
+ tokenRefreshPromise=(async()=>{
+  const bootstrapData=await api('bootstrap');
+  if(bootstrapData&&typeof bootstrapData.token==='string'&&bootstrapData.token){
+   token=bootstrapData.token;
+  }
+  return token;
+ })();
+ try{
+  return await tokenRefreshPromise;
+ }finally{
+  tokenRefreshPromise=null;
+ }
+}
+async function ensureAuthorizedWrite(path,options={}){
+ const send=()=>{
+  const headers={'Content-Type':'application/json',...(options.headers??{}),'X-NSP-Token':token};
+  return api(path,{...options,headers});
+ };
+ try{
+  return await send();
+ }catch(error){
+  if(error?.status===403&&error?.code==='WriteAuthorizationRequired'){
+   try{
+    await refreshWriteToken();
+   }catch(refreshError){
+    throw refreshError?.offline?refreshError:error;
+   }
+   return await send();
+  }
+  throw error;
+ }
+}
+function syncHostConnectionUi(){
+ const ready=Boolean(loaded);
+ const tabs=$('configTabs')??document.querySelector?.('.config-tabs');
+ if(tabs)tabs.hidden=!ready;
+ const editor=$('configEditor')??document.querySelector?.('.config-editor');
+ if(editor?.dataset){
+  if(ready)delete editor.dataset.offline;
+  else editor.dataset.offline='true';
+ }
+ const editorHeader=$('editorHeader')??document.querySelector?.('.editor-header');
+ if(editorHeader)editorHeader.hidden=!ready;
+ if($('fileInfo'))$('fileInfo').hidden=!ready;
+ if($('revisionInfo'))$('revisionInfo').hidden=!ready;
+ const actions=$('configActions')??document.querySelector?.('#configForm .config-actions');
+ if(actions)actions.hidden=!ready;
+ const fullJson=$('fullJsonDetails');
+ if(fullJson){
+  fullJson.hidden=!ready;
+  if(!ready)fullJson.open=false;
+ }
+ const presetBar=$('presetBar');
+ if(presetBar&&!ready)presetBar.hidden=true;
+ if($('playbackTab'))$('playbackTab').disabled=!ready||loading;
+ if($('backendTab'))$('backendTab').disabled=!ready||loading;
+ if($('toJson'))$('toJson').disabled=!ready||!working;
+ if($('fromJson'))$('fromJson').disabled=!ready;
+ if($('rawConfig'))$('rawConfig').disabled=!ready;
 }
 function findInput(path){if(!path)return null;return Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===path)??null;}
 function clearFieldError(input){
@@ -309,6 +372,7 @@ function updateSyncStatus(){
  }
 }
 function updateActionButtons(){
+ syncHostConnectionUi();
  if($('save'))$('save').disabled=loading||presetBusy||writeBusy||!loaded;
  const saveApply=$('saveApply');
  if(saveApply){
@@ -351,7 +415,7 @@ function closeSavePresetInline(){
 function renderPresetBar(){
  const bar=$('presetBar');
  if(!bar)return;
- if(id!=='playback'){bar.hidden=true;return;}
+ if(!loaded||id!=='playback'){bar.hidden=true;return;}
  bar.hidden=false;
  const select=$('presetSelect');
  if(select){
@@ -450,7 +514,7 @@ async function loadPresets(preferredName=null){
  }
 }
 async function savePreset(name,configOverride=null,successKey='config.preset.saved',{overwrite=false,allowConfirmOverwrite=false}={}){
- if(loading||presetBusy||writeBusy)return false;
+ if(!loaded||loading||presetBusy||writeBusy)return false;
  const trimmed=String(name??'').trim();
  if(!trimmed){message(t('config.preset.nameRequired'),true);return false;}
  clearFieldErrors();
@@ -461,11 +525,11 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
   const config=configOverride??collect();
   let saved;
   try{
-   saved=await api(presetUrl(trimmed),{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({config,overwrite})});
+   saved=await ensureAuthorizedWrite(presetUrl(trimmed),{method:'PUT',body:JSON.stringify({config,overwrite})});
   }catch(error){
    if(!overwrite&&allowConfirmOverwrite&&error?.code==='PresetAlreadyExists'){
     if(!confirm(t('config.preset.confirmOverwrite')))throw error;
-    saved=await api(presetUrl(trimmed),{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({config,overwrite:true})});
+    saved=await ensureAuthorizedWrite(presetUrl(trimmed),{method:'PUT',body:JSON.stringify({config,overwrite:true})});
    }else{
     throw error;
    }
@@ -492,7 +556,7 @@ async function activatePreset(name){
  clearFieldErrors();
  presetBusy=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
  try{
-  const activated=await api(presetUrl(name)+'/activate',{method:'POST',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:startRevision})});
+  const activated=await ensureAuthorizedWrite(presetUrl(name)+'/activate',{method:'POST',body:JSON.stringify({revision:startRevision})});
   recordActivatedPreset(name);
   const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   const newerEdits=editGeneration!==startEditGen;
@@ -564,13 +628,13 @@ async function activatePreset(name){
  }finally{presetBusy=false;updateActionButtons();}
 }
 async function deleteSelectedPreset(){
- if(loading||presetBusy||writeBusy)return;
+ if(!loaded||loading||presetBusy||writeBusy)return;
  const sel=selectedPreset();
  if(!sel)return;
  if(!confirm(t('config.preset.confirmDelete')))return;
  presetBusy=true;renderPresetBar();
  try{
-  await api(presetUrl(sel.name),{method:'DELETE',headers:{'Content-Type':'application/json','X-NSP-Token':token}});
+  await ensureAuthorizedWrite(presetUrl(sel.name),{method:'DELETE'});
   if(activePresetName===sel.name)activePresetName=null;
   if(previousPresetName===sel.name)previousPresetName=null;
   if(selectedPresetName===sel.name)selectedPresetName='';
@@ -581,6 +645,7 @@ async function deleteSelectedPreset(){
  }finally{presetBusy=false;renderPresetBar();}
 }
 async function exportSelectedPreset(){
+ if(!loaded)return;
  try{
   const sel=selectedPreset();
   let payload;
@@ -608,7 +673,7 @@ async function exportSelectedPreset(){
  }
 }
 async function importPresetFile(file){
- if(!file||loading||presetBusy||writeBusy)return;
+ if(!file||!loaded||loading||presetBusy||writeBusy)return;
  try{
   const text=typeof file.text==='function'?await file.text():String(file.content??'');
   const parsed=JSON.parse(text);
@@ -1402,7 +1467,7 @@ async function applyLive(){
  try{
   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
   const config=collect();
-  const applied=await api('dsp/apply',{method:'POST',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});
+  const applied=await ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify({revision:loaded.revision,config})});
   const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   const newerEdits=editGeneration!==startEditGen;
   if(!currentRequest){
@@ -1469,6 +1534,7 @@ if($('presetSelect'))$('presetSelect').addEventListener('change',()=>{selectedPr
 if($('applyPreset'))$('applyPreset').onclick=()=>activatePreset(selectedPresetName);
 if($('abTogglePreset'))$('abTogglePreset').onclick=()=>{if(previousPresetName&&previousPresetName!==activePresetName)return activatePreset(previousPresetName);};
 if($('savePresetAs'))$('savePresetAs').onclick=()=>{
+ if(!loaded||!working)return;
  const inline=$('savePresetInline');
  if(!inline)return;
  inline.hidden=false;
@@ -1482,7 +1548,7 @@ if($('presetNameInput'))$('presetNameInput').addEventListener('keydown',event=>{
 if($('overwritePreset'))$('overwritePreset').onclick=()=>{if(selectedPresetName)return savePreset(selectedPresetName,null,'config.preset.overwritten',{overwrite:true});};
 if($('deletePreset'))$('deletePreset').onclick=deleteSelectedPreset;
 if($('exportPreset'))$('exportPreset').onclick=exportSelectedPreset;
-if($('importPreset'))$('importPreset').onclick=()=>{const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
+if($('importPreset'))$('importPreset').onclick=()=>{if(!loaded)return;const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
 if($('importPresetFile'))$('importPresetFile').addEventListener('change',event=>{const file=event?.target?.files?.[0]??$('importPresetFile')?.files?.[0];if(file)return importPresetFile(file);});
 $('configForm').addEventListener('submit',async event=>{
  event.preventDefault();if(loading||presetBusy||writeBusy||!loaded)return;
@@ -1494,7 +1560,7 @@ $('configForm').addEventListener('submit',async event=>{
  try{
   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
   const config=collect();
-  const saved=await api('config/'+targetId,{method:'PUT',headers:{'Content-Type':'application/json','X-NSP-Token':token},body:JSON.stringify({revision:loaded.revision,config})});
+  const saved=await ensureAuthorizedWrite('config/'+targetId,{method:'PUT',body:JSON.stringify({revision:loaded.revision,config})});
   const currentRequest=id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   if(!currentRequest)return;
   loaded=saved;
@@ -1509,10 +1575,10 @@ $('configForm').addEventListener('submit',async event=>{
   if(id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
  }finally{writeBusy=false;updateActionButtons();}
 });
-$('playbackTab').onclick=()=>load('playback');$('backendTab').onclick=()=>load('backend');$('reload').onclick=()=>!loaded?bootstrap():load();
-$('toJson').onclick=()=>{try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){message(error.message,true);}};
-$('rawConfig').addEventListener('input',()=>{rawDirty=true;markDirty();});
-$('fromJson').onclick=()=>{try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error(t('config.error.jsonMustBeObject'));working=prepare(value,id);render();rawDirty=false;markDirty();message(t('config.result.appliedFromJson'));}catch(error){message(error.message,true);}};
+$('playbackTab').onclick=()=>{if(!loaded)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded)return;return load('backend');};$('reload').onclick=()=>!loaded?bootstrap():load();
+$('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){message(error.message,true);}};
+$('rawConfig').addEventListener('input',()=>{if(!loaded)return;rawDirty=true;markDirty();});
+$('fromJson').onclick=()=>{if(!loaded)return;try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error(t('config.error.jsonMustBeObject'));working=prepare(value,id);render();rawDirty=false;markDirty();message(t('config.result.appliedFromJson'));}catch(error){message(error.message,true);}};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
 let pollStarted=false;
 function setHostOfflineStatus(){
@@ -1525,6 +1591,7 @@ function setHostOfflineStatus(){
  }
 }
 function renderOfflineRecovery(){
+ updateActionButtons();
  const fields=$('fields');
  if(!fields)return;
  const card=document.createElement('div');
@@ -1536,6 +1603,7 @@ function renderOfflineRecovery(){
  const retry=document.createElement('button');
  retry.type='button';
  retry.id='retryBootstrap';
+ retry.className='btn-primary';
  retry.textContent=t('config.offline.retryConnection');
  retry.onclick=async()=>{
   retry.disabled=true;
@@ -1572,6 +1640,12 @@ async function poll(){
  try{
   const prevRunning=sessionRunning,prevActiveRev=activeSessionRevision;
   const state=await api('status');
+  const recoveredFromOffline=!hostConnected;
+  hostConnected=true;
+  if(recoveredFromOffline){
+   try{await refreshWriteToken();}
+   catch(refreshError){if(refreshError?.offline)hostConnected=false;}
+  }
   lastStatus=state;
   const fsa=state.fsa;
   const code=formatSessionState(state.backend?.sessionState);
@@ -1592,7 +1666,7 @@ async function poll(){
   renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();
   if(id==='playback'&&(prevRunning!==sessionRunning||prevActiveRev!==activeSessionRevision))await loadPresets();
  }catch(error){
-  if(error?.offline){setHostOfflineStatus();}
+  if(error?.offline){hostConnected=false;setHostOfflineStatus();}
   else{$('runtime').textContent=t('config.error.statusFetchFailed',{error:error?.message||''});}
  }finally{
   pollInFlight=false;
@@ -1602,6 +1676,7 @@ async function poll(){
  }
 }
 async function bootstrap(){
+ syncHostConnectionUi();
  try{
   const bootstrapData=await api('bootstrap');
   token=bootstrapData.token;
@@ -1611,8 +1686,12 @@ async function bootstrap(){
   for(const driver of registeredDrivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}
   await fetchEndpoints();
   await load();
+  if(!loaded)throw Error(t('config.error.bootstrapOffline'));
+  hostConnected=true;
+  syncHostConnectionUi();
   if(!pollStarted)await poll();
  }catch(error){
+  hostConnected=false;
   setHostOfflineStatus();
   renderOfflineRecovery();
   message(t('config.error.bootstrapOffline'),true);

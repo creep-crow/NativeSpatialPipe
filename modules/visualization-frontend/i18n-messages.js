@@ -729,6 +729,7 @@ const en = Object.freeze({
   'config.err.InvalidPresetName': 'Invalid preset name. Use 1–64 characters without path separators, \'..\', control characters, or reserved Windows filenames.',
   'config.err.PresetNotFound': 'Preset file not found. Refresh the preset list and try again.',
   'config.err.PresetAlreadyExists': 'A preset with this name already exists. Choose a different name or use Overwrite.',
+  'config.err.WriteAuthorizationRequired': 'Session authorization expired after the local host restarted. Reload this page from the FSA Web address and try again.',
 
   // DSP preset switcher
   'config.preset.barAria': 'DSP preset switcher',
@@ -1498,6 +1499,7 @@ const zh = Object.freeze({
   'config.err.InvalidPresetName': '预设名称无效，请使用 1–64 个字符，且不得包含路径分隔符、..、控制字符或 Windows 保留文件名。',
   'config.err.PresetNotFound': '未找到指定的预设文件，请刷新预设列表后重试。',
   'config.err.PresetAlreadyExists': '同名预设已存在，请更换名称或使用覆盖保存。',
+  'config.err.WriteAuthorizationRequired': '本地服务重启后会话授权已过期。请通过 FSA 的 Web 地址重新打开此页后再试。',
 
   // DSP preset switcher
   'config.preset.barAria': 'DSP 预设切换',

@@ -169,6 +169,16 @@ assert.equal(t('config.runtime.hostOffline', {}, 'en'), 'Web API Host offline');
 assert.equal(t('config.runtime.hostOffline', {}, 'zh'), 'Web API Host 离线');
 assert.equal(t('config.offline.retryConnection', {}, 'en'), 'Retry connection');
 assert.equal(t('config.offline.retryConnection', {}, 'zh'), '重试连接');
+assert.ok(
+  t('config.err.WriteAuthorizationRequired', {}, 'en').includes('FSA')
+    && !t('config.err.WriteAuthorizationRequired', {}, 'en').includes('WriteAuthorizationRequired'),
+  'EN WriteAuthorizationRequired guidance must be plain-language and reference FSA',
+);
+assert.ok(
+  t('config.err.WriteAuthorizationRequired', {}, 'zh').includes('FSA')
+    && !t('config.err.WriteAuthorizationRequired', {}, 'zh').includes('WriteAuthorizationRequired'),
+  'ZH WriteAuthorizationRequired guidance must be plain-language and reference FSA',
+);
 
 // Calibration dB / ms unit controls and live readouts across EN and ZH
 assert.equal(t('config.field.masterDb', {}, 'en'), 'Master volume (dB, 0 = unity, -inf = mute)');

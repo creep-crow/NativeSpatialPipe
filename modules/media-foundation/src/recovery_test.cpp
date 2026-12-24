@@ -2007,6 +2007,347 @@ static void testDeviceRecoveryNewSegmentOpenerSkippedAndPartiallyRendered() {
        ",\"passed\":true}");
 }
 
+// --- Test 11: Deferred OAMD label wait, bounds, queue-full, flush, and
+// recovery ---
+static void testDeferredOamdLabelWaitAndBounds() {
+  constexpr UINT32 kAuSamples = 40;
+  constexpr UINT32 kPeriod = 480;
+  auto samplesTo100ns = [](UINT64 samples) -> LONGLONG {
+    return LONGLONG((samples * 10000000ULL + kRate - 1) / kRate);
+  };
+  auto makeStereoPcm = [](UINT32 n, int32_t ch0, int32_t ch1) {
+    std::vector<int32_t> pcm(size_t(n) * 2);
+    for (UINT32 i = 0; i < n; i++) {
+      pcm[size_t(i) * 2 + 0] = ch0;
+      pcm[size_t(i) * 2 + 1] = ch1;
+    }
+    return pcm;
+  };
+  auto pushFrame = [&](MockDecoderContext *decCtx, SpatialSubmitter &submit,
+                       UINT64 start, UINT32 samples,
+                       const std::vector<uint8_t> &labels,
+                       const std::vector<NspObject> &objs, UINT32 flags,
+                       int32_t ch0 = 2097152, int32_t ch1 = 4194304) {
+    auto f = std::make_unique<SyntheticFrameData>();
+    f->start = start;
+    f->pts = samplesTo100ns(start);
+    f->pcm = makeStereoPcm(samples, ch0, ch1);
+    f->labels = labels;
+    f->objects = objs;
+    f->view = {f->pcm.data(),
+               f->labels.data(),
+               f->objects.empty() ? nullptr : f->objects.data(),
+               nullptr,
+               f->pts,
+               kRate,
+               samples,
+               2u,
+               UINT32(f->objects.size()),
+               0u,
+               flags};
+    NspFrame view = f->view;
+    decCtx->frames.push_back(std::move(f));
+    return submit.enqueue(view);
+  };
+
+  // Part A: Startup unlabeled frame waits silently without exiting worker or
+  // dropping frame 0, then renders once declaring OAMD frame arrives.
+  {
+    Decoder decoder;
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(decoder, decCtx);
+
+    MockAudioHarness harness;
+    harness.periodFrames.store(kAuSamples);
+    harness.staticMask.store(AudioObjectType_FrontLeft |
+                             AudioObjectType_FrontRight);
+    auto submit = std::make_unique<SpatialSubmitter>(decoder);
+    submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+      *out = new MockDeviceEnumerator(&harness);
+      return S_OK;
+    };
+
+    auto *clock = new MockClock();
+    assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+
+    assert(pushFrame(decCtx, *submit, 0, kAuSamples, {255, 255}, {}, 0u) ==
+           S_OK);
+
+    // Run 3 cycles while waiting: worker stays alive, outputs silence, holds
+    // cursor at frame 0.
+    for (UINT32 c = 0; c < 3; c++) {
+      clock->time100ns.store(samplesTo100ns(UINT64(c) * kAuSamples));
+      harness.triggerCycle();
+      assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+      assert(submit->error.load() == S_OK);
+      assert(harness.nonzeroBuffersAtEnd.load() == 0);
+      assert(submit->nonzero.load() == 0);
+    }
+
+    // Queue declaring frame 1 ([FL, FR]); next cycle renders frame 0 cleanly.
+    assert(pushFrame(decCtx, *submit, kAuSamples, kAuSamples, {0, 1}, {},
+                     0u) == S_OK);
+    clock->time100ns.store(samplesTo100ns(3 * kAuSamples));
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    assert(harness.nonzeroBuffersAtEnd.load() > 0);
+
+    submit->stop();
+    assert(submit->error.load() == S_OK);
+    assert(submit->nonzero.load() == UINT64(kAuSamples) * 2);
+    assert(submit->lateFramesDropped.load() == 0);
+    clock->Release();
+    decoder.close();
+    assert(harness.liveObjects.load() == 0);
+  }
+
+  // Part B: Mid-stream substream change (NEW_SEGMENT + Unknown labels) waits
+  // silently, holds cursor at boundary, then renders updated layout once OAMD
+  // arrives.
+  {
+    Decoder decoder;
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(decoder, decCtx);
+
+    MockAudioHarness harness;
+    harness.periodFrames.store(kAuSamples);
+    harness.staticMask.store(AudioObjectType_FrontLeft |
+                             AudioObjectType_FrontRight);
+    auto submit = std::make_unique<SpatialSubmitter>(decoder);
+    submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+      *out = new MockDeviceEnumerator(&harness);
+      return S_OK;
+    };
+
+    auto *clock = new MockClock();
+    assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+
+    assert(pushFrame(decCtx, *submit, 0, kAuSamples, {0, 24}, {{10u, 1u}},
+                     0u) == S_OK);
+    clock->time100ns.store(0);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    assert(submit->error.load() == S_OK);
+    UINT64 nonzeroBuffersBefore = harness.nonzeroBuffersAtEnd.load();
+    assert(nonzeroBuffersBefore > 0);
+    auto waitNonzero = [&](UINT64 minVal) {
+      auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (submit->nonzero.load() < minVal) {
+        assert(std::chrono::steady_clock::now() < deadline);
+        Sleep(1);
+      }
+    };
+    waitNonzero(1);
+    UINT64 nonzeroBefore = submit->nonzero.load();
+
+    // Enqueue NEW_SEGMENT unlabeled frame 1 without declaring frame yet.
+    assert(pushFrame(decCtx, *submit, kAuSamples, kAuSamples, {255, 255}, {},
+                     NSP_FRAME_FLAG_NEW_SEGMENT) == S_OK);
+    for (UINT32 c = 0; c < 3; c++) {
+      clock->time100ns.store(samplesTo100ns(UINT64(c + 1) * kAuSamples));
+      harness.triggerCycle();
+      assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+      assert(submit->error.load() == S_OK);
+      assert(harness.nonzeroBuffersAtEnd.load() == nonzeroBuffersBefore);
+      assert(submit->nonzero.load() == nonzeroBefore);
+    }
+
+    // Enqueue declaring [FL, FR] frame 2 -> frame 1 renders with new layout.
+    assert(pushFrame(decCtx, *submit, kAuSamples * 2, kAuSamples, {0, 1}, {},
+                     0u) == S_OK);
+    clock->time100ns.store(samplesTo100ns(4 * kAuSamples));
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    assert(harness.nonzeroBuffersAtEnd.load() > nonzeroBuffersBefore);
+
+    submit->stop();
+    assert(submit->error.load() == S_OK);
+    assert(submit->nonzero.load() > nonzeroBefore);
+    assert(submit->lateFramesDropped.load() == 0);
+    clock->Release();
+    decoder.close();
+    assert(harness.liveObjects.load() == 0);
+  }
+
+  // Part C: Wait bound expiration sets error = MF_E_INVALIDMEDIATYPE and emits
+  // MEError via TransformBase::pumpLocked.
+  {
+    TransformBase mft;
+    mft.spatialEnabled = true;
+    mft.asynchronous = true;
+    mft.async = std::make_unique<AsyncMftState>();
+    assert(SUCCEEDED(mft.async->init([&] {
+      std::lock_guard guard(mft.mutex);
+      mft.pumpLocked();
+    })));
+    assert(SUCCEEDED(MFCreateMediaType(&mft.input)));
+    assert(SUCCEEDED(MFCreateMediaType(&mft.output)));
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(mft.decoder, decCtx);
+
+    MockAudioHarness harness;
+    harness.periodFrames.store(kPeriod);
+    harness.staticMask.store(AudioObjectType_FrontLeft |
+                             AudioObjectType_FrontRight);
+    mft.spatial = std::make_unique<SpatialSubmitter>(mft.decoder,
+                                                     mft.async->progress);
+    mft.spatial->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+      *out = new MockDeviceEnumerator(&harness);
+      return S_OK;
+    };
+
+    auto *clock = new MockClock();
+    assert(SUCCEEDED(mft.spatial->bind(clock, L"mock-endpoint", 0)));
+    assert(SUCCEEDED(mft.handleMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)));
+    assert(pushFrame(decCtx, *mft.spatial, 0, kAuSamples, {255, 255}, {},
+                     0u) == S_OK);
+
+    const UINT32 maxCycles =
+        UINT32((SpatialSubmitter::kLabelWaitMaxSamples + kPeriod - 1) /
+               kPeriod);
+    for (UINT32 c = 0; c < maxCycles; c++) {
+      clock->time100ns.store(samplesTo100ns(UINT64(c) * kPeriod));
+      harness.triggerCycle();
+      assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    }
+
+    auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (mft.spatial->error.load() == S_OK) {
+      assert(std::chrono::steady_clock::now() < deadline);
+      Sleep(1);
+    }
+    assert(mft.spatial->error.load() == MF_E_INVALIDMEDIATYPE);
+
+    // Verify TransformBase::pumpLocked emits MEError with
+    // MF_E_INVALIDMEDIATYPE.
+    bool sawError = false;
+    while (!sawError && std::chrono::steady_clock::now() < deadline) {
+      IMFMediaEvent *ev = nullptr;
+      if (SUCCEEDED(mft.async->events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev))) {
+        MediaEventType kind = MEUnknown;
+        HRESULT status = S_OK;
+        ev->GetType(&kind);
+        ev->GetStatus(&status);
+        ev->Release();
+        if (kind == MEError) {
+          assert(status == MF_E_INVALIDMEDIATYPE);
+          sawError = true;
+        }
+      } else {
+        Sleep(1);
+      }
+    }
+    assert(sawError);
+
+    assert(SUCCEEDED(mft.shutdownMft()));
+    clock->Release();
+    assert(harness.liveObjects.load() == 0);
+  }
+
+  // Part D: Queue full (maxSamples = 96000) without declaring frame fails
+  // immediately with MF_E_INVALIDMEDIATYPE.
+  {
+    Decoder decoder;
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(decoder, decCtx);
+
+    MockAudioHarness harness;
+    harness.periodFrames.store(kAuSamples);
+    harness.staticMask.store(AudioObjectType_FrontLeft |
+                             AudioObjectType_FrontRight);
+    auto submit = std::make_unique<SpatialSubmitter>(decoder);
+    submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+      *out = new MockDeviceEnumerator(&harness);
+      return S_OK;
+    };
+
+    auto *clock = new MockClock();
+    assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+
+    constexpr UINT32 kChunk = 1600; // 60 * 1600 = 96000 == maxSamples
+    for (UINT32 i = 0; i < SpatialSubmitter::maxSamples / kChunk; i++) {
+      assert(pushFrame(decCtx, *submit, UINT64(i) * kChunk, kChunk, {255, 255},
+                       {}, 0u) == S_OK);
+    }
+    assert(!submit->capacity(kChunk));
+
+    clock->time100ns.store(0);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (submit->error.load() == S_OK) {
+      assert(std::chrono::steady_clock::now() < deadline);
+      Sleep(1);
+    }
+    assert(submit->error.load() == MF_E_INVALIDMEDIATYPE);
+
+    submit->stop();
+    clock->Release();
+    decoder.close();
+    assert(harness.liveObjects.load() == 0);
+  }
+
+  // Part E: flush() while waiting on NeedMoreData clears pending wait state
+  // cleanly without leaking Held frames or corrupting SpatialMixer routes.
+  {
+    Decoder decoder;
+    auto *decCtx = new MockDecoderContext();
+    wireMockDecoder(decoder, decCtx);
+
+    MockAudioHarness harness;
+    harness.periodFrames.store(kAuSamples);
+    harness.staticMask.store(AudioObjectType_FrontLeft |
+                             AudioObjectType_FrontRight);
+    auto submit = std::make_unique<SpatialSubmitter>(decoder);
+    submit->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+      *out = new MockDeviceEnumerator(&harness);
+      return S_OK;
+    };
+
+    auto *clock = new MockClock();
+    assert(SUCCEEDED(submit->bind(clock, L"mock-endpoint", 0)));
+
+    assert(pushFrame(decCtx, *submit, 0, kAuSamples, {255, 255}, {}, 0u) ==
+           S_OK);
+    assert(pushFrame(decCtx, *submit, kAuSamples, kAuSamples, {255, 255}, {},
+                     0u) == S_OK);
+    clock->time100ns.store(0);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    assert(submit->error.load() == S_OK);
+
+    submit->flush();
+    auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (submit->credits.load(std::memory_order_seq_cst) !=
+           SpatialSubmitter::maxFrames) {
+      assert(std::chrono::steady_clock::now() < deadline);
+      Sleep(1);
+    }
+    assert(submit->queuedSamples.load(std::memory_order_seq_cst) == 0);
+    assert(submit->error.load() == S_OK);
+
+    // Enqueue a valid post-flush frame and verify clean rendering.
+    assert(pushFrame(decCtx, *submit, 0, kAuSamples, {0, 1}, {}, 0u) == S_OK);
+    clock->time100ns.store(0);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+    assert(harness.nonzeroBuffersAtEnd.load() > 0);
+
+    submit->stop();
+    assert(submit->error.load() == S_OK);
+    assert(submit->nonzero.load() == UINT64(kAuSamples) * 2);
+    clock->Release();
+    decoder.close();
+    assert(harness.liveObjects.load() == 0);
+  }
+
+  puts("{\"test\":\"deferredOamdLabelWaitAndBounds\",\"passed\":true}");
+}
+
 } // namespace
 
 int main() {
@@ -2023,6 +2364,7 @@ int main() {
   testDeviceRecoveryTrueHdUnknownLabelAndChangedMask();
   testDeviceRecoveryClockJumpDroppedFrameDrcAndLayout();
   testDeviceRecoveryNewSegmentOpenerSkippedAndPartiallyRendered();
+  testDeferredOamdLabelWaitAndBounds();
   MFShutdown();
   CoUninitialize();
   puts("{\"allRecoveryTestsPassed\":true}");

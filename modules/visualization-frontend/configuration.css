@@ -49,8 +49,8 @@
 .config-actions-buttons{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .configuration button{cursor:pointer;border-radius:6px;padding:9px 16px;font-size:13px;font-weight:500;border:1px solid var(--border-control);background:#1b2023;color:#dfe3e7;transition:background .15s,border-color .15s,opacity .15s}
 .configuration button:hover:not(:disabled){background:#262b2e}
-#saveApply.btn-primary,#applyPreset.btn-primary,#confirmSavePreset.btn-primary{border-color:#4fd1a5;background:#4fd1a5;color:#003828;font-weight:600}
-#saveApply.btn-primary:hover:not(:disabled),#applyPreset.btn-primary:hover:not(:disabled),#confirmSavePreset.btn-primary:hover:not(:disabled){background:#6feec0}
+#saveApply.btn-primary,#applyPreset.btn-primary,#confirmSavePreset.btn-primary,#retryBootstrap.btn-primary{border-color:#4fd1a5;background:#4fd1a5;color:#003828;font-weight:600}
+#saveApply.btn-primary:hover:not(:disabled),#applyPreset.btn-primary:hover:not(:disabled),#confirmSavePreset.btn-primary:hover:not(:disabled),#retryBootstrap.btn-primary:hover:not(:disabled){background:#6feec0}
 #applyPreset.btn-primary[data-restart-required=true]{border-color:#f6c96b;background:#f6c96b;color:#281900}
 #applyPreset.btn-primary[data-restart-required=true]:hover:not(:disabled){background:#ffd98a}
 .preset-bar{margin:14px 0 4px;padding:12px 14px;border:1px solid #3d4a43;border-radius:8px;background:#0f1417;display:flex;flex-direction:column;gap:10px}
@@ -142,11 +142,12 @@
 #result{font-size:13px;margin:12px 0 0}
 #result[data-error=true]{color:#ffb4ab}
 #result[data-error=false]{color:#6feec0}
-.config-offline{padding:18px 20px;border:1px solid #5a4b32;border-radius:8px;background:#12181c;display:flex;flex-direction:column;align-items:flex-start;gap:10px}
-.config-offline h3{margin:0;font-size:14px;font-weight:600;color:#dfe3e7}
+.config-editor[data-offline=true]{border:0;background:transparent;padding:0;margin:18px 0}
+.config-editor[data-offline=true] #fields{margin-top:0;padding-top:0;border-top:0}
+.config-offline{padding:20px 22px;border:1px solid #5a4b32;border-radius:10px;background:#171c1f;display:flex;flex-direction:column;align-items:flex-start;gap:12px}
+.config-offline h3{margin:0;font-size:16px;font-weight:600;color:#dfe3e7}
 .config-offline p{margin:0;font-size:13px;line-height:1.55;color:#bccac1}
-.config-offline button{margin-top:4px;border-color:#4fd1a5;background:#1b3831;color:#baf1e2}
-.config-offline button:hover:not(:disabled){background:#244a41;color:#ffffff}
+.config-offline button{margin-top:4px}
 .configuration :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .route-preview{white-space:pre-line;line-height:1.8!important;background:#0f1417;border-left:3px solid #4fd1a5;border-radius:6px;padding:12px 14px;overflow-wrap:anywhere;color:#d6eeea!important;font:12px/1.7 Consolas,'JetBrains Mono',monospace}
 .configuration .config-channels select{min-width:100px}

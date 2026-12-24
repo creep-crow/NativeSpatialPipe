@@ -1,6 +1,6 @@
 param(
  [Parameter(Mandatory=$true)][string]$Python,
- [ValidateSet('All','Core','Wasapi','SincResampler','NativeCapture','Asio','SpatialRenderer','FreeSurround','LsacAdapter','PackageRelease')]
+ [ValidateSet('All','Core','Wasapi','SincResampler','NativeCapture','Asio','SpatialRenderer','FreeSurround','LsacAdapter','MediaFoundationDecoder','PackageRelease')]
  [string[]]$Suite = @('All')
 )
 $ErrorActionPreference='Stop'
@@ -16,7 +16,7 @@ function Test-ShouldRun([string]$Name) {
 
 Start-Transcript build/ci-logs/contracts.txt
 try {
- $needsCargo = (Test-ShouldRun 'Core') -or (Test-ShouldRun 'LsacAdapter')
+ $needsCargo = (Test-ShouldRun 'Core') -or (Test-ShouldRun 'LsacAdapter') -or (Test-ShouldRun 'MediaFoundationDecoder')
  $needsLlvm = $needsCargo -or (Test-ShouldRun 'Wasapi') -or (Test-ShouldRun 'SincResampler') -or (Test-ShouldRun 'NativeCapture') -or (Test-ShouldRun 'Asio') -or (Test-ShouldRun 'SpatialRenderer') -or (Test-ShouldRun 'FreeSurround')
 
  if (Test-ShouldRun 'Core') {
@@ -112,6 +112,29 @@ try {
   )
   & $cargoBin @lsacTestArgs
   if($LASTEXITCODE){throw 'Offline suite failed: LsacAdapter (modules/lsac-adapter/Cargo.toml)'}
+ }
+
+ if (Test-ShouldRun 'MediaFoundationDecoder') {
+  Write-Output 'Running offline suite: MediaFoundationDecoder'
+  $savedOmniphonyCommit = [Environment]::GetEnvironmentVariable('HARLETTY_BUILD_OMNIPHONY_COMMIT', 'Process')
+  [Environment]::SetEnvironmentVariable('HARLETTY_BUILD_OMNIPHONY_COMMIT', 'nsp-vendored-bridge-api-0.6.0', 'Process')
+  try {
+   $mfDecoderTargetDir = Join-Path $root 'build/ci-test/media-foundation-decoder'
+   $mfDecoderTestArgs = @(
+    '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
+    '--lib', '--locked', '--offline',
+    '--target', 'x86_64-pc-windows-gnullvm',
+    '--manifest-path', 'modules/media-foundation/decoder/Cargo.toml',
+    '--target-dir', $mfDecoderTargetDir
+   )
+   & $cargoBin @mfDecoderTestArgs
+   if($LASTEXITCODE){throw 'Offline suite failed: MediaFoundationDecoder (nsp-mf-decoder)'}
+   $dolbyBridgeTestArgs = $mfDecoderTestArgs + @('-p', 'bridge-family-dolby')
+   & $cargoBin @dolbyBridgeTestArgs
+   if($LASTEXITCODE){throw 'Offline suite failed: MediaFoundationDecoder (bridge-family-dolby)'}
+  } finally {
+   [Environment]::SetEnvironmentVariable('HARLETTY_BUILD_OMNIPHONY_COMMIT', $savedOmniphonyCommit, 'Process')
+  }
  }
 
  if (Test-ShouldRun 'Wasapi') {
