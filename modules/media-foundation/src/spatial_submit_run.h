@@ -15,10 +15,10 @@ inline void SpatialSubmitter::run() {
   HANDLE audioEvent = nullptr, mmcss = nullptr;
   UINT32 mask = 0, maxDynamic = 0;
   bool streamRunning = false, haveOrigin = false, haveCursor = false,
-       activeRendered = false;
+       activeRendered = false, awaitingLabels = false;
   LONGLONG origin = 0;
   INT64 cursor = 0;
-  UINT64 epoch = 0, underrunHeld = 0;
+  UINT64 epoch = 0, underrunHeld = 0, labelWaitSamples = 0;
   WAVEFORMATEX format{WAVE_FORMAT_IEEE_FLOAT, 1, 48000, 192000, 4, 32, 0};
   auto &mix = *mixer;
   auto releaseSlots = [&] {
@@ -93,6 +93,8 @@ inline void SpatialSubmitter::run() {
     mix.resetForDeviceRecovery();
     haveCursor = false;
     underrunHeld = 0;
+    labelWaitSamples = 0;
+    awaitingLabels = false;
     HRESULT rhr = AUDCLNT_E_DEVICE_INVALIDATED;
     for (int attempt = 0; attempt < 5; attempt++) {
       if (stopping ||
@@ -169,6 +171,8 @@ inline void SpatialSubmitter::run() {
         mix.drcEnabled = applyDrc;
         haveOrigin = haveCursor = false;
         underrunHeld = 0;
+        labelWaitSamples = 0;
+        awaitingLabels = false;
         activeRendered = false;
         epoch = requested;
         if (haveActive && active.generation < epoch) {
@@ -289,7 +293,7 @@ inline void SpatialSubmitter::run() {
       if (!haveCursor) {
         cursor = at;
         haveCursor = true;
-      } else {
+      } else if (!awaitingLabels) {
         INT64 drift = at - cursor;
         UINT64 absDrift = UINT64(llabs(drift));
         if (absDrift > maxAbsDrift.load(std::memory_order_relaxed))
@@ -354,11 +358,15 @@ inline void SpatialSubmitter::run() {
       if (mix.slots[i].inUse)
         prepareBuffer(mix.slots[i]);
     bool extraSampleMode = false;
+    size_t scannedFrames = 0;
+    UINT64 scannedSamples = 0;
     auto future = [&](size_t i, NspFrame &out) {
       Held next;
       if (!queue.peek(next, i) || next.generation != epoch)
         return false;
       out = next.view;
+      scannedFrames = i + 1;
+      scannedSamples += next.view.samples;
       return true;
     };
     auto resolve = [&](UINT8 label, UINT32 objectId) -> Slot * {
@@ -380,7 +388,8 @@ inline void SpatialSubmitter::run() {
       return s;
     };
     auto renderRange = [&](INT64 startSample, UINT32 targetCount,
-                           UINT32 outputBase, bool &ranDry) -> UINT32 {
+                           UINT32 outputBase, bool &ranDry,
+                           bool &needMoreData) -> UINT32 {
       UINT32 rendered = 0;
       while (rendered < targetCount && SUCCEEDED(hr)) {
         INT64 sample = startSample + rendered;
@@ -429,13 +438,40 @@ inline void SpatialSubmitter::run() {
               std::min<UINT64>(targetCount - rendered, active.start - sample));
           continue;
         }
-        if (!mix.prepare(f, active.start, future, resolve,
-                         SpatialSubmitter::fixedPosition, retireSlot)) {
+        scannedFrames = 0;
+        scannedSamples = 0;
+        auto prepared =
+            mix.prepare(f, active.start, future, resolve,
+                        SpatialSubmitter::fixedPosition, retireSlot);
+        if (prepared == SpatialMixer::PrepareResult::NeedMoreData) {
+          needMoreData = true;
+          if (!extraSampleMode) {
+            UINT64 waitedThisCycle =
+                (targetCount > rendered) ? UINT64(targetCount - rendered) : 1ULL;
+            labelWaitSamples += waitedThisCycle;
+            awaitingLabels = true;
+            UINT64 totalBufferedSamples =
+                UINT64(active.view.samples) + scannedSamples;
+            size_t totalBufferedFrames = 1 + scannedFrames;
+            bool queueFull =
+                totalBufferedFrames >= maxFrames ||
+                totalBufferedSamples >= maxSamples ||
+                totalBufferedSamples + active.view.samples > maxSamples;
+            if (generation.load(std::memory_order_acquire) == epoch &&
+                SUCCEEDED(hr) &&
+                (queueFull || labelWaitSamples >= kLabelWaitMaxSamples))
+              hr = MF_E_INVALIDMEDIATYPE;
+          }
+          break;
+        }
+        if (prepared != SpatialMixer::PrepareResult::Ready) {
           if (generation.load(std::memory_order_acquire) == epoch &&
               SUCCEEDED(hr))
             hr = MF_E_INVALIDMEDIATYPE;
           break;
         }
+        labelWaitSamples = 0;
+        awaitingLabels = false;
         UINT32 offset = UINT32(UINT64(sample) - active.start),
                count = std::min(targetCount - rendered, f.samples - offset);
         if (!mix.render(f, active.start, active.event, offset, count,
@@ -451,9 +487,9 @@ inline void SpatialSubmitter::run() {
       return rendered;
     };
     UINT32 k = 0;
-    bool underrun = false;
+    bool underrun = false, needMoreData = false;
     if (haveCursor)
-      k = renderRange(cursor, n, 0, underrun);
+      k = renderRange(cursor, n, 0, underrun, needMoreData);
     INT64 appliedSlip = 0;
     if (SUCCEEDED(hr) && haveCursor && n >= 2) {
       if (hardResync) {
@@ -467,7 +503,7 @@ inline void SpatialSubmitter::run() {
           for (UINT32 j = 0; j < ramp; j++)
             s.buffer[ramp + j] *= float(j + 1) / float(ramp);
         }
-      } else if (!underrun && k == n && slip == 1) {
+      } else if (!underrun && !needMoreData && k == n && slip == 1) {
         extraSampleMode = true;
         for (UINT32 i = 0; i < mix.slotCount; i++) {
           auto &s = mix.slots[i];
@@ -478,8 +514,9 @@ inline void SpatialSubmitter::run() {
           if (s.buffer)
             s.buffer = &s.slipSample;
         }
-        bool slipDry = false;
-        bool extraDone = (renderRange(cursor + n, 1, 0, slipDry) == 1);
+        bool slipDry = false, slipNeedMoreData = false;
+        bool extraDone =
+            (renderRange(cursor + n, 1, 0, slipDry, slipNeedMoreData) == 1);
         for (UINT32 i = 0; i < mix.slotCount; i++) {
           auto &s = mix.slots[i];
           if (!s.inUse)
@@ -506,7 +543,7 @@ inline void SpatialSubmitter::run() {
           }
           appliedSlip = 1;
         }
-      } else if (!underrun && k == n && slip == -1) {
+      } else if (!underrun && !needMoreData && k == n && slip == -1) {
         UINT32 fadeLen = std::min<UINT32>(kSlipCrossfadeSamples, n - 1);
         for (UINT32 i = 0; i < mix.slotCount; i++) {
           auto &s = mix.slots[i];
@@ -587,7 +624,10 @@ inline void SpatialSubmitter::run() {
       positionUpdates.fetch_add(blockPositions, std::memory_order_relaxed);
       if (haveCursor) {
         INT64 step = 0;
-        if (underrun && k < n) {
+        if (needMoreData) {
+          underrunHeld = 0;
+          step = INT64(k);
+        } else if (underrun && k < n) {
           UINT64 holdable =
               std::min<UINT64>(n - k, kUnderrunHoldMax - underrunHeld);
           underrunHeld += holdable;
