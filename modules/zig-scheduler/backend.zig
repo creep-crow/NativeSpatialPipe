@@ -1,5 +1,6 @@
 const std = @import("std");
 const SocketIO = @import("socket_io.zig").SocketIO;
+const http_request = @import("http_request.zig");
 const u = @import("common.zig");
 const n = @import("native.zig");
 const a = u.a;
@@ -837,36 +838,21 @@ pub fn staticFile(root: []const u8, path: []const u8) !struct { body: []u8, mime
     return .{ .body = try u.read(file), .mime = mime };
 }
 fn handle(controller: *Controller, stream: std.net.Stream, token: []const u8) !bool {
-    var io = try SocketIO.init(stream, 2000);
+    var io = try SocketIO.init(stream, http_request.default_timeout_ms);
     var buffer: [12288]u8 = undefined;
-    var used: usize = 0;
-    var end: usize = 0;
-    while (used < 8192) {
-        const count = try io.read(buffer[used..8192]);
-        if (count == 0) return error.TruncatedRequest;
-        used += count;
-        if (std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n")) |i| {
-            end = i + 4;
-            break;
-        }
-    }
-    if (end == 0) return error.RequestTooLarge;
-    var lines = std.mem.splitSequence(u8, buffer[0..end], "\r\n");
-    var words = std.mem.splitScalar(u8, lines.next() orelse return error.BadRequest, ' ');
-    const method = words.next() orelse return error.BadRequest;
-    const path = words.next() orelse return error.BadRequest;
+    const head = try http_request.readHead(&io, &buffer);
+    const method = head.method;
+    const path = head.path;
     var authorized = false;
     var origin = false;
     var size: usize = 0;
     const expected = try u.fmt("Bearer {s}", .{token});
     defer a.free(expected);
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = line[0..colon];
-        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "Authorization")) authorized = std.mem.eql(u8, value, expected);
-        if (std.ascii.eqlIgnoreCase(name, "Origin")) origin = true;
-        if (std.ascii.eqlIgnoreCase(name, "Content-Length")) size = try std.fmt.parseInt(usize, value, 10);
+    var headers = head.headers();
+    while (headers.next()) |header| {
+        if (header.is("Authorization")) authorized = std.mem.eql(u8, header.value, expected);
+        if (header.is("Origin")) origin = true;
+        if (header.is("Content-Length")) size = try std.fmt.parseInt(usize, header.value, 10);
     }
     if (std.mem.eql(u8, method, "GET")) {
         if (std.mem.eql(u8, path, "/api/backend/status")) {
@@ -882,17 +868,9 @@ fn handle(controller: *Controller, stream: std.net.Stream, token: []const u8) !b
         try sendResponse(stream, 403, "application/json", "{\"error\":\"unauthorized\"}");
         return false;
     }
-    if (!std.mem.startsWith(u8, path, "/api/backend/") or size == 0 or size > 65536) return error.BadRequest;
-    const body = try a.alloc(u8, size);
+    if (!std.mem.startsWith(u8, path, "/api/backend/") or size == 0 or size > http_request.max_body_bytes) return error.BadRequest;
+    const body = try http_request.readBodyAlloc(a, &io, head.prefetched, size);
     defer a.free(body);
-    const have = @min(used - end, size);
-    @memcpy(body[0..have], buffer[end .. end + have]);
-    var received: usize = have;
-    while (received < size) {
-        const count = try io.read(body[received..size]);
-        if (count == 0) return error.TruncatedRequest;
-        received += count;
-    }
     var parsed = try u.parse(body);
     defer parsed.deinit();
     const action = path[13..];
