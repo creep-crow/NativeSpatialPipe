@@ -37,9 +37,9 @@
 <input type="file" id="importPresetFile" accept=".json,application/json" hidden>
 </div>
 </div>
+<p id="presetFeedback" class="inline-feedback preset-feedback"></p>
 </section>
-<form id="configForm"><div id="fields"></div><div id="configActions" class="config-actions" hidden><div class="config-actions-buttons"><button type="button" id="saveApply" class="btn-primary" disabled data-i18n="config.actions.saveApply">保存并实时应用</button><button type="submit" id="save" disabled data-i18n="config.actions.saveOnly">仅保存</button><button type="button" id="reload" data-i18n="config.actions.reload">重新读取文件</button></div><span id="dirtyState" role="status" aria-live="polite"></span></div></form>
-<p id="result" role="status" aria-live="polite"></p>
+<form id="configForm"><div id="fields"></div><div id="configDock" class="config-dock"><div id="configActions" class="config-actions" hidden><div class="config-actions-buttons"><button type="button" id="saveApply" class="btn-primary" disabled data-i18n="config.actions.saveApply">保存并实时应用</button><button type="submit" id="save" disabled data-i18n="config.actions.saveOnly">仅保存</button><button type="button" id="reload" data-i18n="config.actions.reload">重新读取文件</button></div><span id="dirtyState" role="status" aria-live="polite"></span></div><p id="result" role="status" aria-live="polite"></p></div></form>
 <details id="fullJsonDetails" class="config-disclosure" hidden><summary data-i18n="config.fullJson.summary">高级：完整 JSON</summary><div class="disclosure-body"><p data-i18n="config.fullJson.note">保留已暴露字段；未知字段由后端拒绝。应用到表单后，再点“保存并实时应用”或“仅保存”。</p><textarea id="rawConfig" spellcheck="false" aria-label="完整 JSON 配置" data-i18n-attr="aria-label:config.fullJson.aria"></textarea><div class="config-actions"><button type="button" id="toJson" data-i18n="config.fullJson.toJson">将表单同步到 JSON</button><button type="button" id="fromJson" data-i18n="config.fullJson.fromJson">将 JSON 应用到表单</button></div></div></details>
 </section>
 <p class="config-footnote" data-i18n="config.footnote">在“输出与设备”中选择原生 AoIP、外挂 ASIO 或 WASAPI；高级音频与开发者路径位于下方折叠区。AoIP 随 FSA 常驻，ASIO 随会话运行；无输入时输出静音。公共 DSP 与声道校准支持实时生效，结构性修改保存后不会自动重启。</p>

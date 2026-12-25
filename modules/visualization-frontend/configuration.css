@@ -47,6 +47,11 @@
 .editor-header p{font-size:13px;margin:6px 0 0}
 .config-actions{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-top:20px;padding-top:16px;border-top:1px solid #2b3835}
 .config-actions-buttons{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.config-dock{position:sticky;bottom:0;z-index:30;margin:20px -22px 0;padding:12px 22px;background:#202629;border-top:1px solid #3d4a43;box-shadow:0 -8px 24px rgba(0,0,0,.45)}
+.config-dock .config-actions{margin-top:0;padding-top:0;border-top:0}
+.config-dock #result{margin:6px 0 0;font:12px/1.45 Consolas,'JetBrains Mono',monospace}
+.config-dock #result:empty{display:none}
+.config-editor[data-offline=true] .config-dock{position:static;margin:12px 0 0;padding:0;background:transparent;border-top:0;box-shadow:none}
 .configuration button{cursor:pointer;border-radius:6px;padding:9px 16px;font-size:13px;font-weight:500;border:1px solid var(--border-control);background:#1b2023;color:#dfe3e7;transition:background .15s,border-color .15s,opacity .15s}
 .configuration button:hover:not(:disabled){background:#262b2e}
 #saveApply.btn-primary,#applyPreset.btn-primary,#confirmSavePreset.btn-primary,#retryBootstrap.btn-primary{border-color:#4fd1a5;background:#4fd1a5;color:#003828;font-weight:600}
@@ -71,9 +76,20 @@
 .preset-hint[data-tone=live]{color:#6feec0}
 .preset-hint[data-tone=warn]{color:#f6c96b}
 .preset-hint[data-tone=error]{color:#ffb4ab}
+.inline-feedback{margin:0;display:flex;align-items:center;gap:8px;font:12px/1.45 Consolas,'JetBrains Mono',monospace;color:#bccac1}
+.inline-feedback:empty{display:none}
+.inline-feedback::before{content:'';width:6px;height:6px;border-radius:50%;background:#6d8085;flex-shrink:0}
+.inline-feedback[data-tone=live]{color:#6feec0}
+.inline-feedback[data-tone=live]::before{background:#4fd1a5}
+.inline-feedback[data-tone=warn]{color:#f6c96b}
+.inline-feedback[data-tone=warn]::before{background:#f6c96b}
+.inline-feedback[data-tone=error]{color:#ffb4ab}
+.inline-feedback[data-tone=error]::before{background:#ffb4ab}
+.preset-feedback{padding-top:8px;border-top:1px solid #222c2a}
 .configuration button:disabled{opacity:.42;cursor:not-allowed}
 #dirtyState{font:12px/1.5 Consolas,'JetBrains Mono',monospace;color:#bccac1}
-#dirtyState[data-tone=dirty]{color:#ffa676}
+#dirtyState:empty{display:none}
+#dirtyState[data-tone=dirty]{color:#ffa676;background:rgba(255,166,118,.14);padding:2px 8px;border-radius:4px}
 #dirtyState[data-tone=live]{color:#6feec0}
 #dirtyState[data-tone=warn]{color:#f6c96b}
 #dirtyState[data-tone=pending]{color:#8cd3ff}
@@ -188,6 +204,11 @@
 .configuration button.eq-delete-btn{padding:5px 9px;font-size:12px;background:transparent;border-color:transparent;color:#8fa4aa}
 .configuration button.eq-delete-btn:hover:not(:disabled){background:#3a191c;border-color:#ffb4ab;color:#ffb4ab}
 .eq-empty{margin:0;padding:16px;font-size:12px;color:#8fa4aa;text-align:center}
+.eq-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
 .eq-status{margin:0;font:12px/1.4 Consolas,'JetBrains Mono',monospace;color:#8fa4aa}
-@media(forced-colors:active){.configuration [aria-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}.configuration .unit-toggle[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}}
-@media(max-width:720px){.config-fields{grid-template-columns:1fr}.configuration main{padding:16px}.configuration header{padding:16px;gap:14px}.config-status,.config-editor{padding:16px}.config-actions{flex-direction:column;align-items:flex-start}}
+.eq-feedback{padding:4px 10px;border-radius:6px;border:1px solid #3d4a43;background:#171c1f}
+.eq-feedback[data-tone=live]{border-color:rgba(79,209,165,.4);background:rgba(79,209,165,.1)}
+.eq-feedback[data-tone=warn]{border-color:rgba(246,201,107,.4);background:rgba(246,201,107,.1)}
+.eq-feedback[data-tone=error]{border-color:rgba(255,180,171,.45);background:rgba(255,180,171,.1)}
+@media(forced-colors:active){.configuration [aria-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}.configuration .unit-toggle[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}.config-dock{border-top-color:ButtonBorder}.eq-feedback{border-color:ButtonBorder}}
+@media(max-width:720px){.config-fields{grid-template-columns:1fr}.configuration main{padding:16px}.configuration header{padding:16px;gap:14px}.config-status,.config-editor{padding:16px}.config-actions{flex-direction:column;align-items:flex-start}.config-dock{margin:16px -16px 0;padding:10px 16px;max-height:40vh;overflow-y:auto}.config-dock .config-actions{gap:8px}.config-dock .config-actions-buttons{width:100%;gap:8px}.config-dock .config-actions-buttons button{flex:1 1 auto;padding:7px 10px;font-size:12px}.config-dock #result{margin-top:4px;font-size:11px}}
