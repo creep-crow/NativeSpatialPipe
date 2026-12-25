@@ -241,4 +241,3 @@ pub const TestSignalConfig = extern struct {
         }
     }
 };
-

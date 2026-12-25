@@ -4965,7 +4965,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "870255415ac735982817ab6adcb47d23e11f0acc402b7818aa5d56e4b09892d7",
+      "sha256": "6dd802697bc56db454c778c941b6d8af7f63e0a437a2445e2e736dbe39548b71",
       "bytes": 65691
     },
     {
@@ -5357,7 +5357,7 @@
       "path": "modules/zig-scheduler/output_processing.zig",
       "sourcePath": "modules/zig-scheduler/output_processing.zig",
       "sourceSha256": "197d21fcf1b03ec85f23ce25e6372fb7c83ba069cc48002c51c2c11ab383013b",
-      "sha256": "e8ca0a15331c5500719a00fe655e9154a4df21f010fd4bffcc3d4da5a04aa53a"
+      "sha256": "1ced4fb45ba3b28f565afc7412d7b4475ea9f384c52ffd13977f93178086c1d6"
     },
     {
       "path": "modules/zig-scheduler/output_processing_config_tests.zig",
