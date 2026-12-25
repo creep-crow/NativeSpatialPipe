@@ -50,7 +50,12 @@ CFreeSurroundDecoder::CFreeSurroundDecoder(channel_setup setup, unsigned blocksi
     m_BufferSizeHalf(blocksize/2),
     m_FFTForward(kiss_fftr_alloc(blocksize,0,0,0)),
     m_FFTInverse(kiss_fftr_alloc(blocksize,1,0,0)),
-    m_BufferEmpty(true)
+    m_BufferEmpty(true),
+    m_ActiveChannels((m_Channels > 1 && m_Channels <= 17) ? (m_Channels - 1) : 0),
+    m_IdxFL(-1),
+    m_IdxFC(-1),
+    m_IdxFR(-1),
+    m_ApplyCenterImage(false)
 {
   // allocate per-channel buffers
   m_InputBuffer[0] = (float*)calloc(2*m_BufferSize, sizeof(float));
@@ -62,6 +67,25 @@ CFreeSurroundDecoder::CFreeSurroundDecoder(channel_setup setup, unsigned blocksi
     m_OutputBuffer[i] = (float*)calloc(2 * m_BufferSize, sizeof(float));
     m_Signal[i]       = (cplx*)calloc(m_BufferSize, sizeof(cplx));
   }
+
+  for (unsigned c = 0; c < 17; ++c)
+    m_SideIdx[c] = 1;
+  const std::vector<AE_DSP_CHANNEL_PRESENT> &ids = chn_id[m_ChannelSetup];
+  const std::vector<float> &xsf = chn_xsf[m_ChannelSetup];
+  for (unsigned c = 0; c < m_ActiveChannels; ++c)
+  {
+    if (c < ids.size())
+    {
+      if (ids[c] == AE_DSP_PRSNT_CH_FL)
+        m_IdxFL = static_cast<int>(c);
+      else if (ids[c] == AE_DSP_PRSNT_CH_FC)
+        m_IdxFC = static_cast<int>(c);
+      else if (ids[c] == AE_DSP_PRSNT_CH_FR)
+        m_IdxFR = static_cast<int>(c);
+    }
+    m_SideIdx[c] = (c < xsf.size()) ? (1 + static_cast<int>(sign(xsf[c]))) : 1;
+  }
+  m_ApplyCenterImage = (m_IdxFL >= 0 && m_IdxFC >= 0 && m_IdxFR >= 0);
 
   // init the window function
   m_Window = (double*)malloc(m_BufferSize * sizeof(double));
@@ -85,6 +109,7 @@ CFreeSurroundDecoder::CFreeSurroundDecoder(channel_setup setup, unsigned blocksi
   m_LowCutoff       = 40.0 / m_Samplerate / 2.0 * m_BufferSizeHalf;
   m_HighCutoff      = 90.0 / m_Samplerate / 2.0 * m_BufferSizeHalf;
   m_UseLFE          = true;
+  RebuildLfeTable();
 }
 
 CFreeSurroundDecoder::~CFreeSurroundDecoder()
@@ -208,41 +233,60 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
   kiss_fftr(m_FFTForward, m_TotalLeft,  (kiss_fft_cpx*)m_FreqLeft);
   kiss_fftr(m_FFTForward, m_TotalRight, (kiss_fft_cpx*)m_FreqRight);
 
-  //! locate front left, center, and right channel indices for center image control
-  int idxFL = -1;
-  int idxFC = -1;
-  int idxFR = -1;
-  const std::vector<AE_DSP_CHANNEL_PRESENT> &ids = chn_id[m_ChannelSetup];
-  for (unsigned c = 0; c < m_Channels - 1 && c < ids.size(); ++c)
-  {
-    if (ids[c] == AE_DSP_PRSNT_CH_FL)
-      idxFL = static_cast<int>(c);
-    else if (ids[c] == AE_DSP_PRSNT_CH_FC)
-      idxFC = static_cast<int>(c);
-    else if (ids[c] == AE_DSP_PRSNT_CH_FR)
-      idxFR = static_cast<int>(c);
-  }
-  const bool applyCenterImage = (idxFL >= 0 && idxFC >= 0 && idxFR >= 0);
+  const int idxFL = m_IdxFL;
+  const int idxFC = m_IdxFC;
+  const int idxFR = m_IdxFR;
+  const bool applyCenterImage = m_ApplyCenterImage;
   const float centerGain = m_CenterImage;
   const alloc_lut &alloc = chn_alloc[m_ChannelSetup];
   const std::vector<float> &xsf = chn_xsf[m_ChannelSetup];
   const std::vector<float> &ysf = chn_ysf[m_ChannelSetup];
-  const unsigned activeChannels = (m_Channels > 1 && m_Channels <= 17) ? (m_Channels - 1) : 0;
+  const unsigned activeChannels = m_ActiveChannels;
 
   //! compute multichannel output signal in the spectral domain
   for (unsigned int f = 0; f <= m_BufferSizeHalf; ++f)
   {
-    //! get Lt/Rt amplitudes & phases
-    double ampL   = amplitude(m_FreqLeft[f]);
-    double ampR   = amplitude(m_FreqRight[f]);
-    double phaseL = phase(m_FreqLeft[f]);
-    double phaseR = phase(m_FreqRight[f]);
+    //! get Lt/Rt amplitudes & unit phasors
+    const double lRe = static_cast<double>(m_FreqLeft[f].real());
+    const double lIm = static_cast<double>(m_FreqLeft[f].imag());
+    const double rRe = static_cast<double>(m_FreqRight[f].real());
+    const double rIm = static_cast<double>(m_FreqRight[f].imag());
+    const double ampLSq = lRe * lRe + lIm * lIm;
+    const double ampRSq = rRe * rRe + rIm * rIm;
+    const double ampL = sqrt(ampLSq);
+    const double ampR = sqrt(ampRSq);
+
+    double uLre = 1.0, uLim = 0.0;
+    if (ampL > 0.0)
+    {
+      const double invAmpL = 1.0 / ampL;
+      uLre = lRe * invAmpL;
+      uLim = lIm * invAmpL;
+    }
+
+    double uRre = 1.0, uRim = 0.0;
+    if (ampR > 0.0)
+    {
+      const double invAmpR = 1.0 / ampR;
+      uRre = rRe * invAmpR;
+      uRim = rIm * invAmpR;
+    }
+
+    const double cRe = lRe + rRe;
+    const double cIm = lIm + rIm;
+    const double ampCSq = cRe * cRe + cIm * cIm;
+    double uCre = 1.0, uCim = 0.0;
+    if (ampCSq > 0.0)
+    {
+      const double invAmpC = 1.0 / sqrt(ampCSq);
+      uCre = cRe * invAmpC;
+      uCim = cIm * invAmpC;
+    }
 
     //! calculate the amplitude & phase differences
-    double ampDiff   = clamp((ampL+ampR < epsilon) ? 0.0 : (ampR-ampL) / (ampR+ampL));
-    double phaseDiff = abs(phaseL - phaseR);
-    if (phaseDiff > pi)
-      phaseDiff = 2*pi - phaseDiff;
+    const double ampSum = ampL + ampR;
+    double ampDiff   = clamp((ampSum < epsilon) ? 0.0 : (ampR - ampL) / ampSum);
+    double phaseDiff = acos(clamp(uLre * uRre + uLim * uRim));
 
     double x, y;
     TransformDecode(ampDiff, phaseDiff, x, y);                              //!< decode into x/y soundfield position
@@ -251,36 +295,39 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
     y = clamp(1 - (1-y)*m_Depth);                                           //!< add depth control
     TransformFocus(x,y,m_Focus);                                            //!< add focus control
     x = clamp(x * (m_FrontSeparation*(1+y)/2 + m_RearSeparation*(1-y)/2));  //!< add crossfeed control
-    double amp_total = sqrt(ampL*ampL + ampR*ampR);                         //!< get total signal amplitude
-    double maxInputAmp = Max(ampL, ampR);
+    const double amp_total = sqrt(ampLSq + ampRSq);                         //!< get total signal amplitude
+    const double maxInputAmp = Max(ampL, ampR);
 
-    //! and total L/C/R signal phases
-    double phase_of[] =
-    {
-      phaseL,
-      atan2(m_FreqLeft[f].imag()+m_FreqRight[f].imag(), m_FreqLeft[f].real()+m_FreqRight[f].real()),
-      phaseR
-    };
+    //! shared L/C/R unit phasors
+    const double uRe[3] = { uLre, uCre, uRre };
+    const double uIm[3] = { uLim, uCim, uRim };
 
     int p = MapToGrid(x), q=MapToGrid(y);                                   //!< compute 2d channel map indexes p/q and update x/y to fractional offsets in the map grid
 
     //! map position to channel volumes with constant-power weight normalization
+    const double oneMinusX = 1.0 - x;
+    const double oneMinusY = 1.0 - y;
+    const double w00 = oneMinusX * oneMinusY;
+    const double w10 = x * oneMinusY;
+    const double w01 = oneMinusX * y;
+    const double w11 = x * y;
+
     double weights[17];
     double weightEnergy = 0.0;
     for (unsigned c = 0; c < activeChannels; ++c)
     {
       const std::vector<float*> &a = alloc[c];
-      const double w = (1-x)*(1-y)*a[q][p] + x*(1-y)*a[q][p+1] + (1-x)*y*a[q+1][p] + x*y*a[q+1][p+1];
+      const double w = w00 * a[q][p] + w10 * a[q][p+1] + w01 * a[q+1][p] + w11 * a[q+1][p+1];
       weights[c] = w;
       weightEnergy += w * w;
     }
 
     const double invWeightNorm = (weightEnergy > epsilon) ? (1.0 / sqrt(weightEnergy)) : 1.0;
+    const double ampScale = amp_total * invWeightNorm;
     double amps[17];
     for (unsigned c = 0; c < activeChannels; ++c)
     {
-      weights[c] *= invWeightNorm;
-      amps[c] = amp_total * weights[c];
+      amps[c] = ampScale * weights[c];
     }
 
     const double maxSurroundCeiling = maxInputAmp * (1.0 - 1e-5);
@@ -291,7 +338,7 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
     {
       if (c < ysf.size() && ysf[c] <= 0.0f && amps[c] > maxSurroundCeiling)
       {
-        const int sideIdx = (c < xsf.size()) ? (1 + static_cast<int>(sign(xsf[c]))) : 1;
+        const int sideIdx = m_SideIdx[c];
         excessBySide[sideIdx] += Max(0.0, amps[c] * amps[c] - maxSurroundCeilingSq);
         amps[c] = maxSurroundCeiling;
       }
@@ -356,14 +403,13 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
     {
       if (excessBySide[sideIdx] <= energyEps)
         continue;
-      const int targetSide = sideIdx - 1;
       redistributeExcess(excessBySide[sideIdx], [&](unsigned c) {
         return c < ysf.size() && ysf[c] <= 0.0f &&
-               c < xsf.size() && static_cast<int>(sign(xsf[c])) == targetSide;
+               c < xsf.size() && m_SideIdx[c] == sideIdx;
       });
       redistributeExcess(excessBySide[sideIdx], [&](unsigned c) {
         return c < ysf.size() && ysf[c] > 0.0f &&
-               c < xsf.size() && static_cast<int>(sign(xsf[c])) == targetSide;
+               c < xsf.size() && m_SideIdx[c] == sideIdx;
       });
       redistributeExcess(excessBySide[sideIdx], [&](unsigned c) {
         return c < ysf.size() && ysf[c] <= 0.0f;
@@ -372,7 +418,9 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
 
     for (unsigned c = 0; c < activeChannels; ++c)
     {
-      m_Signal[c][f] = polar(amps[c], phase_of[1+(int)sign(xsf[c])]);
+      const int sIdx = m_SideIdx[c];
+      m_Signal[c][f] = cplx(static_cast<kiss_fft_scalar>(amps[c] * uRe[sIdx]),
+                            static_cast<kiss_fft_scalar>(amps[c] * uIm[sIdx]));
     }
 
     //! apply center image redistribution and FC headroom clamping before LFE redirection
@@ -438,12 +486,15 @@ void CFreeSurroundDecoder::BufferedDecode(float *input[2], int ptr)
     if (m_UseLFE && f < m_HighCutoff)
     {
       //! level of LFE channel according to normalized frequency
-      float lfe_level = f < m_LowCutoff ? 1 : 0.5*(1+cos(pi*(f-m_LowCutoff)/(m_HighCutoff-m_LowCutoff)));
+      const float lfe_level = m_LfeLevels[f];
       //! assign LFE channel
-      m_Signal[m_Channels-1][f] = lfe_level * polar(amp_total,phase_of[1]);
+      const double lfeAmp = static_cast<double>(lfe_level) * amp_total;
+      m_Signal[m_Channels-1][f] = cplx(static_cast<kiss_fft_scalar>(lfeAmp * uRe[1]),
+                                       static_cast<kiss_fft_scalar>(lfeAmp * uIm[1]));
       //! subtract the signal from the other channels
-      for (unsigned c = 0; c < m_Channels-1; ++c)
-        m_Signal[c][f] *= (1-lfe_level);
+      const float dryScale = 1.0f - lfe_level;
+      for (unsigned c = 0; c < activeChannels; ++c)
+        m_Signal[c][f] *= dryScale;
     }
 
     //! kiss_fftri expects purely real DC and Nyquist bins
@@ -479,13 +530,27 @@ int CFreeSurroundDecoder::MapToGrid(double &x)
 
 void CFreeSurroundDecoder::TransformDecode(double a, double p, double &x, double &y)
 {
-  x = clamp(1.0047*a + 0.46804*a*p*p*p - 0.2042*a*p*p*p*p + 0.0080586*a*p*p*p*p*p*p*p - 0.0001526*a*p*p*p*p*p*p*p*p*p*p
-    - 0.073512*a*a*a*p - 0.2499*a*a*a*p*p*p*p + 0.016932*a*a*a*p*p*p*p*p*p*p - 0.00027707*a*a*a*p*p*p*p*p*p*p*p*p*p
-    + 0.048105*a*a*a*a*a*p*p*p*p*p*p*p - 0.0065947*a*a*a*a*a*p*p*p*p*p*p*p*p*p*p + 0.0016006*a*a*a*a*a*p*p*p*p*p*p*p*p*p*p*p
-    - 0.0071132*a*a*a*a*a*a*a*p*p*p*p*p*p*p*p*p + 0.0022336*a*a*a*a*a*a*a*p*p*p*p*p*p*p*p*p*p*p
-    - 0.0004804*a*a*a*a*a*a*a*p*p*p*p*p*p*p*p*p*p*p*p);
-  y = clamp(0.98592 - 0.62237*p + 0.077875*p*p - 0.0026929*p*p*p*p*p + 0.4971*a*a*p - 0.00032124*a*a*p*p*p*p*p*p
-    + 9.2491e-006*a*a*a*a*p*p*p*p*p*p*p*p*p*p + 0.051549*a*a*a*a*a*a*a*a + 1.0727e-014*a*a*a*a*a*a*a*a*a*a);
+  const double a2 = a * a;
+  const double a4 = a2 * a2;
+  const double p2 = p * p;
+  const double p3 = p2 * p;
+  const double p4 = p2 * p2;
+  const double p5 = p3 * p2;
+  const double p7 = p4 * p3;
+  const double p9 = p7 * p2;
+  const double p10 = p5 * p5;
+
+  const double x1 = 1.0047 + p3 * (0.46804 - 0.2042 * p + p4 * (0.0080586 - 0.0001526 * p3));
+  const double x3 = p * (-0.073512 + p3 * (-0.2499 + p3 * (0.016932 - 0.00027707 * p3)));
+  const double x5 = p7 * (0.048105 + p3 * (-0.0065947 + 0.0016006 * p));
+  const double x7 = p9 * (-0.0071132 + p2 * (0.0022336 - 0.0004804 * p));
+  x = clamp(a * (x1 + a2 * (x3 + a2 * (x5 + a2 * x7))));
+
+  const double y0 = 0.98592 + p * (-0.62237 + p * (0.077875 - 0.0026929 * p3));
+  const double y2 = p * (0.4971 - 0.00032124 * p5);
+  const double y4 = 9.2491e-006 * p10;
+  const double y8 = 0.051549 + 1.0727e-014 * a2;
+  y = clamp(y0 + a2 * (y2 + a2 * (y4 + a4 * y8)));
 }
 
 void CFreeSurroundDecoder::TransformCircularWrap(double &x, double &y, double refangle)
@@ -493,36 +558,57 @@ void CFreeSurroundDecoder::TransformCircularWrap(double &x, double &y, double re
   if (refangle == 90)
     return;
 
-  refangle = refangle*pi/180;
-  double baseangle = 90*pi/180;
+  refangle = refangle * pi / 180.0;
+  const double baseangle = 90.0 * pi / 180.0;
   // translate into edge-normalized polar coordinates
-  double ang = atan2(x,y), len = sqrt(x*x+y*y);
-  len = len / EdgeDistance(ang);
+  double ang = atan2(x, y);
+  const double len = Max(fabs(x), fabs(y));
   // apply circular_wrap transform
-  if (abs(ang) < baseangle/2)
+  if (fabs(ang) < baseangle * 0.5)
     // angle falls within the front region (to be enlarged)
     ang *= refangle / baseangle;
   else
     // angle falls within the rear region (to be shrunken)
-    ang = pi - (-(((refangle - 2*pi)*(pi - abs(ang))*sign(ang))/(2*pi - baseangle)));
+    ang = pi - (-(((refangle - 2.0 * pi) * (pi - fabs(ang)) * sign(ang)) / (2.0 * pi - baseangle)));
   // translate back into soundfield position
-  len = len * EdgeDistance(ang);
-  x = clamp(sin(ang)*len);
-  y = clamp(cos(ang)*len);
+  const double s = sin(ang);
+  const double c = cos(ang);
+  const double edgeDen = Max(fabs(s), fabs(c));
+  if (edgeDen <= 0.0)
+    return;
+  const double scale = len / edgeDen;
+  x = clamp(s * scale);
+  y = clamp(c * scale);
 }
 
 void CFreeSurroundDecoder::TransformFocus(double &x, double &y, double focus)
 {
   if (focus == 0)
     return;
-  // translate into edge-normalized polar coordinates
-  double ang = atan2(x,y), len = clamp(sqrt(x*x+y*y)/EdgeDistance(ang));
+  const double linf = Max(fabs(x), fabs(y));
+  if (linf <= 0.0)
+    return;
+  const double len = clamp(linf);
   // apply focus
-  len = focus > 0 ? 1-pow(1-len,1+focus*20) : pow(len,1-focus*20);
+  const double newLen = focus > 0 ? 1.0 - pow(1.0 - len, 1.0 + focus * 20.0) : pow(len, 1.0 - focus * 20.0);
   // back-transform into euclidian soundfield position
-  len = len * EdgeDistance(ang);
-  x = clamp(sin(ang)*len);
-  y = clamp(cos(ang)*len);
+  const double scale = newLen / linf;
+  x = clamp(x * scale);
+  y = clamp(y * scale);
+}
+
+void CFreeSurroundDecoder::RebuildLfeTable()
+{
+  m_LfeLevels.assign(m_BufferSizeHalf + 1, 0.0f);
+  for (unsigned int f = 0; f <= m_BufferSizeHalf; ++f)
+  {
+    if (f < m_HighCutoff)
+    {
+      m_LfeLevels[f] = (f < m_LowCutoff)
+          ? 1.0f
+          : static_cast<float>(0.5 * (1.0 + cos(pi * (f - m_LowCutoff) / (m_HighCutoff - m_LowCutoff))));
+    }
+  }
 }
 
 void CFreeSurroundDecoder::SetCircularWrap(float v)
@@ -563,11 +649,13 @@ void CFreeSurroundDecoder::SetRearSeparation(float v)
 void CFreeSurroundDecoder::SetLowCutoff(float v)
 {
   m_LowCutoff = v/m_Samplerate/2.0*m_BufferSizeHalf;
+  RebuildLfeTable();
 }
 
 void CFreeSurroundDecoder::SetHighCutoff(float v)
 {
   m_HighCutoff = v/m_Samplerate/2.0*m_BufferSizeHalf;
+  RebuildLfeTable();
 }
 
 void CFreeSurroundDecoder::SetBassRedirection(bool v)
