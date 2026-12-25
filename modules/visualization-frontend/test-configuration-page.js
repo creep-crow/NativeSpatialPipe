@@ -995,6 +995,38 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'pending');
  assert.equal(activeTimers.size,1,'Consecutive pending activations must not spawn additional polling chains');
  presetActivateMode='applied';
+ // Offline preset activation uses the savedOffline branch cleanly.
+ sessionState='stopped';
+ element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(element('dirtyState').dataset.tone,'saved');
+ assert.equal(element('dirtyState').textContent,'Saved; applies on next session start');
+ assert.equal(element('result').dataset.error,'false');
+ assert.equal(element('result').textContent,'Preset saved to playback.json; applies on next session start.');
+ sessionState='running';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ // Stale pendingLive activation after tab switch still records activated preset and schedules a poll.
+ let releasePendingTabGate;
+ holdNextActivation=new Promise(resolve=>{releasePendingTabGate=resolve;});
+ presetActivateMode='pending';
+ element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
+ const stalePendingTabPromise=element('applyPreset').onclick();
+ await element('backendTab').onclick();
+ activeTimers.clear();
+ releasePendingTabGate();
+ await stalePendingTabPromise;
+ assert.equal(activeTimers.size,1,'Stale pendingLive response after tab switch must still schedule a poll');
+ assert.equal(element('presetBar').hidden,true);
+ presetActivateMode='applied';
+ await element('playbackTab').onclick();
+ assert.ok(element('abTogglePreset').textContent.includes('Daytime 7.1.4'),'recordActivatedPreset must still run even when switching tabs mid-request');
+ // applyLive with rawDirty surfaces applyRawFirst error and resets writeBusy.
+ element('rawConfig').value='{"unsavedLive":true}';element('rawConfig').listeners.input();
+ await element('saveApply').onclick();
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(element('result').textContent,'Apply your JSON edits to the form before saving.');
+ assert.equal(element('saveApply').disabled,false);
+ await element('reload').onclick();
+ element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
  // Overwrite selected preset updates stored config without stealing focus when inline form is closed.
  focusedElement=element('overwritePreset');
  input('master').value='0.6';input('master').listeners.input();
