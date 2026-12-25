@@ -20,6 +20,8 @@ if(-not $SkipTests){
  if($LASTEXITCODE){throw 'Zig routing tests failed'}
  & $Zig test "$PSScriptRoot/presets.zig" -O ReleaseSafe
  if($LASTEXITCODE){throw 'Zig preset validation tests failed'}
+ & $Zig test "$PSScriptRoot/http_request.zig" -O ReleaseSafe
+ if($LASTEXITCODE){throw 'Zig HTTP request parser tests failed'}
  & $Zig test "$PSScriptRoot/host_teardown.zig" -O ReleaseSafe
  if($LASTEXITCODE){throw 'Zig host teardown tests failed'}
  & $Zig test "$PSScriptRoot/control.zig" @flags "-femit-bin=$out/control-tests.exe"
