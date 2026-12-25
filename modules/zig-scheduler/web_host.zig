@@ -597,6 +597,95 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     };
     try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value, .validationError = validation_error, .validationErrorDetail = validation_detail, .formDefaults = suggestions, .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
 }
+const FileLock = struct {
+    raw: c.HANDLE,
+    fn acquire(lock_path: []const u8) !FileLock {
+        try std.fs.cwd().makePath(std.fs.path.dirname(lock_path) orelse return error.InvalidConfigPath);
+        const lockw = try u.wide(lock_path);
+        defer a.free(lockw);
+        const raw = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+        if (raw == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
+        return .{ .raw = raw };
+    }
+    fn acquireForConfig(path: []const u8) !FileLock {
+        const lockpath = try u.fmt("{s}.web.lock", .{path});
+        defer a.free(lockpath);
+        return acquire(lockpath);
+    }
+    fn deinit(self: FileLock) void {
+        _ = c.CloseHandle(self.raw);
+    }
+};
+const PriorConfig = struct {
+    bytes: ?[]u8,
+    fn deinit(self: PriorConfig) void {
+        if (self.bytes) |value| a.free(value);
+    }
+    fn writeBackup(self: PriorConfig, path: []const u8) !void {
+        if (self.bytes) |value| {
+            const backup = try u.fmt("{s}.bak", .{path});
+            defer a.free(backup);
+            try u.write(backup, value);
+        }
+    }
+};
+fn verifyRevision(path: []const u8, expected_revision: []const u8, stream: std.net.Stream) !?PriorConfig {
+    const prior = u.read(path) catch |err| if (err == error.FileNotFound) null else return err;
+    if (!std.mem.eql(u8, expected_revision, &revision(prior))) {
+        defer if (prior) |value| a.free(value);
+        try send(stream, 409, .{ .@"error" = "RevisionConflict" });
+        return null;
+    }
+    return .{ .bytes = prior };
+}
+const BackendStatus = struct {
+    observed: ?std.json.Parsed(u.Value) = null,
+    running: bool = false,
+    active_revision: ?[]const u8 = null,
+    active_playback: ?std.json.Parsed(playback.Config) = null,
+    fn query(home: []const u8) BackendStatus {
+        const reply = backend.request(home, "status", .{}) catch return .{};
+        defer a.free(reply);
+        var observed = u.parse(reply) catch return .{};
+        if (!std.mem.eql(u8, u.string(u.field(observed.value, "sessionState")) catch "", "running")) {
+            observed.deinit();
+            return .{};
+        }
+        const session_val = u.field(observed.value, "session");
+        const active_val = u.field(session_val, "playback");
+        const active_playback = if (active_val != .null) std.json.parseFromValue(playback.Config, a, active_val, .{ .allocate = .alloc_always }) catch null else null;
+        return .{ .observed = observed, .running = true, .active_revision = u.string(u.field(session_val, "activeConfigurationRevision")) catch null, .active_playback = active_playback };
+    }
+    fn deinit(self: *BackendStatus) void {
+        if (self.active_playback) |*parsed| parsed.deinit();
+        if (self.observed) |*parsed| parsed.deinit();
+    }
+};
+const LiveReloadResult = struct {
+    parsed: ?std.json.Parsed(u.Value) = null,
+    active_rev: ?[]const u8 = null,
+    pending_rev: ?[]const u8 = null,
+    dsp_err: ?[]const u8 = null,
+    applied_live: bool = false,
+    pending_live: bool = false,
+    apply_state: []const u8 = "next-session",
+    fn request(home: []const u8, next_playback: playback.Config, new_rev: []const u8) !LiveReloadResult {
+        const reloaded = try backend.request(home, "reload-dsp", .{ .playback = next_playback, .revision = new_rev });
+        defer a.free(reloaded);
+        const parsed = u.parse(reloaded) catch null;
+        const session = if (parsed) |value| u.field(value.value, "session") else @as(u.Value, .null);
+        const active_rev: ?[]const u8 = u.string(u.field(session, "activeConfigurationRevision")) catch null;
+        const pending_rev: ?[]const u8 = u.string(u.field(session, "pendingConfigurationRevision")) catch null;
+        const dsp_err: ?[]const u8 = u.string(u.field(session, "dspReloadError")) catch null;
+        const applied_live = if (active_rev) |rev| std.mem.eql(u8, rev, new_rev) else false;
+        const pending_live = if (pending_rev) |rev| (!applied_live and std.mem.eql(u8, rev, new_rev)) else false;
+        const apply_state: []const u8 = if (applied_live) "live-applied" else if (pending_live) "live-pending" else if (dsp_err != null) "live-failed" else "next-session";
+        return .{ .parsed = parsed, .active_rev = active_rev, .pending_rev = pending_rev, .dsp_err = dsp_err, .applied_live = applied_live, .pending_live = pending_live, .apply_state = apply_state };
+    }
+    fn deinit(self: *LiveReloadResult) void {
+        if (self.parsed) |*value| value.deinit();
+    }
+};
 fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
     const Request = struct { revision: []const u8, config: u.Value };
     var arena = std.heap.ArenaAllocator.init(a);
@@ -613,25 +702,11 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     const path = try configPath(ctx, id);
     defer a.free(path);
     // Serialize Web saves and require external editors to respect revisions.
-    try std.fs.cwd().makePath(std.fs.path.dirname(path) orelse return error.InvalidConfigPath);
-    const lockpath = try u.fmt("{s}.web.lock", .{path});
-    defer a.free(lockpath);
-    const lockw = try u.wide(lockpath);
-    defer a.free(lockw);
-    const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-    if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
-    defer _ = c.CloseHandle(lock);
-    const prior = u.read(path) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    defer if (prior) |value| a.free(value);
-    if (!std.mem.eql(u8, parsed.value.revision, &revision(prior))) return send(stream, 409, .{ .@"error" = "RevisionConflict" });
-    if (prior) |value| {
-        const backup = try u.fmt("{s}.bak", .{path});
-        defer a.free(backup);
-        try u.write(backup, value);
-    }
+    const lock = try FileLock.acquireForConfig(path);
+    defer lock.deinit();
+    const prior = (try verifyRevision(path, parsed.value.revision, stream)) orelse return;
+    defer prior.deinit();
+    try prior.writeBackup(path);
     try u.write(path, encoded);
     // FSA resolves the same user default; default saves do not require write
     // access to the installation INI. Explicit custom paths are already set.
@@ -653,54 +728,24 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     defer next_playback.deinit();
     const path = try configPath(ctx, "playback");
     defer a.free(path);
-    try std.fs.cwd().makePath(std.fs.path.dirname(path) orelse return error.InvalidConfigPath);
-    const lockpath = try u.fmt("{s}.web.lock", .{path});
-    defer a.free(lockpath);
-    const lockw = try u.wide(lockpath);
-    defer a.free(lockw);
-    const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-    if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
-    defer _ = c.CloseHandle(lock);
-    const prior = u.read(path) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    defer if (prior) |value| a.free(value);
-    if (!std.mem.eql(u8, parsed.value.revision, &revision(prior))) return send(stream, 409, .{ .@"error" = "RevisionConflict" });
-    const status_reply = backend.request(ctx.home, "status", .{}) catch null;
-    defer if (status_reply) |reply| a.free(reply);
-    var observed: ?std.json.Parsed(u.Value) = if (status_reply) |reply| u.parse(reply) catch null else null;
-    defer if (observed) |*value| value.deinit();
-    const running = if (observed) |value| std.mem.eql(u8, u.string(u.field(value.value, "sessionState")) catch "", "running") else false;
+    const lock = try FileLock.acquireForConfig(path);
+    defer lock.deinit();
+    const prior = (try verifyRevision(path, parsed.value.revision, stream)) orelse return;
+    defer prior.deinit();
+    var backend_status = BackendStatus.query(ctx.home);
+    defer backend_status.deinit();
     var active_matches_live = false;
-    if (running) {
-        const session_val = u.field(observed.?.value, "session");
-        const active_val = u.field(session_val, "playback");
-        if (active_val == .null) return send(stream, 409, .{ .@"error" = "DspReloadUnavailable" });
-        var active_parsed = std.json.parseFromValue(playback.Config, a, active_val, .{ .allocate = .alloc_always }) catch return send(stream, 409, .{ .@"error" = "DspReloadUnavailable" });
-        defer active_parsed.deinit();
-        if (!try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value)) {
-            return send(stream, 409, .{ .@"error" = "RestartRequiredForStructuralChange" });
-        }
+    if (backend_status.running) {
+        const active_parsed = backend_status.active_playback orelse return send(stream, 409, .{ .@"error" = "DspReloadUnavailable" });
+        if (!try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value)) return send(stream, 409, .{ .@"error" = "RestartRequiredForStructuralChange" });
         active_matches_live = true;
     }
     try u.write(path, encoded);
     const new_rev = revision(encoded);
     const suggestions = try formDefaults(ctx, arena.allocator());
     if (active_matches_live) {
-        const reloaded = backend.request(ctx.home, "reload-dsp", .{ .playback = next_playback.value, .revision = &new_rev }) catch {
-            return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
-        };
-        defer a.free(reloaded);
-        var reloaded_parsed = u.parse(reloaded) catch null;
-        defer if (reloaded_parsed) |*value| value.deinit();
-        const reloaded_session = if (reloaded_parsed) |value| u.field(value.value, "session") else @as(u.Value, .null);
-        const active_rev: ?[]const u8 = u.string(u.field(reloaded_session, "activeConfigurationRevision")) catch null;
-        const pending_rev: ?[]const u8 = u.string(u.field(reloaded_session, "pendingConfigurationRevision")) catch null;
-        const dsp_err: ?[]const u8 = u.string(u.field(reloaded_session, "dspReloadError")) catch null;
-        const applied_live = if (active_rev) |rev| std.mem.eql(u8, rev, &new_rev) else false;
-        const pending_live = if (pending_rev) |rev| (!applied_live and std.mem.eql(u8, rev, &new_rev)) else false;
-        const apply_state: []const u8 = if (applied_live) "live-applied" else if (pending_live) "live-pending" else if (dsp_err != null) "live-failed" else "next-session";
+        var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+        defer reload.deinit();
         return send(stream, 200, .{
             .id = "playback",
             .path = path,
@@ -710,12 +755,12 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
             .validationError = @as(?[]const u8, null),
             .validationErrorDetail = @as(?ValidationErrorDetail, null),
             .formDefaults = suggestions,
-            .apply = apply_state,
-            .appliedLive = applied_live,
-            .pendingLive = pending_live,
-            .activeConfigurationRevision = active_rev,
-            .pendingConfigurationRevision = pending_rev,
-            .dspReloadError = dsp_err,
+            .apply = reload.apply_state,
+            .appliedLive = reload.applied_live,
+            .pendingLive = reload.pending_live,
+            .activeConfigurationRevision = reload.active_rev,
+            .pendingConfigurationRevision = reload.pending_rev,
+            .dspReloadError = reload.dsp_err,
         });
     }
     try send(stream, 200, .{
@@ -768,27 +813,16 @@ fn listPresets(ctx: Context, stream: std.net.Stream) !void {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const status_reply = backend.request(ctx.home, "status", .{}) catch null;
-    defer if (status_reply) |reply| a.free(reply);
-    var observed: ?std.json.Parsed(u.Value) = if (status_reply) |reply| u.parse(reply) catch null else null;
-    defer if (observed) |*value| value.deinit();
-    const running = if (observed) |value| std.mem.eql(u8, u.string(u.field(value.value, "sessionState")) catch "", "running") else false;
-    const session_val = if (running) u.field(observed.?.value, "session") else @as(u.Value, .null);
-    const active_session_rev: ?[]const u8 = if (running) u.string(u.field(session_val, "activeConfigurationRevision")) catch null else null;
-    var active_playback: ?std.json.Parsed(playback.Config) = if (running) blk: {
-        const active_val = u.field(session_val, "playback");
-        if (active_val == .null) break :blk null;
-        break :blk std.json.parseFromValue(playback.Config, a, active_val, .{ .allocate = .alloc_always }) catch null;
-    } else null;
-    defer if (active_playback) |*parsed| parsed.deinit();
+    var backend_status = BackendStatus.query(ctx.home);
+    defer backend_status.deinit();
 
     const playback_path = try configPath(ctx, "playback");
     defer a.free(playback_path);
     const playback_bytes = u.read(playback_path) catch null;
     defer if (playback_bytes) |bytes| a.free(bytes);
     const playback_rev = if (playback_bytes != null) revision(playback_bytes) else undefined;
-    const effective_active_rev: ?[]const u8 = if (running)
-        active_session_rev
+    const effective_active_rev: ?[]const u8 = if (backend_status.running)
+        backend_status.active_revision
     else if (playback_bytes != null)
         &playback_rev
     else
@@ -799,7 +833,7 @@ fn listPresets(ctx: Context, stream: std.net.Stream) !void {
     var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return send(stream, 200, .{
             .presets = &[_]PresetSummary{},
-            .sessionRunning = running,
+            .sessionRunning = backend_status.running,
             .activeRevision = effective_active_rev,
         }),
         else => return err,
@@ -821,12 +855,12 @@ fn listPresets(ctx: Context, stream: std.net.Stream) !void {
         const name_copy = try alloc.dupe(u8, name);
         const modified_ms = fileModifiedMs(file_path);
         var valid = false;
-        var live_compatible: ?bool = if (running) false else null;
+        var live_compatible: ?bool = if (backend_status.running) false else null;
         if (playback.parseConfined(a, bytes, ctx.root)) |parsed| {
             defer parsed.deinit();
             valid = true;
-            if (running) {
-                live_compatible = if (active_playback) |ap| (backend.onlyLiveDspChanged(ap.value, parsed.value) catch false) else false;
+            if (backend_status.running) {
+                live_compatible = if (backend_status.active_playback) |ap| (backend.onlyLiveDspChanged(ap.value, parsed.value) catch false) else false;
             }
         } else |_| {}
         const active = if (effective_active_rev) |ar| std.mem.eql(u8, rev_copy, ar) else false;
@@ -842,7 +876,7 @@ fn listPresets(ctx: Context, stream: std.net.Stream) !void {
     std.mem.sort(PresetSummary, items.items, {}, presetSummaryLessThan);
     try send(stream, 200, .{
         .presets = items.items,
-        .sessionRunning = running,
+        .sessionRunning = backend_status.running,
         .activeRevision = effective_active_rev,
     });
 }
@@ -954,14 +988,10 @@ fn putPreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.
     validated.deinit();
     const dir_path = try presetsDir(ctx);
     defer a.free(dir_path);
-    try std.fs.cwd().makePath(dir_path);
     const lockpath = try u.join(&.{ dir_path, ".presets.web.lock" });
     defer a.free(lockpath);
-    const lockw = try u.wide(lockpath);
-    defer a.free(lockw);
-    const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-    if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
-    defer _ = c.CloseHandle(lock);
+    const lock = try FileLock.acquire(lockpath);
+    defer lock.deinit();
     const path = try presetPath(ctx, name);
     defer a.free(path);
     if (!parsed.value.overwrite) {
@@ -1029,50 +1059,22 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
 
     const path = try configPath(ctx, "playback");
     defer a.free(path);
-    try std.fs.cwd().makePath(std.fs.path.dirname(path) orelse return error.InvalidConfigPath);
-    const lockpath = try u.fmt("{s}.web.lock", .{path});
-    defer a.free(lockpath);
-    const lockw = try u.wide(lockpath);
-    defer a.free(lockw);
-    const lock = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-    if (lock == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
-    defer _ = c.CloseHandle(lock);
+    const lock = try FileLock.acquireForConfig(path);
+    defer lock.deinit();
 
-    const prior = u.read(path) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    defer if (prior) |value| a.free(value);
-    if (!std.mem.eql(u8, parsed_req.value.revision, &revision(prior))) {
-        return send(stream, 409, .{ .@"error" = "RevisionConflict" });
-    }
-    if (prior) |value| {
-        const backup = try u.fmt("{s}.bak", .{path});
-        defer a.free(backup);
-        try u.write(backup, value);
-    }
+    const prior = (try verifyRevision(path, parsed_req.value.revision, stream)) orelse return;
+    defer prior.deinit();
+    try prior.writeBackup(path);
     try u.write(path, preset_bytes);
     const new_rev = revision(preset_bytes);
     const suggestions = try formDefaults(ctx, arena.allocator());
 
-    const status_reply = backend.request(ctx.home, "status", .{}) catch null;
-    defer if (status_reply) |reply| a.free(reply);
-    var observed: ?std.json.Parsed(u.Value) = if (status_reply) |reply| u.parse(reply) catch null else null;
-    defer if (observed) |*value| value.deinit();
-    const running = if (observed) |value| std.mem.eql(u8, u.string(u.field(value.value, "sessionState")) catch "", "running") else false;
-    if (running) {
-        const session_val = u.field(observed.?.value, "session");
-        const current_active_rev: ?[]const u8 = u.string(u.field(session_val, "activeConfigurationRevision")) catch null;
-        const active_val = u.field(session_val, "playback");
-        var live_compatible = false;
-        if (active_val != .null) {
-            if (std.json.parseFromValue(playback.Config, a, active_val, .{ .allocate = .alloc_always })) |active_parsed| {
-                defer active_parsed.deinit();
-                live_compatible = try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value);
-            } else |_| {}
-        }
+    var backend_status = BackendStatus.query(ctx.home);
+    defer backend_status.deinit();
+    if (backend_status.running) {
+        const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
-            const reloaded = backend.request(ctx.home, "reload-dsp", .{ .playback = next_playback.value, .revision = &new_rev }) catch {
+            var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev) catch {
                 return send(stream, 200, .{
                     .id = "playback",
                     .preset = name,
@@ -1088,21 +1090,12 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
                     .pendingLive = false,
                     .requiresRestart = false,
                     .liveCompatible = @as(?bool, true),
-                    .activeConfigurationRevision = current_active_rev,
+                    .activeConfigurationRevision = backend_status.active_revision,
                     .pendingConfigurationRevision = @as(?[]const u8, null),
                     .dspReloadError = @as(?[]const u8, "DspReloadFailed"),
                 });
             };
-            defer a.free(reloaded);
-            var reloaded_parsed = u.parse(reloaded) catch null;
-            defer if (reloaded_parsed) |*value| value.deinit();
-            const reloaded_session = if (reloaded_parsed) |value| u.field(value.value, "session") else @as(u.Value, .null);
-            const active_rev: ?[]const u8 = u.string(u.field(reloaded_session, "activeConfigurationRevision")) catch null;
-            const pending_rev: ?[]const u8 = u.string(u.field(reloaded_session, "pendingConfigurationRevision")) catch null;
-            const dsp_err: ?[]const u8 = u.string(u.field(reloaded_session, "dspReloadError")) catch null;
-            const applied_live = if (active_rev) |rev| std.mem.eql(u8, rev, &new_rev) else false;
-            const pending_live = if (pending_rev) |rev| (!applied_live and std.mem.eql(u8, rev, &new_rev)) else false;
-            const apply_state: []const u8 = if (applied_live) "live-applied" else if (pending_live) "live-pending" else if (dsp_err != null) "live-failed" else "next-session";
+            defer reload.deinit();
             return send(stream, 200, .{
                 .id = "playback",
                 .preset = name,
@@ -1113,14 +1106,14 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
                 .validationError = @as(?[]const u8, null),
                 .validationErrorDetail = @as(?ValidationErrorDetail, null),
                 .formDefaults = suggestions,
-                .apply = apply_state,
-                .appliedLive = applied_live,
-                .pendingLive = pending_live,
+                .apply = reload.apply_state,
+                .appliedLive = reload.applied_live,
+                .pendingLive = reload.pending_live,
                 .requiresRestart = false,
                 .liveCompatible = @as(?bool, true),
-                .activeConfigurationRevision = active_rev,
-                .pendingConfigurationRevision = pending_rev,
-                .dspReloadError = dsp_err,
+                .activeConfigurationRevision = reload.active_rev,
+                .pendingConfigurationRevision = reload.pending_rev,
+                .dspReloadError = reload.dsp_err,
             });
         }
         return send(stream, 200, .{
@@ -1138,7 +1131,7 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
             .pendingLive = false,
             .requiresRestart = true,
             .liveCompatible = @as(?bool, false),
-            .activeConfigurationRevision = current_active_rev,
+            .activeConfigurationRevision = backend_status.active_revision,
             .pendingConfigurationRevision = @as(?[]const u8, null),
             .dspReloadError = @as(?[]const u8, null),
         });
