@@ -63,20 +63,36 @@ impl Backend {
             Self::Lsac(core, stage, interleaved, planar) => {
                 let n = out.len() / 2;
                 let pcm = if let Self::Roar(RoarMode::Olr(engine)) = core.as_mut() {
-                    let rendered = engine.process_sources(
+                    engine.process_sources(
                         seq,
                         &[(0, count, data, 0)],
                         Some(object_tap),
                         false,
                         None,
                     )?;
-                    stage.process(rendered)
+                    if engine.last_full_discontinuity {
+                        stage.reset();
+                    }
+                    stage.process(&mut engine.output)
                 } else {
+                    let resync_before = if let Self::Lira(spatial, _) = core.as_ref() {
+                        Some(spatial.resync_count())
+                    } else {
+                        None
+                    };
                     core.process_into(seq, count, data, object_tap, interleaved)?;
+                    let resynced = if let Self::Lira(spatial, _) = core.as_ref() {
+                        resync_before.is_some_and(|before| spatial.resync_count() != before)
+                    } else {
+                        false
+                    };
                     for (frame, row) in interleaved.chunks_exact(12).enumerate() {
                         for (channel, sample) in row.iter().enumerate() {
                             planar[channel * n + frame] = *sample;
                         }
+                    }
+                    if resynced {
+                        stage.reset();
                     }
                     stage.process(planar)
                 };
@@ -141,9 +157,11 @@ impl Backend {
                 let Self::Roar(RoarMode::Olr(engine)) = core.as_mut() else {
                     return err("Unified notebook input requires ROAR OLR");
                 };
-                let rendered =
-                    engine.process_sources(seq, &sources[..len], Some(tap), true, upmixed_bed)?;
-                let pcm = stage.process(rendered);
+                engine.process_sources(seq, &sources[..len], Some(tap), true, upmixed_bed)?;
+                if engine.last_full_discontinuity {
+                    stage.reset();
+                }
+                let pcm = stage.process(&mut engine.output);
                 let frames = output.len() / 2;
                 for (frame, dst) in output.chunks_exact_mut(2).enumerate() {
                     dst.copy_from_slice(&[pcm[frame], pcm[frames + frame]]);

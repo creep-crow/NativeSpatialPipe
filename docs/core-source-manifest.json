@@ -1176,13 +1176,13 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "d3f735c1ff0a458fadfaa3f433595eb63a23f5c761b9d7be09b3ad33e97fc53c"
+      "sha256": "0371337f074ed6517037a7cdc59ed86dce8842f16bf492138cc60a7508543b6f"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
       "sourcePath": "modules/croksor/src/render/backend.rs",
       "sourceSha256": "b3c4290b8f26681ea923cd5dc7a11eba37cce7499131979d1eafcaf8c36a7c73",
-      "sha256": "0ef4d9a9151f32a71915b82a8b0c5661216ab1a2fbe6ab4312ba4f5b96e6c891"
+      "sha256": "fc852dbf0dbc104904f2bc64c467c2acab5b7d8bb4bffa648f5345d0973a6b8d"
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
@@ -2938,7 +2938,7 @@
       "path": "modules/lsac-adapter/src/lib.rs",
       "sourcePath": "modules/lsac-adapter/src/lib.rs",
       "sourceSha256": "057ad513fd4a39d2b1b7dc15489500227cbdacfe87f7f482719746eca6e10ff7",
-      "sha256": "dfd29ac4467523fe08964be334487c4a6b36b02f805c09238cb5f3be4caf9923"
+      "sha256": "e5278e03bcf32e289d5d8910d88324d6c97d5faa3550bcbb804100b839f3d4f7"
     },
     {
       "path": "modules/lsac-adapter/src/loudness.rs",
@@ -2950,7 +2950,7 @@
       "path": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourcePath": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourceSha256": "ef5566498edd724570ab3e9aa96c92730ece5767dfd5dc7b0b20801f6a90212c",
-      "sha256": "83d36d6167175eea6d96356ce093e537b68c917bab64eb7c6ae5fad76740f547"
+      "sha256": "af64666f0e58c329f507ee99fd11fe8d7a2655df55b86e1a79d601e24d92c67f"
     },
     {
       "path": "modules/lsac-capture/Prepare-FieldViewer.ps1",

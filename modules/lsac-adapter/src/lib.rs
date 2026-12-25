@@ -41,6 +41,12 @@ impl Stage {
         }
         self.filters.process(input)
     }
+    pub fn reset(&mut self) {
+        self.filters.reset();
+        if let Some(bass) = &mut self.bass {
+            bass.reset();
+        }
+    }
     pub fn tail_frames(&self) -> usize {
         self.filters.taps - 1
             + self
@@ -187,6 +193,11 @@ impl Filters {
             }
         }
         &self.output
+    }
+    pub fn reset(&mut self) {
+        for ch in &mut self.history {
+            ch.fill(0.);
+        }
     }
     pub fn tail(&mut self) -> Vec<f32> {
         let zero = vec![0.; 12 * self.n];
@@ -498,6 +509,68 @@ mod tests {
                 thd < 0.1,
                 "Stage::process -20 dBFS {freq} Hz FL THD {thd:.5}% >= 0.1%"
             );
+        }
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stage_reset_clears_state_to_match_fresh_stage_with_and_without_virtual_bass() {
+        let taps = 1024;
+        let peak_tap = 600;
+        let n = 480;
+        let path = write_channel_routing_filter(taps, peak_tap);
+        let path_str = path.to_str().unwrap();
+
+        for (bass, amount, highpass) in [(false, 0.0, 0.0), (true, 0.35, 130.0)] {
+            let mut stage = Stage::new(path_str, n, bass, amount, highpass).unwrap();
+            let mut fresh = Stage::new(path_str, n, bass, amount, highpass).unwrap();
+
+            // Drive loud multi-channel audio (FL, FR, Center, LFE) to populate FIR history,
+            // VirtualBass biquads, 80 ms decay envelopes, and 175-frame dry delay buffers.
+            for block in 0..8 {
+                let mut loud = vec![0.0_f32; 12 * n];
+                for i in 0..n {
+                    let t = (block * n + i) as f64 / 48_000.0;
+                    loud[i] = (0.8 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()) as f32;
+                    loud[n + i] = (0.7 * (2.0 * std::f64::consts::PI * 330.0 * t).cos()) as f32;
+                    loud[2 * n + i] = (0.6 * (2.0 * std::f64::consts::PI * 90.0 * t).sin()) as f32;
+                    loud[3 * n + i] = (0.9 * (2.0 * std::f64::consts::PI * 55.0 * t).sin()) as f32;
+                }
+                let _ = stage.process(&mut loud);
+            }
+
+            stage.reset();
+
+            // Silent blocks after reset must produce bit-exact silence.
+            for _ in 0..4 {
+                let mut silence = vec![0.0_f32; 12 * n];
+                let out = stage.process(&mut silence);
+                assert!(
+                    out.iter().all(|&s| s == 0.0),
+                    "non-zero tail leaked after Stage::reset (bass={bass})"
+                );
+            }
+
+            // Subsequent audio after reset must match a fresh Stage bit-for-bit.
+            for block in 0..6 {
+                let mut a = vec![0.0_f32; 12 * n];
+                for i in 0..n {
+                    let t = (block * n + i) as f64 / 48_000.0;
+                    a[i] = (0.4 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32;
+                    a[n + i] = (0.3 * (2.0 * std::f64::consts::PI * 550.0 * t).sin()) as f32;
+                    a[2 * n + i] = (0.35 * (2.0 * std::f64::consts::PI * 110.0 * t).sin()) as f32;
+                    a[3 * n + i] = (0.5 * (2.0 * std::f64::consts::PI * 60.0 * t).sin()) as f32;
+                }
+                let mut b = a.clone();
+                let out_reset = stage.process(&mut a);
+                let out_fresh = fresh.process(&mut b);
+                assert_eq!(
+                    out_reset.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    out_fresh.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "reset Stage diverged from fresh Stage on block {block} (bass={bass})"
+                );
+            }
         }
 
         let _ = std::fs::remove_file(path);
