@@ -1049,20 +1049,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsp-lsac-adapter"
-version = "0.1.0"
-dependencies = [
- "rustfft",
-]
-
-[[package]]
 name = "nsp-croksor"
 version = "0.2.0"
 dependencies = [
  "aom-roar",
  "inferno_aoip",
  "nsp-lsac-adapter",
+ "rustfft",
  "tokio",
+]
+
+[[package]]
+name = "nsp-lsac-adapter"
+version = "0.1.0"
+dependencies = [
+ "rustfft",
 ]
 
 [[package]]

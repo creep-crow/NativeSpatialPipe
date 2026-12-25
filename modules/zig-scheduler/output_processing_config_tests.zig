@@ -157,3 +157,24 @@ test "bounded EQ filter tail timing in Zig matches Rust DSP contract" {
     try std.testing.expectEqual(p.max_eq_tail_frames, config.timing().eq_tail_frames);
     try std.testing.expectEqual(p.max_eq_tail_frames, config.timing().tail_frames);
 }
+
+test "FIR convolution tail frames integrate into timing and disable neutral passthrough" {
+    var config = p.Config{ .channels = 12, .limiter = false, .lookahead_frames = 0 };
+    try std.testing.expect(config.neutral());
+    try std.testing.expectEqual(@as(u32, 0), config.timing().conv_tail_frames);
+
+    config.conv_enabled = true;
+    config.conv_tail_frames = 65535;
+    try std.testing.expect(!config.neutral());
+    try std.testing.expectEqual(@as(u32, 65535), config.timing().conv_tail_frames);
+    try std.testing.expectEqual(@as(u32, 65535), config.timing().tail_frames);
+
+    config.delay_frames[0] = 24;
+    config.limiter = true;
+    config.lookahead_frames = 48;
+    try std.testing.expectEqual(@as(u32, 24 + 48 + 65535), config.timing().tail_frames);
+
+    config.bypass = true;
+    try std.testing.expectEqual(@as(u32, 0), config.timing().conv_tail_frames);
+    try std.testing.expectEqual(@as(u32, 0), config.timing().tail_frames);
+}

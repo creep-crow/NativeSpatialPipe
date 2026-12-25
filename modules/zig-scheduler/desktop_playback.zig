@@ -117,6 +117,94 @@ pub const EqConfig = struct {
     }
 };
 
+pub const ConvolutionChannelFiles = struct {
+    L: ?[]const u8 = null,
+    R: ?[]const u8 = null,
+    C: ?[]const u8 = null,
+    LFE: ?[]const u8 = null,
+    Ls: ?[]const u8 = null,
+    Rs: ?[]const u8 = null,
+    Lrs: ?[]const u8 = null,
+    Rrs: ?[]const u8 = null,
+    Ltf: ?[]const u8 = null,
+    Rtf: ?[]const u8 = null,
+    Ltr: ?[]const u8 = null,
+    Rtr: ?[]const u8 = null,
+    Lw: ?[]const u8 = null,
+    Rw: ?[]const u8 = null,
+    Ltm: ?[]const u8 = null,
+    Rtm: ?[]const u8 = null,
+
+    pub fn get(self: ConvolutionChannelFiles, label: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, label, "L")) return self.L;
+        if (std.mem.eql(u8, label, "R")) return self.R;
+        if (std.mem.eql(u8, label, "C")) return self.C;
+        if (std.mem.eql(u8, label, "LFE")) return self.LFE;
+        if (std.mem.eql(u8, label, "Ls")) return self.Ls;
+        if (std.mem.eql(u8, label, "Rs")) return self.Rs;
+        if (std.mem.eql(u8, label, "Lrs")) return self.Lrs;
+        if (std.mem.eql(u8, label, "Rrs")) return self.Rrs;
+        if (std.mem.eql(u8, label, "Ltf")) return self.Ltf;
+        if (std.mem.eql(u8, label, "Rtf")) return self.Rtf;
+        if (std.mem.eql(u8, label, "Ltr")) return self.Ltr;
+        if (std.mem.eql(u8, label, "Rtr")) return self.Rtr;
+        if (std.mem.eql(u8, label, "Lw")) return self.Lw;
+        if (std.mem.eql(u8, label, "Rw")) return self.Rw;
+        if (std.mem.eql(u8, label, "Ltm")) return self.Ltm;
+        if (std.mem.eql(u8, label, "Rtm")) return self.Rtm;
+        return null;
+    }
+
+    pub fn hasAnyFile(self: ConvolutionChannelFiles) bool {
+        const all = [_]?[]const u8{
+            self.L,   self.R,   self.C,   self.LFE,
+            self.Ls,  self.Rs,  self.Lrs, self.Rrs,
+            self.Ltf, self.Rtf, self.Ltr, self.Rtr,
+            self.Lw,  self.Rw,  self.Ltm, self.Rtm,
+        };
+        for (all) |maybe_path| {
+            if (maybe_path) |path| if (path.len != 0) return true;
+        }
+        return false;
+    }
+
+    pub fn validate(self: ConvolutionChannelFiles) !void {
+        const all = [_]?[]const u8{
+            self.L,   self.R,   self.C,   self.LFE,
+            self.Ls,  self.Rs,  self.Lrs, self.Rrs,
+            self.Ltf, self.Rtf, self.Ltr, self.Rtr,
+            self.Lw,  self.Rw,  self.Ltm, self.Rtm,
+        };
+        for (all) |maybe_path| {
+            if (maybe_path) |path| {
+                if (path.len != 0) try module_guard.validateSafeDrivePath(path);
+            }
+        }
+    }
+};
+
+pub const ConvolutionConfig = struct {
+    enabled: bool = false,
+    gainDb: f64 = 0,
+    globalFile: ?[]const u8 = null,
+    channelFiles: ?ConvolutionChannelFiles = null,
+
+    pub fn hasAnyFile(self: ConvolutionConfig) bool {
+        if (self.globalFile) |path| if (path.len != 0) return true;
+        if (self.channelFiles) |channels| if (channels.hasAnyFile()) return true;
+        return false;
+    }
+
+    pub fn validate(self: ConvolutionConfig) !void {
+        if (!std.math.isFinite(self.gainDb) or self.gainDb < -24 or self.gainDb > 24)
+            return error.InvalidOutputConfig;
+        if (self.globalFile) |path| {
+            if (path.len != 0) try module_guard.validateSafeDrivePath(path);
+        }
+        if (self.channelFiles) |channels| try channels.validate();
+    }
+};
+
 pub const OutputProcessing = struct {
     bypass: bool = false,
     // Always renderer-standard order, before device routing; source is 48 kHz.
@@ -125,6 +213,7 @@ pub const OutputProcessing = struct {
     limiter: Limiter = .{},
     loudness: ?Loudness = null,
     eq: ?EqConfig = null,
+    convolution: ?ConvolutionConfig = null,
 };
 pub const PositionMapping = struct { mode: []const u8 = "scaled", reference: f64 = 1 };
 pub const Routing = struct { sourceChannelIndices: ?[]const u32 = null, physicalChannels: ?[]const u32 = null };
@@ -294,6 +383,11 @@ pub const Config = struct {
                         }
                     }
                 }
+            }
+        }
+        if (!lsac_enabled) {
+            if (supplied.convolution) |conv| {
+                result.conv_enabled = conv.enabled and conv.hasAnyFile();
             }
         }
         return result;
@@ -509,6 +603,7 @@ pub const Config = struct {
         _ = try self.physical();
         if (self.outputProcessing) |dsp| {
             if (dsp.eq) |eq| try eq.validate();
+            if (dsp.convolution) |conv| try conv.validate();
         }
         try self.processingConfig().validate();
         if (self.positionMapping) |mapping| {

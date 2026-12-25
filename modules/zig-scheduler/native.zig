@@ -344,6 +344,67 @@ pub const Pipeline = struct {
         const config = Config.from(processing);
         if (update(self.handle, &config) != 0) return error.OutputDspUpdate;
     }
+    pub const NativeConvolutionConfig = extern struct {
+        size: u32 = @sizeOf(NativeConvolutionConfig),
+        version: u32 = 1,
+        enabled: u32,
+        channel_file_count: u32,
+        gain_db: f64,
+        global_file: ?[*:0]const u8,
+        channel_files: ?[*]const ?[*:0]const u8,
+    };
+    pub fn setOutputConvolution(
+        self: *Pipeline,
+        conv: @import("desktop_playback.zig").ConvolutionConfig,
+        labels: []const []const u8,
+    ) !u32 {
+        const SetConv = *const fn (?*anyopaque, *const NativeConvolutionConfig, ?*u32) callconv(.C) c_int;
+        const set_conv = try u.symbol(SetConv, &self.lib, "nsp_pipeline_set_output_convolution");
+        const global_z = if (conv.globalFile) |path|
+            (if (path.len > 0) try a.dupeZ(u8, path) else null)
+        else
+            null;
+        defer if (global_z) |z| a.free(z);
+
+        var ch_z_owned: [32]?[:0]u8 = [_]?[:0]u8{null} ** 32;
+        defer for (ch_z_owned) |maybe_z| if (maybe_z) |z| a.free(z);
+        var ch_ptrs: [32]?[*:0]const u8 = [_]?[*:0]const u8{null} ** 32;
+        const count = @min(labels.len, 32);
+        if (conv.channelFiles) |ch_files| {
+            for (0..count) |i| {
+                if (ch_files.get(labels[i])) |path| {
+                    if (path.len > 0) {
+                        const z = try a.dupeZ(u8, path);
+                        ch_z_owned[i] = z;
+                        ch_ptrs[i] = z.ptr;
+                    }
+                }
+            }
+        }
+        const native_cfg = NativeConvolutionConfig{
+            .enabled = @intFromBool(conv.enabled),
+            .channel_file_count = @intCast(count),
+            .gain_db = conv.gainDb,
+            .global_file = if (global_z) |z| z.ptr else null,
+            .channel_files = if (count > 0) &ch_ptrs else null,
+        };
+        var max_taps: u32 = 0;
+        const rc = set_conv(self.handle, &native_cfg, &max_taps);
+        if (rc != 0) {
+            return switch (rc) {
+                -101 => error.ConvolutionFileReadFailed,
+                -102 => error.InvalidConvolutionWav,
+                -103 => error.UnsupportedConvolutionSampleRate,
+                -104 => error.UnsupportedConvolutionFormat,
+                -105 => error.ConvolutionChannelMismatch,
+                -106 => error.InvalidConvolutionTapCount,
+                -107 => error.NonFiniteConvolutionSample,
+                -108 => error.ExcessiveConvolutionGain,
+                else => error.OutputConvolutionUpdate,
+            };
+        }
+        return max_taps;
+    }
     pub fn finish(self: *Pipeline) !std.json.Parsed(u.Value) {
         const size = self.finishFn(self.handle, null, 0);
         if (size == 0 or size > 1024 * 1024) return error.PipelineFinish;

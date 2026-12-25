@@ -146,6 +146,7 @@ const Bridge = struct {
     routeError: ?[]const u8 = null,
     dspPipelines: [4]?*n.Pipeline = .{ null, null, null, null },
     dspPipelineCount: usize = 0,
+    dspLabels: [16][]const u8 = [_][]const u8{""} ** 16,
     dspRevision: u64 = 0,
     dspAppliedRevision: u64 = 0,
     dspAppliedConfigRevisionBuf: [64]u8 = undefined,
@@ -238,6 +239,17 @@ const Bridge = struct {
                                                     apply_err = err;
                                                     continue;
                                                 };
+                                                if (parseConvolutionConfig(parsed.value)) |maybe_conv| {
+                                                    if (maybe_conv) |conv| {
+                                                        _ = pipeline.setOutputConvolution(conv, self.dspLabels[0..cfg.channels]) catch |err| {
+                                                            apply_err = err;
+                                                            continue;
+                                                        };
+                                                    }
+                                                } else |err| {
+                                                    apply_err = err;
+                                                    continue;
+                                                }
                                                 applied_count += 1;
                                             }
                                         }
@@ -394,6 +406,43 @@ const Bridge = struct {
         }
         try cfg.validate();
         return cfg;
+    }
+    fn parseConvolutionConfig(root_val: u.Value) !?@import("desktop_playback.zig").ConvolutionConfig {
+        const processing = u.field(root_val, "processing");
+        if (processing != .object) return null;
+        const conv_val = u.field(processing, "convolution");
+        if (conv_val == .null) return null;
+        if (conv_val != .object) return error.InvalidOutputConfig;
+        var conv = @import("desktop_playback.zig").ConvolutionConfig{
+            .enabled = u.yes(u.field(conv_val, "enabled")),
+        };
+        const gain_val = u.field(conv_val, "gainDb");
+        if (gain_val != .null) conv.gainDb = try jsonFloat(gain_val);
+        const global_val = u.field(conv_val, "globalFile");
+        if (global_val == .string and global_val.string.len > 0) conv.globalFile = global_val.string;
+        const ch_val = u.field(conv_val, "channelFiles");
+        if (ch_val == .object) {
+            var files = @import("desktop_playback.zig").ConvolutionChannelFiles{};
+            if (u.field(ch_val, "L") == .string) files.L = u.field(ch_val, "L").string;
+            if (u.field(ch_val, "R") == .string) files.R = u.field(ch_val, "R").string;
+            if (u.field(ch_val, "C") == .string) files.C = u.field(ch_val, "C").string;
+            if (u.field(ch_val, "LFE") == .string) files.LFE = u.field(ch_val, "LFE").string;
+            if (u.field(ch_val, "Ls") == .string) files.Ls = u.field(ch_val, "Ls").string;
+            if (u.field(ch_val, "Rs") == .string) files.Rs = u.field(ch_val, "Rs").string;
+            if (u.field(ch_val, "Lrs") == .string) files.Lrs = u.field(ch_val, "Lrs").string;
+            if (u.field(ch_val, "Rrs") == .string) files.Rrs = u.field(ch_val, "Rrs").string;
+            if (u.field(ch_val, "Ltf") == .string) files.Ltf = u.field(ch_val, "Ltf").string;
+            if (u.field(ch_val, "Rtf") == .string) files.Rtf = u.field(ch_val, "Rtf").string;
+            if (u.field(ch_val, "Ltr") == .string) files.Ltr = u.field(ch_val, "Ltr").string;
+            if (u.field(ch_val, "Rtr") == .string) files.Rtr = u.field(ch_val, "Rtr").string;
+            if (u.field(ch_val, "Lw") == .string) files.Lw = u.field(ch_val, "Lw").string;
+            if (u.field(ch_val, "Rw") == .string) files.Rw = u.field(ch_val, "Rw").string;
+            if (u.field(ch_val, "Ltm") == .string) files.Ltm = u.field(ch_val, "Ltm").string;
+            if (u.field(ch_val, "Rtm") == .string) files.Rtm = u.field(ch_val, "Rtm").string;
+            conv.channelFiles = files;
+        }
+        try conv.validate();
+        return conv;
     }
     fn send(self: *Bridge, bytes: []const u8) void {
         const result = c.sendto(self.socket, @ptrCast(bytes.ptr), @intCast(bytes.len), 0, @ptrCast(&self.telemetry.udp.any), @intCast(self.telemetry.udp.getOsSockLen()));
@@ -629,7 +678,19 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         const processing = if (desktop) |settings| settings.value.processingConfig() else @import("output_processing.zig").Config{ .channels = @intCast(output_channels) };
         const network = try @import("aoip_config.zig").parse(a, json);
         outputRoute = try @import("output_route.zig").Route.init(dll, network, @intCast(output_channels));
-        for (pipelines, 0..) |*pipeline, i| try pipeline.bindAoipRoute(processing, outputRoute.?.handle, @intCast(i));
+        for (pipelines, 0..) |*pipeline, i| {
+            try pipeline.bindAoipRoute(processing, outputRoute.?.handle, @intCast(i));
+            if (desktop) |settings| {
+                if (settings.value.outputProcessing) |op| {
+                    if (op.convolution) |conv| {
+                        if (conv.enabled and conv.hasAnyFile()) {
+                            const preset = try settings.value.preset();
+                            _ = try pipeline.setOutputConvolution(conv, preset.labels);
+                        }
+                    }
+                }
+            }
+        }
         if (!aoip_automatic) {
             try outputRoute.?.select(source);
             aoip_selected = source;
@@ -664,6 +725,21 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             audio = null;
             return err;
         };
+        if (desktop) |settings| {
+            if (settings.value.outputProcessing) |op| {
+                if (op.convolution) |conv| {
+                    if (conv.enabled and conv.hasAnyFile()) {
+                        const preset = try settings.value.preset();
+                        _ = pipelines[source].setOutputConvolution(conv, preset.labels) catch |err| {
+                            audio.?.finish();
+                            audio.?.destroy();
+                            audio = null;
+                            return err;
+                        };
+                    }
+                }
+            }
+        }
     }
     defer if (audio) |session| {
         const can_retry = !capture_may_have_started or producer_stopped;
@@ -755,6 +831,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
     var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected };
+    @memcpy(bridge.dspLabels[0..output_channels], preset.labels);
     if (aoip_enabled) {
         for (pipelines, 0..) |*pipeline, i| {
             bridge.dspPipelines[i] = pipeline;

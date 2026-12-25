@@ -1317,6 +1317,39 @@ try{
  assert.equal(liveApplies,liveAppliesBeforeBlank+1,'Save & Apply Live succeeds after restoring valid EQ numbers');
  assert.equal(playback.outputProcessing.eq.preampDb,-2.0);
  assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,80);
+ // Multichannel FIR Convolution UI, APO Convolution: import, relative-path rejection, and WASAPI LSAC isolation.
+ const convEnable=()=>element('fields').querySelectorAll('button').find(b=>b.dataset?.convEnable==='true');
+ const convField=path=>element('fields').querySelectorAll('input').find(i=>i.dataset?.convField===path);
+ assert.ok(convEnable(),'FIR convolution toggle renders on ASIO');
+ assert.ok(convField('outputProcessing.convolution.gainDb'),'FIR convolution gainDb input renders');
+ assert.ok(convField('outputProcessing.convolution.globalFile'),'FIR convolution globalFile input renders');
+ assert.ok(convField('outputProcessing.convolution.channelFiles.L'),'FIR convolution per-channel L input renders');
+ eqImport().files=[{text:async()=>'Convolution: C:\\RoomCorrection\\714_48k.wav\nFilter 1: ON PK Fc 120 Hz Gain -2.5 dB Q 1.4\nChannel: L\nConvolution: D:/RoomCorrection/L_48k.wav\n'}];
+ await eqImport().listeners.change();
+ assert.equal(convEnable().attrs['aria-checked'],'true','APO Convolution: import enables FIR convolution');
+ assert.equal(convField('outputProcessing.convolution.globalFile').value,'C:\\RoomCorrection\\714_48k.wav');
+ assert.equal(convField('outputProcessing.convolution.channelFiles.L').value,'D:/RoomCorrection/L_48k.wav');
+ convField('outputProcessing.convolution.gainDb').value='-3.5';
+ convField('outputProcessing.convolution.gainDb').listeners.input();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.outputProcessing.convolution.enabled,true);
+ assert.equal(playback.outputProcessing.convolution.gainDb,-3.5);
+ assert.equal(playback.outputProcessing.convolution.globalFile,'C:\\RoomCorrection\\714_48k.wav');
+ assert.equal(playback.outputProcessing.convolution.channelFiles.L,'D:/RoomCorrection/L_48k.wav');
+ // Relative path in FIR convolution globalFile must be flagged invalid and block submit.
+ const prevConvGlobal=playback.outputProcessing.convolution.globalFile;
+ convField('outputProcessing.convolution.globalFile').value='relative/ir.wav';
+ convField('outputProcessing.convolution.globalFile').listeners.input();
+ assert.equal(convField('outputProcessing.convolution.globalFile').attrs['aria-invalid'],'true');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.outputProcessing.convolution.globalFile,prevConvGlobal,'Relative FIR path is not saved');
+ // Restore valid path and verify WASAPI hides FIR convolution while AoIP shows it.
+ convField('outputProcessing.convolution.globalFile').value=prevConvGlobal;
+ convField('outputProcessing.convolution.globalFile').listeners.input();
+ input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
+ assert.equal(convEnable(),undefined,'FIR convolution controls hidden on WASAPI (LSAC isolated)');
+ input('outputBackend').value='aoip';input('outputBackend').listeners.change();
+ assert.ok(convEnable(),'FIR convolution controls render on AoIP');
  // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, y=212.0, not -7.27 dB / y~161.5).
  playback={
   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,

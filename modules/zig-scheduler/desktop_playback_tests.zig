@@ -702,3 +702,84 @@ test "WASAPI preserves non-7.1.4 layout metadata across 5.1.2 and 9.1.6 roundtri
         try std.testing.expectError(error.UnsupportedOutputLayout, invalid.validate());
     }
 }
+
+test "multichannel FIR convolution validates paths and gain while staying isolated from WASAPI LSAC" {
+    const playback = @import("desktop_playback.zig");
+    const valid_json =
+        \\{
+        \\  "outputBackend": "asio",
+        \\  "outputLayout": "7.1.4",
+        \\  "bridgeDll": "C:/nsp/nsp_croksor.dll",
+        \\  "asioDll": "C:/nsp/asio.dll",
+        \\  "driver": "asio:test",
+        \\  "outputProcessing": {
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": -3.5,
+        \\      "globalFile": "C:/room/714_ir_48k.wav",
+        \\      "channelFiles": {
+        \\        "L": "C:/room/left.wav",
+        \\        "LFE": "C:/room/sub.wav"
+        \\      }
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed = try playback.parse(std.testing.allocator, valid_json);
+    defer parsed.deinit();
+    const conv = parsed.value.outputProcessing.?.convolution.?;
+    try std.testing.expect(conv.enabled);
+    try std.testing.expectEqual(@as(f64, -3.5), conv.gainDb);
+    try std.testing.expectEqualStrings("C:/room/714_ir_48k.wav", conv.globalFile.?);
+    try std.testing.expectEqualStrings("C:/room/left.wav", conv.channelFiles.?.get("L").?);
+    try std.testing.expectEqualStrings("C:/room/sub.wav", conv.channelFiles.?.get("LFE").?);
+    try std.testing.expect(parsed.value.processingConfig().conv_enabled);
+
+    // Reject relative path in globalFile
+    const rel_json =
+        \\{
+        \\  "outputBackend": "asio",
+        \\  "outputLayout": "7.1.4",
+        \\  "bridgeDll": "C:/nsp/nsp_croksor.dll",
+        \\  "asioDll": "C:/nsp/asio.dll",
+        \\  "driver": "asio:test",
+        \\  "outputProcessing": {
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "globalFile": "relative/ir.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectError(error.InvalidDesktopPlaybackPath, playback.parse(std.testing.allocator, rel_json));
+
+    // Reject out-of-range gainDb
+    const bad_gain_json =
+        \\{
+        \\  "outputBackend": "asio",
+        \\  "outputLayout": "7.1.4",
+        \\  "bridgeDll": "C:/nsp/nsp_croksor.dll",
+        \\  "asioDll": "C:/nsp/asio.dll",
+        \\  "driver": "asio:test",
+        \\  "outputProcessing": {
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": 30.0,
+        \\      "globalFile": "C:/room/ir.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectError(error.InvalidOutputConfig, playback.parse(std.testing.allocator, bad_gain_json));
+
+    // WASAPI LSAC isolates stereo processing from inactive multichannel convolution settings
+    var wasapi_cfg = wasapi();
+    wasapi_cfg.outputProcessing = .{
+        .convolution = .{
+            .enabled = true,
+            .globalFile = "C:/room/714_ir_48k.wav",
+        },
+    };
+    try wasapi_cfg.validate();
+    try std.testing.expect(!wasapi_cfg.processingConfig().conv_enabled);
+}

@@ -1337,6 +1337,7 @@ struct Pipeline {
     sink: Arc<Mutex<Option<OutputSink>>>,
     pool_sink: Arc<Mutex<Option<crate::output_pool::Sink>>>,
     live_dsp: Arc<Mutex<Option<Arc<crate::output_processing::LiveControl>>>>,
+    live_conv: Arc<Mutex<Option<Arc<crate::convolution::ConvolutionLiveControl>>>>,
     #[cfg(feature = "aoip-output")]
     aoip: Option<Arc<crate::output_pool::aoip_source::Metrics>>,
     telemetry: Arc<telemetry::Control>,
@@ -2024,6 +2025,7 @@ impl Pipeline {
             sink,
             pool_sink,
             live_dsp: Arc::new(Mutex::new(None)),
+            live_conv: Arc::new(Mutex::new(None)),
             #[cfg(feature = "aoip-output")]
             aoip: None,
             telemetry,
@@ -2309,12 +2311,14 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
         }
         processor.enable_live_control(p.unified);
         let live = processor.attach_live_control();
+        let live_conv = processor.attach_live_convolution();
         if p.unified
             && let Some(trace) = PcmTrace::from_sink(publish.unwrap(), context)
         {
             let _ = p.trace.set(trace);
         }
         *p.live_dsp.lock().unwrap() = Some(live);
+        *p.live_conv.lock().unwrap() = Some(live_conv);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq,
             process: None,
@@ -2363,6 +2367,203 @@ pub unsafe extern "C" fn nsp_pipeline_update_output_dsp(
         live.publish(cfg)
     })
 }
+
+pub const CONVOLUTION_CONFIG_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeConvolutionConfig {
+    pub size: u32,
+    pub version: u32,
+    pub enabled: u32,
+    pub channel_file_count: u32,
+    pub gain_db: f64,
+    pub global_file: *const c_char,
+    pub channel_files: *const *const c_char,
+}
+
+unsafe fn build_convolution_bank(
+    config: *const NativeConvolutionConfig,
+    channels: usize,
+) -> Result<Option<Box<crate::convolution::ConvolverBank>>, crate::convolution::ConvolutionError> {
+    use crate::convolution::{
+        CONVOLUTION_SAMPLE_RATE, ConvolutionError, ConvolverBank, ERR_INVALID_ARG,
+    };
+    let _ = CONVOLUTION_SAMPLE_RATE;
+    if config.is_null() {
+        return Err(ConvolutionError::new(
+            ERR_INVALID_ARG,
+            "Null convolution configuration",
+        ));
+    }
+    let cfg = unsafe { &*config };
+    if cfg.size as usize != std::mem::size_of::<NativeConvolutionConfig>()
+        || cfg.version != CONVOLUTION_CONFIG_ABI_VERSION
+        || cfg.enabled > 1
+    {
+        return Err(ConvolutionError::new(
+            ERR_INVALID_ARG,
+            "Invalid convolution configuration ABI header",
+        ));
+    }
+    let count = cfg.channel_file_count as usize;
+    if count > channels {
+        return Err(ConvolutionError::new(
+            crate::convolution::ERR_CHANNEL_MISMATCH,
+            format!("Per-channel file count {count} exceeds channel count {channels}"),
+        ));
+    }
+    let read_opt_path =
+        |ptr: *const c_char| -> Result<Option<std::path::PathBuf>, ConvolutionError> {
+            if ptr.is_null() {
+                return Ok(None);
+            }
+            let s = unsafe { CStr::from_ptr(ptr) }
+                .to_str()
+                .map_err(|_| ConvolutionError::new(ERR_INVALID_ARG, "Non-UTF-8 WAV path"))?;
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(std::path::PathBuf::from(s)))
+            }
+        };
+    let global_path = read_opt_path(cfg.global_file)?;
+    let mut channel_paths: Vec<Option<std::path::PathBuf>> = Vec::with_capacity(count);
+    if count > 0 {
+        if cfg.channel_files.is_null() {
+            return Err(ConvolutionError::new(
+                ERR_INVALID_ARG,
+                "Null channel_files array with non-zero channel_file_count",
+            ));
+        }
+        let ptrs = unsafe { slice::from_raw_parts(cfg.channel_files, count) };
+        for &ptr in ptrs {
+            channel_paths.push(read_opt_path(ptr)?);
+        }
+    }
+    let has_any_file = global_path.is_some() || channel_paths.iter().any(|p| p.is_some());
+    if cfg.enabled == 0 && !has_any_file {
+        return Ok(None);
+    }
+    if cfg.enabled != 0 && !has_any_file {
+        return Ok(None);
+    }
+    let ch_refs: Vec<Option<&std::path::Path>> =
+        channel_paths.iter().map(|p| p.as_deref()).collect();
+    let bank = ConvolverBank::from_files(
+        channels,
+        cfg.enabled != 0,
+        cfg.gain_db,
+        global_path.as_deref(),
+        &ch_refs,
+    )?;
+    Ok(Some(Box::new(bank)))
+}
+
+/// Control caller only: validates and loads WAV impulse responses on the control thread
+/// and installs or live-updates the partitioned FFT convolver bank on the output pipeline.
+/// Returns 0 on success or an actionable negative error code (see `convolution::ERR_*`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_set_output_convolution(
+    p: *mut c_void,
+    config: *const NativeConvolutionConfig,
+    out_max_taps: *mut u32,
+) -> i32 {
+    if p.is_null() || config.is_null() {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    let p = unsafe { &*(p as *const Pipeline) };
+    if p.notebook_post {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    let bank = match unsafe { build_convolution_bank(config, p.layout.channels) } {
+        Ok(bank) => bank,
+        Err(e) => return e.code,
+    };
+    let max_taps = bank.as_ref().map_or(0, |b| b.max_taps() as u32);
+    // Prefer direct attachment before writer thread takes `pool_sink`; otherwise hand off wait-free.
+    {
+        let mut pool = p.pool_sink.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sink) = pool.as_mut()
+            && let Some(processor) = sink.native.as_mut()
+        {
+            if let Err(e) = processor.set_convolution(bank) {
+                return e.code;
+            }
+            if !out_max_taps.is_null() {
+                unsafe { *out_max_taps = max_taps };
+            }
+            return 0;
+        }
+    }
+    let live_conv = p
+        .live_conv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .cloned();
+    let Some(live_conv) = live_conv else {
+        return crate::convolution::ERR_INVALID_ARG;
+    };
+    if let Err(e) = live_conv.publish(bank) {
+        return e.code;
+    }
+    if !out_max_taps.is_null() {
+        unsafe { *out_max_taps = max_taps };
+    }
+    0
+}
+
+/// Diagnostic/control API: loads and attaches a multichannel FIR convolver bank to a
+/// standalone `nsp_output_dsp_create` handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_output_dsp_set_convolution(
+    handle: *mut c_void,
+    config: *const NativeConvolutionConfig,
+    out_max_taps: *mut u32,
+) -> i32 {
+    if handle.is_null() || config.is_null() {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    let processor = unsafe { &mut *handle.cast::<crate::output_processing::Processor>() };
+    let bank = match unsafe { build_convolution_bank(config, processor.channels()) } {
+        Ok(bank) => bank,
+        Err(e) => return e.code,
+    };
+    let max_taps = bank.as_ref().map_or(0, |b| b.max_taps() as u32);
+    if let Err(e) = processor.set_convolution(bank) {
+        return e.code;
+    }
+    if !out_max_taps.is_null() {
+        unsafe { *out_max_taps = max_taps };
+    }
+    0
+}
+
+/// Control caller only: validates WAV impulse responses and returns `out_max_taps` without
+/// attaching to a pipeline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_convolution_validate(
+    config: *const NativeConvolutionConfig,
+    channels: u32,
+    out_max_taps: *mut u32,
+) -> i32 {
+    if config.is_null()
+        || channels == 0
+        || channels as usize > crate::convolution::MAX_CONVOLUTION_CHANNELS
+    {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    match unsafe { build_convolution_bank(config, channels as usize) } {
+        Ok(bank) => {
+            if !out_max_taps.is_null() {
+                unsafe { *out_max_taps = bank.as_ref().map_or(0, |b| b.max_taps() as u32) };
+            }
+            0
+        }
+        Err(e) => e.code,
+    }
+}
 /// Experimental native network destination; configure before any input submit.
 /// Both configurations are copied during this call; no PCM crosses this ABI.
 #[cfg(feature = "aoip-output")]
@@ -2395,9 +2596,11 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_output(
         }
         let mut processor = crate::output_processing::Processor::new(dsp)?;
         let live = processor.attach_live_control();
+        let live_conv = processor.attach_live_convolution();
         let output = crate::output_pool::aoip::Output::start(network, dsp.channels as usize)?;
         p.aoip = Some(output.metrics());
         *p.live_dsp.lock().unwrap() = Some(live);
+        *p.live_conv.lock().unwrap() = Some(live_conv);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,
             process: None,
@@ -2435,6 +2638,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         }
         let mut processor = crate::output_processing::Processor::new(dsp)?;
         let live = processor.attach_live_control();
+        let live_conv = processor.attach_live_convolution();
         let output = unsafe {
             crate::output_pool::aoip::RoutedOutput::attach(
                 route,
@@ -2445,6 +2649,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         }?;
         p.aoip = Some(output.metrics());
         *p.live_dsp.lock().unwrap() = Some(live);
+        *p.live_conv.lock().unwrap() = Some(live_conv);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,
             process: None,

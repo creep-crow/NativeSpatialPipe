@@ -3192,6 +3192,130 @@ mod tests {
         assert!(!handle.is_null());
         unsafe { nsp_output_dsp_destroy(handle) };
     }
+
+    #[test]
+    fn fir_convolution_boost_peaks_protected_by_true_peak_limiter_and_drains_exact_tail() {
+        let cfg = Config {
+            channels: 4,
+            limiter: 1,
+            ceiling: 0.75,
+            lookahead_frames: 48,
+            ..Config::default()
+        };
+        let mut processor = Processor::new(cfg).unwrap();
+        // 600-tap impulse response with +6 dB boost at tap 0 and an echo at tap 599
+        let mut ir = vec![0.0_f32; 600];
+        ir[0] = 2.0;
+        ir[599] = 0.25;
+        let bank = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(&ir), Some(&ir), Some(&ir), Some(&ir)],
+            true,
+            0.0,
+        )
+        .unwrap();
+        processor.set_convolution(Some(Box::new(bank))).unwrap();
+
+        let mut block = vec![0.0_f32; 480 * 4];
+        for f in 0..480 {
+            let v = 0.6 * (std::f64::consts::TAU * 1000.0 * f as f64 / 48000.0).sin() as f32;
+            for ch in 0..4 {
+                block[f * 4 + ch] = v;
+            }
+        }
+        processor.process(&mut block).unwrap();
+        let max_post = block.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+        assert!(
+            max_post <= 0.751,
+            "FIR boost peak {max_post} exceeded limiter ceiling 0.75"
+        );
+
+        processor.finish();
+        let mut drained_frames = 0usize;
+        let mut drain_buf = vec![0.0_f32; 256 * 4];
+        let mut last_nonzero_frame = 0usize;
+        loop {
+            let n = processor.drain(&mut drain_buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            for f in 0..n {
+                let frame_peak = drain_buf[f * 4..(f + 1) * 4]
+                    .iter()
+                    .fold(0.0_f32, |m, &x| m.max(x.abs()));
+                assert!(
+                    frame_peak <= 0.751,
+                    "drain peak {frame_peak} exceeded limiter ceiling"
+                );
+                if frame_peak > 1e-4 {
+                    last_nonzero_frame = drained_frames + f;
+                }
+            }
+            drained_frames += n;
+        }
+        // Expected tail: lookahead (48) + conv_tail (599) = 647 frames.
+        assert_eq!(drained_frames, 48 + 599);
+        // The echo at tap 599 from the last input frame (479) arrives at drain frame 599 + 48 - 1 = 646
+        assert!(
+            last_nonzero_frame >= 600,
+            "expected echo in drained tail, last nonzero was {last_nonzero_frame}"
+        );
+    }
+
+    #[test]
+    fn live_convolution_toggle_crossfades_cleanly_without_clicks_or_stale_tail() {
+        let cfg = Config {
+            channels: 2,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        let mut processor = Processor::new(cfg).unwrap();
+        let _live_dsp = processor.attach_live_control();
+        let live_conv = processor.attach_live_convolution();
+
+        // Impulse response: unity + delayed echo at tap 400
+        let mut ir = vec![0.0_f32; 512];
+        ir[0] = 0.5;
+        ir[400] = 0.4;
+        let bank1 =
+            crate::convolution::ConvolverBank::from_impulses(&[Some(&ir), Some(&ir)], true, 0.0)
+                .unwrap();
+        live_conv.publish(Some(Box::new(bank1))).unwrap();
+
+        // Feed a constant DC signal of 0.5 for 512 frames: should smoothly ramp from dry (0.5) to wet (0.25 then 0.45).
+        let mut blk = vec![0.5_f32; 512 * 2];
+        processor.process(&mut blk).unwrap();
+        let mut max_step = 0.0_f32;
+        for f in 1..260 {
+            let step = (blk[f * 2] - blk[(f - 1) * 2]).abs();
+            max_step = max_step.max(step);
+        }
+        assert!(
+            max_step < 0.01,
+            "unexpected click during convolution fade-in: max_step={max_step}"
+        );
+
+        // Now disable convolution via live handoff and feed silence for 512 frames.
+        live_conv.publish(None).unwrap();
+        let mut fade_out = vec![0.0_f32; 512 * 2];
+        processor.process(&mut fade_out).unwrap();
+        // After XFADE_FRAMES (256), output must be strictly 0.0 (no stale tail).
+        for f in 260..512 {
+            assert_eq!(fade_out[f * 2], 0.0, "stale tail at frame {f}");
+        }
+
+        // Re-enable with a fresh bank while feeding silence: must output strictly 0.0 (no stale tail from before).
+        let bank2 =
+            crate::convolution::ConvolverBank::from_impulses(&[Some(&ir), Some(&ir)], true, 0.0)
+                .unwrap();
+        live_conv.publish(Some(Box::new(bank2))).unwrap();
+        let mut silent_re_enable = vec![0.0_f32; 512 * 2];
+        processor.process(&mut silent_re_enable).unwrap();
+        assert!(
+            silent_re_enable.iter().all(|&s| s == 0.0),
+            "re-enabling convolution produced stale tail artifacts"
+        );
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -4024,6 +4148,12 @@ pub struct Processor {
     meter: Option<std::sync::Arc<crate::limiter_control::Meter>>,
     live: Option<std::sync::Arc<LiveControl>>,
     live_front: u8,
+    live_conv: Option<std::sync::Arc<crate::convolution::ConvolutionLiveControl>>,
+    conv: Option<Box<crate::convolution::ConvolverBank>>,
+    conv_mix: f64,
+    target_conv_mix: f64,
+    conv_dirty: bool,
+    conv_pending_retire: bool,
     boost_db: f64,
     boost_linear: f64,
     current_master: f64,
@@ -4087,6 +4217,12 @@ impl Processor {
             meter: None,
             live: None,
             live_front: 0,
+            live_conv: None,
+            conv: None,
+            conv_mix: 0.,
+            target_conv_mix: 0.,
+            conv_dirty: false,
+            conv_pending_retire: false,
             boost_db: 0.,
             boost_linear: 1.,
             current_master: config.master,
@@ -4200,9 +4336,63 @@ impl Processor {
         control
     }
 
+    /// Control thread only: sets the initial multichannel FIR convolver bank before streaming starts.
+    pub fn set_convolution(
+        &mut self,
+        bank: Option<Box<crate::convolution::ConvolverBank>>,
+    ) -> Result<(), crate::convolution::ConvolutionError> {
+        if let Some(ref b) = bank
+            && b.channels() != self.channels()
+        {
+            return Err(crate::convolution::ConvolutionError::new(
+                crate::convolution::ERR_CHANNEL_MISMATCH,
+                format!(
+                    "Convolution channel count {} does not match processor {}",
+                    b.channels(),
+                    self.channels()
+                ),
+            ));
+        }
+        let active = bank.as_ref().is_some_and(|b| b.enabled());
+        self.conv = bank;
+        self.conv_mix = if active { 1.0 } else { 0.0 };
+        self.target_conv_mix = self.conv_mix;
+        self.conv_dirty = false;
+        self.conv_pending_retire = false;
+        Ok(())
+    }
+
+    /// Control thread only: attaches wait-free live convolution handoff handle.
+    pub fn attach_live_convolution(
+        &mut self,
+    ) -> std::sync::Arc<crate::convolution::ConvolutionLiveControl> {
+        if let Some(ref existing) = self.live_conv {
+            return std::sync::Arc::clone(existing);
+        }
+        let control = std::sync::Arc::new(crate::convolution::ConvolutionLiveControl::new(
+            self.channels(),
+        ));
+        self.live_conv = Some(std::sync::Arc::clone(&control));
+        control
+    }
+
+    #[inline]
+    fn active_conv_tail_frames(&self) -> u32 {
+        if self.conv_mix == 0.0 && self.target_conv_mix == 0.0 {
+            return 0;
+        }
+        self.conv.as_ref().map_or(0, |b| b.tail_frames())
+    }
+
+    #[inline]
+    fn has_active_convolution(&self) -> bool {
+        self.conv.is_some() && (self.conv_mix > 0.0 || self.target_conv_mix > 0.0)
+    }
+
     fn is_settled(&self) -> bool {
         if self.current_master != self.config.master
             || self.bypass_mix != self.target_bypass_mix
+            || self.conv_mix != self.target_conv_mix
             || self.delay_xfade_left != 0
             || self.lookahead_xfade_left != 0
             || self.eq.xfade_left != 0
@@ -4220,6 +4410,37 @@ impl Processor {
     }
 
     fn poll_live_config(&mut self) {
+        if let Some(live_conv) = self.live_conv.as_ref()
+            && let Some(next_bank) = live_conv.poll()
+        {
+            let next_active = next_bank.as_ref().is_some_and(|b| b.enabled());
+            if next_active {
+                if let Some(old_bank) = self.conv.take() {
+                    live_conv.retire(old_bank);
+                }
+                self.conv = next_bank;
+                self.conv_mix = 0.0;
+                self.target_conv_mix = 1.0;
+                self.conv_dirty = false;
+                self.conv_pending_retire = false;
+            } else {
+                // Disabling: retire the unused incoming bank (if any) on the control thread later
+                // and smoothly fade out the active bank over XFADE_FRAMES before retiring it.
+                if let Some(unused) = next_bank {
+                    live_conv.retire(unused);
+                }
+                self.target_conv_mix = 0.0;
+                if self.conv_mix == 0.0 {
+                    if let Some(old_bank) = self.conv.take() {
+                        live_conv.retire(old_bank);
+                    }
+                    self.conv_dirty = false;
+                    self.conv_pending_retire = false;
+                } else {
+                    self.conv_pending_retire = true;
+                }
+            }
+        }
         let Some(live) = self.live.as_ref() else {
             return;
         };
@@ -4684,7 +4905,8 @@ impl Processor {
             self.has_input |= frames > 0;
             return Ok(());
         }
-        if self.config.neutral() && settled && self.live.is_none() {
+        if self.config.neutral() && settled && self.live.is_none() && !self.has_active_convolution()
+        {
             if samples.iter().any(|s| !s.is_finite()) {
                 return Err("Invalid output sample".into());
             }
@@ -4742,7 +4964,36 @@ impl Processor {
             1
         };
         let bypass_step = 1.0 / XFADE_FRAMES as f64;
+        let conv_step = 1.0 / XFADE_FRAMES as f64;
         for output in samples.chunks_exact_mut(channels) {
+            if self.conv_mix != self.target_conv_mix {
+                let delta = self.target_conv_mix - self.conv_mix;
+                if delta.abs() <= conv_step {
+                    self.conv_mix = self.target_conv_mix;
+                } else {
+                    self.conv_mix += delta.clamp(-conv_step, conv_step);
+                }
+            }
+            let conv_active =
+                self.conv.is_some() && (self.conv_mix > 0.0 || self.target_conv_mix > 0.0);
+            if conv_active {
+                self.conv_dirty = true;
+            } else if self.conv_mix == 0.0 && self.target_conv_mix == 0.0 {
+                if self.conv_pending_retire {
+                    if let Some(old_bank) = self.conv.take()
+                        && let Some(live_conv) = self.live_conv.as_ref()
+                    {
+                        live_conv.retire(old_bank);
+                    }
+                    self.conv_dirty = false;
+                    self.conv_pending_retire = false;
+                } else if self.conv_dirty {
+                    if let Some(bank) = self.conv.as_mut() {
+                        bank.reset();
+                    }
+                    self.conv_dirty = false;
+                }
+            }
             let mut dry = [0f32; 32];
             let crossfading_bypass =
                 self.bypass_mix != self.target_bypass_mix || self.bypass_mix > 0.0;
@@ -4813,6 +5064,18 @@ impl Processor {
                             0.0
                         }
                     };
+                    let value = if conv_active {
+                        let wet = self.conv.as_mut().unwrap().process_sample(ch, value);
+                        let wet = if wet.is_finite() { wet } else { 0.0 };
+                        if self.conv_mix == 1.0 {
+                            wet
+                        } else {
+                            ((value as f64) * (1.0 - self.conv_mix) + (wet as f64) * self.conv_mix)
+                                as f32
+                        }
+                    } else {
+                        value
+                    };
                     aligned[ch] = value;
                     peak = peak.max((value as f64).abs());
                 }
@@ -4850,6 +5113,18 @@ impl Processor {
                         } else {
                             0.0
                         }
+                    };
+                    let value = if conv_active {
+                        let wet = self.conv.as_mut().unwrap().process_sample(ch, value);
+                        let wet = if wet.is_finite() { wet } else { 0.0 };
+                        if self.conv_mix == 1.0 {
+                            wet
+                        } else {
+                            ((value as f64) * (1.0 - self.conv_mix) + (wet as f64) * self.conv_mix)
+                                as f32
+                        }
+                    } else {
+                        value
                     };
                     self.delay[write_base + ch] = value;
                     let delay = self.config.delay_frames[ch] as usize;
@@ -5248,7 +5523,18 @@ impl Processor {
                 } else {
                     self.eq.active_tail_frames()
                 };
-                self.max_delay + self.lookahead + eq_tail
+                let conv_tail = if self.target_bypass_mix == 1.0 {
+                    if self.bypass_mix == 1.0 {
+                        0
+                    } else {
+                        let wet_frames_left =
+                            ((1.0 - self.bypass_mix) * XFADE_FRAMES as f64).ceil() as u32;
+                        self.active_conv_tail_frames().min(wet_frames_left)
+                    }
+                } else {
+                    self.active_conv_tail_frames()
+                };
+                self.max_delay + self.lookahead + eq_tail + conv_tail
             } else {
                 0
             };

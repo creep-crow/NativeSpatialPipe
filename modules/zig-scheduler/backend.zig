@@ -726,6 +726,10 @@ pub const Controller = struct {
                         .globalBands = dsp.eq_global_bands[0..gcount],
                         .channelBands = eq_channel_slices[0..dsp.channels],
                     },
+                    .convolution = if (!next_owner.?.value.lsacEnabled())
+                        (if (next_owner.?.value.outputProcessing) |op| op.convolution else null)
+                    else
+                        null,
                 },
             });
             if (self.pending_playback_owner) |*prior_pending| prior_pending.deinit();
