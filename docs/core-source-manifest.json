@@ -3484,7 +3484,7 @@
       "path": "modules/media-foundation/decoder/src/lib.rs",
       "sourcePath": "modules/media-foundation/decoder/src/lib.rs",
       "sourceSha256": "859583640cf709dfbf69a814968998dac90cbb02b279c2db30861cc8a42440da",
-      "sha256": "b9e6a15c66f26a2ba1b5647b85cdbaf232f7df5cd34329540caf258b9319620f"
+      "sha256": "96a3e9570cc1ff0409f2b410802ce9323dbf8fc70577d4a7cd5f24c03b18e7a9"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/ORIGINS.json",
@@ -4026,7 +4026,7 @@
       "path": "modules/media-foundation/src/recovery_test.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "7f2d57cde31537ea271ca796e6fae97e5c1a2b7d21ff75a792a053128edb6c0f",
+      "sha256": "c5ae9eaf5cd538a5cb6806f764f08f52565ea4b85970a738ab3263201be6816b",
       "bytes": 95941
     },
     {
@@ -4093,7 +4093,7 @@
       "path": "modules/media-foundation/src/transform.h",
       "sourcePath": "modules/media-foundation/src/transform.h",
       "sourceSha256": "208d8253dd0c19997dfee6523f11623c5136d6ba58e43833625417e574db8d99",
-      "sha256": "f646ba7d0c712a52abcb80f734f115f32ad6ad55054b8bf8253a55726aff5094",
+      "sha256": "d26b3a2c63fd7a732161acfe2d5c42f079dd70e8e7210efd92e7cf708b01425a",
       "bytes": 20908
     },
     {
