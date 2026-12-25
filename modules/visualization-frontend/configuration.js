@@ -22,6 +22,8 @@ const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
 let eqScope='Global';
+const soloChannels=new Set();
+let clearSoloBtnEl=null,calibrationRows=[];
 const openDisclosures=new Set();
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
 const errorGuidance={
@@ -608,6 +610,7 @@ async function activatePreset(name){
    return;
   }
   working=prepare(activated.config,'playback');dirty=false;rawDirty=false;editGeneration++;
+  soloChannels.clear();
   $('fileInfo').textContent=t('config.file.existing',{path:activated.path});
   $('rawConfig').value=JSON.stringify(activated.config,null,2);
   render();
@@ -910,12 +913,13 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
     }
     delete next.preservedOutputLayout;
     const targetCount=layoutFor(next.outputLayout).channels.length;
-    if(next.outputProcessing?.trim?.length===2||next.outputProcessing?.delayFrames?.length===2||next.routing?.physicalChannels?.length===2){
+    if(next.outputProcessing?.trim?.length===2||next.outputProcessing?.delayFrames?.length===2||next.outputProcessing?.mute?.length===2||next.outputProcessing?.invert?.length===2||next.routing?.physicalChannels?.length===2){
      if(targetCount!==2)next=migrateLayout(next,'2.0',next.outputLayout);
     }
     if(next.lsac)next.lsac.enabled=false;
    }
    if(path==='outputLayout'){delete next.preservedOutputLayout;next=migrateLayout(next,working.outputLayout,next.outputLayout);}
+   if(backendChanged||path==='outputLayout')soloChannels.clear();
    if(backendChanged||path==='renderer'||path==='sourcePolicy'||path==='outputLayout')updateSourceSelection(next,backendChanged);
    working=prepare(next,id);render();markDirty();
   }catch(error){message(error.message,true);}
@@ -981,7 +985,68 @@ function activeWasapiOutputEndpointId(){
  return String(working?.wasapi?.endpointId??'').trim();
 }
 function isCalibrationPath(path){
- return /^(?:lsac|outputProcessing)\.(?:trim|delayFrames)\.\d+$/.test(String(path??''));
+ return /^(?:lsac|outputProcessing)\.(?:trim|delayFrames|mute|invert)\.\d+$/.test(String(path??''));
+}
+function isButtonPressed(button){
+ return button.dataset?.pressed==='true'||button.attrs?.['aria-pressed']==='true'||(typeof button.getAttribute==='function'&&button.getAttribute('aria-pressed')==='true');
+}
+function setButtonPressed(button,pressed){
+ const value=pressed?'true':'false';
+ button.dataset.pressed=value;
+ button.setAttribute('aria-pressed',value);
+}
+function activeSoloArray(channelCount){
+ if(soloChannels.size===0)return null;
+ return Array.from({length:channelCount},(_,i)=>soloChannels.has(i));
+}
+function syncCalibrationSoloUi(){
+ const count=soloChannels.size;
+ const anySolo=count>0;
+ if(clearSoloBtnEl){
+  clearSoloBtnEl.hidden=!anySolo;
+  clearSoloBtnEl.disabled=!anySolo;
+  clearSoloBtnEl.textContent=t('config.calibration.clearSolo',{count});
+ }
+ for(const entry of calibrationRows){
+  const isSolo=soloChannels.has(entry.index);
+  setButtonPressed(entry.soloBtn,isSolo);
+  if(isSolo)entry.row.dataset.solo='true';
+  else delete entry.row.dataset.solo;
+  if(anySolo&&!isSolo)entry.row.dataset.soloDimmed='true';
+  else delete entry.row.dataset.soloDimmed;
+ }
+}
+async function applyTransientSoloLive(cleared=false){
+ if(id!=='playback'||!loaded||!working||loading||presetBusy||writeBusy||!sessionRunning)return;
+ const channelCount=deviceChannels(working).length;
+ let baseConfig;
+ try{
+  const candidate=collect();
+  baseConfig=hasStructuralChanges(loaded.config,candidate)?structuredClone(loaded.config):candidate;
+ }catch{
+  baseConfig=structuredClone(loaded.config);
+ }
+ const solo=activeSoloArray(channelCount);
+ const startTabGen=tabGeneration;
+ const startWriteGen=++writeGeneration;
+ writeBusy=true;
+ try{
+  const applied=await ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify({revision:loaded.revision,config:baseConfig,solo,persist:false})});
+  if(id!=='playback'||tabGeneration!==startTabGen||writeGeneration!==startWriteGen)return;
+  if(applied.pendingLive)schedulePoll(250);
+  if(applied.dspReloadError){
+   dspReloadError=applied.dspReloadError;
+   message(t('config.result.liveFailed',{error:applied.dspReloadError}),true);
+  }else if(applied.appliedLive||applied.pendingLive){
+   dspReloadError=null;
+   message(t(cleared?'config.result.soloCleared':'config.result.soloApplied'),false);
+  }
+ }catch(error){
+  if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
+ }finally{
+  writeBusy=false;
+  updateActionButtons();
+ }
 }
 function updateCalibrationHighlights(){
  const base=activePlaybackBaseline??loaded?.config;
@@ -990,23 +1055,31 @@ function updateCalibrationHighlights(){
  for(const input of Array.from($('fields').querySelectorAll('[data-path]'))){
   const path=input.dataset.path;
   if(!isCalibrationPath(path))continue;
-  const fallback=path.includes('.trim.')?1:0;
-  const rawBase=getPath(base,path);
-  const baseVal=rawBase===undefined||rawBase===null?fallback:Number(rawBase);
-  let current=Number.NaN;
-  if(input.value!==''){
-   if(input.dataset.unitKind){
-    try{current=resolveUnitRawValue(input,input.dataset.unitKind);}catch{current=Number.NaN;}
-   }else{
-    current=Number(input.value);
+  let modified=false;
+  if(input.dataset.kind==='toggle'){
+   const rawBase=getPath(base,path);
+   const baseBool=Boolean(rawBase);
+   modified=isButtonPressed(input)!==baseBool;
+  }else{
+   const fallback=path.includes('.trim.')?1:0;
+   const rawBase=getPath(base,path);
+   const baseVal=rawBase===undefined||rawBase===null?fallback:Number(rawBase);
+   let current=Number.NaN;
+   if(input.value!==''){
+    if(input.dataset.unitKind){
+     try{current=resolveUnitRawValue(input,input.dataset.unitKind);}catch{current=Number.NaN;}
+    }else{
+     current=Number(input.value);
+    }
    }
+   const tol=path.includes('.trim.')?1e-6:0;
+   modified=input.value!==''&&Number.isFinite(current)&&Number.isFinite(baseVal)&&Math.abs(current-baseVal)>tol;
   }
-  const tol=path.includes('.trim.')?1e-6:0;
-  const modified=input.value!==''&&Number.isFinite(current)&&Number.isFinite(baseVal)&&Math.abs(current-baseVal)>tol;
   if(modified)input.dataset.modified='true';
   else delete input.dataset.modified;
-  const tr=input.parentElement?.parentElement?.parentElement;
-  if(tr&&(tr.tagName==='TR'||tr.tag==='tr'))rows.add(tr);
+  let tr=input.parentElement;
+  while(tr&&tr.tagName!=='TR'&&tr.tag!=='tr')tr=tr.parentElement;
+  if(tr)rows.add(tr);
  }
  for(const tr of rows){
   const anyModified=Array.from(tr.querySelectorAll('[data-path]')).some(item=>item.dataset.modified==='true');
@@ -1291,23 +1364,89 @@ function render(){
  // 4. Collapsed Disclosure: Channel Calibration (Live Apply)
  const calibrationPanel=disclosure('calibration',t('config.group.calibration',{count:channelLabels.length}),true);
  const calUnitBar=document.createElement('div');
- calUnitBar.className='unit-toolbar';
- calUnitBar.append(createUnitToggle('gain'),createUnitToggle('delay'));
+ calUnitBar.className='unit-toolbar calibration-toolbar';
+ const calUnitLeft=document.createElement('div');
+ calUnitLeft.className='calibration-toolbar-units';
+ calUnitLeft.append(createUnitToggle('gain'),createUnitToggle('delay'));
+ clearSoloBtnEl=document.createElement('button');
+ clearSoloBtnEl.type='button';
+ clearSoloBtnEl.id='clearSolo';
+ clearSoloBtnEl.className='cal-clear-solo';
+ clearSoloBtnEl.dataset.clearSolo='true';
+ clearSoloBtnEl.hidden=soloChannels.size===0;
+ clearSoloBtnEl.disabled=soloChannels.size===0;
+ clearSoloBtnEl.textContent=t('config.calibration.clearSolo',{count:soloChannels.size});
+ clearSoloBtnEl.onclick=()=>{
+  if(soloChannels.size===0)return;
+  soloChannels.clear();
+  syncCalibrationSoloUi();
+  void applyTransientSoloLive(true);
+ };
+ calUnitBar.append(calUnitLeft,clearSoloBtnEl);
  calibrationPanel.append(calUnitBar);
  const wrap=document.createElement('div');wrap.className='config-channels';const table=document.createElement('table');const head=document.createElement('tr');
  const stdTh=document.createElement('th');stdTh.textContent=t('config.table.standardChannel');head.append(stdTh);
  trimHeaderEl=document.createElement('th');trimHeaderEl.textContent=t(gainUnit==='db'?'config.table.trimDb':'config.table.trim');head.append(trimHeaderEl);
  delayHeaderEl=document.createElement('th');delayHeaderEl.textContent=t(delayUnit==='ms'?'config.table.delayMs':'config.table.delay');head.append(delayHeaderEl);
+ for(const key of ['config.table.mute','config.table.solo','config.table.polarity']){
+  const th=document.createElement('th');th.className='cal-toggle-col';th.textContent=t(key);head.append(th);
+ }
  table.append(head);
  const calibrationPrefix=working.outputBackend==='wasapi'?'lsac':'outputProcessing';
+ calibrationRows=[];
  for(let i=0;i<channelLabels.length;i++){
-  const row=document.createElement('tr');const name=document.createElement('th');name.scope='row';name.textContent=channelLabels[i];row.append(name);
+  const label=channelLabels[i];
+  const row=document.createElement('tr');const name=document.createElement('th');name.scope='row';name.textContent=label;row.append(name);
   for(const [key,kind,unitKind] of [['trim','number','gain'],['delayFrames','integer','delay']]){
-   const cell=document.createElement('td');field(cell,`${calibrationPrefix}.${key}.${i}`,`${channelLabels[i]} ${key}`,kind,null,'',0,unitKind);visuallyHideLabel(cell);row.append(cell);
+   const cell=document.createElement('td');field(cell,`${calibrationPrefix}.${key}.${i}`,`${label} ${key}`,kind,null,'',0,unitKind);visuallyHideLabel(cell);row.append(cell);
   }
+  const createFlagButton=(fieldKey,glyph,ariaKey,toggleClass)=>{
+   const cell=document.createElement('td');cell.className='cal-toggle-cell';
+   const btn=document.createElement('button');
+   btn.type='button';
+   btn.className=`cal-toggle ${toggleClass}`;
+   btn.textContent=glyph;
+   btn.dataset.calToggle=fieldKey;
+   btn.dataset.channelIndex=String(i);
+   btn.setAttribute('aria-label',t(ariaKey,{channel:label}));
+   if(fieldKey==='mute'||fieldKey==='invert'){
+    const path=`${calibrationPrefix}.${fieldKey}.${i}`;
+    btn.dataset.path=path;
+    btn.dataset.kind='toggle';
+    setButtonPressed(btn,Boolean(getPath(working,path)));
+    btn.onclick=()=>{
+     const next=!isButtonPressed(btn);
+     setButtonPressed(btn,next);
+     setPath(working,path,next);
+     markDirty();
+     updateCalibrationHighlights();
+     updateActionButtons();
+    };
+   }else{
+    setButtonPressed(btn,soloChannels.has(i));
+    btn.onclick=()=>{
+     if(soloChannels.has(i))soloChannels.delete(i);
+     else soloChannels.add(i);
+     syncCalibrationSoloUi();
+     void applyTransientSoloLive(soloChannels.size===0);
+    };
+   }
+   cell.append(btn);
+   row.append(cell);
+   return btn;
+  };
+  createFlagButton('mute','M','config.calibration.muteAria','cal-toggle-mute');
+  const soloBtn=createFlagButton('solo','S','config.calibration.soloAria','cal-toggle-solo');
+  createFlagButton('invert','Ø','config.calibration.polarityAria','cal-toggle-polarity');
+  calibrationRows.push({index:i,row,soloBtn});
   table.append(row);
  }
  wrap.append(table);calibrationPanel.append(wrap);
+ const soloHint=document.createElement('p');
+ soloHint.className='config-footnote cal-solo-hint';
+ soloHint.textContent=t('config.calibration.soloHint');
+ calibrationPanel.append(soloHint);
+ syncCalibrationSoloUi();
 
  // 5. Collapsed Disclosure: Device Routing (ASIO only)
  if(working.outputBackend==='asio'){
@@ -2033,7 +2172,7 @@ function collect(options){
   const unitKind=input.dataset.unitKind;
   if(path==='pcmCapture.enabled'&&!input.checked&&!value.pcmCapture)continue;
   try{
-   const nextVal=kind==='checkbox'?input.checked:unitKind?resolveUnitRawValue(input,unitKind):(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value);
+   const nextVal=kind==='checkbox'?input.checked:kind==='toggle'?isButtonPressed(input):unitKind?resolveUnitRawValue(input,unitKind):(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value);
    setPath(value,path,nextVal);
   }catch(error){
    if(error&&typeof error==='object'&&!error.field)error.field=path;
@@ -2069,7 +2208,7 @@ function collect(options){
 async function load(next=id){
  if(loading)return;if((dirty||rawDirty)&&!confirm(t('config.confirm.discard')))return;
  tabGeneration++;editGeneration++;writeGeneration++;loading=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
- try{const value=await api('config/'+next);id=next;loaded=value;dirty=false;working=null;
+ try{const value=await api('config/'+next);id=next;loaded=value;dirty=false;working=null;soloChannels.clear();
   if(value.config&&typeof value.config==='object'&&!Array.isArray(value.config)){try{working=prepare(value.config,id);}catch{working=null;}}
   if(id==='playback'&&sessionRunning&&activeSessionRevision&&value.revision===activeSessionRevision){activePlaybackBaseline=structuredClone(value.config);}
   $('configTitle').textContent=t(id==='playback'?'config.tabs.playback':'config.tabs.backend');syncToggleGroup([$('playbackTab'),$('backendTab')],button=>button===$(id==='playback'?'playbackTab':'backendTab'));
@@ -2096,7 +2235,8 @@ async function applyLive(){
  try{
   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
   const config=collect();
-  const applied=await ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify({revision:loaded.revision,config})});
+  const solo=soloChannels.size>0?activeSoloArray(deviceChannels(config).length):undefined;
+  const applied=await ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify(solo?{revision:loaded.revision,config,solo}:{revision:loaded.revision,config})});
   const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   const newerEdits=editGeneration!==startEditGen;
   if(!currentRequest){

@@ -4,13 +4,27 @@ const p = @import("output_processing.zig");
 test "versioned Rust DSP configuration and timing contract" {
     var config = p.Config{ .channels = 2, .limiter = true, .lookahead_frames = 48 };
     config.delay_frames[1] = 96;
+    config.mute[0] = true;
+    config.invert[1] = true;
     try config.validate();
     const native = p.NativeConfig.from(config);
-    try std.testing.expectEqual(@as(usize, 17480), @sizeOf(p.NativeConfig));
-    try std.testing.expectEqual(@as(u32, 2), native.version);
+    try std.testing.expectEqual(@as(usize, 17488), @sizeOf(p.NativeConfig));
+    try std.testing.expectEqual(@as(u32, 3), native.version);
+    try std.testing.expectEqual(@as(u32, 1), native.mute_mask);
+    try std.testing.expectEqual(@as(u32, 2), native.invert_mask);
     try std.testing.expectEqual(@as(u32, 144), config.timing().tail_frames);
     config.bypass = true;
     try std.testing.expectEqual(@as(u32, 0), config.timing().tail_frames);
+
+    var neutral_check = p.Config{ .channels = 4, .limiter = false, .lookahead_frames = 0 };
+    try std.testing.expect(neutral_check.neutral());
+    neutral_check.mute[2] = true;
+    try std.testing.expect(!neutral_check.neutral());
+    neutral_check.mute[2] = false;
+    neutral_check.invert[3] = true;
+    try std.testing.expect(!neutral_check.neutral());
+    neutral_check.invert[3] = false;
+    try std.testing.expect(neutral_check.neutral());
 }
 
 test "invalid configuration rejected before native creation" {

@@ -281,6 +281,21 @@ test "DSP resource limits and malformed arrays reject before session creation" {
         \\{"bridgeDll":"C:\\b.dll","asioDll":"C:\\a.dll","driver":"asio:test","outputProcessing":{"trim":[1,1]}}
     ;
     try std.testing.expectError(error.InvalidCalibrationChannelCount, options.parse(std.testing.allocator, malformed));
+    const malformed_mute =
+        \\{"bridgeDll":"C:\\b.dll","asioDll":"C:\\a.dll","driver":"asio:test","outputProcessing":{"mute":[true,false]}}
+    ;
+    try std.testing.expectError(error.InvalidCalibrationChannelCount, options.parse(std.testing.allocator, malformed_mute));
+    const malformed_invert =
+        \\{"bridgeDll":"C:\\b.dll","asioDll":"C:\\a.dll","driver":"asio:test","outputProcessing":{"invert":[true,false]}}
+    ;
+    try std.testing.expectError(error.InvalidCalibrationChannelCount, options.parse(std.testing.allocator, malformed_invert));
+    const valid_flags =
+        \\{"bridgeDll":"C:\\b.dll","asioDll":"C:\\a.dll","driver":"asio:test","outputProcessing":{"mute":[false,false,true,false,false,false,false,false,false,false,false,false],"invert":[false,false,false,true,false,false,false,false,false,false,false,false]}}
+    ;
+    var parsed_flags = try options.parse(std.testing.allocator, valid_flags);
+    defer parsed_flags.deinit();
+    const flag_dsp = parsed_flags.value.processingConfig();
+    try std.testing.expect(flag_dsp.mute[2] and !flag_dsp.mute[0] and flag_dsp.invert[3] and !flag_dsp.invert[2]);
 }
 
 test "routing addresses physical outputs separately from standard speaker DSP order" {

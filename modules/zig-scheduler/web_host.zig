@@ -340,8 +340,26 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         return .{ .code = code, .field = "routing.physicalChannels.0", .expected = "Unique 1-based physical channel per output slot" };
     }
     if (err == error.InvalidCalibrationChannelCount) {
-        const prefix = if (parsed_cfg != null and std.mem.eql(u8, parsed_cfg.?.value.outputBackend, "wasapi")) "lsac.trim.0" else "outputProcessing.trim.0";
-        return .{ .code = code, .field = prefix, .expected = "Calibration channel count must match output layout" };
+        if (parsed_cfg) |p| {
+            const v = p.value;
+            if (std.mem.eql(u8, v.outputBackend, "wasapi")) {
+                if (v.lsac) |adapter| {
+                    if (adapter.trim) |arr| if (arr.len != 2) return .{ .code = code, .field = "lsac.trim.0", .expected = "Calibration channel count must match output layout" };
+                    if (adapter.delayFrames) |arr| if (arr.len != 2) return .{ .code = code, .field = "lsac.delayFrames.0", .expected = "Calibration channel count must match output layout" };
+                    if (adapter.mute) |arr| if (arr.len != 2) return .{ .code = code, .field = "lsac.mute.0", .expected = "Calibration channel count must match output layout" };
+                    if (adapter.invert) |arr| if (arr.len != 2) return .{ .code = code, .field = "lsac.invert.0", .expected = "Calibration channel count must match output layout" };
+                }
+                return .{ .code = code, .field = "lsac.trim.0", .expected = "Calibration channel count must match output layout" };
+            }
+            const count = v.channelCount();
+            if (v.outputProcessing) |dsp| {
+                if (dsp.trim) |arr| if (arr.len != count) return .{ .code = code, .field = "outputProcessing.trim.0", .expected = "Calibration channel count must match output layout" };
+                if (dsp.delayFrames) |arr| if (arr.len != count) return .{ .code = code, .field = "outputProcessing.delayFrames.0", .expected = "Calibration channel count must match output layout" };
+                if (dsp.mute) |arr| if (arr.len != count) return .{ .code = code, .field = "outputProcessing.mute.0", .expected = "Calibration channel count must match output layout" };
+                if (dsp.invert) |arr| if (arr.len != count) return .{ .code = code, .field = "outputProcessing.invert.0", .expected = "Calibration channel count must match output layout" };
+            }
+        }
+        return .{ .code = code, .field = "outputProcessing.trim.0", .expected = "Calibration channel count must match output layout" };
     }
     if (err == error.OlrOptionsWithLiraBackend) return .{ .code = code, .field = "positionMapping.mode", .expected = "Only valid when renderer=roar" };
     if (err == error.InvalidPositionMapping) {
@@ -714,7 +732,12 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     try getConfig(ctx, id, stream);
 }
 fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
-    const Request = struct { revision: []const u8, config: u.Value };
+    const Request = struct {
+        revision: []const u8,
+        config: u.Value,
+        solo: ?[]const bool = null,
+        persist: bool = true,
+    };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch |err| {
@@ -727,6 +750,25 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         return sendValidationError(stream, describeValidationError(arena.allocator(), "playback", err, encoded));
     };
     defer next_playback.deinit();
+    const ch_count = next_playback.value.channelCount();
+    var any_solo = false;
+    var live_mute_buf: [32]bool = [_]bool{false} ** 32;
+    if (parsed.value.solo) |solo| {
+        if (solo.len != ch_count) {
+            return sendValidationError(stream, describeValidationError(arena.allocator(), "playback", error.InvalidCalibrationChannelCount, encoded));
+        }
+        for (solo) |flag| {
+            if (flag) {
+                any_solo = true;
+                break;
+            }
+        }
+        if (any_solo) {
+            for (0..ch_count) |ch| {
+                live_mute_buf[ch] = !solo[ch];
+            }
+        }
+    }
     const path = try configPath(ctx, "playback");
     defer a.free(path);
     const lock = try FileLock.acquireForConfig(path);
@@ -741,11 +783,69 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         if (!try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value)) return send(stream, 409, .{ .@"error" = "RestartRequiredForStructuralChange" });
         active_matches_live = true;
     }
+    var live_playback = next_playback.value;
+    if (any_solo) {
+        if (live_playback.lsacEnabled()) {
+            if (live_playback.lsac) |*adapter| {
+                adapter.mute = live_mute_buf[0..ch_count];
+            } else {
+                var op = live_playback.outputProcessing orelse playback.OutputProcessing{};
+                op.mute = live_mute_buf[0..ch_count];
+                live_playback.outputProcessing = op;
+            }
+        } else {
+            var op = live_playback.outputProcessing orelse playback.OutputProcessing{};
+            op.mute = live_mute_buf[0..ch_count];
+            live_playback.outputProcessing = op;
+        }
+    }
+    const suggestions = try formDefaults(ctx, arena.allocator());
+    if (!parsed.value.persist) {
+        if (active_matches_live) {
+            var reload = LiveReloadResult.request(ctx.home, live_playback, parsed.value.revision) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+            defer reload.deinit();
+            return send(stream, 200, .{
+                .id = "playback",
+                .path = path,
+                .exists = prior.bytes != null,
+                .revision = parsed.value.revision,
+                .config = parsed.value.config,
+                .validationError = @as(?[]const u8, null),
+                .validationErrorDetail = @as(?ValidationErrorDetail, null),
+                .formDefaults = suggestions,
+                .apply = reload.apply_state,
+                .appliedLive = reload.applied_live,
+                .pendingLive = reload.pending_live,
+                .activeConfigurationRevision = reload.active_rev,
+                .pendingConfigurationRevision = reload.pending_rev,
+                .dspReloadError = reload.dsp_err,
+                .transient = true,
+                .soloActive = any_solo,
+            });
+        }
+        return send(stream, 200, .{
+            .id = "playback",
+            .path = path,
+            .exists = prior.bytes != null,
+            .revision = parsed.value.revision,
+            .config = parsed.value.config,
+            .validationError = @as(?[]const u8, null),
+            .validationErrorDetail = @as(?ValidationErrorDetail, null),
+            .formDefaults = suggestions,
+            .apply = "next-session",
+            .appliedLive = false,
+            .pendingLive = false,
+            .activeConfigurationRevision = @as(?[]const u8, null),
+            .pendingConfigurationRevision = @as(?[]const u8, null),
+            .dspReloadError = @as(?[]const u8, null),
+            .transient = true,
+            .soloActive = any_solo,
+        });
+    }
     try u.write(path, encoded);
     const new_rev = revision(encoded);
-    const suggestions = try formDefaults(ctx, arena.allocator());
     if (active_matches_live) {
-        var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+        var reload = LiveReloadResult.request(ctx.home, live_playback, &new_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
         defer reload.deinit();
         return send(stream, 200, .{
             .id = "playback",
@@ -762,6 +862,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
             .activeConfigurationRevision = reload.active_rev,
             .pendingConfigurationRevision = reload.pending_rev,
             .dspReloadError = reload.dsp_err,
+            .soloActive = any_solo,
         });
     }
     try send(stream, 200, .{
@@ -779,6 +880,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         .activeConfigurationRevision = @as(?[]const u8, null),
         .pendingConfigurationRevision = @as(?[]const u8, null),
         .dspReloadError = @as(?[]const u8, null),
+        .soloActive = any_solo,
     });
 }
 fn presetsDir(ctx: Context) ![]u8 {

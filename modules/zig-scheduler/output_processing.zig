@@ -57,6 +57,8 @@ pub const Config = struct {
     master: f64 = 1,
     trim: [32]f64 = [_]f64{1} ** 32,
     delay_frames: [32]u32 = [_]u32{0} ** 32,
+    mute: [32]bool = [_]bool{false} ** 32,
+    invert: [32]bool = [_]bool{false} ** 32,
     limiter: bool = true,
     ceiling: f64 = 0.99,
     release_ms: f64 = 50,
@@ -87,7 +89,7 @@ pub const Config = struct {
     }
     pub fn neutral(config: Config) bool {
         if (config.master != 1 or config.limiter or config.eqActive()) return false;
-        for (0..config.channels) |ch| if (config.trim[ch] != 1 or config.delay_frames[ch] != 0) return false;
+        for (0..config.channels) |ch| if (config.trim[ch] != 1 or config.delay_frames[ch] != 0 or config.mute[ch] or config.invert[ch]) return false;
         return true;
     }
     pub fn limiterDetector(config: Config) []const u8 {
@@ -146,7 +148,7 @@ pub const Timing = struct { calibration_max_frames: u32, lookahead_frames: u32, 
 
 pub const NativeConfig = extern struct {
     size: u32 = @sizeOf(NativeConfig),
-    version: u32 = 2,
+    version: u32 = 3,
     channels: u32,
     sample_rate: u32,
     bypass: u32,
@@ -164,7 +166,17 @@ pub const NativeConfig = extern struct {
     eq_global_bands: [max_eq_bands]EqBand,
     eq_channel_counts: [32]u32,
     eq_channel_bands: [32][max_eq_bands]EqBand,
+    mute_mask: u32 = 0,
+    invert_mask: u32 = 0,
     pub fn from(config: Config) NativeConfig {
+        var mute_mask: u32 = 0;
+        var invert_mask: u32 = 0;
+        const ch_count = @min(@as(usize, config.channels), 32);
+        for (0..ch_count) |ch| {
+            const bit = @as(u32, 1) << @intCast(ch);
+            if (config.mute[ch]) mute_mask |= bit;
+            if (config.invert[ch]) invert_mask |= bit;
+        }
         return .{
             .channels = config.channels,
             .sample_rate = config.sample_rate,
@@ -182,6 +194,8 @@ pub const NativeConfig = extern struct {
             .eq_global_bands = config.eq_global_bands,
             .eq_channel_counts = config.eq_channel_counts,
             .eq_channel_bands = config.eq_channel_bands,
+            .mute_mask = mute_mask,
+            .invert_mask = invert_mask,
         };
     }
 };

@@ -284,11 +284,14 @@ export function prepare(config,id){
    value.lsac??={enabled:value.outputBackend==='wasapi',filterFile:''};
    value.lsac.trim??=(value.outputProcessing?.trim?.length===2?value.outputProcessing.trim.slice():[1,1]);
    value.lsac.delayFrames??=(value.outputProcessing?.delayFrames?.length===2?value.outputProcessing.delayFrames.slice():[0,0]);
+   value.lsac.mute??=(value.outputProcessing?.mute?.length===2?value.outputProcessing.mute.map(Boolean):[false,false]);
+   value.lsac.invert??=(value.outputProcessing?.invert?.length===2?value.outputProcessing.invert.map(Boolean):[false,false]);
   }
   if(value.renderer==='olr')value.renderer='roar';
   value.mode=value.renderer==='lira'?null:(value.mode??'olr');value.channelOrder??='olr';value.rendererDll??='';
   value.outputProcessing??={};value.outputProcessing.bypass??=false;
   value.outputProcessing.trim??=Array(layoutCount).fill(1);value.outputProcessing.delayFrames??=Array(layoutCount).fill(0);
+  value.outputProcessing.mute??=Array(layoutCount).fill(false);value.outputProcessing.invert??=Array(layoutCount).fill(false);
   value.outputProcessing.limiter??={};
   for(const limiter of [value.outputProcessing.limiter,value.lsac?.limiter]){
    if(!limiter)continue;
@@ -429,8 +432,19 @@ export function migrateLayout(value,oldId,newId){
  const used=new Set(next.filter(c=>devices.has(c)).map(c=>devices.get(c)));let available=0;
  const physical=next.map(c=>{if(devices.has(c))return devices.get(c);while(used.has(available))available++;used.add(available);return available++;});
  const trims=value.outputProcessing?.trim??old.map(()=>1),delays=value.outputProcessing?.delayFrames??old.map(()=>0);
- value.outputProcessing??={};value.outputProcessing.trim=next.map(c=>old.includes(c)?trims[old.indexOf(c)]:1);value.outputProcessing.delayFrames=next.map(c=>old.includes(c)?delays[old.indexOf(c)]:0);
+ const mutes=value.outputProcessing?.mute??old.map(()=>false),inverts=value.outputProcessing?.invert??old.map(()=>false);
+ value.outputProcessing??={};
+ value.outputProcessing.trim=next.map(c=>old.includes(c)?trims[old.indexOf(c)]:1);
+ value.outputProcessing.delayFrames=next.map(c=>old.includes(c)?delays[old.indexOf(c)]:0);
+ value.outputProcessing.mute=next.map(c=>old.includes(c)?Boolean(mutes[old.indexOf(c)]):false);
+ value.outputProcessing.invert=next.map(c=>old.includes(c)?Boolean(inverts[old.indexOf(c)]):false);
  value.outputLayout=newId;value.channelOrder='olr';value.routing={physicalChannels:physical};return value;
+}
+
+export function computeEffectiveSoloMute(mute,solo){
+ const count=Array.isArray(mute)?mute.length:0;
+ const anySolo=Array.isArray(solo)&&solo.some(Boolean);
+ return Array.from({length:count},(_,i)=>anySolo?!solo[i]:Boolean(mute[i]));
 }
 
 function canonicalize(value){
@@ -452,6 +466,8 @@ function stripLiveDspFields(config){
   delete copy.outputProcessing.bypass;
   delete copy.outputProcessing.trim;
   delete copy.outputProcessing.delayFrames;
+  delete copy.outputProcessing.mute;
+  delete copy.outputProcessing.invert;
   delete copy.outputProcessing.limiter;
   delete copy.outputProcessing.eq;
   if(Object.keys(copy.outputProcessing).length===0)delete copy.outputProcessing;
@@ -461,6 +477,8 @@ function stripLiveDspFields(config){
   delete copy.lsac.limiter;
   delete copy.lsac.trim;
   delete copy.lsac.delayFrames;
+  delete copy.lsac.mute;
+  delete copy.lsac.invert;
  }
  return canonicalize(copy);
 }

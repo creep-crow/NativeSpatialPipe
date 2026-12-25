@@ -1740,3 +1740,150 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
  }
 }
 console.log('PASS configuration page mid-session host restart token refresh, single retry on all 5 write routes, RevisionConflict preservation, and EN/ZH WriteAuthorizationRequired guidance');
+
+// Per-channel Mute (M), Polarity Invert (Ø), and ephemeral Solo (S) auditioning contract tests.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const calElements=new Map();
+ const el=id=>{if(!calElements.has(id))calElements.set(id,new Element());return calElements.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ let calRev='cal-rev-1';
+ let calRunning=true;
+ const dspRequests=[];
+ const savedPuts=[];
+ const savedPresets=new Map();
+ let calCfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{
+   bypass:false,
+   trim:[1,1,0.912,1,1,1,1,1,1,1,1,1],
+   delayFrames:Array(12).fill(0),
+   mute:Array(12).fill(false),
+   invert:Array(12).fill(false),
+   limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}
+  },
+  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
+ };
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ globalThis.confirm=()=>true;
+ globalThis.setTimeout=fn=>1;
+ globalThis.clearTimeout=()=>{};
+ globalThis.fetch=async(url,options={})=>{
+  if(url.endsWith('/bootstrap'))return {ok:true,json:async()=>({token:'cal-tok'})};
+  if(url.endsWith('/drivers'))return {ok:true,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,json:async()=>({endpoints:structuredClone(mockEndpoints)})};
+  if(url.endsWith('/status'))return {ok:true,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'fixture'},backend:calRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(calCfg)}}:null,activeConfigurationRevision:calRev,pendingConfigurationRevision:null,dspReloadError:null})};
+  if(url.endsWith('/config/playback')){
+   if(options.method==='PUT'){
+    const req=JSON.parse(options.body);
+    savedPuts.push(structuredClone(req));
+    calCfg=structuredClone(req.config);
+    calRev='cal-rev-put-'+savedPuts.length;
+   }
+   return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults})};
+  }
+  if(url.endsWith('/dsp/apply')){
+   const req=JSON.parse(options.body);
+   dspRequests.push(structuredClone(req));
+   if(req.persist!==false){
+    calCfg=structuredClone(req.config);
+    calRev='cal-rev-live-'+dspRequests.length;
+   }
+   return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:calRunning,pendingLive:false,activeConfigurationRevision:calRev,pendingConfigurationRevision:null,dspReloadError:null})};
+  }
+  if(url.endsWith('/presets'))return {ok:true,json:async()=>({presets:[...savedPresets.keys()].map(name=>({name,revision:'p-1',modifiedMs:1,active:false,liveCompatible:true,valid:true})),sessionRunning:calRunning,activeRevision:calRev})};
+  if(url.includes('/presets/')&&options.method==='PUT'){
+   const name=decodeURIComponent(url.slice(url.indexOf('/presets/')+'/presets/'.length));
+   const req=JSON.parse(options.body);
+   savedPresets.set(name,structuredClone(req.config));
+   return {ok:true,json:async()=>({name,path:`D:/presets/${name}.json`,revision:'p-1',modifiedMs:1,config:structuredClone(req.config)})};
+  }
+  throw Error('Unexpected cal API '+url);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+'?cal-controls='+Date.now());
+  const byPath=path=>el('fields').querySelectorAll('[data-path]').find(n=>n.dataset.path===path);
+  const soloBtn=index=>el('fields').querySelectorAll('button').find(b=>b.dataset.calToggle==='solo'&&b.dataset.channelIndex===String(index));
+  const clearSoloBtn=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.clearSolo==='true');
+  const flushAsync=async()=>{for(let k=0;k<6;k++)await Promise.resolve();};
+  const trimC=byPath('outputProcessing.trim.2');
+  const muteC=byPath('outputProcessing.mute.2');
+  const invLfe=byPath('outputProcessing.invert.3');
+  assert.ok(muteC,'Mute button rendered for C channel');
+  assert.ok(invLfe,'Polarity Invert button rendered for LFE channel');
+  assert.ok(soloBtn(3),'Solo button rendered for LFE channel');
+  assert.equal(clearSoloBtn().hidden,true,'Clear Solo pill hidden when no solo active');
+
+  // 1. Non-destructive Mute on C preserves exact trim[2] (0.912) and persists mute[2] = true.
+  const trimValueBeforeMute=trimC.value;
+  muteC.onclick();
+  assert.equal(muteC.attrs['aria-pressed'],'true');
+  assert.equal(trimC.value,trimValueBeforeMute,'Muting C preserves displayed trim value');
+  invLfe.onclick();
+  assert.equal(invLfe.attrs['aria-pressed'],'true');
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(savedPuts.length,1);
+  assert.equal(calCfg.outputProcessing.mute[2],true,'Saved mute[2] is true');
+  assert.equal(calCfg.outputProcessing.trim[2],0.912,'Saved trim[2] is preserved losslessly');
+  assert.equal(calCfg.outputProcessing.invert[3],true,'Saved invert[3] is true');
+  assert.equal(calCfg.outputProcessing.trim[3],1,'Saved trim[3] remains positive');
+  assert.equal(calCfg.solo,undefined,'solo is never persisted to playback.json');
+
+  // 2. Ephemeral Solo on LFE sends live-only persist:false without mutating saved mute or marking dirty.
+  const revBeforeSolo=calRev;
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  assert.equal(clearSoloBtn().hidden,false,'Clear Solo pill visible when solo is active');
+  assert.ok(clearSoloBtn().textContent.includes('1'),'Clear Solo pill shows active count');
+  assert.equal(soloBtn(3).parentElement.parentElement.dataset.solo,'true','Soloed row marked data-solo=true');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,'true','Non-soloed row dimmed');
+  assert.equal(dspRequests.length,1);
+  assert.equal(dspRequests[0].persist,false,'Solo uses ephemeral persist:false live reload');
+  assert.equal(dspRequests[0].solo[3],true,'Solo mask marks LFE active');
+  assert.equal(dspRequests[0].solo[0],false,'Solo mask leaves L inactive');
+  assert.equal(calRev,revBeforeSolo,'Ephemeral solo does not bump persisted revision');
+  assert.deepEqual(calCfg.outputProcessing.mute,[false,false,true,false,false,false,false,false,false,false,false,false],'Ephemeral solo does not overwrite saved mute flags');
+
+  // 3. Saving a preset while Solo is active must NOT persist solo into the preset.
+  el('savePresetAs').onclick();
+  el('presetNameInput').value='CalPreset';
+  await el('confirmSavePreset').onclick();
+  const presetCfg=savedPresets.get('CalPreset');
+  assert.ok(presetCfg,'Preset saved');
+  assert.equal(presetCfg.outputProcessing.mute[2],true,'Preset preserves saved mute');
+  assert.equal(presetCfg.outputProcessing.invert[3],true,'Preset preserves saved invert');
+  assert.equal(presetCfg.outputProcessing.solo,undefined,'Preset never contains solo');
+  assert.equal(presetCfg.solo,undefined,'Preset top-level never contains solo');
+
+  // 4. Clear Solo restores normal auditioning via persist:false and hides the pill.
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true,'Clear Solo pill hidden after clearing');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined);
+  assert.equal(dspRequests.length,2);
+  assert.equal(dspRequests[1].persist,false);
+  assert.equal(dspRequests[1].solo,null);
+
+  // 5. ZH localization renders localized headers and Clear Solo label.
+  setLanguage('zh');
+  await el('playbackTab').onclick();
+  const headers=el('fields').querySelectorAll('th').map(h=>h.textContent);
+  assert.ok(headers.includes('静音'),'ZH Mute header rendered');
+  assert.ok(headers.includes('独奏'),'ZH Solo header rendered');
+  assert.ok(headers.includes('极性'),'ZH Polarity header rendered');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø), ephemeral Solo (S), Clear Solo, preset isolation, and EN/ZH labels');

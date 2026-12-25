@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {
  prepare,numeric,finish,setPath,orders,updateSourceSelection,
- outputLayouts,migrateLayout,layoutFor,hasStructuralChanges,
+ outputLayouts,migrateLayout,layoutFor,hasStructuralChanges,computeEffectiveSoloMute,
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
  linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
  parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS
@@ -327,3 +327,40 @@ const eqLiveEdited=structuredClone(dspBase);
 eqLiveEdited.outputProcessing.eq={enabled:true,preampDb:-2.0,globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:-4,q:3}],channelBands:{R:[{enabled:true,type:'HS',frequencyHz:8000,gainDb:-1.5,q:0.71}]}};
 assert.equal(hasStructuralChanges(dspBase,eqLiveEdited),false);
 console.log('PASS parametric EQ REW/APO parser, frequency response evaluator, config round-trip and live-DSP classification');
+
+// Per-channel mute & polarity invert defaults, migration, live-DSP classification, and ephemeral solo calculation
+const calPrepared=prepare(original,'playback');
+assert.deepEqual(calPrepared.outputProcessing.mute,Array(12).fill(false));
+assert.deepEqual(calPrepared.outputProcessing.invert,Array(12).fill(false));
+const calWasapi=prepare({...original,outputBackend:'wasapi',lsac:{enabled:true,filterFile:'C:/f.nbf'}},'playback');
+assert.deepEqual(calWasapi.lsac.mute,[false,false]);
+assert.deepEqual(calWasapi.lsac.invert,[false,false]);
+const legacyWasapiFlags=prepare({outputBackend:'wasapi',outputLayout:'7.1.4',lsac:{enabled:true,filterFile:'C:/f.nbf'},outputProcessing:{trim:[0.8,0.9],delayFrames:[3,6],mute:[true,false],invert:[false,true]}},'playback');
+assert.deepEqual(legacyWasapiFlags.lsac.mute,[true,false]);
+assert.deepEqual(legacyWasapiFlags.lsac.invert,[false,true]);
+const calMigratedSrc=prepare(original,'playback');
+calMigratedSrc.outputProcessing.trim[2]=0.912;
+calMigratedSrc.outputProcessing.mute[2]=true;
+calMigratedSrc.outputProcessing.invert[3]=true;
+const calMigrated916=migrateLayout(calMigratedSrc,'7.1.4','9.1.6');
+assert.equal(calMigrated916.outputProcessing.mute.length,16);
+assert.equal(calMigrated916.outputProcessing.invert.length,16);
+assert.equal(calMigrated916.outputProcessing.trim[2],0.912);
+assert.equal(calMigrated916.outputProcessing.mute[2],true);
+assert.equal(calMigrated916.outputProcessing.invert[3],true);
+assert.equal(calMigrated916.outputProcessing.mute[0],false);
+const calMigratedBack=migrateLayout(calMigrated916,'9.1.6','7.1.4');
+assert.equal(calMigratedBack.outputProcessing.mute[2],true);
+assert.equal(calMigratedBack.outputProcessing.invert[3],true);
+const dspMuteInvert=structuredClone(dspBase);
+dspMuteInvert.outputProcessing.mute[2]=true;
+dspMuteInvert.outputProcessing.invert[3]=true;
+assert.equal(hasStructuralChanges(dspBase,dspMuteInvert),false);
+const wasapiMuteInvert=structuredClone(wasapiBase);
+wasapiMuteInvert.lsac.mute=[true,false];
+wasapiMuteInvert.lsac.invert=[false,true];
+assert.equal(hasStructuralChanges(wasapiBase,wasapiMuteInvert),false);
+assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,false,false,false]),[false,true,false,false]);
+assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,false,true,false]),[true,true,false,true]);
+assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,true,true,false]),[true,false,false,true]);
+console.log('PASS per-channel mute/invert defaults, speaker-identity migration, live-DSP classification, and ephemeral solo mute computation');
