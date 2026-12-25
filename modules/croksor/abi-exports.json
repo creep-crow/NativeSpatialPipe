@@ -29,6 +29,7 @@
     "nsp_pipeline_set_native_pool_output_v2",
     "nsp_pipeline_set_output_sink",
     "nsp_pipeline_set_pool_output",
+    "nsp_pipeline_set_test_signal",
     "nsp_pipeline_submit",
     "nsp_pipeline_submit_input_leased",
     "nsp_pipeline_submit_timed",
