@@ -518,6 +518,196 @@ mod native_packet_tests {
       }
     }
   }
+
+  #[test]
+  fn set_channels_active_flow_updates_in_place_without_remove_or_ts_reset() {
+    use std::sync::Mutex;
+    struct RecordingSource {
+      prepares: Arc<Mutex<Vec<(usize, u64, Vec<Option<usize>>)>>>,
+      removes: Arc<AtomicUsize>,
+    }
+    impl super::super::PacketSource for RecordingSource {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        ts: u64,
+        _frames: usize,
+        channels: &[Option<usize>],
+        _bytes: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        self.prepares.lock().unwrap().push((flow, ts, channels.to_vec()));
+        let fill = channels.first().and_then(|c| *c).map_or(0x10, |c| 0x40 + c as u8);
+        out.fill(fill);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {}
+      fn remove(&mut self, _flow: usize) {
+        self.removes.fetch_add(1, Ordering::Relaxed);
+      }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      let prepares = Arc::new(Mutex::new(Vec::new()));
+      let removes = Arc::new(AtomicUsize::new(0));
+      let mut harness = LoopbackTransmitterHarness::new(
+        48000,
+        4,
+        Box::new(RecordingSource { prepares: prepares.clone(), removes: removes.clone() }),
+      );
+      let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+      peer.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+      let idx = harness
+        .add_unicast_flow(peer.local_addr().unwrap().port(), vec![Some(0), Some(1)], 48)
+        .await
+        .unwrap();
+      let handle = harness.flow_handle(idx).unwrap();
+      assert_eq!(removes.load(Ordering::Relaxed), 1); // 1 on AddFlow
+
+      // Prime first packet at ts=1000 so flow advances to next_ts=1048.
+      harness.set_flow_next_ts(idx, 1000);
+      harness.transmit(1000);
+      let mut buf = [0u8; 2048];
+      let n = peer.recv(&mut buf).unwrap();
+      assert_eq!(n, 9 + 48 * 2 * 3);
+      assert!(buf[9..n].iter().all(|&b| b == 0x40));
+
+      // Live non-empty channel edit on an active flow must NOT call remove() or reset next_ts.
+      harness
+        .set_channels(handle, vec![Some(2), Some(3), Some(0)])
+        .await
+        .unwrap();
+      assert_eq!(removes.load(Ordering::Relaxed), 1, "active non-empty SetChannels must not call remove");
+
+      // Next transmit must run at continuous ts=1048 with the new 3-channel mapping immediately.
+      harness.transmit(1048);
+      let n = peer.recv(&mut buf).unwrap();
+      assert_eq!(n, 9 + 48 * 3 * 3);
+      assert!(buf[9..n].iter().all(|&b| b == 0x42));
+
+      let log = prepares.lock().unwrap().clone();
+      assert_eq!(
+        log,
+        vec![
+          (idx, 1000, vec![Some(0), Some(1)]),
+          (idx, 1048, vec![Some(2), Some(3), Some(0)]),
+        ]
+      );
+
+      // Resuscitating an expired flow with non-empty SetChannels MUST still call remove().
+      let expired_time = Instant::now() + Duration::from_secs(KEEPALIVE_TIMEOUT_SECONDS as u64 + 1);
+      harness.poll_keepalives(expired_time);
+      assert_eq!(harness.flow_expired(idx), Some(true));
+      harness.set_channels(handle, vec![Some(1), Some(2)]).await.unwrap();
+      assert_eq!(
+        removes.load(Ordering::Relaxed),
+        2,
+        "resuscitating an expired flow must call remove before resuscitation"
+      );
+      assert_eq!(harness.flow_expired(idx), Some(false));
+    });
+  }
+
+  #[test]
+  fn set_channels_after_failed_send_retries_same_ts_with_new_mapping_without_remove() {
+    use std::sync::Mutex;
+    struct RecordingSource {
+      prepares: Arc<Mutex<Vec<(usize, u64, Vec<Option<usize>>)>>>,
+      commits: Arc<AtomicUsize>,
+      removes: Arc<AtomicUsize>,
+    }
+    impl super::super::PacketSource for RecordingSource {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        ts: u64,
+        _frames: usize,
+        channels: &[Option<usize>],
+        _bytes: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        self.prepares.lock().unwrap().push((flow, ts, channels.to_vec()));
+        let fill = channels.first().and_then(|c| *c).map_or(0x10, |c| 0x50 + c as u8);
+        out.fill(fill);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+      }
+      fn remove(&mut self, _flow: usize) {
+        self.removes.fetch_add(1, Ordering::Relaxed);
+      }
+    }
+
+    let (_, commands_receiver) = mpsc::channel(1);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let prepares = Arc::new(Mutex::new(Vec::new()));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let removes = Arc::new(AtomicUsize::new(0));
+
+    // Unconnected socket causes send() to fail (simulating transient UDP send failure).
+    let failing_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut s = FlowsTransmitterInternal::<OwnedBuffer<AtomicSample>> {
+      commands_receiver,
+      clock_recv,
+      sample_rate: 48000,
+      flows: vec![Some(Flow {
+        socket: failing_sock,
+        channel_indices: vec![Some(0), Some(1)],
+        next_ts: 2000,
+        fpp: 48,
+        bytes_per_sample: 3,
+        expires: None,
+        expired: Arc::new(AtomicBool::new(false)),
+      })],
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(RecordingSource {
+        prepares: prepares.clone(),
+        commits: commits.clone(),
+        removes: removes.clone(),
+      })),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+    let mut rng = SmallRng::seed_from_u64(1);
+    s.transmit(&mut rng, 2000, false);
+    assert_eq!(commits.load(Ordering::Relaxed), 0);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 2000);
+
+    // Connect socket so retry succeeds, then apply live non-empty SetChannels.
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    s.flows[0].as_ref().unwrap().socket.connect(peer.local_addr().unwrap()).unwrap();
+
+    assert!(s.handle_command(Command::SetChannels {
+      index: 0,
+      channel_indices: vec![Some(2), Some(3)],
+    }));
+    assert_eq!(removes.load(Ordering::Relaxed), 0);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 2000);
+
+    s.transmit(&mut rng, 2000, false);
+    assert_eq!(commits.load(Ordering::Relaxed), 1);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 2048);
+    let mut buf = [0u8; 2048];
+    let n = peer.recv(&mut buf).unwrap();
+    assert_eq!(n, 9 + 48 * 2 * 3);
+    assert!(buf[9..n].iter().all(|&b| b == 0x52));
+    assert_eq!(
+      *prepares.lock().unwrap(),
+      vec![
+        (0, 2000, vec![Some(0), Some(1)]),
+        (0, 2000, vec![Some(2), Some(3)]),
+      ]
+    );
+  }
 }
 
 pub type SamplesRequestCallback = Box<dyn FnMut(Clock, usize, &mut [Sample]) + Send + 'static>;
@@ -1076,8 +1266,11 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         let was_empty = self.flows[index]
           .as_ref()
           .is_some_and(|f| f.channel_indices.is_empty());
-        if self.flows[index].as_ref().is_some_and(|f|
-            f.channel_indices != channel_indices || f.expired.load(Ordering::Relaxed)) {
+        let should_remove = channel_indices.is_empty()
+          || self.flows[index]
+            .as_ref()
+            .is_some_and(|f| f.expired.load(Ordering::Relaxed));
+        if should_remove {
           if let Some(source) = self.packet_source.as_mut() { source.remove(index); }
         }
         let now_opt = self.now();
