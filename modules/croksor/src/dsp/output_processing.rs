@@ -3723,6 +3723,7 @@ impl Config {
         }
         true
     }
+    #[cfg(test)]
     fn eq_bank_tail_frames(&self) -> u32 {
         if self.eq_enabled == 0 {
             return 0;
