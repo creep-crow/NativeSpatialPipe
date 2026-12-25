@@ -3341,6 +3341,7 @@ impl Config {
             .saturating_add(max_ch_tail)
             .min(MAX_EQ_TAIL_FRAMES)
     }
+    #[cfg(test)]
     pub fn eq_tail_frames(&self) -> u32 {
         if self.bypass != 0 {
             return 0;

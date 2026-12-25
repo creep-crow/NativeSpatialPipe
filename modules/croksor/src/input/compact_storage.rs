@@ -38,6 +38,7 @@ pub(crate) struct PreparedLane {
     samples: Box<[f32]>,
 }
 
+#[cfg(test)]
 pub(crate) struct ReleasedLane {
     pub(crate) prepared: PreparedLane,
     pub(crate) retired_objects: u64,
@@ -56,6 +57,7 @@ impl PreparedLane {
     }
 
     /// Clear and retarget returned storage on the control thread.
+    #[cfg(test)]
     pub(crate) fn recycle_as(&mut self, kind: LaneKind, lane: usize) -> Result<(), StorageError> {
         if lane >= LANES {
             return Err(StorageError::InvalidLane);
@@ -67,6 +69,7 @@ impl PreparedLane {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Admission {
     Ready,
@@ -75,6 +78,7 @@ pub(crate) enum Admission {
     Stale,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Default)]
 struct LaneLease {
     generation: u64,
@@ -83,6 +87,7 @@ struct LaneLease {
 
 pub(crate) struct CompactStorage {
     frames: usize,
+    #[cfg(test)]
     leases: [[LaneLease; LANES]; 2],
     beds: [Option<Box<[f32]>>; LANES],
     pcm: [Option<Box<[f32]>>; LANES],
@@ -102,6 +107,7 @@ impl CompactStorage {
         };
         Self {
             frames,
+            #[cfg(test)]
             leases: [[LaneLease::default(); LANES]; 2],
             beds: initial_lanes(),
             pcm: initial_lanes(),
@@ -112,6 +118,7 @@ impl CompactStorage {
         }
     }
 
+    #[cfg(test)]
     fn leases(&mut self, kind: LaneKind) -> &mut [LaneLease; LANES] {
         match kind {
             LaneKind::Bed => &mut self.leases[0],
@@ -121,6 +128,7 @@ impl CompactStorage {
 
     /// Prepare signals the caller to request storage once and skip this packet.
     /// Preparing signals that subsequent packets should also be skipped.
+    #[cfg(test)]
     pub(crate) fn admit(&mut self, kind: LaneKind, lane: usize, generation: u64) -> Admission {
         if generation == 0 || lane >= LANES {
             return Admission::Stale;
@@ -153,6 +161,7 @@ impl CompactStorage {
     }
 
     /// Install only if the request still belongs to the current source.
+    #[cfg(test)]
     pub(crate) fn finish_preparation(
         &mut self,
         generation: u64,
@@ -165,6 +174,7 @@ impl CompactStorage {
         self.install_lane(prepared)
     }
 
+    #[cfg(test)]
     pub(crate) fn revoke(
         &mut self,
         kind: LaneKind,
@@ -196,6 +206,7 @@ impl CompactStorage {
     /// The caller revokes the source lease before calling this at a block
     /// boundary. The returned mask identifies the ROAR objects to retire.
     /// Send the buffer to the controller for recycling or deallocation.
+    #[cfg(test)]
     pub(crate) fn release_lane(&mut self, kind: LaneKind, lane: usize) -> Option<ReleasedLane> {
         let lanes = match kind {
             LaneKind::Bed => &mut self.beds,

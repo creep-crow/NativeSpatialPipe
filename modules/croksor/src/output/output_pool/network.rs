@@ -240,6 +240,8 @@ pub struct Prepared {
     generation: u64,
     first: u64,
     end: u64,
+    // Verified by unit tests and part of Prepared metadata.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub payload_bytes: usize,
 }
 
@@ -442,6 +444,7 @@ impl Source {
 
     /// Encodes audio samples only; the caller writes the protocol timestamp/header
     /// into its own preallocated datagram. None denotes an intentionally silent slot.
+    #[cfg(test)]
     pub fn prepare_s24(
         &self,
         index: usize,
@@ -452,21 +455,11 @@ impl Source {
         self.prepare(index, frames, mapping, payload, false)
     }
 
-    /// At EOF only, pad the final datagram with silence, consuming valid frames only.
-    pub fn prepare_s24_tail(
-        &self,
-        index: usize,
-        frames: usize,
-        mapping: &[Option<usize>],
-        payload: &mut [u8],
-    ) -> Result<Prepared, Error> {
-        self.prepare(index, frames, mapping, payload, true)
-    }
-
     /// Retry-safe resampled S24 preparation using a zero-phase 96-tap polyphase
     /// Kaiser-windowed sinc filter anchored at `start_pos` with per-output-frame
     /// stride `step`. Delegates to `prepare` when `step == 1.0` and `start_pos`
     /// is integer-aligned.
+    #[cfg(test)]
     pub fn prepare_s24_resampled(
         &self,
         index: usize,

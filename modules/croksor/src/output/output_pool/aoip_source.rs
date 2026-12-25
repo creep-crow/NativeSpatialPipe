@@ -82,7 +82,6 @@ pub struct Metrics {
 }
 pub const STANDBY_STATUS_V1_LEN: usize = 8;
 pub const STANDBY_STATUS_V2_LEN: usize = 12;
-pub const CLOCK_MATCHING_NONE: u64 = 0;
 pub const CLOCK_MATCHING_ASRC_PI: u64 = 1;
 
 // Output fault codes: 1=handoff unavailable, 2=pool contract,
@@ -220,17 +219,6 @@ impl Publisher {
             }
             _ => unreachable!(),
         }
-    }
-    pub fn publish_routed(
-        &self,
-        epoch: u64,
-        first: u64,
-        frames: usize,
-        tail: bool,
-        block: Box<Block>,
-    ) -> Result<(), String> {
-        self.try_publish_routed(epoch, first, frames, tail, block)
-            .map(|_| ())
     }
     pub fn publish(
         &self,
@@ -790,16 +778,6 @@ impl Adapter {
         {
             recycle(block);
         }
-    }
-    fn fail<T>(&mut self, code: u32, message: &str) -> Result<T, PrepareError> {
-        self.metrics.fail(code);
-        self.source.abort();
-        self.prepared.fill(None);
-        self.clear_round();
-        self.recycle_pending_msg();
-        self.faulted = true;
-        self.update();
-        Err(PrepareError::Recoverable(message.into()))
     }
     fn fail_invalid_config<T>(&mut self, code: u32, message: &str) -> Result<T, PrepareError> {
         self.metrics.fail(code);

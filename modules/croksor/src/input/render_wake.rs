@@ -176,17 +176,6 @@ impl RenderWake {
         }
     }
 
-    /// Compatibility adapter. Deadline-aware callers should use wait_until so
-    /// time between choosing a target and entering this function is not added
-    /// back to the requested delay.
-    #[allow(dead_code)]
-    pub(crate) fn wait(&self, timeout: Option<Duration>) -> Result<(), u32> {
-        let deadline = timeout
-            .map(|timeout| Instant::now().checked_add(timeout).ok_or(87u32))
-            .transpose()?; // ERROR_INVALID_PARAMETER: unrepresentable deadline
-        self.wait_until(deadline)
-    }
-
     /// Wait for ingress/upmix notification or the original monotonic deadline.
     /// None waits only for an event; an expired deadline returns immediately
     /// without consuming an event. Callers recheck their state after every wake.
@@ -305,8 +294,9 @@ mod tests {
     fn event_notification_and_timer_expiry_are_reported_separately() {
         let wake = RenderWake::new().unwrap();
         wake.notify();
-        wake.wait(None).unwrap();
-        wake.wait(Some(Duration::from_millis(1))).unwrap();
+        wake.wait_until(None).unwrap();
+        wake.wait_until(Some(Instant::now() + Duration::from_millis(1)))
+            .unwrap();
         let stats = wake.stats();
         assert_eq!(stats.event_wakes, 1);
         assert_eq!(stats.timed_waits, 1);

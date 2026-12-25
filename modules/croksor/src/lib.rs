@@ -1,5 +1,4 @@
 #![allow(
-    dead_code,
     clippy::missing_safety_doc,
     clippy::too_many_arguments,
     clippy::large_enum_variant
