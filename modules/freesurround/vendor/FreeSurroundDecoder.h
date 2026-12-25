@@ -26,6 +26,7 @@
  */
 
 #include <complex>
+#include <vector>
 
 #include "kissfft/kiss_fftr.h"
 #include "ChannelMaps.h"
@@ -234,12 +235,21 @@ private:
   kiss_fftr_cfg m_FFTForward;        //!< FFT buffers
   kiss_fftr_cfg m_FFTInverse;        //!<  "     "
 
-   //! buffers
+  //! buffers
   bool          m_BufferEmpty;       //!< whether the buffer is currently empty or dirty
   float        *m_InputBuffer[2];    //!< for passing back to driver
   float        *m_OutputBuffer[17];  //!<
   cplx         *m_Signal[17];        //!< the signal to be constructed in every channel, in the frequency domain
   double       *m_Window;            //!< the window function, precomputed
+
+  //! cached channel metadata and precomputed LFE crossover gains
+  unsigned int  m_ActiveChannels;    //!< active non-LFE channels
+  int           m_IdxFL;             //!< front-left channel index (-1 if absent)
+  int           m_IdxFC;             //!< front-center channel index (-1 if absent)
+  int           m_IdxFR;             //!< front-right channel index (-1 if absent)
+  bool          m_ApplyCenterImage;  //!< whether FL, FC, and FR are all present
+  int           m_SideIdx[17];       //!< cached L/C/R phase index per active channel (0, 1, 2)
+  std::vector<float> m_LfeLevels;    //!< precomputed LFE crossover gains per frequency bin
 
   //! helper functions
   static inline double sqr(double x);
@@ -268,4 +278,7 @@ private:
 
   //!> apply a focus transformation to some position
   void TransformFocus(double &x, double &y, double focus);
+
+  //!> rebuild precomputed LFE crossover gain table
+  void RebuildLfeTable();
 };
