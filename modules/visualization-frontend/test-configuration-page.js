@@ -1440,6 +1440,124 @@ try{
  assert.equal(liveApplies,liveAppliesBeforeCombined+1,'Save & Apply Live succeeds once both calibration and EQ fields are valid');
  assert.equal(playback.outputProcessing.delayFrames[0],96);
  assert.equal(playback.outputProcessing.eq.channelBands.L[0].frequencyHz,90);
+ // Parametric EQ range validation, dedicated error slots, scope pill indicators, and hidden-scope auto-switch/focus.
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{eq:{
+   enabled:true,
+   preampDb:0,
+   globalBands:[],
+   channelBands:{
+    L:[
+     {enabled:true,type:'PK',frequencyHz:120,gainDb:3.5,q:1.41},
+     {enabled:true,type:'PK',frequencyHz:2000,gainDb:-2,q:2}
+    ],
+    LFE:[{enabled:true,type:'PK',frequencyHz:60,gainDb:0,q:1.41}]
+   }
+  }}
+ };
+ currentRevision='eq-range-validation-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true');
+ // 1. Out-of-range preamp renders error in #eqPreampErrorSlot below .eq-header (NOT inside .eq-preamp-box).
+ const preampBoxEl=eqPreamp().parentElement;
+ const preampErrorSlot=element('fields').querySelectorAll('div').find(d=>d.id==='eqPreampErrorSlot');
+ assert.ok(preampErrorSlot,'Dedicated #eqPreampErrorSlot container renders');
+ eqPreamp().value='-';eqPreamp().listeners.input();
+ assert.equal(eqPreamp().value,'-','Intermediate "-" typing is not blocked');
+ assert.equal(preampErrorSlot.querySelector('.field-error'),null,'Intermediate "-" does not render alert before blur');
+ eqPreamp().value='-30';eqPreamp().listeners.input();
+ assert.equal(eqPreamp().attrs['aria-invalid'],'true');
+ assert.equal(preampBoxEl.dataset.invalid,'true');
+ assert.equal(preampBoxEl.querySelector('.field-error'),null,'Preamp error is NOT appended inside .eq-preamp-box');
+ const preampErrEl=preampErrorSlot.querySelector('.field-error');
+ assert.ok(preampErrEl,'Preamp error renders in dedicated #eqPreampErrorSlot');
+ assert.equal(preampErrEl.attrs.role,'alert');
+ assert.equal(eqPreamp().attrs['aria-describedby'],preampErrEl.id);
+ assert.ok(preampErrEl.textContent.includes('-24..24')&&preampErrEl.textContent.includes('Parametric EQ'),`Unexpected preamp error copy: ${preampErrEl.textContent}`);
+ // Restore valid preamp and verify error slot clears.
+ eqPreamp().value='-2';eqPreamp().listeners.input();
+ assert.equal(eqPreamp().attrs['aria-invalid'],undefined);
+ assert.equal(preampBoxEl.dataset.invalid,undefined);
+ assert.equal(preampErrorSlot.querySelector('.field-error'),null);
+ // 2. Out-of-range Band 2 frequency (30000 Hz) renders in full-width tr.eq-band-error-row (NOT inside <td>), marks L pill, and blocks switching to R.
+ const band2Freq=element('fields').querySelectorAll('input').find(i=>i.dataset.eqField==='outputProcessing.eq.channelBands.L.1.frequencyHz');
+ assert.ok(band2Freq,'Band 2 Freq input renders on scope L');
+ band2Freq.value='30000';band2Freq.listeners.input();
+ assert.equal(band2Freq.attrs['aria-invalid'],'true');
+ assert.equal(band2Freq.parentElement.querySelector('.field-error'),null,'Band error is NOT appended inside <td>');
+ const band2ErrRow=element('fields').querySelectorAll('tr').find(r=>r.dataset.eqErrorRow==='1');
+ assert.ok(band2ErrRow&&band2ErrRow.hidden===false,'Full-width tr.eq-band-error-row becomes visible below Band 2');
+ assert.equal(band2ErrRow.querySelector('td').attrs.colspan,'7');
+ const band2ErrEl=band2ErrRow.querySelector('.field-error');
+ assert.ok(band2ErrEl&&band2ErrEl.attrs.role==='alert');
+ assert.equal(band2Freq.attrs['aria-describedby'],band2ErrEl.id);
+ assert.ok(band2ErrEl.textContent.includes('L')&&band2ErrEl.textContent.includes('Band 2')&&band2ErrEl.textContent.includes('10..23900'),`Unexpected band freq error: ${band2ErrEl.textContent}`);
+ assert.equal(eqScopeBtn('L').dataset.hasError,'true','Scope L pill shows error indicator');
+ assert.equal(eqScopeBtn('L').querySelector('.eq-scope-error-dot').hidden,false);
+ assert.ok(eqScopeBtn('L').attrs['aria-label'].includes('L'),'Scope L pill exposes accessible error label');
+ // Attempting to switch to R keeps scope on L and focuses Band 2 Freq.
+ focusedElement=null;
+ eqScopeBtn('R').listeners.click();
+ assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true','Out-of-range frequency blocks scope switch to R');
+ assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'false');
+ assert.equal(focusedElement,band2Freq,'Blocked scope switch focuses failing Band 2 Freq input');
+ // Out-of-range Gain and Q also block save.
+ band2Freq.value='2000';band2Freq.listeners.input();
+ assert.equal(band2ErrRow.hidden,true,'Fixing Band 2 Freq hides error sub-row');
+ assert.equal(eqScopeBtn('L').dataset.hasError,undefined,'Fixing Band 2 Freq clears scope L error indicator');
+ const band2Gain=element('fields').querySelectorAll('input').find(i=>i.dataset.eqField==='outputProcessing.eq.channelBands.L.1.gainDb');
+ band2Gain.value='30';band2Gain.listeners.input();
+ const savesBeforeRange=saves;
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(saves,savesBeforeRange,'Out-of-range Gain blocks Save');
+ assert.ok(element('result').textContent.includes('-24..24'));
+ band2Gain.value='-2';band2Gain.listeners.input();
+ // 3. Hidden-scope error on Load (outputProcessing.eq.channelBands.LFE.0.q) auto-switches eqScope to LFE, marks pill, focuses Q, and localizes in EN & ZH.
+ playback.outputProcessing.eq.channelBands.LFE=[{enabled:true,type:'PK',frequencyHz:60,gainDb:0,q:45}];
+ nextGetValidationDetail={code:'InvalidOutputConfig',field:'outputProcessing.eq.channelBands.LFE.0.q',expected:'0.1..30'};
+ currentRevision='eq-hidden-lfe-load';activeConfigurationRevision=currentRevision;
+ focusedElement=null;
+ await element('reload').onclick();
+ assert.equal(eqScopeBtn('LFE').attrs['aria-pressed'],'true','Loading config with invalid LFE Q auto-switches eqScope to LFE');
+ assert.equal(eqScopeBtn('LFE').dataset.hasError,'true','LFE scope pill shows error indicator');
+ const lfeQInput=element('fields').querySelectorAll('input').find(i=>i.dataset.eqField==='outputProcessing.eq.channelBands.LFE.0.q');
+ assert.ok(lfeQInput,'LFE Band 1 Q input is mounted after auto-switch');
+ assert.equal(focusedElement,lfeQInput,'Auto-switch focuses failing LFE Band 1 Q input');
+ assert.equal(lfeQInput.attrs['aria-invalid'],'true');
+ const lfeErrRow=element('fields').querySelectorAll('tr').find(r=>r.dataset.eqErrorRow==='0');
+ assert.ok(lfeErrRow&&lfeErrRow.hidden===false);
+ assert.ok(element('result').textContent.includes('Parametric EQ')&&element('result').textContent.includes('LFE')&&element('result').textContent.includes('Band 1')&&element('result').textContent.includes('0.1..30'),`Unexpected EN hidden-scope message: ${element('result').textContent}`);
+ // 4. Hidden-scope error caught client-side on Save (when active scope is Global and LFE has invalid Q) auto-switches to LFE and blocks Save.
+ lfeQInput.value='1.41';lfeQInput.listeners.input();
+ eqScopeBtn('Global').listeners.click();
+ assert.equal(eqScopeBtn('Global').attrs['aria-pressed'],'true');
+ // Inject hidden LFE error via Complete JSON apply, then click Save while still on Global.
+ const hiddenErrCfg=structuredClone(playback);
+ hiddenErrCfg.outputProcessing.eq.channelBands.LFE=[{enabled:true,type:'PK',frequencyHz:60,gainDb:0,q:0.05}];
+ element('rawConfig').value=JSON.stringify(hiddenErrCfg);
+ element('rawConfig').listeners.input();
+ element('fromJson').onclick();
+ assert.equal(eqScopeBtn('Global').attrs['aria-pressed'],'true','Active scope remains Global after applying JSON');
+ assert.equal(eqScopeBtn('LFE').dataset.hasError,'true','Hidden LFE pill immediately shows error dot');
+ const savesBeforeHidden=saves;
+ focusedElement=null;
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(saves,savesBeforeHidden,'Client collect() blocks Save for hidden-scope invalid Q');
+ assert.equal(eqScopeBtn('LFE').attrs['aria-pressed'],'true','Save failure auto-switches eqScope from Global to LFE');
+ const lfeQAfterSave=element('fields').querySelectorAll('input').find(i=>i.dataset.eqField==='outputProcessing.eq.channelBands.LFE.0.q');
+ assert.equal(focusedElement,lfeQAfterSave,'Save failure focuses hidden LFE Band 1 Q input');
+ // Verify ZH localization of Parametric EQ error message.
+ setLanguage('zh');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.ok(element('result').textContent.includes('参量均衡器')&&element('result').textContent.includes('LFE')&&element('result').textContent.includes('第 1 频段')&&element('result').textContent.includes('0.1..30'),`Unexpected ZH hidden-scope message: ${element('result').textContent}`);
+ setLanguage('en');
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 

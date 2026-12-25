@@ -95,8 +95,8 @@
 .endpoint-custom-input{margin-top:2px}
 .config-field .field-warning{margin:2px 0 0;font-size:12px;line-height:1.45;color:#f6c96b;display:flex;align-items:flex-start;gap:6px}
 .config-field .field-warning::before{content:'!';display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;border:1px solid #f6c96b;font-size:10px;font-weight:700;flex-shrink:0;margin-top:1px}
-.config-field .field-error{margin:2px 0 0;font-size:12px;line-height:1.45;color:#ffb4ab;display:flex;align-items:flex-start;gap:6px}
-.config-field .field-error::before{content:'!';display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;border:1px solid #ffb4ab;font-size:10px;font-weight:700;flex-shrink:0;margin-top:1px}
+.config-field .field-error,.eq-preamp-error-slot .field-error,.eq-band-error-row .field-error{margin:2px 0 0;font-size:12px;line-height:1.45;color:#ffb4ab;display:flex;align-items:flex-start;gap:6px}
+.config-field .field-error::before,.eq-preamp-error-slot .field-error::before,.eq-band-error-row .field-error::before{content:'!';display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;border:1px solid #ffb4ab;font-size:10px;font-weight:700;flex-shrink:0;margin-top:1px}
 .configuration input:not([type=checkbox]),.configuration select,.configuration textarea{background:#0f1417;color:#dfe3e7;border:1px solid var(--border-control);border-radius:6px;padding:8px 10px;min-width:0;width:100%;box-sizing:border-box;font:13px/1.4 Consolas,'JetBrains Mono',monospace;font-variant-numeric:tabular-nums}
 .configuration input:not([type=checkbox]):focus,.configuration select:focus,.configuration textarea:focus{border-color:#4fd1a5}
 .configuration [aria-invalid=true]{border-color:#ffb4ab!important;box-shadow:0 0 0 1px rgba(255,180,171,.35)}
@@ -164,14 +164,20 @@
 .eq-preamp-wrap{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:#bccac1}
 .eq-preamp-box{display:inline-flex;align-items:center;background:#0f1417;border:1px solid var(--border-control);border-radius:6px;padding:0 8px 0 4px}
 .eq-preamp-box:focus-within{border-color:#4fd1a5}
+.eq-preamp-box[data-invalid=true]{border-color:#ffb4ab;box-shadow:0 0 0 1px rgba(255,180,171,.35);background:rgba(147,0,10,.15)}
 .configuration .eq-preamp-box input{width:64px;border:0;background:transparent;padding:6px 4px;text-align:right;font-size:13px}
+.configuration .eq-preamp-box input[aria-invalid=true]{border-color:transparent!important;box-shadow:none;color:#ffb4ab}
+.eq-preamp-box[data-invalid=true] .eq-unit{color:#ffb4ab}
 .eq-unit{font:11px/1 Consolas,'JetBrains Mono',monospace;color:#8fa4aa}
+.eq-preamp-error-slot:empty{display:none}
+.eq-preamp-error-slot .field-error{margin:0}
 .configuration .eq-header-actions button{padding:7px 12px;font-size:12px}
 .configuration .eq-add-btn{color:#6feec0;border-color:#35524b}
 .eq-scope-strip{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.configuration button.eq-scope-pill{padding:5px 10px;font-size:11px;font-weight:500;border-radius:6px;border:1px solid #3d4a43;background:#0f1417;color:#bccac1}
+.configuration button.eq-scope-pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;font-size:11px;font-weight:500;border-radius:6px;border:1px solid #3d4a43;background:#0f1417;color:#bccac1}
 .configuration button.eq-scope-pill:hover:not(:disabled){background:#1b2023;color:#dfe3e7}
 .configuration button.eq-scope-pill[aria-pressed=true]{border-color:#4fd1a5;background:rgba(79,209,165,.14);color:#6feec0}
+.eq-scope-error-dot{width:6px;height:6px;border-radius:50%;background:#ffb4ab;flex-shrink:0;display:inline-block}
 .eq-graph-wrap{background:#0a0f13;border:1px solid #2b3835;border-radius:8px;padding:8px}
 .eq-graph-svg{display:block;width:100%;height:210px;user-select:none}
 .eq-band-handle{cursor:grab}
@@ -181,13 +187,18 @@
 .eq-band-table th,.eq-band-table td{padding:8px 10px;border-bottom:1px solid #222d2b;text-align:left;vertical-align:middle}
 .eq-band-table thead th{background:#12181c;font-size:11px;font-weight:600;letter-spacing:.04em;color:#bccac1}
 .eq-band-table tbody tr:hover{background:#1b2023}
+.eq-band-table tbody tr.eq-band-error-row{background:rgba(147,0,10,.18)}
+.eq-band-table tbody tr.eq-band-error-row:hover{background:rgba(147,0,10,.22)}
+.eq-band-table tbody tr.eq-band-error-row td{padding:6px 10px;border-bottom:1px solid #222d2b}
+.eq-band-table tbody tr.eq-band-error-row .field-error{margin:0}
 .eq-band-index{font:13px/1.4 Consolas,'JetBrains Mono',monospace;color:#6feec0;font-variant-numeric:tabular-nums}
 .configuration .eq-band-table select{min-width:74px;padding:6px 8px;font-size:12px}
 .configuration .eq-band-table input[type=number]{width:92px;padding:6px 8px;text-align:right;font-size:13px}
+.configuration .eq-band-table input[aria-invalid=true]{background:rgba(147,0,10,.15);color:#ffb4ab}
 .configuration .eq-band-table input[type=checkbox]{margin:0}
 .configuration button.eq-delete-btn{padding:5px 9px;font-size:12px;background:transparent;border-color:transparent;color:#8fa4aa}
 .configuration button.eq-delete-btn:hover:not(:disabled){background:#3a191c;border-color:#ffb4ab;color:#ffb4ab}
 .eq-empty{margin:0;padding:16px;font-size:12px;color:#8fa4aa;text-align:center}
 .eq-status{margin:0;font:12px/1.4 Consolas,'JetBrains Mono',monospace;color:#8fa4aa}
-@media(forced-colors:active){.configuration [aria-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}.configuration .unit-toggle[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}}
+@media(forced-colors:active){.configuration [aria-invalid=true],.eq-preamp-box[data-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.eq-scope-error-dot{background:Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}.configuration .unit-toggle[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}}
 @media(max-width:720px){.config-fields{grid-template-columns:1fr}.configuration main{padding:16px}.configuration header{padding:16px;gap:14px}.config-status,.config-editor{padding:16px}.config-actions{flex-direction:column;align-items:flex-start}}

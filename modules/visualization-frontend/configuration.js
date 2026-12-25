@@ -1,4 +1,4 @@
-import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,linearToDb,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,MAX_LINEAR_GAIN,MAX_DELAY_FRAMES,MAX_DELAY_MS} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,linearToDb,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,MAX_LINEAR_GAIN,MAX_DELAY_FRAMES,MAX_DELAY_MS} from './configuration-model.js';
 import {t,uiReady} from './i18n.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
@@ -21,7 +21,7 @@ let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefr
 const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
-let eqScope='Global';
+let eqScope='Global',eqController=null;
 const openDisclosures=new Set();
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
 const errorGuidance={
@@ -198,12 +198,43 @@ function syncHostConnectionUi(){
  if($('fromJson'))$('fromJson').disabled=!ready;
  if($('rawConfig'))$('rawConfig').disabled=!ready;
 }
+function isAriaInvalid(node){
+ if(!node)return false;
+ if(typeof node.getAttribute==='function')return node.getAttribute('aria-invalid')==='true';
+ return node.attrs?.['aria-invalid']==='true';
+}
+function formatEqValidationMessage(detail,fallbackText=''){
+ const info=parseEqFieldPath(detail?.field);
+ if(!info)return null;
+ if(info.kind==='preamp'){
+  if(detail?.eqOutOfRange||detail?.code==='InvalidOutputConfig')return t('config.eq.err.preampRange');
+  return t('config.eq.err.preampInvalid',{reason:detail?.message||fallbackText});
+ }
+ const scope=scopeDisplayLabel(info.scope);
+ if(info.kind==='scope'){
+  return t('config.eq.err.bandCount',{scope});
+ }
+ const band=info.index+1;
+ if(info.prop==='type')return t('config.eq.err.bandType',{scope,band});
+ if(detail?.eqOutOfRange||detail?.code==='InvalidOutputConfig'){
+  if(info.prop==='frequencyHz')return t('config.eq.err.bandFreqRange',{scope,band});
+  if(info.prop==='gainDb')return t('config.eq.err.bandGainRange',{scope,band});
+  if(info.prop==='q')return t('config.eq.err.bandQRange',{scope,band});
+ }
+ const paramKey=info.prop==='frequencyHz'?'config.eq.colFreq':info.prop==='gainDb'?'config.eq.colGain':'config.eq.colQ';
+ return t('config.eq.err.bandInvalid',{scope,band,param:t(paramKey),reason:detail?.message||fallbackText});
+}
 function findInput(path){if(!path)return null;return Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===path)??Array.from($('fields').querySelectorAll('input')).concat(Array.from($('fields').querySelectorAll('select'))).find(item=>item.dataset?.eqField===path)??null;}
 function clearFieldError(input){
  if(!input)return;
  input.removeAttribute?.('aria-invalid');
  input.removeAttribute?.('aria-describedby');
  if(input.attrs){delete input.attrs['aria-invalid'];delete input.attrs['aria-describedby'];}
+ if(input.dataset?.eqField){
+  if(input.parentElement?.dataset)delete input.parentElement.dataset.invalid;
+  eqController?.clearEqErrorForInput?.(input);
+  return;
+ }
  const row=input.parentElement;
  if(row){
   if(row.dataset)delete row.dataset.invalid;
@@ -221,9 +252,12 @@ function clearFieldError(input){
  }
 }
 function eqFieldInputs(){return Array.from($('fields').querySelectorAll('input')).filter(item=>Boolean(item.dataset?.eqField));}
+function eqFieldControls(){return Array.from($('fields').querySelectorAll('input')).concat(Array.from($('fields').querySelectorAll('select'))).filter(item=>Boolean(item.dataset?.eqField));}
 function clearFieldErrors(){
  for(const input of Array.from($('fields').querySelectorAll('[data-path]')))clearFieldError(input);
- for(const input of eqFieldInputs())clearFieldError(input);
+ for(const input of eqFieldControls())clearFieldError(input);
+ eqController?.clearAllEqErrors?.();
+ eqController?.syncScopeErrorIndicators?.();
 }
 function expandAncestors(node){
  let cur=node?.parentElement;
@@ -242,7 +276,10 @@ function applyValidationError(detail){
  const guide=errorGuidance[code];
  const baseText=guide?t(guide.key):(detail?.message||code);
  const expectedText=detail?.expected?t('config.error.expectedSuffix',{expected:detail.expected}):'';
- const fullText=guide?baseText+(detail?.expected&&!baseText.includes(detail.expected)?expectedText:''):baseText+expectedText;
+ const targetPath=detail?.field??guide?.field??null;
+ const eqInfo=parseEqFieldPath(targetPath);
+ const eqText=eqInfo?formatEqValidationMessage({...detail,code,field:targetPath},baseText):null;
+ const fullText=eqText??(guide?baseText+(detail?.expected&&!baseText.includes(detail.expected)?expectedText:''):baseText+expectedText);
  message(fullText,true);
  if(code==='InvalidJson'||code==='SyntaxError'||code==='UnknownField'){
   const fullJson=$('fullJsonDetails');
@@ -250,7 +287,10 @@ function applyValidationError(detail){
   $('rawConfig')?.focus?.();
   return;
  }
- const targetPath=detail?.field??guide?.field??null;
+ if(eqInfo?.scope&&eqController){
+  eqController.switchToScope(eqInfo.scope);
+ }
+ const allInvalidPaths=Array.isArray(detail?.invalidFields)?detail.invalidFields:(targetPath?[targetPath]:[]);
  if(Array.isArray(detail?.invalidFields)){
   for(const extraPath of detail.invalidFields){
    if(extraPath===targetPath)continue;
@@ -260,6 +300,7 @@ function applyValidationError(detail){
    if(extraTarget.parentElement?.dataset)extraTarget.parentElement.dataset.invalid='true';
   }
  }
+ eqController?.syncScopeErrorIndicators?.(allInvalidPaths);
  const target=findInput(targetPath);
  if(!target)return;
  target.setAttribute('aria-invalid','true');
@@ -271,7 +312,9 @@ function applyValidationError(detail){
   focusTarget.setAttribute('aria-invalid','true');
   focusTarget.setAttribute('aria-describedby',errId);
  }
- if(row){
+ if(target.dataset?.eqField&&eqController){
+  eqController.showEqErrorForInput(target,errId,fullText);
+ }else if(row){
   if(row.dataset)row.dataset.invalid='true';
   const errEl=document.createElement('p');
   errEl.className='field-error';
@@ -1232,7 +1275,7 @@ function endpointField(container,path,label,note='',{checkCollision=false}={}){
  return input;
 }
 function render(){
- routePreview=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;$('fields').replaceChildren();if(!working)return;
+ routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;$('fields').replaceChildren();if(!working)return;
  if(id==='backend'){
   const body=group(t('config.group.backendDefaults'));
   field(body,'version',t('config.field.version'),'integer');
@@ -1543,6 +1586,11 @@ function renderParametricEq(channelLabels){
  header.append(headerLeft,headerActions);
  eqBody.append(header);
 
+ const preampErrorSlot=document.createElement('div');
+ preampErrorSlot.id='eqPreampErrorSlot';
+ preampErrorSlot.className='eq-preamp-error-slot';
+ eqBody.append(preampErrorSlot);
+
  // Scope selector strip
  const scopeStrip=document.createElement('div');
  scopeStrip.className='eq-scope-strip';
@@ -1555,13 +1603,100 @@ function renderParametricEq(channelLabels){
    pill.setAttribute('aria-pressed',String(eqScope===pill.dataset.eqScope));
   }
  }
+ function syncScopeErrorIndicators(extraInvalidFields=[]){
+  const mountedInvalid=Array.from(tableWrap.querySelectorAll('input')).concat(Array.from(tableWrap.querySelectorAll('select')))
+   .filter(item=>Boolean(item.dataset?.eqField)&&isAriaInvalid(item))
+   .map(item=>item.dataset.eqField);
+  const invalidScopes=getInvalidEqScopes(working.outputProcessing?.eq,channelLabels,[...mountedInvalid,...(extraInvalidFields??[])]);
+  for(const pill of scopePills){
+   const scope=pill.dataset.eqScope;
+   const hasErr=invalidScopes.has(scope);
+   const dot=pill.querySelector?.('.eq-scope-error-dot');
+   if(hasErr){
+    pill.dataset.hasError='true';
+    if(dot)dot.hidden=false;
+    pill.setAttribute('aria-label',t('config.eq.scopeErrorAria',{scope:scopeDisplayLabel(scope)}));
+   }else{
+    delete pill.dataset.hasError;
+    if(dot)dot.hidden=true;
+    pill.removeAttribute?.('aria-label');
+    if(pill.attrs)delete pill.attrs['aria-label'];
+   }
+  }
+ }
+ function findBandErrorRow(rowIdx){
+  if(rowIdx===undefined||rowIdx===null)return null;
+  return Array.from(tableWrap.querySelectorAll('tr')).find(r=>r.dataset?.eqErrorRow===String(rowIdx))??null;
+ }
+ function showEqErrorForInput(input,errId,text){
+  const path=input?.dataset?.eqField;
+  if(!path)return;
+  if(path==='outputProcessing.eq.preampDb'){
+   if(preampBox.dataset)preampBox.dataset.invalid='true';
+   preampErrorSlot.replaceChildren();
+   const errEl=document.createElement('p');
+   errEl.className='field-error';
+   errEl.id=errId;
+   errEl.setAttribute('role','alert');
+   errEl.textContent=text;
+   preampErrorSlot.append(errEl);
+   return;
+  }
+  const errRow=findBandErrorRow(input.dataset?.eqRow);
+  const errTd=errRow?.querySelector?.('td');
+  if(!errRow||!errTd)return;
+  for(const existing of Array.from(errTd.children??[])){
+   if(existing.dataset?.eqErrorFor===path){
+    if(typeof existing.remove==='function')existing.remove();
+    else errTd.children=errTd.children.filter(c=>c!==existing);
+   }
+  }
+  const errEl=document.createElement('p');
+  errEl.className='field-error';
+  errEl.id=errId;
+  errEl.dataset.eqErrorFor=path;
+  errEl.setAttribute('role','alert');
+  errEl.textContent=text;
+  errTd.append(errEl);
+  errRow.hidden=false;
+ }
+ function clearEqErrorForInput(input){
+  const path=input?.dataset?.eqField;
+  if(!path)return;
+  if(path==='outputProcessing.eq.preampDb'){
+   if(preampBox.dataset)delete preampBox.dataset.invalid;
+   preampErrorSlot.replaceChildren();
+   return;
+  }
+  const errRow=findBandErrorRow(input.dataset?.eqRow);
+  const errTd=errRow?.querySelector?.('td');
+  if(!errRow||!errTd)return;
+  for(const existing of Array.from(errTd.children??[])){
+   if(existing.dataset?.eqErrorFor===path){
+    if(typeof existing.remove==='function')existing.remove();
+    else errTd.children=errTd.children.filter(c=>c!==existing);
+   }
+  }
+  if((errTd.children?.length??0)===0)errRow.hidden=true;
+ }
+ function clearAllEqErrors(){
+  if(preampBox.dataset)delete preampBox.dataset.invalid;
+  preampErrorSlot.replaceChildren();
+  for(const row of Array.from(tableWrap.querySelectorAll('tr'))){
+   if(row.dataset?.eqErrorRow===undefined)continue;
+   const td=row.querySelector?.('td');
+   td?.replaceChildren?.();
+   row.hidden=true;
+  }
+ }
  function validateActiveEqBandFields(){
   const bandInputs=Array.from(tableWrap.querySelectorAll('input')).filter(item=>Boolean(item.dataset?.eqField));
   const bandErrors=[];
   for(const input of bandInputs){
    if(input.disabled)continue;
+   const prop=input.dataset.eqProp||parseEqFieldPath(input.dataset.eqField)?.prop;
    try{
-    numeric(input.value,false);
+    validateEqNumber(prop,input.value);
    }catch(error){
     error.field=input.dataset.eqField;
     bandErrors.push(error);
@@ -1571,7 +1706,7 @@ function renderParametricEq(channelLabels){
   const first=bandErrors[0];
   const invalidFields=bandErrors.map(e=>e.field);
   if(!preampInput.disabled){
-   try{numeric(preampInput.value,false);}catch{invalidFields.push(preampInput.dataset.eqField);}
+   try{validateEqNumber('preampDb',preampInput.value);}catch{invalidFields.push(preampInput.dataset.eqField);}
   }
   first.invalidFields=invalidFields;
   applyValidationError(first);
@@ -1583,7 +1718,14 @@ function renderParametricEq(channelLabels){
   pill.className='eq-scope-pill';
   pill.dataset.eqScope=scope;
   pill.setAttribute('aria-pressed',String(eqScope===scope));
-  pill.textContent=scopeDisplayLabel(scope);
+  const labelSpan=document.createElement('span');
+  labelSpan.className='eq-scope-label';
+  labelSpan.textContent=scopeDisplayLabel(scope);
+  const dot=document.createElement('span');
+  dot.className='eq-scope-error-dot';
+  dot.setAttribute('aria-hidden','true');
+  dot.hidden=true;
+  pill.append(labelSpan,dot);
   pill.addEventListener('click',()=>{
    if(scope===eqScope)return;
    if(!validateActiveEqBandFields())return;
@@ -1680,12 +1822,19 @@ function renderParametricEq(channelLabels){
 
   // Band handles
   bands.forEach((band,idx)=>{
-   const hx=freqToX(band.frequencyHz);
-   const hy=dbToY(evaluateEqMagnitudeDb(bands,band.frequencyHz,curPreamp,sr));
+   const rawFreq=Number(band.frequencyHz);
+   const safeFreq=Number.isFinite(rawFreq)?rawFreq:1000;
+   const bandOutOfRange=!Number.isFinite(rawFreq)||rawFreq<EQ_BOUNDS.frequencyHz.min||rawFreq>EQ_BOUNDS.frequencyHz.max
+    ||!Number.isFinite(Number(band.gainDb))||Number(band.gainDb)<EQ_BOUNDS.gainDb.min||Number(band.gainDb)>EQ_BOUNDS.gainDb.max
+    ||!Number.isFinite(Number(band.q))||Number(band.q)<EQ_BOUNDS.q.min||Number(band.q)>EQ_BOUNDS.q.max;
+   const hx=freqToX(safeFreq);
+   const hy=dbToY(evaluateEqMagnitudeDb(bands,Math.min(EQ_BOUNDS.frequencyHz.max,Math.max(EQ_BOUNDS.frequencyHz.min,safeFreq)),curPreamp,sr));
    const g=svgEl('g',{class:'eq-band-handle',transform:`translate(${hx.toFixed(1)}, ${hy.toFixed(1)})`,'data-band-index':String(idx)});
+   const strokeColor=bandOutOfRange?'#ffb4ab':(band.enabled?'#dfe3e7':'#6d8085');
+   const textColor=bandOutOfRange?'#ffb4ab':(band.enabled?'#57f1db':'#8fa4aa');
    g.append(
-    svgEl('circle',{r:'10',fill:'#0a0f13',stroke:band.enabled?'#dfe3e7':'#6d8085','stroke-width':'1.5'}),
-    (()=>{const tEl=svgEl('text',{fill:band.enabled?'#57f1db':'#8fa4aa','font-size':'11','font-family':'Consolas, monospace','text-anchor':'middle',y:'3.5'});tEl.textContent=String(idx+1);return tEl;})()
+    svgEl('circle',{r:'10',fill:'#0a0f13',stroke:strokeColor,'stroke-width':'1.5'}),
+    (()=>{const tEl=svgEl('text',{fill:textColor,'font-size':'11','font-family':'Consolas, monospace','text-anchor':'middle',y:'3.5'});tEl.textContent=String(idx+1);return tEl;})()
    );
    g.addEventListener('pointerdown',event=>{
     if(!svg.getBoundingClientRect)return;
@@ -1733,6 +1882,7 @@ function renderParametricEq(channelLabels){
    empty.className='eq-empty';
    empty.textContent=t('config.eq.emptyScope',{scope:scopeDisplayLabel(eqScope)});
    tableWrap.append(empty);
+   syncScopeErrorIndicators();
    drawGraph();
    return;
   }
@@ -1749,8 +1899,19 @@ function renderParametricEq(channelLabels){
   const tbody=document.createElement('tbody');
   const fieldPrefix=eqScope==='Global'?'outputProcessing.eq.globalBands':`outputProcessing.eq.channelBands.${eqScope}`;
 
+  const isIntermediateNumeric=trimmed=>trimmed===''||trimmed==='-'||trimmed==='+'||trimmed==='.'||trimmed==='-.'||trimmed==='+.';
+  const showInlineEqInputError=(input,error)=>{
+   const path=input.dataset.eqField;
+   const errId='err-'+String(path).replace(/[^a-zA-Z0-9_-]/g,'-');
+   input.setAttribute('aria-invalid','true');
+   input.setAttribute('aria-describedby',errId);
+   const errMsg=formatEqValidationMessage({...error,field:path},error.message);
+   showEqErrorForInput(input,errId,errMsg);
+  };
+
   bands.forEach((band,idx)=>{
    const tr=document.createElement('tr');
+   tr.dataset.eqBandRow=String(idx);
 
    // On checkbox
    const tdOn=document.createElement('td');
@@ -1867,15 +2028,34 @@ function renderParametricEq(channelLabels){
     input.addEventListener('input',()=>{
      clearFieldError(input);
      const trimmed=input.value.trim();
-     const num=Number(trimmed);
-     if(trimmed===''||!Number.isFinite(num)){
+     if(isIntermediateNumeric(trimmed)){
       input.setAttribute('aria-invalid','true');
       if(input.parentElement?.dataset)input.parentElement.dataset.invalid='true';
      }else{
-      const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
-      if(target)target[prop]=num;
+      try{
+       const num=validateEqNumber(prop,trimmed);
+       const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
+       if(target)target[prop]=num;
+      }catch(error){
+       if(error?.eqOutOfRange){
+        const rawNum=Number(trimmed);
+        const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
+        if(target&&Number.isFinite(rawNum))target[prop]=rawNum;
+       }
+       showInlineEqInputError(input,error);
+      }
      }
+     syncScopeErrorIndicators();
      drawGraph();markDirty();
+    });
+    input.addEventListener('blur',()=>{
+     if(input.disabled)return;
+     try{
+      validateEqNumber(prop,input.value);
+     }catch(error){
+      showInlineEqInputError(input,error);
+      syncScopeErrorIndicators();
+     }
     });
     input.addEventListener('change',()=>{updateActionButtons();});
    };
@@ -1883,14 +2063,40 @@ function renderParametricEq(channelLabels){
    bindNum(gainIn,'gainDb');
    bindNum(qIn,'q');
 
-   tbody.append(tr);
+   const errTr=document.createElement('tr');
+   errTr.className='eq-band-error-row';
+   errTr.dataset.eqErrorRow=String(idx);
+   errTr.hidden=true;
+   const errTd=document.createElement('td');
+   errTd.setAttribute('colspan','7');
+   errTr.append(errTd);
+
+   tbody.append(tr,errTr);
   });
 
   table.append(thead,tbody);
   tableWrap.append(table);
+  for(const input of Array.from(tableWrap.querySelectorAll('input')).filter(item=>Boolean(item.dataset?.eqField)&&!item.disabled)){
+   const prop=input.dataset.eqProp||parseEqFieldPath(input.dataset.eqField)?.prop;
+   try{
+    validateEqNumber(prop,input.value);
+   }catch(error){
+    showInlineEqInputError(input,error);
+   }
+  }
+  syncScopeErrorIndicators();
   drawGraph();
  }
 
+ const isIntermediatePreamp=trimmed=>trimmed===''||trimmed==='-'||trimmed==='+'||trimmed==='.'||trimmed==='-.'||trimmed==='+.';
+ const showInlinePreampError=error=>{
+  const path=preampInput.dataset.eqField;
+  const errId='err-'+String(path).replace(/[^a-zA-Z0-9_-]/g,'-');
+  preampInput.setAttribute('aria-invalid','true');
+  preampInput.setAttribute('aria-describedby',errId);
+  const errMsg=formatEqValidationMessage({...error,field:path},error.message);
+  showEqErrorForInput(preampInput,errId,errMsg);
+ };
  toggleBtn.addEventListener('click',()=>{
   const state=ensureEqState();
   state.enabled=!state.enabled;
@@ -1900,14 +2106,30 @@ function renderParametricEq(channelLabels){
  preampInput.addEventListener('input',()=>{
   clearFieldError(preampInput);
   const trimmed=preampInput.value.trim();
-  const num=Number(trimmed);
-  if(trimmed===''||!Number.isFinite(num)){
+  if(isIntermediatePreamp(trimmed)){
    preampInput.setAttribute('aria-invalid','true');
-   if(preampInput.parentElement?.dataset)preampInput.parentElement.dataset.invalid='true';
+   if(preampBox.dataset)preampBox.dataset.invalid='true';
   }else{
-   ensureEqState().preampDb=num;
+   try{
+    const num=validateEqNumber('preampDb',trimmed);
+    ensureEqState().preampDb=num;
+   }catch(error){
+    if(error?.eqOutOfRange){
+     const rawNum=Number(trimmed);
+     if(Number.isFinite(rawNum))ensureEqState().preampDb=rawNum;
+    }
+    showInlinePreampError(error);
+   }
   }
   drawGraph();markDirty();
+ });
+ preampInput.addEventListener('blur',()=>{
+  if(preampInput.disabled)return;
+  try{
+   validateEqNumber('preampDb',preampInput.value);
+  }catch(error){
+   showInlinePreampError(error);
+  }
  });
  preampInput.addEventListener('change',()=>{updateActionButtons();});
 
@@ -2007,7 +2229,29 @@ function renderParametricEq(channelLabels){
   }
  });
 
+ eqController={
+  switchToScope(scope){
+   if(scope!=='Global'&&!channelLabels.includes(scope))return false;
+   if(eqScope!==scope){
+    eqScope=scope;
+    syncScopePills();
+    renderBandTable();
+   }
+   return true;
+  },
+  showEqErrorForInput,
+  clearEqErrorForInput,
+  clearAllEqErrors,
+  syncScopeErrorIndicators
+ };
  renderBandTable();
+ if(eq&&eq.preampDb!==undefined){
+  try{
+   validateEqNumber('preampDb',preampInput.value);
+  }catch(error){
+   showInlinePreampError(error);
+  }
+ }
 }
 function updateRoutePreview(){
  if(!routePreview)return;
@@ -2044,9 +2288,10 @@ function collect(options){
  for(const input of eqFieldInputs()){
   if(input.disabled)continue;
   const path=input.dataset.eqField;
+  const prop=input.dataset.eqProp||parseEqFieldPath(path)?.prop;
   let parsed;
   try{
-   parsed=numeric(input.value,false);
+   parsed=validateEqNumber(prop,input.value);
   }catch(error){
    error.field=path;
    errors.push(error);
@@ -2058,6 +2303,11 @@ function collect(options){
    value.outputProcessing.eq=defaultEqConfig();
   }
   setPath(value,path,parsed);
+ }
+ if(value.outputProcessing?.eq&&typeof value.outputProcessing.eq==='object'){
+  for(const eqErr of validateEqConfig(value.outputProcessing.eq,deviceChannels(value))){
+   if(!errors.some(existing=>existing?.field===eqErr.field))errors.push(eqErr);
+  }
  }
  if(errors.length>0){
   const first=errors[0];

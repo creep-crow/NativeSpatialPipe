@@ -8,7 +8,105 @@ export const deviceChannels=value=>value.outputBackend==='wasapi'?['L','R']:layo
 export const channelLabels=['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr'];
 export const EQ_FILTER_TYPES=['PK','LS','HS','LP','HP','NO','AP'];
 export const EQ_MAX_BANDS=16;
+export const EQ_BOUNDS=Object.freeze({
+ preampDb:Object.freeze({min:-24,max:24}),
+ frequencyHz:Object.freeze({min:10,max:23900}),
+ gainDb:Object.freeze({min:-24,max:24}),
+ q:Object.freeze({min:0.1,max:30})
+});
 export const DSP_SAMPLE_RATE=48000;
+export function parseEqFieldPath(path){
+ if(typeof path!=='string'||!path.startsWith('outputProcessing.eq.'))return null;
+ if(path==='outputProcessing.eq.preampDb')return {kind:'preamp',prop:'preampDb'};
+ if(path==='outputProcessing.eq.globalBands')return {kind:'scope',scope:'Global'};
+ const globalMatch=path.match(/^outputProcessing\.eq\.globalBands\.(\d+)\.(type|frequencyHz|gainDb|q)$/);
+ if(globalMatch)return {kind:'band',scope:'Global',index:Number(globalMatch[1]),prop:globalMatch[2]};
+ const channelScopeMatch=path.match(/^outputProcessing\.eq\.channelBands\.([^.]+)$/);
+ if(channelScopeMatch)return {kind:'scope',scope:channelScopeMatch[1]};
+ const channelBandMatch=path.match(/^outputProcessing\.eq\.channelBands\.([^.]+)\.(\d+)\.(type|frequencyHz|gainDb|q)$/);
+ if(channelBandMatch)return {kind:'band',scope:channelBandMatch[1],index:Number(channelBandMatch[2]),prop:channelBandMatch[3]};
+ return null;
+}
+export function validateEqNumber(prop,rawValue){
+ const bounds=EQ_BOUNDS[prop];
+ const num=typeof rawValue==='string'?numeric(rawValue,false):(typeof rawValue==='number'&&Number.isFinite(rawValue)?rawValue:(()=>{throw Error(t('model.error.invalidNumber'));})());
+ if(bounds&&(num<bounds.min||num>bounds.max)){
+  const expected=`${bounds.min}..${bounds.max}`;
+  const error=Error(t('config.err.InvalidOutputConfig'));
+  error.code='InvalidOutputConfig';
+  error.expected=expected;
+  error.eqOutOfRange=true;
+  error.eqProp=prop;
+  throw error;
+ }
+ return num;
+}
+export function validateEqConfig(eq,scopes=channelLabels){
+ const errors=[];
+ if(!eq||typeof eq!=='object')return errors;
+ if(eq.preampDb!==undefined){
+  try{
+   validateEqNumber('preampDb',eq.preampDb);
+  }catch(error){
+   error.field='outputProcessing.eq.preampDb';
+   errors.push(error);
+  }
+ }
+ const validateBandList=(bands,scope)=>{
+  if(!Array.isArray(bands))return;
+  const prefix=scope==='Global'?'outputProcessing.eq.globalBands':`outputProcessing.eq.channelBands.${scope}`;
+  if(bands.length>EQ_MAX_BANDS){
+   const error=Error(t('config.err.InvalidOutputConfig'));
+   error.code='InvalidOutputConfig';
+   error.field=prefix;
+   error.expected=`0..${EQ_MAX_BANDS} bands`;
+   errors.push(error);
+   return;
+  }
+  bands.forEach((band,index)=>{
+   if(!band||typeof band!=='object')return;
+   if(!EQ_FILTER_TYPES.includes(band.type)){
+    const error=Error(t('config.err.InvalidOutputConfig'));
+    error.code='InvalidOutputConfig';
+    error.field=`${prefix}.${index}.type`;
+    error.expected='PK, LS, HS, LP, HP, NO, or AP';
+    errors.push(error);
+   }
+   for(const prop of ['frequencyHz','gainDb','q']){
+    try{
+     validateEqNumber(prop,band[prop]);
+    }catch(error){
+     error.field=`${prefix}.${index}.${prop}`;
+     errors.push(error);
+    }
+   }
+  });
+ };
+ validateBandList(eq.globalBands,'Global');
+ if(eq.channelBands&&typeof eq.channelBands==='object'){
+  const orderedScopes=[];
+  for(const ch of scopes){
+   if(Object.prototype.hasOwnProperty.call(eq.channelBands,ch))orderedScopes.push(ch);
+  }
+  for(const ch of Object.keys(eq.channelBands)){
+   if(!orderedScopes.includes(ch))orderedScopes.push(ch);
+  }
+  for(const ch of orderedScopes)validateBandList(eq.channelBands[ch],ch);
+ }
+ return errors;
+}
+export function getInvalidEqScopes(eq,scopes=channelLabels,extraInvalidFields=[]){
+ const invalid=new Set();
+ for(const error of validateEqConfig(eq,scopes)){
+  const info=parseEqFieldPath(error?.field);
+  if(info?.scope)invalid.add(info.scope);
+ }
+ for(const field of extraInvalidFields??[]){
+  const info=parseEqFieldPath(field);
+  if(info?.scope)invalid.add(info.scope);
+ }
+ return invalid;
+}
 export function defaultEqConfig(){return {enabled:false,preampDb:0,globalBands:[],channelBands:{}};}
 export function normalizeEqBand(band={}){
  return {

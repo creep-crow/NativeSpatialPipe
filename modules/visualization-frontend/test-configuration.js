@@ -4,7 +4,8 @@ import {
  outputLayouts,migrateLayout,layoutFor,hasStructuralChanges,
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
  linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
- parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS
+ parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,
+ EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes
 } from './configuration-model.js';
 const original={renderer:'roar',bridgeDll:'C:/bridge.dll',asioDll:'C:/asio.dll',driver:'asio:{test}',startupTimeoutMs:120000};
 const prepared=prepare(original,'playback');
@@ -326,4 +327,45 @@ assert.deepEqual(eqFinished.outputProcessing.eq.channelBands,{L:[parsedEq.bands[
 const eqLiveEdited=structuredClone(dspBase);
 eqLiveEdited.outputProcessing.eq={enabled:true,preampDb:-2.0,globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:-4,q:3}],channelBands:{R:[{enabled:true,type:'HS',frequencyHz:8000,gainDb:-1.5,q:0.71}]}};
 assert.equal(hasStructuralChanges(dspBase,eqLiveEdited),false);
+// EQ range bounds, path parsing, and cross-scope pure validator matching output_processing.zig
+assert.deepEqual(EQ_BOUNDS,{
+ preampDb:{min:-24,max:24},
+ frequencyHz:{min:10,max:23900},
+ gainDb:{min:-24,max:24},
+ q:{min:0.1,max:30}
+});
+assert.deepEqual(parseEqFieldPath('outputProcessing.eq.preampDb'),{kind:'preamp',prop:'preampDb'});
+assert.deepEqual(parseEqFieldPath('outputProcessing.eq.globalBands'),{kind:'scope',scope:'Global'});
+assert.deepEqual(parseEqFieldPath('outputProcessing.eq.globalBands.2.frequencyHz'),{kind:'band',scope:'Global',index:2,prop:'frequencyHz'});
+assert.deepEqual(parseEqFieldPath('outputProcessing.eq.channelBands.LFE'),{kind:'scope',scope:'LFE'});
+assert.deepEqual(parseEqFieldPath('outputProcessing.eq.channelBands.LFE.0.q'),{kind:'band',scope:'LFE',index:0,prop:'q'});
+assert.equal(parseEqFieldPath('outputProcessing.trim.0'),null);
+assert.equal(validateEqNumber('preampDb','-24'),-24);
+assert.equal(validateEqNumber('preampDb','24'),24);
+assert.equal(validateEqNumber('frequencyHz','10'),10);
+assert.equal(validateEqNumber('frequencyHz','23900'),23900);
+assert.equal(validateEqNumber('gainDb','-24'),-24);
+assert.equal(validateEqNumber('gainDb','24'),24);
+assert.equal(validateEqNumber('q','0.1'),0.1);
+assert.equal(validateEqNumber('q','30'),30);
+for(const [prop,bad] of [['preampDb','-24.1'],['preampDb','24.1'],['preampDb','-30'],['frequencyHz','9.9'],['frequencyHz','23900.1'],['frequencyHz','30000'],['gainDb','-24.1'],['gainDb','24.1'],['q','0.09'],['q','30.1'],['q','0']]){
+ assert.throws(()=>validateEqNumber(prop,bad),err=>err.code==='InvalidOutputConfig'&&err.eqOutOfRange===true&&err.eqProp===prop,`Expected out-of-range error for ${prop}=${bad}`);
+}
+for(const bad of ['',' ','-','abc',NaN,Infinity]){
+ assert.throws(()=>validateEqNumber('frequencyHz',bad),`Expected invalid numeric error for frequencyHz=${String(bad)}`);
+}
+const invalidEqObj={
+ enabled:true,
+ preampDb:-30,
+ globalBands:[{enabled:true,type:'PK',frequencyHz:1000,gainDb:0,q:1.41}],
+ channelBands:{
+  L:[{enabled:true,type:'PK',frequencyHz:30000,gainDb:0,q:1.41}],
+  LFE:[{enabled:true,type:'PK',frequencyHz:80,gainDb:0,q:45}]
+ }
+};
+const eqErrors=validateEqConfig(invalidEqObj);
+assert.deepEqual(eqErrors.map(e=>e.field),['outputProcessing.eq.preampDb','outputProcessing.eq.channelBands.L.0.frequencyHz','outputProcessing.eq.channelBands.LFE.0.q']);
+assert.deepEqual([...getInvalidEqScopes(invalidEqObj)].sort(),['L','LFE']);
+assert.deepEqual([...getInvalidEqScopes({enabled:true,preampDb:0,globalBands:[],channelBands:{}},undefined,['outputProcessing.eq.globalBands.0.gainDb'])],['Global']);
+assert.ok(Number.isFinite(evaluateEqMagnitudeDb([{enabled:true,type:'PK',frequencyHz:30000,gainDb:-30,q:0}],1000,NaN,DSP_SAMPLE_RATE)),'evaluateEqMagnitudeDb remains resilient on out-of-range/NaN values');
 console.log('PASS parametric EQ REW/APO parser, frequency response evaluator, config round-trip and live-DSP classification');
