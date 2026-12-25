@@ -22,6 +22,12 @@ const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
 let eqScope='Global';
+const TEST_SIGNAL_MIN_LEVEL=-60,TEST_SIGNAL_MAX_LEVEL=-6,TEST_SIGNAL_DEFAULT_LEVEL=-20;
+const TEST_SIGNAL_MIN_FREQ=20,TEST_SIGNAL_MAX_FREQ=20000,TEST_SIGNAL_DEFAULT_FREQ=1000;
+const TEST_SIGNAL_LEASE_SECONDS=60,TEST_SIGNAL_KEEPALIVE_MS=30000;
+const testSignal={active:false,busy:false,waveform:'pink',channel:null,frequencyHz:TEST_SIGNAL_DEFAULT_FREQ,levelDbfs:TEST_SIGNAL_DEFAULT_LEVEL,remainingSeconds:0,expiresAtMs:0,lastLeaseRefreshMs:0};
+let testSignalCountdownTimer=null;
+let testSignalUi={waveButtons:[],freqWrap:null,freqInput:null,levelInput:null,indicator:null,indicatorLabel:null,countdownEl:null,stopBtn:null,hintEl:null,rowBindings:[]};
 const openDisclosures=new Set();
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
 const errorGuidance={
@@ -84,7 +90,14 @@ const errorGuidance={
  InvalidPresetName:{field:null,key:'config.err.InvalidPresetName'},
  PresetNotFound:{field:null,key:'config.err.PresetNotFound'},
  PresetAlreadyExists:{field:null,key:'config.err.PresetAlreadyExists'},
- WriteAuthorizationRequired:{field:null,key:'config.err.WriteAuthorizationRequired'}
+ WriteAuthorizationRequired:{field:null,key:'config.err.WriteAuthorizationRequired'},
+ SessionNotRunning:{field:null,key:'config.err.SessionNotRunning'},
+ TestSignalUnavailable:{field:null,key:'config.err.TestSignalUnavailable'},
+ InvalidTestSignalConfig:{field:null,key:'config.err.InvalidTestSignalConfig'},
+ InvalidTestSignalWaveform:{field:null,key:'config.err.InvalidTestSignalWaveform'},
+ InvalidTestSignalChannel:{field:null,key:'config.err.InvalidTestSignalChannel'},
+ InvalidTestSignalFrequency:{field:null,key:'config.err.InvalidTestSignalFrequency'},
+ InvalidTestSignalLevel:{field:null,key:'config.err.InvalidTestSignalLevel'}
 };
 function shortRev(rev){return rev?String(rev).slice(0,8):'';}
 function message(text,error=false){$('result').textContent=text;$('result').dataset.error=String(error);}
@@ -169,6 +182,321 @@ async function ensureAuthorizedWrite(path,options={}){
   }
   throw error;
  }
+}
+async function ensureAuthorizedGet(path){
+ const send=()=>api(path,{headers:{'X-NSP-Token':token}});
+ try{
+  return await send();
+ }catch(error){
+  if(error?.status===403&&error?.code==='WriteAuthorizationRequired'){
+   try{
+    await refreshWriteToken();
+   }catch(refreshError){
+    throw refreshError?.offline?refreshError:error;
+   }
+   return await send();
+  }
+  throw error;
+ }
+}
+function stopTestSignalCountdown(){
+ if(testSignalCountdownTimer!=null){
+  clearInterval(testSignalCountdownTimer);
+  testSignalCountdownTimer=null;
+ }
+}
+function startTestSignalCountdown(){
+ stopTestSignalCountdown();
+ if(!testSignal.active||typeof setInterval!=='function')return;
+ testSignalCountdownTimer=setInterval(()=>{
+  if(!testSignal.active){stopTestSignalCountdown();return;}
+  const left=Math.max(0,Math.ceil((testSignal.expiresAtMs-Date.now())/1000));
+  testSignal.remainingSeconds=left;
+  if(left===0){
+   testSignal.active=false;
+   testSignal.channel=null;
+   stopTestSignalCountdown();
+  }
+  updateTestSignalUi();
+ },1000);
+ testSignalCountdownTimer?.unref?.();
+}
+function applyTestSignalServerState(data){
+ if(!data||typeof data!=='object')return;
+ const running=Boolean(data.running??sessionRunning);
+ const active=Boolean(data.active)&&running;
+ testSignal.active=active;
+ if(active){
+  if(typeof data.waveform==='string'&&['pink','white','sine'].includes(data.waveform))testSignal.waveform=data.waveform;
+  if(Number.isInteger(data.channel)&&data.channel>=0)testSignal.channel=data.channel;
+  if(Number.isFinite(Number(data.frequencyHz)))testSignal.frequencyHz=Number(data.frequencyHz);
+  if(Number.isFinite(Number(data.levelDbfs)))testSignal.levelDbfs=Number(data.levelDbfs);
+  const rem=Number.isFinite(Number(data.remainingSeconds))?Math.max(0,Math.round(Number(data.remainingSeconds))):TEST_SIGNAL_LEASE_SECONDS;
+  testSignal.remainingSeconds=rem;
+  testSignal.expiresAtMs=Date.now()+rem*1000;
+  startTestSignalCountdown();
+ }else{
+  testSignal.channel=null;
+  testSignal.remainingSeconds=0;
+  testSignal.expiresAtMs=0;
+  stopTestSignalCountdown();
+ }
+ updateTestSignalUi();
+}
+function parsedTestSignalLevel(){
+ const raw=Number(testSignalUi.levelInput?.value??testSignal.levelDbfs);
+ if(!Number.isFinite(raw))return null;
+ return Math.min(TEST_SIGNAL_MAX_LEVEL,Math.max(TEST_SIGNAL_MIN_LEVEL,raw));
+}
+function parsedTestSignalFreq(){
+ const raw=Number(testSignalUi.freqInput?.value??testSignal.frequencyHz);
+ if(!Number.isFinite(raw))return null;
+ return Math.min(TEST_SIGNAL_MAX_FREQ,Math.max(TEST_SIGNAL_MIN_FREQ,raw));
+}
+function activeTestChannelLabel(){
+ if(!testSignal.active||testSignal.channel==null)return '';
+ const labels=working&&id==='playback'?deviceChannels(working):[];
+ return labels[testSignal.channel]??`Ch ${testSignal.channel+1}`;
+}
+function updateTestSignalUi(){
+ const canRun=Boolean(sessionRunning&&hostConnected&&id==='playback');
+ syncToggleGroup(testSignalUi.waveButtons,btn=>btn.dataset.testWaveform===testSignal.waveform);
+ if(testSignalUi.freqWrap)testSignalUi.freqWrap.hidden=testSignal.waveform!=='sine';
+ if(testSignalUi.indicator){
+  testSignalUi.indicator.dataset.active=String(testSignal.active);
+ }
+ if(testSignalUi.indicatorLabel){
+  testSignalUi.indicatorLabel.textContent=testSignal.active
+   ?t('config.testSignal.activeLabel',{channel:activeTestChannelLabel()})
+   :t('config.testSignal.idleLabel');
+ }
+ if(testSignalUi.countdownEl){
+  testSignalUi.countdownEl.hidden=!testSignal.active;
+  if(testSignal.active){
+   testSignalUi.countdownEl.textContent=t('config.testSignal.countdown',{seconds:testSignal.remainingSeconds});
+  }
+ }
+ if(testSignalUi.stopBtn){
+  testSignalUi.stopBtn.disabled=!testSignal.active||testSignal.busy;
+ }
+ if(testSignalUi.hintEl){
+  testSignalUi.hintEl.hidden=canRun;
+  testSignalUi.hintEl.textContent=canRun?'':t('config.testSignal.sessionRequiredHint');
+ }
+ for(const binding of testSignalUi.rowBindings){
+  const chIndex=binding.getChannel();
+  const isRowActive=testSignal.active&&testSignal.channel===chIndex;
+  const label=binding.getLabel();
+  binding.button.disabled=!canRun||testSignal.busy;
+  binding.button.textContent=t(isRowActive?'config.testSignal.stop':'config.testSignal.test');
+  binding.button.setAttribute('aria-pressed',String(isRowActive));
+  binding.button.setAttribute('aria-label',t(isRowActive?'config.testSignal.stopChannelAria':'config.testSignal.testChannelAria',{channel:label}));
+  if(binding.row?.dataset){
+   if(isRowActive)binding.row.dataset.testing='true';
+   else delete binding.row.dataset.testing;
+  }
+ }
+}
+async function startTestSignal(channelIndex,{silent=false}={}){
+ if(!sessionRunning){updateTestSignalUi();return;}
+ const level=parsedTestSignalLevel();
+ if(level==null){message(t('config.err.InvalidTestSignalLevel'),true);return;}
+ const freq=parsedTestSignalFreq();
+ if(testSignal.waveform==='sine'&&freq==null){message(t('config.err.InvalidTestSignalFrequency'),true);return;}
+ testSignal.levelDbfs=level;
+ if(freq!=null)testSignal.frequencyHz=freq;
+ if(testSignalUi.levelInput)testSignalUi.levelInput.value=level.toFixed(1);
+ if(testSignalUi.freqInput&&freq!=null)testSignalUi.freqInput.value=String(Math.round(freq));
+ testSignal.busy=true;
+ updateTestSignalUi();
+ try{
+  const payload={
+   waveform:testSignal.waveform,
+   channel:channelIndex,
+   frequencyHz:testSignal.frequencyHz,
+   levelDbfs:testSignal.levelDbfs
+  };
+  const reply=await ensureAuthorizedWrite('test-signal/start',{method:'POST',body:JSON.stringify(payload)});
+  testSignal.lastLeaseRefreshMs=Date.now();
+  applyTestSignalServerState({...reply,running:true,active:reply.active??true,channel:reply.channel??channelIndex});
+ }catch(error){
+  if(!silent)applyValidationError(error);
+  if(error?.code==='SessionNotRunning'){
+   testSignal.active=false;testSignal.channel=null;stopTestSignalCountdown();
+  }
+ }finally{
+  testSignal.busy=false;
+  updateTestSignalUi();
+ }
+}
+async function stopTestSignal({silent=false}={}){
+ testSignal.busy=true;
+ updateTestSignalUi();
+ try{
+  const reply=await ensureAuthorizedWrite('test-signal/stop',{method:'POST',body:'{}'});
+  applyTestSignalServerState({...reply,active:false});
+ }catch(error){
+  testSignal.active=false;testSignal.channel=null;testSignal.remainingSeconds=0;stopTestSignalCountdown();
+  if(!silent)applyValidationError(error);
+ }finally{
+  testSignal.busy=false;
+  updateTestSignalUi();
+ }
+}
+function renderTestSignalToolbar(container){
+ testSignalUi={waveButtons:[],freqWrap:null,freqInput:null,levelInput:null,indicator:null,indicatorLabel:null,countdownEl:null,stopBtn:null,hintEl:null,rowBindings:[]};
+ const bar=document.createElement('div');
+ bar.className='test-signal-toolbar';
+ bar.setAttribute('role','region');
+ bar.setAttribute('aria-label',t('config.testSignal.toolbarAria'));
+
+ const waveGroup=document.createElement('div');
+ waveGroup.className='test-signal-group';
+ const waveLabel=document.createElement('span');
+ waveLabel.className='test-signal-label';
+ waveLabel.textContent=t('config.testSignal.label');
+ const seg=document.createElement('div');
+ seg.className='test-signal-segmented';
+ seg.setAttribute('role','group');
+ seg.setAttribute('aria-label',t('config.testSignal.waveformAria'));
+ for(const [value,key] of [['pink','config.testSignal.pink'],['white','config.testSignal.white'],['sine','config.testSignal.sine']]){
+  const btn=document.createElement('button');
+  btn.type='button';
+  btn.className='test-signal-wave-btn';
+  btn.dataset.value=value;
+  btn.dataset.testWaveform=value;
+  btn.textContent=t(key);
+  btn.setAttribute('aria-pressed',String(testSignal.waveform===value));
+  btn.onclick=()=>{
+   if(testSignal.waveform===value)return;
+   testSignal.waveform=value;
+   updateTestSignalUi();
+   if(testSignal.active&&testSignal.channel!=null&&sessionRunning){
+    return startTestSignal(testSignal.channel);
+   }
+  };
+  testSignalUi.waveButtons.push(btn);
+  seg.append(btn);
+ }
+ waveGroup.append(waveLabel,seg);
+
+ const freqWrap=document.createElement('div');
+ freqWrap.className='test-signal-group test-signal-freq';
+ freqWrap.hidden=testSignal.waveform!=='sine';
+ const freqLabel=document.createElement('label');
+ freqLabel.className='test-signal-label';
+ freqLabel.htmlFor='testSignalFreq';
+ freqLabel.textContent=t('config.testSignal.frequency');
+ const freqBox=document.createElement('div');
+ freqBox.className='test-signal-input-box';
+ const freqInput=document.createElement('input');
+ freqInput.id='testSignalFreq';
+ freqInput.type='number';
+ freqInput.min=String(TEST_SIGNAL_MIN_FREQ);
+ freqInput.max=String(TEST_SIGNAL_MAX_FREQ);
+ freqInput.step='10';
+ freqInput.value=String(Math.round(testSignal.frequencyHz));
+ freqInput.addEventListener('change',()=>{
+  const v=parsedTestSignalFreq();
+  if(v==null)return;
+  testSignal.frequencyHz=v;
+  freqInput.value=String(Math.round(v));
+  if(testSignal.active&&testSignal.waveform==='sine'&&testSignal.channel!=null&&sessionRunning){
+   return startTestSignal(testSignal.channel);
+  }
+ });
+ const freqUnit=document.createElement('span');
+ freqUnit.className='test-signal-unit';
+ freqUnit.textContent=t('config.testSignal.frequencyUnit');
+ freqBox.append(freqInput,freqUnit);
+ freqWrap.append(freqLabel,freqBox);
+ testSignalUi.freqWrap=freqWrap;
+ testSignalUi.freqInput=freqInput;
+
+ const levelGroup=document.createElement('div');
+ levelGroup.className='test-signal-group test-signal-level';
+ const levelLabel=document.createElement('label');
+ levelLabel.className='test-signal-label';
+ levelLabel.htmlFor='testSignalLevel';
+ levelLabel.textContent=t('config.testSignal.level');
+ const levelBox=document.createElement('div');
+ levelBox.className='test-signal-input-box';
+ const levelInput=document.createElement('input');
+ levelInput.id='testSignalLevel';
+ levelInput.type='number';
+ levelInput.min=String(TEST_SIGNAL_MIN_LEVEL);
+ levelInput.max=String(TEST_SIGNAL_MAX_LEVEL);
+ levelInput.step='0.5';
+ levelInput.value=testSignal.levelDbfs.toFixed(1);
+ levelInput.addEventListener('change',()=>{
+  const v=parsedTestSignalLevel();
+  if(v==null)return;
+  testSignal.levelDbfs=v;
+  levelInput.value=v.toFixed(1);
+  if(testSignal.active&&testSignal.channel!=null&&sessionRunning){
+   return startTestSignal(testSignal.channel);
+  }
+ });
+ const levelUnit=document.createElement('span');
+ levelUnit.className='test-signal-unit';
+ levelUnit.textContent=t('config.testSignal.levelUnit');
+ levelBox.append(levelInput,levelUnit);
+ const ceilingNote=document.createElement('span');
+ ceilingNote.className='test-signal-ceiling';
+ ceilingNote.textContent=t('config.testSignal.safetyCeiling');
+ levelGroup.append(levelLabel,levelBox,ceilingNote);
+ testSignalUi.levelInput=levelInput;
+
+ const statusArea=document.createElement('div');
+ statusArea.className='test-signal-status-area';
+ const indicator=document.createElement('div');
+ indicator.className='test-signal-indicator';
+ indicator.id='testSignalIndicator';
+ indicator.setAttribute('role','status');
+ indicator.setAttribute('aria-live','polite');
+ const dot=document.createElement('span');
+ dot.className='test-signal-dot';
+ dot.setAttribute('aria-hidden','true');
+ const indLabel=document.createElement('span');
+ indLabel.id='testSignalActiveLabel';
+ const countdown=document.createElement('span');
+ countdown.className='test-signal-countdown';
+ countdown.id='testSignalCountdown';
+ indicator.append(dot,indLabel,countdown);
+ const stopBtn=document.createElement('button');
+ stopBtn.type='button';
+ stopBtn.id='testSignalStopBtn';
+ stopBtn.className='test-signal-stop-btn';
+ stopBtn.textContent=t('config.testSignal.stop');
+ stopBtn.onclick=()=>stopTestSignal();
+ statusArea.append(indicator,stopBtn);
+ testSignalUi.indicator=indicator;
+ testSignalUi.indicatorLabel=indLabel;
+ testSignalUi.countdownEl=countdown;
+ testSignalUi.stopBtn=stopBtn;
+
+ bar.append(waveGroup,freqWrap,levelGroup,statusArea);
+ const hint=document.createElement('p');
+ hint.className='test-signal-hint';
+ hint.id='testSignalSessionHint';
+ testSignalUi.hintEl=hint;
+ container.append(bar,hint);
+}
+function createRowTestCell(row,getChannel,getLabel){
+ const td=document.createElement('td');
+ td.className='test-col-cell';
+ const btn=document.createElement('button');
+ btn.type='button';
+ btn.className='row-test-btn';
+ btn.dataset.testChannel=String(getChannel());
+ btn.onclick=()=>{
+  const chIndex=getChannel();
+  if(testSignal.active&&testSignal.channel===chIndex)return stopTestSignal();
+  return startTestSignal(chIndex);
+ };
+ td.append(btn);
+ testSignalUi.rowBindings.push({row,button:btn,getChannel,getLabel});
+ return td;
 }
 function syncHostConnectionUi(){
  const ready=Boolean(loaded);
@@ -1294,10 +1622,12 @@ function render(){
  calUnitBar.className='unit-toolbar';
  calUnitBar.append(createUnitToggle('gain'),createUnitToggle('delay'));
  calibrationPanel.append(calUnitBar);
+ renderTestSignalToolbar(calibrationPanel);
  const wrap=document.createElement('div');wrap.className='config-channels';const table=document.createElement('table');const head=document.createElement('tr');
  const stdTh=document.createElement('th');stdTh.textContent=t('config.table.standardChannel');head.append(stdTh);
  trimHeaderEl=document.createElement('th');trimHeaderEl.textContent=t(gainUnit==='db'?'config.table.trimDb':'config.table.trim');head.append(trimHeaderEl);
  delayHeaderEl=document.createElement('th');delayHeaderEl.textContent=t(delayUnit==='ms'?'config.table.delayMs':'config.table.delay');head.append(delayHeaderEl);
+ const calTestTh=document.createElement('th');calTestTh.className='test-col-head';calTestTh.textContent=t('config.table.test');head.append(calTestTh);
  table.append(head);
  const calibrationPrefix=working.outputBackend==='wasapi'?'lsac':'outputProcessing';
  for(let i=0;i<channelLabels.length;i++){
@@ -1305,6 +1635,7 @@ function render(){
   for(const [key,kind,unitKind] of [['trim','number','gain'],['delayFrames','integer','delay']]){
    const cell=document.createElement('td');field(cell,`${calibrationPrefix}.${key}.${i}`,`${channelLabels[i]} ${key}`,kind,null,'',0,unitKind);visuallyHideLabel(cell);row.append(cell);
   }
+  row.append(createRowTestCell(row,()=>i,()=>channelLabels[i]));
   table.append(row);
  }
  wrap.append(table);calibrationPanel.append(wrap);
@@ -1324,6 +1655,7 @@ function render(){
   if(working.channelOrder==='custom')working.routing.sourceChannelIndices??=standard.slice();
   const routeWrap=document.createElement('div');routeWrap.className='config-channels';const routeTable=document.createElement('table');const routeHead=document.createElement('tr');
   for(const title of [t('config.table.outputSlot'),t('config.table.channel'),t('config.table.asioDeviceChannel')]){const th=document.createElement('th');th.textContent=title;routeHead.append(th);}
+  const routeTestTh=document.createElement('th');routeTestTh.className='test-col-head';routeTestTh.textContent=t('config.table.test');routeHead.append(routeTestTh);
   routeTable.append(routeHead);
   for(let i=0;i<channelLabels.length;i++){
    const row=document.createElement('tr');const slot=document.createElement('th');slot.scope='row';slot.textContent=String(i+1);row.append(slot);
@@ -1332,10 +1664,20 @@ function render(){
    else speaker.textContent=channelLabels[source?.[i]]??'?';
    row.append(speaker);
    const device=document.createElement('td');field(device,`routing.physicalChannels.${i}`,t('config.field.slotDeviceChannel',{slot:i+1}),'integer',null,'',1);visuallyHideLabel(device);row.append(device);
+   const getLogicalChannel=()=>{
+    if(working.channelOrder==='custom'){
+     const idx=Number(working.routing?.sourceChannelIndices?.[i]);
+     return Number.isInteger(idx)&&idx>=0&&idx<channelLabels.length?idx:i;
+    }
+    const idx=source?.[i];
+    return Number.isInteger(idx)&&idx>=0&&idx<channelLabels.length?idx:i;
+   };
+   row.append(createRowTestCell(row,getLogicalChannel,()=>channelLabels[getLogicalChannel()]??`Ch ${i+1}`));
    routeTable.append(row);
   }
   routeWrap.append(routeTable);route.parentElement.append(routeWrap);
  }
+ updateTestSignalUi();
 
  // 6. Collapsed Disclosure: Advanced Audio (Source Policy, PCM Capture, Upmix, AoIP, Virtual Bass, Coordinate Mapping)
  const advancedPanel=disclosure('advanced-audio',t('config.group.advancedAudio'));
@@ -2283,7 +2625,7 @@ async function poll(){
   pendingSessionRevision=state.pendingConfigurationRevision??null;
   dspReloadError=state.dspReloadError??null;
   if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}
-  if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;}
+  if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;if(testSignal.active){testSignal.active=false;testSignal.channel=null;testSignal.remainingSeconds=0;stopTestSignalCountdown();}}
   const dot=$('statusDot');
   if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}
   const runtime=$('runtime');
@@ -2292,7 +2634,17 @@ async function poll(){
    runtime.textContent=t(fsa.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown')+' · '+code+(fsa.message?' · '+fsa.message:'');
   }
   $('endpointInfo').textContent=fsa.endpoint?t('config.runtime.activeEndpointLine',{endpoint:fsa.endpoint}):'';
-  renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();
+  renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();updateTestSignalUi();
+  if(sessionRunning&&testSignal.active&&!testSignal.busy&&id==='playback'){
+   if(Date.now()-testSignal.lastLeaseRefreshMs>=TEST_SIGNAL_KEEPALIVE_MS&&testSignal.channel!=null){
+    await startTestSignal(testSignal.channel,{silent:true});
+   }else{
+    try{
+     const tsStatus=await ensureAuthorizedGet('test-signal/status');
+     applyTestSignalServerState(tsStatus);
+    }catch{}
+   }
+  }
   if(id==='playback'&&(prevRunning!==sessionRunning||prevActiveRev!==activeSessionRevision))await loadPresets();
  }catch(error){
   if(error?.offline){hostConnected=false;setHostOfflineStatus();}

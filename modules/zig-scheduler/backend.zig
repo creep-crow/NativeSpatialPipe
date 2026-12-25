@@ -353,6 +353,14 @@ pub const Controller = struct {
     deadline: u64 = 0,
     exitRequested: bool = false,
     audioPid: *const fn () anyerror!u32 = u.audioPid,
+    test_signal_revision: u64 = 0,
+    test_signal_active: bool = false,
+    test_signal_waveform: []const u8 = "pink",
+    test_signal_channel: u32 = 0,
+    test_signal_frequency_hz: f64 = 1000.0,
+    test_signal_level_dbfs: f64 = -20.0,
+    test_signal_expires_at_ms: u64 = 0,
+    test_signal_error: ?[]const u8 = null,
     fn statePath(self: *Controller, name: []const u8) ![]u8 {
         return u.join(&.{ self.home, name });
     }
@@ -526,6 +534,70 @@ pub const Controller = struct {
             }
         }
         try self.syncDspReloadStatus();
+        self.syncTestSignalStatus();
+    }
+    fn syncTestSignalStatus(self: *Controller) void {
+        const now = c.GetTickCount64();
+        if (!std.mem.eql(u8, self.state, "running")) {
+            self.test_signal_active = false;
+            self.test_signal_expires_at_ms = 0;
+            self.test_signal_error = null;
+            return;
+        }
+        if (self.test_signal_active and now >= self.test_signal_expires_at_ms) {
+            self.test_signal_active = false;
+            self.test_signal_expires_at_ms = 0;
+        }
+        const session = self.session orelse return;
+        const status_path = u.join(&.{ session.outputDirectory, "observed", "test-signal-status.json" }) catch return;
+        defer a.free(status_path);
+        if (!u.exists(status_path)) return;
+        var parsed = u.load(status_path) catch return;
+        defer parsed.deinit();
+        const rev = u.number(u.field(parsed.value, "revision")) catch return;
+        if (rev < self.test_signal_revision) return;
+        self.test_signal_active = u.yes(u.field(parsed.value, "active"));
+        if (!self.test_signal_active) {
+            self.test_signal_expires_at_ms = 0;
+        }
+        if (u.string(u.field(parsed.value, "error"))) |err_msg| {
+            self.test_signal_error = if (std.mem.eql(u8, err_msg, "NoDspPipelineAvailable")) "NoDspPipelineAvailable" else "TestSignalUpdateFailed";
+        } else |_| {
+            self.test_signal_error = null;
+        }
+    }
+    fn testSignalStatusJson(self: *Controller) ![]u8 {
+        const op = @import("output_processing.zig");
+        const running = std.mem.eql(u8, self.state, "running");
+        const channel_count: u32 = if (self.session) |session|
+            if (session.playback) |profile| profile.processingConfig().channels else 0
+        else
+            0;
+        const now = c.GetTickCount64();
+        const remaining_ms: u64 = if (running and self.test_signal_active and self.test_signal_expires_at_ms > now)
+            self.test_signal_expires_at_ms - now
+        else
+            0;
+        const remaining_seconds: u64 = if (remaining_ms == 0) 0 else (remaining_ms + 999) / 1000;
+        return u.json(.{
+            .active = running and self.test_signal_active and remaining_ms > 0,
+            .running = running,
+            .channelCount = channel_count,
+            .waveform = self.test_signal_waveform,
+            .channel = self.test_signal_channel,
+            .frequencyHz = self.test_signal_frequency_hz,
+            .levelDbfs = self.test_signal_level_dbfs,
+            .remainingSeconds = remaining_seconds,
+            .leaseSeconds = op.test_signal_default_lease_seconds,
+            .@"error" = self.test_signal_error,
+        });
+    }
+    fn jsonFloat(v: u.Value) !f64 {
+        return switch (v) {
+            .float => v.float,
+            .integer => @floatFromInt(v.integer),
+            else => error.ExpectedNumber,
+        };
     }
     pub fn status(self: *Controller) ![]u8 {
         try self.tick();
@@ -534,6 +606,7 @@ pub const Controller = struct {
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         try self.tick();
         if (std.mem.eql(u8, action, "status")) return self.status();
+        if (std.mem.eql(u8, action, "test-signal-status")) return self.testSignalStatusJson();
         if (value != .object) return error.ObjectRequired;
         if (std.mem.eql(u8, action, "start-session")) {
             const owner = std.math.cast(u32, try u.number(u.field(value, "ownerPid"))) orelse return error.InvalidOwnerPid;
@@ -735,6 +808,94 @@ pub const Controller = struct {
             self.session.?.pendingDspRequestRevision = revision;
             self.session.?.dspReloadError = null;
             try self.save();
+        } else if (std.mem.eql(u8, action, "test-signal-start")) {
+            const op = @import("output_processing.zig");
+            const session = self.session orelse return error.SessionNotRunning;
+            if (!std.mem.eql(u8, self.state, "running")) return error.SessionNotRunning;
+            const active_playback = session.playback orelse return error.TestSignalUnavailable;
+            const max_channels = active_playback.processingConfig().channels;
+            const wf_val = u.field(value, "waveform");
+            const wf_str = if (wf_val == .null) "pink" else try u.string(wf_val);
+            const wf = op.TestSignalWaveform.fromName(wf_str) orelse return error.InvalidTestSignalWaveform;
+            const channel = std.math.cast(u32, try u.number(u.field(value, "channel"))) orelse return error.InvalidTestSignalChannel;
+            const freq_val = u.field(value, "frequencyHz");
+            const freq = if (freq_val == .null) 1000.0 else try jsonFloat(freq_val);
+            const level_val = u.field(value, "levelDbfs");
+            const level = if (level_val == .null) op.test_signal_default_level_dbfs else try jsonFloat(level_val);
+            const cfg = op.TestSignalConfig{
+                .active = 1,
+                .waveform = @intFromEnum(wf),
+                .channel = channel,
+                .frequency_hz = freq,
+                .level_dbfs = level,
+            };
+            try cfg.validate(max_channels);
+            const path = try u.join(&.{ session.outputDirectory, "observed", "test-signal-request.json" });
+            defer a.free(path);
+            var revision = c.GetTickCount64();
+            if (revision == 0) revision = 1;
+            if (self.test_signal_revision > 0) {
+                revision = @max(revision, self.test_signal_revision + 1);
+            }
+            if (u.exists(path)) {
+                var previous = u.load(path) catch null;
+                defer if (previous) |*parsed| parsed.deinit();
+                if (previous) |parsed| {
+                    if (u.number(u.field(parsed.value, "revision"))) |prev_rev| {
+                        revision = @max(revision, prev_rev + 1);
+                    } else |_| {}
+                }
+            }
+            try u.writeJson(path, .{
+                .revision = revision,
+                .active = true,
+                .waveform = wf.toName(),
+                .channel = channel,
+                .frequencyHz = freq,
+                .levelDbfs = level,
+                .leaseSeconds = op.test_signal_default_lease_seconds,
+            });
+            self.test_signal_revision = revision;
+            self.test_signal_active = true;
+            self.test_signal_waveform = wf.toName();
+            self.test_signal_channel = channel;
+            self.test_signal_frequency_hz = freq;
+            self.test_signal_level_dbfs = level;
+            self.test_signal_expires_at_ms = c.GetTickCount64() + op.test_signal_default_lease_seconds * 1000;
+            self.test_signal_error = null;
+            return self.testSignalStatusJson();
+        } else if (std.mem.eql(u8, action, "test-signal-stop")) {
+            if (self.session) |session| {
+                if (std.mem.eql(u8, self.state, "running")) {
+                    const path = try u.join(&.{ session.outputDirectory, "observed", "test-signal-request.json" });
+                    defer a.free(path);
+                    var revision = c.GetTickCount64();
+                    if (revision == 0) revision = 1;
+                    if (self.test_signal_revision > 0) {
+                        revision = @max(revision, self.test_signal_revision + 1);
+                    }
+                    if (u.exists(path)) {
+                        var previous = u.load(path) catch null;
+                        defer if (previous) |*parsed| parsed.deinit();
+                        if (previous) |parsed| {
+                            if (u.number(u.field(parsed.value, "revision"))) |prev_rev| {
+                                revision = @max(revision, prev_rev + 1);
+                            } else |_| {}
+                        }
+                    }
+                    try u.writeJson(path, .{
+                        .revision = revision,
+                        .active = false,
+                    });
+                    self.test_signal_revision = revision;
+                }
+            }
+            self.test_signal_active = false;
+            self.test_signal_expires_at_ms = 0;
+            self.test_signal_error = null;
+            return self.testSignalStatusJson();
+        } else if (std.mem.eql(u8, action, "test-signal-status")) {
+            return self.testSignalStatusJson();
         } else if (std.mem.eql(u8, action, "stop-session")) {
             // Additive guarded stop for clients. Existing FSA requests retain
             // their original contract; clients must provide both owner and id.

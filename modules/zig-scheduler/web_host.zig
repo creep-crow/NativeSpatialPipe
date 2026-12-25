@@ -781,6 +781,103 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         .dspReloadError = @as(?[]const u8, null),
     });
 }
+fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
+    const op = @import("output_processing.zig");
+    const Request = struct {
+        waveform: []const u8 = "pink",
+        channel: u32,
+        frequencyHz: f64 = 1000.0,
+        levelDbfs: f64 = op.test_signal_default_level_dbfs,
+    };
+    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch {
+        return send(stream, 400, .{
+            .@"error" = "InvalidTestSignalConfig",
+            .field = @as(?[]const u8, null),
+            .expected = "JSON object with waveform (pink|white|sine), channel (0..31), frequencyHz (20..20000), levelDbfs (-60..-6)",
+        });
+    };
+    defer parsed.deinit();
+    const wf = op.TestSignalWaveform.fromName(parsed.value.waveform) orelse {
+        return send(stream, 400, .{
+            .@"error" = "InvalidTestSignalWaveform",
+            .field = "waveform",
+            .expected = "pink | white | sine",
+        });
+    };
+    if (!std.math.isFinite(parsed.value.frequencyHz) or parsed.value.frequencyHz < op.test_signal_min_freq_hz or parsed.value.frequencyHz > op.test_signal_max_freq_hz) {
+        return send(stream, 400, .{
+            .@"error" = "InvalidTestSignalFrequency",
+            .field = "frequencyHz",
+            .expected = "20..20000",
+        });
+    }
+    if (!std.math.isFinite(parsed.value.levelDbfs) or parsed.value.levelDbfs < op.test_signal_min_level_dbfs or parsed.value.levelDbfs > op.test_signal_max_level_dbfs) {
+        return send(stream, 400, .{
+            .@"error" = "InvalidTestSignalLevel",
+            .field = "levelDbfs",
+            .expected = "-60..-6",
+        });
+    }
+    var backend_status = BackendStatus.query(ctx.home);
+    defer backend_status.deinit();
+    if (!backend_status.running) {
+        return send(stream, 409, .{ .@"error" = "SessionNotRunning" });
+    }
+    const max_channels: u32 = if (backend_status.active_playback) |active| active.value.processingConfig().channels else 32;
+    if (parsed.value.channel >= max_channels or parsed.value.channel >= 32) {
+        return send(stream, 400, .{
+            .@"error" = "InvalidTestSignalChannel",
+            .field = "channel",
+            .expected = "0..(channelCount-1)",
+        });
+    }
+    const reply = backend.request(ctx.home, "test-signal-start", .{
+        .waveform = wf.toName(),
+        .channel = parsed.value.channel,
+        .frequencyHz = parsed.value.frequencyHz,
+        .levelDbfs = parsed.value.levelDbfs,
+    }) catch return send(stream, 409, .{ .@"error" = "TestSignalUnavailable" });
+    defer a.free(reply);
+    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+}
+fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
+    const op = @import("output_processing.zig");
+    const reply = backend.request(ctx.home, "test-signal-stop", .{}) catch {
+        return send(stream, 200, .{
+            .active = false,
+            .running = false,
+            .channelCount = @as(u32, 0),
+            .waveform = "pink",
+            .channel = @as(u32, 0),
+            .frequencyHz = @as(f64, 1000.0),
+            .levelDbfs = op.test_signal_default_level_dbfs,
+            .remainingSeconds = @as(u64, 0),
+            .leaseSeconds = op.test_signal_default_lease_seconds,
+            .@"error" = @as(?[]const u8, null),
+        });
+    };
+    defer a.free(reply);
+    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+}
+fn testSignalStatus(ctx: Context, stream: std.net.Stream) !void {
+    const op = @import("output_processing.zig");
+    const reply = backend.request(ctx.home, "test-signal-status", .{}) catch {
+        return send(stream, 200, .{
+            .active = false,
+            .running = false,
+            .channelCount = @as(u32, 0),
+            .waveform = "pink",
+            .channel = @as(u32, 0),
+            .frequencyHz = @as(f64, 1000.0),
+            .levelDbfs = op.test_signal_default_level_dbfs,
+            .remainingSeconds = @as(u64, 0),
+            .leaseSeconds = op.test_signal_default_lease_seconds,
+            .@"error" = @as(?[]const u8, null),
+        });
+    };
+    defer a.free(reply);
+    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+}
 fn presetsDir(ctx: Context) ![]u8 {
     return u.join(&.{ ctx.home, "presets" });
 }
@@ -1395,6 +1492,10 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
             if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
             if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
             if (std.mem.eql(u8, path, "/api/web/endpoints")) return endpoints(stream);
+            if (std.mem.eql(u8, path, "/api/web/test-signal/status")) {
+                if (!authorized) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
+                return testSignalStatus(ctx, stream);
+            }
             if (std.mem.startsWith(u8, path, "/api/web/config/")) return getConfig(ctx, path[16..], stream);
             if (presets.parseRoute(path)) |preset_route| {
                 switch (preset_route) {
@@ -1419,16 +1520,22 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     const preset_route = presets.parseRoute(path);
     const is_put_config = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/api/web/config/");
     const is_apply_dsp = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/dsp/apply");
+    const is_test_signal_start = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/test-signal/start");
+    const is_test_signal_stop = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/test-signal/stop");
     const is_put_preset = std.mem.eql(u8, method, "PUT") and preset_route != null and preset_route.? == .item;
     const is_delete_preset = std.mem.eql(u8, method, "DELETE") and preset_route != null and preset_route.? == .item;
     const is_activate_preset = std.mem.eql(u8, method, "POST") and preset_route != null and preset_route.? == .activate;
-    if (!is_put_config and !is_apply_dsp and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
+    if (!is_put_config and !is_apply_dsp and !is_test_signal_start and !is_test_signal_stop and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
-    const allow_empty_body = is_delete_preset;
+    const allow_empty_body = is_delete_preset or is_test_signal_stop;
     if ((!allow_empty_body and size == 0) or size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
     const body = try http_request.readBodyInto(&io, &buffer, head, size);
     if (is_apply_dsp) {
         try applyDsp(ctx, body, stream);
+    } else if (is_test_signal_start) {
+        try testSignalStart(ctx, body, stream);
+    } else if (is_test_signal_stop) {
+        try testSignalStop(ctx, stream);
     } else if (is_put_preset) {
         try putPreset(ctx, preset_route.?.item, body, stream);
     } else if (is_delete_preset) {

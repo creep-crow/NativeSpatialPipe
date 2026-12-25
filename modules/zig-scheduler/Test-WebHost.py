@@ -927,6 +927,50 @@ def main():
                                     "dspReloadError": mock_state["dsp_error"],
                                 },
                             }
+                        elif self.path == "/api/backend/test-signal-start":
+                            mock_state["test_signal"] = {
+                                "active": True,
+                                "running": True,
+                                "channelCount": 12,
+                                "waveform": payload_obj.get("waveform", "pink"),
+                                "channel": payload_obj.get("channel", 0),
+                                "frequencyHz": payload_obj.get("frequencyHz", 1000.0),
+                                "levelDbfs": payload_obj.get("levelDbfs", -20.0),
+                                "remainingSeconds": 60,
+                                "leaseSeconds": 60,
+                                "error": None,
+                            }
+                            reply = mock_state["test_signal"]
+                        elif self.path == "/api/backend/test-signal-stop":
+                            mock_state["test_signal"] = {
+                                "active": False,
+                                "running": True,
+                                "channelCount": 12,
+                                "waveform": "pink",
+                                "channel": 0,
+                                "frequencyHz": 1000.0,
+                                "levelDbfs": -20.0,
+                                "remainingSeconds": 0,
+                                "leaseSeconds": 60,
+                                "error": None,
+                            }
+                            reply = mock_state["test_signal"]
+                        elif self.path == "/api/backend/test-signal-status":
+                            reply = mock_state.get(
+                                "test_signal",
+                                {
+                                    "active": False,
+                                    "running": True,
+                                    "channelCount": 12,
+                                    "waveform": "pink",
+                                    "channel": 0,
+                                    "frequencyHz": 1000.0,
+                                    "levelDbfs": -20.0,
+                                    "remainingSeconds": 0,
+                                    "leaseSeconds": 60,
+                                    "error": None,
+                                },
+                            )
                         else:
                             self.send_response(404)
                             self.send_header("Content-Length", "0")
@@ -1645,6 +1689,85 @@ def main():
                         == 404
                     )
                     checks.append("named-dsp-presets-crud-live-reload-and-guardrails")
+
+                    # Test-signal routes: auth + origin enforcement, start/status/stop, ceiling validation, zero playback.json writes.
+                    saved_before_test = saved_path.read_text(encoding="utf-8")
+                    assert request("GET", "/api/web/test-signal/status")[0] == 403
+                    assert (
+                        request(
+                            "POST",
+                            "/api/web/test-signal/start",
+                            json.dumps(
+                                {
+                                    "waveform": "pink",
+                                    "channel": 2,
+                                    "levelDbfs": -20.0,
+                                }
+                            ),
+                            {"Content-Type": "application/json"},
+                        )[0]
+                        == 403
+                    )
+                    assert (
+                        request(
+                            "POST",
+                            "/api/web/test-signal/stop",
+                            "{}",
+                            {"Content-Type": "application/json"},
+                        )[0]
+                        == 403
+                    )
+                    assert (
+                        request(
+                            "GET",
+                            "/api/web/test-signal/status",
+                            "",
+                            {**headers, "Origin": "https://evil.example"},
+                        )[0]
+                        == 403
+                    )
+                    assert (
+                        request(
+                            "POST",
+                            "/api/web/test-signal/start",
+                            json.dumps(
+                                {
+                                    "waveform": "pink",
+                                    "channel": 2,
+                                    "levelDbfs": -5.0,
+                                }
+                            ),
+                            headers,
+                        )[0]
+                        == 400
+                    )
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/test-signal/start",
+                        json.dumps(
+                            {
+                                "waveform": "pink",
+                                "channel": 2,
+                                "frequencyHz": 1000.0,
+                                "levelDbfs": -20.0,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200
+                    started_sig = json.loads(body)
+                    assert started_sig["active"] is True
+                    assert started_sig["channel"] == 2
+                    code, body, _ = request(
+                        "GET", "/api/web/test-signal/status", "", headers
+                    )
+                    assert code == 200 and json.loads(body)["active"] is True
+                    code, body, _ = request(
+                        "POST", "/api/web/test-signal/stop", "{}", headers
+                    )
+                    assert code == 200 and json.loads(body)["active"] is False
+                    assert saved_path.read_text(encoding="utf-8") == saved_before_test
+                    checks.append("test-signal-routes-auth-and-transient-isolation")
                 finally:
                     mock_server.shutdown()
                     mock_server.server_close()

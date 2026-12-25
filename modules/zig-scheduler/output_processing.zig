@@ -185,3 +185,60 @@ pub const NativeConfig = extern struct {
         };
     }
 };
+
+pub const test_signal_abi_version: u32 = 1;
+pub const test_signal_min_freq_hz: f64 = 20.0;
+pub const test_signal_max_freq_hz: f64 = 20000.0;
+pub const test_signal_min_level_dbfs: f64 = -60.0;
+pub const test_signal_max_level_dbfs: f64 = -6.0;
+pub const test_signal_default_level_dbfs: f64 = -20.0;
+pub const test_signal_default_lease_seconds: u64 = 60;
+
+pub const TestSignalWaveform = enum(u32) {
+    pink = 0,
+    white = 1,
+    sine = 2,
+
+    pub fn fromName(name: []const u8) ?TestSignalWaveform {
+        if (std.mem.eql(u8, name, "pink")) return .pink;
+        if (std.mem.eql(u8, name, "white")) return .white;
+        if (std.mem.eql(u8, name, "sine")) return .sine;
+        return null;
+    }
+
+    pub fn toName(self: TestSignalWaveform) []const u8 {
+        return switch (self) {
+            .pink => "pink",
+            .white => "white",
+            .sine => "sine",
+        };
+    }
+};
+
+pub const TestSignalConfig = extern struct {
+    size: u32 = @sizeOf(TestSignalConfig),
+    version: u32 = test_signal_abi_version,
+    active: u32 = 0,
+    waveform: u32 = @intFromEnum(TestSignalWaveform.pink),
+    channel: u32 = 0,
+    reserved: u32 = 0,
+    frequency_hz: f64 = 1000.0,
+    level_dbfs: f64 = test_signal_default_level_dbfs,
+
+    pub fn validate(self: TestSignalConfig, max_channels: u32) !void {
+        if (self.size != @sizeOf(TestSignalConfig) or self.version != test_signal_abi_version) {
+            return error.InvalidTestSignalConfig;
+        }
+        if (self.active > 1) return error.InvalidTestSignalConfig;
+        if (self.active == 0) return;
+        if (self.waveform > @intFromEnum(TestSignalWaveform.sine)) return error.InvalidTestSignalWaveform;
+        if (max_channels == 0 or self.channel >= max_channels or self.channel >= 32) return error.InvalidTestSignalChannel;
+        if (!std.math.isFinite(self.frequency_hz) or self.frequency_hz < test_signal_min_freq_hz or self.frequency_hz > test_signal_max_freq_hz) {
+            return error.InvalidTestSignalFrequency;
+        }
+        if (!std.math.isFinite(self.level_dbfs) or self.level_dbfs < test_signal_min_level_dbfs or self.level_dbfs > test_signal_max_level_dbfs) {
+            return error.InvalidTestSignalLevel;
+        }
+    }
+};
+
