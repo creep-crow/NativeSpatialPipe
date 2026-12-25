@@ -2,7 +2,7 @@
 //! Port of the validated N06 algorithm; no device timing or SRC here.
 pub const MAX_EQ_BANDS: usize = 16;
 pub const MAX_EQ_STAGES_PER_CHANNEL: usize = MAX_EQ_BANDS * 2;
-pub const MAX_EQ_TAIL_FRAMES: u32 = 4800;
+pub const MAX_EQ_TAIL_FRAMES: u32 = 96_000;
 pub const CONFIG_ABI_VERSION: u32 = 2;
 
 pub const EQ_FILTER_PK: u32 = 0;
@@ -2901,7 +2901,7 @@ mod tests {
             tail[(drained - 1) * 2]
         );
 
-        // Extreme low-frequency high-Q filter is bounded to MAX_EQ_TAIL_FRAMES (4800).
+        // Extreme low-frequency high-Q filter is bounded to MAX_EQ_TAIL_FRAMES (96000).
         cfg.eq_global_bands[0] = EqBand {
             enabled: 1,
             filter_type: EQ_FILTER_LP,
@@ -3126,6 +3126,122 @@ mod tests {
         let long_drained = p_long.drain(&mut drain_buf).unwrap();
         assert!(long_drained > 0 && long_drained <= MAX_EQ_TAIL_FRAMES as usize);
         assert_eq!(long_drained, (XFADE_FRAMES - 2 - 1) as usize);
+    }
+
+    #[test]
+    fn eq_resonant_low_frequency_drains_below_minus_60_dbfs() {
+        let mut cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 30.0,
+            gain_db: 0.0,
+            q: 10.0,
+        };
+        let expected_tail = cfg.eq_tail_frames();
+        assert!(
+            expected_tail > 4800 && expected_tail < MAX_EQ_TAIL_FRAMES,
+            "expected resonant 30 Hz Q=10 LP tail between 4800 and MAX_EQ_TAIL_FRAMES, got {expected_tail}"
+        );
+
+        let mut p = Processor::new(cfg).unwrap();
+        let mut burst = vec![0.0_f32; 1600];
+        for (i, sample) in burst.iter_mut().enumerate() {
+            let t = i as f64 / 48000.0;
+            *sample = (2.0 * std::f64::consts::PI * 30.0 * t).sin() as f32 * 0.5;
+        }
+        p.process(&mut burst).unwrap();
+        p.finish();
+
+        let mut tail = vec![0.0_f32; expected_tail as usize + 64];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, expected_tail as usize);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
+
+        let peak_at_old_cap = tail[4800..5056]
+            .iter()
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            peak_at_old_cap > 1e-3,
+            "expected resonant ringing above -60 dBFS at old 4800-frame cap, got {peak_at_old_cap}"
+        );
+
+        let final_peak = tail[drained - 256..drained]
+            .iter()
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            final_peak < 1e-3,
+            "expected resonant 30 Hz Q=10 tail to decay below -60 dBFS, got {final_peak}"
+        );
+    }
+
+    #[test]
+    fn eq_queued_resonant_pending_config_during_crossfade_drains_pending_tail() {
+        let mut cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut warmup = vec![0.0_f32; 64];
+        p.process(&mut warmup).unwrap();
+
+        let mut lp2k = cfg;
+        lp2k.eq_global_bands[0].frequency_hz = 2000.0;
+        live.publish(lp2k).unwrap();
+        let mut mid = vec![0.0_f32; 64];
+        p.process(&mut mid).unwrap();
+
+        let mut resonant = lp2k;
+        resonant.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 30.0,
+            gain_db: 0.0,
+            q: 10.0,
+        };
+        let pending_tail = resonant.eq_tail_frames();
+        assert!(pending_tail > 4800);
+        live.publish(resonant).unwrap();
+
+        let mut one_zero = [0.0_f32; 1];
+        p.process(&mut one_zero).unwrap();
+        let mut impulse = [1.0_f32; 1];
+        p.process(&mut impulse).unwrap();
+
+        p.finish();
+        let xfade_left = XFADE_FRAMES - 64 - 2;
+        let expected_drained = xfade_left
+            .saturating_add(pending_tail)
+            .min(MAX_EQ_TAIL_FRAMES) as usize;
+        let mut tail = vec![0.0_f32; expected_drained + 64];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, expected_drained);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
     }
 
     #[test]
@@ -3616,7 +3732,20 @@ impl EqState {
         } else {
             active_tail
         };
-        active_contrib.max(prev_contrib).min(MAX_EQ_TAIL_FRAMES)
+        let pending_contrib = if self.has_pending {
+            let pending_tail = self.pending_config.eq_bank_tail_frames();
+            if pending_tail > 0 {
+                self.xfade_left.saturating_add(pending_tail)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        active_contrib
+            .max(prev_contrib)
+            .max(pending_contrib)
+            .min(MAX_EQ_TAIL_FRAMES)
     }
 
     #[inline]

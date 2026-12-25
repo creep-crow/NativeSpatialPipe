@@ -142,10 +142,23 @@ test "bounded EQ filter tail timing in Zig matches Rust DSP contract" {
     try std.testing.expectEqual(@as(u32, 0), config.timing().tail_frames);
     config.bypass = false;
 
-    // Extreme low-frequency high-Q filter is bounded to max_eq_tail_frames (4800).
+    // Resonant low-frequency filter exceeds the old 4800-frame cap without hitting max_eq_tail_frames.
     config.delay_frames[0] = 0;
     config.limiter = false;
     config.lookahead_frames = 0;
+    config.eq_global_bands[0] = .{
+        .enabled = 1,
+        .filter_type = @intFromEnum(p.EqFilterType.lp),
+        .frequency_hz = 30.0,
+        .gain_db = 0.0,
+        .q = 10.0,
+    };
+    try config.validate();
+    const resonant_tail = config.timing().eq_tail_frames;
+    try std.testing.expect(resonant_tail > 4800 and resonant_tail < p.max_eq_tail_frames);
+    try std.testing.expectEqual(resonant_tail, config.timing().tail_frames);
+
+    // Extreme low-frequency high-Q filter is bounded to max_eq_tail_frames (96000).
     config.eq_global_bands[0] = .{
         .enabled = 1,
         .filter_type = @intFromEnum(p.EqFilterType.lp),

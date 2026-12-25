@@ -1,7 +1,7 @@
 //! DSP configuration only. Runtime PCM processing belongs to Rust.
 const std = @import("std");
 pub const max_eq_bands: usize = 16;
-pub const max_eq_tail_frames: u32 = 4800;
+pub const max_eq_tail_frames: u32 = 96000;
 
 pub const EqFilterType = enum(u32) {
     pk = 0,
