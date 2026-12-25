@@ -1118,10 +1118,10 @@ mod tests {
         // Generate 1,500 frames of distinct deterministic signals per channel.
         let signal_frames = 1500;
         let mut inputs = vec![vec![0.0_f32; signal_frames]; num_channels];
-        for ch in 0..num_channels {
-            for t in 0..signal_frames {
+        for (ch, ch_input) in inputs.iter_mut().enumerate() {
+            for (t, sample) in ch_input.iter_mut().enumerate() {
                 let phase = (t as f32) * (0.05 + ch as f32 * 0.017);
-                inputs[ch][t] = 0.4 * phase.sin() + 0.2 * (phase * 2.7).cos();
+                *sample = 0.4 * phase.sin() + 0.2 * (phase * 2.7).cos();
             }
         }
 

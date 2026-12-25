@@ -1078,7 +1078,7 @@
       "path": "modules/croksor/src/dsp/convolution.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "272d718ec2ff1edb7f630a1283ff4a2c8aeaa8e4c888fe117510472f0261ce71"
+      "sha256": "f82ef4a3cb6f91e23e05b4a475e171b7d02880a5760b324ea07717c749c1690b"
     },
     {
       "path": "modules/croksor/src/dsp/joint.rs",
@@ -1228,13 +1228,13 @@
       "path": "modules/croksor/tests/aoip_pool_native.rs",
       "sourcePath": "modules/croksor/tests/aoip_pool_native.rs",
       "sourceSha256": "5acd7235410550928309ed1e483c4112e37305123b040506d6cba71c47aba15b",
-      "sha256": "cad320f0f715fb866e77745223490f307d28dfd429c211475d1ffcd3b787ba4f"
+      "sha256": "aad9b771f5a3fa3fa549c804ffa52b3cd60ee500449859de5cacb1999989c197"
     },
     {
       "path": "modules/croksor/tests/dsp_fixture.rs",
       "sourcePath": "modules/croksor/tests/dsp_fixture.rs",
       "sourceSha256": "e1bc4f6877babc71d349ee4eb74b23d763adfbd63aed29c6d679e9e56a95132b",
-      "sha256": "1c5c0ab410f98929d3989540b4cd3cf70ef58b9b9a29c249d23b387c575fd2a3"
+      "sha256": "8241e6b09e91c796e8d9d87b2c0adca82744a782e6a526c5a71c96cc27576860"
     },
     {
       "path": "modules/croksor/tests/olr_prepared_elements.rs",
