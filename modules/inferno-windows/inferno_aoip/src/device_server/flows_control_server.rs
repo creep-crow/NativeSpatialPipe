@@ -142,6 +142,13 @@ fn parse_update_flow_0x0102(content: &[u8]) -> Option<ParsedUpdateFlow> {
   Some(ParsedUpdateFlow { handle, channel_indices })
 }
 
+fn add_flow_error_code(error: &std::io::Error) -> u16 {
+  match error.kind() {
+    std::io::ErrorKind::InvalidInput => 0x0302u16,
+    _ => FlowControlError::TooManyTXFlows as u16,
+  }
+}
+
 pub async fn run_server(
   self_info: Arc<DeviceInfo>,
   flows_tx: Arc<Mutex<Option<FlowsTransmitter>>>,
@@ -226,8 +233,9 @@ pub async fn run_server(
               conn.respond(&handle).await;
             }
             Err(e) => {
-              error!("adding flow failed: {e:?}");
-              conn.respond_with_code(FlowControlError::TooManyTXFlows as u16, &[]).await;
+              let code = add_flow_error_code(&e);
+              error!("adding flow failed (code={code:#06x}): {e:?}");
+              conn.respond_with_code(code, &[]).await;
             }
           }
         }
@@ -431,5 +439,17 @@ mod tests {
     let valid = parse_update_flow_0x0102(&[1, 2, 3, 4, 5, 6, 0, 2, 0, 2, 0, 0]).unwrap();
     assert_eq!(valid.handle, [1, 2, 3, 4, 5, 6]);
     assert_eq!(valid.channel_indices, vec![Some(1), None]);
+  }
+
+  #[test]
+  fn add_flow_maps_invalid_input_to_0x0302_and_other_errors_to_too_many_tx_flows() {
+    let invalid = std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsupported packet format");
+    assert_eq!(add_flow_error_code(&invalid), 0x0302u16);
+
+    let oom = std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+    assert_eq!(add_flow_error_code(&oom), FlowControlError::TooManyTXFlows as u16);
+
+    let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+    assert_eq!(add_flow_error_code(&broken), FlowControlError::TooManyTXFlows as u16);
   }
 }
