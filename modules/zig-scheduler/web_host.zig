@@ -4,6 +4,7 @@ const u = @import("common.zig");
 const backend = @import("backend.zig");
 const playback = @import("desktop_playback.zig");
 const presets = @import("presets.zig");
+const http_request = @import("http_request.zig");
 const module_guard = @import("module_guard.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const c = @cImport({
@@ -1345,24 +1346,11 @@ fn staticRoutePath(path: []const u8) []const u8 {
     return if (std.mem.indexOfScalar(u8, path, '?')) |query| path[0..query] else path;
 }
 fn handle(ctx: Context, stream: std.net.Stream) !void {
-    var io = try SocketIO.init(stream, 2000);
-    var buffer: [73728]u8 = undefined;
-    var used: usize = 0;
-    var end: usize = 0;
-    while (used < 8192) {
-        const count = try io.read(buffer[used..8192]);
-        if (count == 0) return error.TruncatedRequest;
-        used += count;
-        if (std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n")) |i| {
-            end = i + 4;
-            break;
-        }
-    }
-    if (end == 0) return error.RequestTooLarge;
-    var lines = std.mem.splitSequence(u8, buffer[0..end], "\r\n");
-    var words = std.mem.splitScalar(u8, lines.next() orelse return error.BadRequest, ' ');
-    const method = words.next() orelse return error.BadRequest;
-    const path = words.next() orelse return error.BadRequest;
+    var io = try SocketIO.init(stream, http_request.default_timeout_ms);
+    var buffer: [http_request.max_header_bytes + http_request.max_body_bytes]u8 = undefined;
+    const head = try http_request.readHead(&io, &buffer);
+    const method = head.method;
+    const path = head.path;
     if (path.len == 0 or path[0] != '/') return error.BadRequest;
     const authority = try u.fmt("127.0.0.1:{d}", .{ctx.port});
     defer a.free(authority);
@@ -1375,24 +1363,22 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     var size: usize = 0;
     var length_seen = false;
     var json_type = false;
-    while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = line[0..colon];
-        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "Host")) {
+    var headers = head.headers();
+    while (headers.next()) |header| {
+        if (header.is("Host")) {
             if (host_seen) return error.BadRequest;
             host_seen = true;
-            host_ok = std.mem.eql(u8, value, authority);
+            host_ok = std.mem.eql(u8, header.value, authority);
         }
-        if (std.ascii.eqlIgnoreCase(name, "Origin")) origin_ok = origin_ok and std.mem.eql(u8, value, origin_expected);
-        if (std.ascii.eqlIgnoreCase(name, "X-NSP-Token")) authorized = std.mem.eql(u8, value, ctx.token);
-        if (std.ascii.eqlIgnoreCase(name, "Sec-Fetch-Site") and std.mem.eql(u8, value, "cross-site")) origin_ok = false;
-        if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) return error.BadRequest;
-        if (std.ascii.eqlIgnoreCase(name, "Content-Type")) json_type = std.mem.eql(u8, value, "application/json");
-        if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
+        if (header.is("Origin")) origin_ok = origin_ok and std.mem.eql(u8, header.value, origin_expected);
+        if (header.is("X-NSP-Token")) authorized = std.mem.eql(u8, header.value, ctx.token);
+        if (header.is("Sec-Fetch-Site") and std.mem.eql(u8, header.value, "cross-site")) origin_ok = false;
+        if (header.is("Transfer-Encoding")) return error.BadRequest;
+        if (header.is("Content-Type")) json_type = std.mem.eql(u8, header.value, "application/json");
+        if (header.is("Content-Length")) {
             if (length_seen) return error.BadRequest;
             length_seen = true;
-            size = try std.fmt.parseInt(usize, value, 10);
+            size = try std.fmt.parseInt(usize, header.value, 10);
         }
     }
     if (!host_ok or !origin_ok) return send(stream, 403, .{ .@"error" = "OriginRejected" });
@@ -1439,22 +1425,18 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     if (!is_put_config and !is_apply_dsp and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
     const allow_empty_body = is_delete_preset;
-    if ((!allow_empty_body and size == 0) or size > 65536) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
-    while (used < end + size) {
-        const count = try io.read(buffer[used .. end + size]);
-        if (count == 0) return error.TruncatedRequest;
-        used += count;
-    }
+    if ((!allow_empty_body and size == 0) or size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
+    const body = try http_request.readBodyInto(&io, &buffer, head, size);
     if (is_apply_dsp) {
-        try applyDsp(ctx, buffer[end .. end + size], stream);
+        try applyDsp(ctx, body, stream);
     } else if (is_put_preset) {
-        try putPreset(ctx, preset_route.?.item, buffer[end .. end + size], stream);
+        try putPreset(ctx, preset_route.?.item, body, stream);
     } else if (is_delete_preset) {
         try deletePreset(ctx, preset_route.?.item, stream);
     } else if (is_activate_preset) {
-        try activatePreset(ctx, preset_route.?.activate, buffer[end .. end + size], stream);
+        try activatePreset(ctx, preset_route.?.activate, body, stream);
     } else {
-        try putConfig(ctx, path[16..], buffer[end .. end + size], stream);
+        try putConfig(ctx, path[16..], body, stream);
     }
 }
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {

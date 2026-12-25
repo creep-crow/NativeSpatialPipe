@@ -993,6 +993,7 @@ impl Ingress {
             .filter(|bed| bed.iter().all(|value| value.is_finite()))
     }
 
+    #[cfg(test)]
     pub(crate) fn next(
         &mut self,
         input: &Receiver<Packet>,
