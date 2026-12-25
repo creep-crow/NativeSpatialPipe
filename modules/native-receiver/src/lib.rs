@@ -58,6 +58,7 @@ enum Submission {
 struct Route {
     block: Option<u64>,
     last: Option<u64>,
+    last_accepted: Option<u64>,
     first: Option<u64>,
     last_ns: u64,
     lease: u64,
@@ -328,14 +329,6 @@ impl PriorityRoutes {
                 .store(self.recycled_routes, Ordering::Release);
         }
         let old = self.routes[slot];
-        if old
-            .last
-            .is_some_and(|last| last.checked_add(1) != Some(d.sequence))
-        {
-            self.live.discontinuities.fetch_add(1, Ordering::Relaxed);
-            self.live.resync_count.fetch_add(1, Ordering::Relaxed);
-            self.routes[slot].discontinuity_pending = true;
-        }
         if old.block.is_some() && d.capture_qpc_ns < old.last_ns {
             return Err("Source clock moved backwards".into());
         }
@@ -385,6 +378,16 @@ impl PriorityRoutes {
             self.filtered_count = supported_objects;
             self.use_filtered = true;
         }
+        let route = &mut self.routes[slot];
+        if route
+            .last_accepted
+            .is_some_and(|last| last.checked_add(1) != Some(d.sequence))
+        {
+            self.live.discontinuities.fetch_add(1, Ordering::Relaxed);
+            self.live.resync_count.fetch_add(1, Ordering::Relaxed);
+            route.discontinuity_pending = true;
+        }
+        route.last_accepted = Some(d.sequence);
         Ok(Some((slot, true)))
     }
 }
@@ -2278,5 +2281,281 @@ mod tests {
             );
             assert_eq!(sample, (i as f32 + 1.0) * 0.01);
         }
+    }
+
+    #[test]
+    fn leased_filtered_gaps_signal_discontinuity_on_next_accepted_packet() {
+        struct LeasedSink {
+            attempts: std::sync::Mutex<Vec<(u64, u64)>>,
+        }
+        unsafe extern "C" fn stub_leased(
+            ctx: *mut c_void,
+            seq: u64,
+            _count: u32,
+            _data: *const u8,
+            _len: usize,
+            _capture_ns: u64,
+            lease: u64,
+        ) -> i32 {
+            let sink = unsafe { &*(ctx as *const LeasedSink) };
+            sink.attempts.lock().unwrap().push((seq, lease));
+            0
+        }
+
+        let run_case = |packets: &[(u64, u64, u32)]| {
+            let mut ring = vec![0u8; RING];
+            let header_words = [0x3150534eu32, 1, CAP as u32, SLOT as u32];
+            for (i, word) in header_words.iter().enumerate() {
+                ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+            }
+            for (idx, &(seq, time, typ)) in packets.iter().enumerate() {
+                let base = 16 + (idx % CAP) * SLOT;
+                let hdr = format!(
+                    r#"{{"block":"0x123","sequence":{seq},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
+                );
+                let payload_len = 32 + 480 * 4;
+                ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
+                ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+                ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr.as_bytes());
+                let payload_base = base + 12 + HEADER;
+                ring[payload_base + 4..payload_base + 8].copy_from_slice(&480u32.to_le_bytes());
+                ring[payload_base + 8..payload_base + 12].copy_from_slice(&typ.to_le_bytes());
+                let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
+                ready.store(1, Ordering::Release);
+            }
+
+            let sink = LeasedSink {
+                attempts: std::sync::Mutex::new(Vec::new()),
+            };
+            let mut pool = [0usize; 16];
+            pool[0] = std::ptr::from_ref(&sink) as usize;
+            pool[1] = pool[0] + 1;
+            let mut routes = PriorityRoutes::new(pool, 2, 1_000_000);
+            routes.submit_all = true;
+            routes.allow_recycling = true;
+            let mut init_stats = Statistics::new();
+            init_stats.routes = Some(routes);
+
+            let map = Arc::new(Mapping {
+                handle: 0,
+                event: 0,
+                view: ring.as_ptr() as usize,
+            });
+            let received = Arc::new(AtomicU64::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let stats = run(
+                Arc::new(AtomicI32::new(-1)),
+                Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+                map,
+                Arc::new(AtomicBool::new(true)),
+                received.clone(),
+                failed.clone(),
+                pool[0],
+                Submission::Leased(stub_leased),
+                480,
+                1_000_000_000,
+                false,
+                false,
+                init_stats,
+            );
+            assert!(stats.error.is_none(), "unexpected error: {:?}", stats.error);
+            assert!(!failed.load(Ordering::Acquire));
+            assert_eq!(received.load(Ordering::Acquire), packets.len() as u64);
+            let attempts = sink.attempts.lock().unwrap().clone();
+            (stats, attempts)
+        };
+
+        // 1. Mid-stream unsupported-only packet (seq 2) signals SOURCE_LEASE_DISCONTINUITY on seq 3.
+        let (stats, attempts) = run_case(&[
+            (0, 100, 1),
+            (1, 110, 1),
+            (2, 120, 0x10_0000),
+            (3, 130, 1),
+            (4, 140, 1),
+        ]);
+        let routes = stats.routes.as_ref().unwrap();
+        assert_eq!(routes.routes[0].lease, 1);
+        assert_eq!(routes.routes[0].submitted, 4);
+        assert_eq!(routes.routes[0].unsupported, 1);
+        assert_eq!(routes.routes[0].last, Some(4));
+        assert_eq!(routes.routes[0].last_accepted, Some(4));
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            attempts,
+            vec![(0, 1), (1, 1), (2, 1 | SOURCE_LEASE_DISCONTINUITY), (3, 1),]
+        );
+
+        // 2. Consecutive mid-stream filtered packets coalesce into one discontinuity.
+        let (stats, attempts) = run_case(&[
+            (0, 100, 1),
+            (1, 110, 0x10_0000),
+            (2, 120, 0x10_0000),
+            (3, 130, 0x10_0000),
+            (4, 140, 1),
+            (5, 150, 1),
+        ]);
+        let routes = stats.routes.as_ref().unwrap();
+        assert_eq!(routes.routes[0].submitted, 3);
+        assert_eq!(routes.routes[0].unsupported, 3);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            attempts,
+            vec![(0, 1), (1, 1 | SOURCE_LEASE_DISCONTINUITY), (2, 1)]
+        );
+
+        // 3. Leading filtered packets (and trailing filtered packets) emit no false discontinuity.
+        let (stats, attempts) = run_case(&[
+            (0, 100, 0x10_0000),
+            (1, 110, 0x10_0000),
+            (2, 120, 1),
+            (3, 130, 1),
+            (4, 140, 0x10_0000),
+        ]);
+        let routes = stats.routes.as_ref().unwrap();
+        assert_eq!(routes.routes[0].submitted, 2);
+        assert_eq!(routes.routes[0].unsupported, 3);
+        assert_eq!(routes.routes[0].last, Some(4));
+        assert_eq!(routes.routes[0].last_accepted, Some(3));
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 0);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 0);
+        assert_eq!(attempts, vec![(0, 1), (1, 1)]);
+
+        // 4. Leading filtered packets after a same-block restart (recycled lease) emit no false discontinuity.
+        let (stats, attempts) = run_case(&[
+            (0, 100, 1),
+            (1, 110, 1),
+            (0, 120, 0x10_0000),
+            (1, 130, 1),
+            (2, 140, 1),
+        ]);
+        let routes = stats.routes.as_ref().unwrap();
+        assert_eq!(routes.routes[0].lease, 2);
+        assert_eq!(routes.recycled_routes, 1);
+        assert_eq!(routes.routes[0].submitted, 4);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 0);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 0);
+        assert_eq!(attempts, vec![(0, 1), (1, 1), (2, 2), (3, 2)]);
+
+        // 5. Combined upstream drop (seq 1 missing) plus filtered packet (seq 2) coalesces into one discontinuity.
+        let (stats, attempts) =
+            run_case(&[(0, 100, 1), (2, 120, 0x10_0000), (3, 130, 1), (4, 140, 1)]);
+        let routes = stats.routes.as_ref().unwrap();
+        assert_eq!(routes.routes[0].submitted, 3);
+        assert_eq!(routes.routes[0].unsupported, 1);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            attempts,
+            vec![(0, 1), (1, 1 | SOURCE_LEASE_DISCONTINUITY), (2, 1)]
+        );
+    }
+
+    #[test]
+    fn static_route_suppression_and_non_leased_filtering_record_discontinuity_on_resumption() {
+        // 1. Static-route suppression and resumption under prefer-observed-dynamic (submit_all = false).
+        let mut routes = PriorityRoutes::new([1; 16], 4, 1_000);
+        assert!(!routes.submit_all);
+        assert!(!routes.allow_recycling);
+
+        // Static route 0x200 accepted on slot 1 while no dynamic route is active.
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x200, 0, 100, 2),
+            Some((1, true))
+        );
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x200, 1, 110, 2),
+            Some((1, true))
+        );
+        assert!(!routes.routes[1].discontinuity_pending);
+
+        // Dynamic route 0x100 becomes active on slot 0 and suppresses static route 0x200.
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x100, 0, 120, 1),
+            Some((0, true))
+        );
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x200, 2, 130, 2),
+            Some((1, false))
+        );
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x200, 3, 140, 2),
+            Some((1, false))
+        );
+        assert_eq!(routes.routes[1].filtered, 2);
+        assert_eq!(routes.routes[1].last, Some(3));
+        assert_eq!(routes.routes[1].last_accepted, Some(1));
+        assert!(!routes.routes[1].discontinuity_pending);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 0);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 0);
+
+        // Once dynamic route times out (> 1_000 ns), static route resumes with one discontinuity.
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x200, 4, 1_200, 2),
+            Some((1, true))
+        );
+        assert!(routes.routes[1].discontinuity_pending);
+        assert_eq!(routes.routes[1].last, Some(4));
+        assert_eq!(routes.routes[1].last_accepted, Some(4));
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+
+        // Contiguous follow-up packet does not add another discontinuity.
+        routes.routes[1].discontinuity_pending = false;
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x200, 5, 1_210, 2),
+            Some((1, true))
+        );
+        assert!(!routes.routes[1].discontinuity_pending);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+
+        // 2. Non-leased unified mode: leading filtered, mid-stream unsupported-only, and upstream+filter gap.
+        let mut routes = PriorityRoutes::new([1; 16], 4, 1_000_000);
+        routes.submit_all = true;
+        assert!(!routes.allow_recycling);
+
+        // Leading unsupported-only packet does not cause a false discontinuity on first accepted packet.
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x300, 0, 100, 0x10_0000),
+            Some((0, false))
+        );
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x300, 1, 110, 1),
+            Some((0, true))
+        );
+        assert!(!routes.routes[0].discontinuity_pending);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 0);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 0);
+
+        // Mid-stream unsupported-only packet followed by accepted packet triggers discontinuity.
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x300, 2, 120, 0x10_0000),
+            Some((0, false))
+        );
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 0);
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x300, 3, 130, 1),
+            Some((0, true))
+        );
+        assert!(routes.routes[0].discontinuity_pending);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 1);
+
+        // Combined upstream drop (seq 4 missing) + unsupported-only (seq 5) coalesces into one discontinuity on seq 6.
+        routes.routes[0].discontinuity_pending = false;
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x300, 5, 150, 0x10_0000),
+            Some((0, false))
+        );
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 1);
+        assert_eq!(
+            route_packet_with_type(&mut routes, 0x300, 6, 160, 1),
+            Some((0, true))
+        );
+        assert!(routes.routes[0].discontinuity_pending);
+        assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 2);
+        assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 2);
     }
 }
