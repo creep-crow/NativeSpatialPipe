@@ -684,7 +684,6 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
                 if (settings.value.outputProcessing) |op| {
                     if (op.convolution) |conv| {
                         if (conv.enabled and conv.hasAnyFile()) {
-                            const preset = try settings.value.preset();
                             _ = try pipeline.setOutputConvolution(conv, preset.labels);
                         }
                     }
@@ -729,7 +728,6 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             if (settings.value.outputProcessing) |op| {
                 if (op.convolution) |conv| {
                     if (conv.enabled and conv.hasAnyFile()) {
-                        const preset = try settings.value.preset();
                         _ = pipelines[source].setOutputConvolution(conv, preset.labels) catch |err| {
                             audio.?.finish();
                             audio.?.destroy();
