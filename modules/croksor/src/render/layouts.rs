@@ -2,6 +2,7 @@
 use aom_roar::OutputLayout as Layout;
 #[derive(Clone, Copy)]
 pub struct Preset {
+    #[allow(dead_code)] // Retained in generated layout preset table.
     pub code: u32,
     pub id: &'static str,
     pub labels: &'static [&'static str],

@@ -53,6 +53,7 @@ impl Router {
         s.base.fill(None);
         Ok(())
     }
+    #[cfg(test)]
     pub fn selected(&self) -> Option<usize> {
         self.state.lock().ok().and_then(|s| s.selected)
     }

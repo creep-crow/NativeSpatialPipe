@@ -32,6 +32,7 @@ impl Meter {
 fn value(x: &AtomicU64) -> f64 {
     f64::from_bits(x.load(Relaxed))
 }
+#[cfg(test)]
 pub fn set_gain(db: f64) {
     if db.is_finite() && (-12.0..=12.0).contains(&db) {
         GAIN.store(db.to_bits(), Relaxed);

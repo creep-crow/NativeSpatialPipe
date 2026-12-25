@@ -7,7 +7,9 @@ use std::{
     },
 };
 const CAP: usize = 16;
+#[cfg(test)]
 const SAMPLES: usize = 12 * 480;
+#[cfg(test)]
 pub(crate) const WIRE_SIZE: usize = 32 + SAMPLES * 4;
 pub(crate) const OBJECT_SIZE: usize = 32 + 160 * (48 + 480 * 4);
 const UPMIX_CHANNELS: usize = 8;
@@ -61,6 +63,7 @@ pub(crate) struct Producer {
     cursor: usize,
 }
 impl Control {
+    #[cfg(test)]
     pub(crate) fn new(supported: bool) -> Arc<Self> {
         Self::output(supported, 12)
     }
@@ -169,6 +172,7 @@ impl Producer {
     pub(crate) fn active(&self) -> bool {
         self.control.state.load(Ordering::Acquire) & 1 != 0
     }
+    #[cfg(test)]
     pub(crate) fn publish(&mut self, sequence: u64, pcm: &[f32]) -> bool {
         self.publish_with_upmix(sequence, pcm, None)
     }

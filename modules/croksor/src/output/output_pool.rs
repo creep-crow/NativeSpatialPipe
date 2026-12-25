@@ -10,6 +10,15 @@ pub mod aoip;
 #[path = "output_pool/aoip_source.rs"]
 pub mod aoip_source;
 #[cfg(any(test, feature = "experimental-aoip-pool"))]
+// Standalone experimental-aoip-pool builds compile the pool source without an active network consumer.
+#[cfg_attr(
+    all(
+        feature = "experimental-aoip-pool",
+        not(feature = "aoip-output"),
+        not(test)
+    ),
+    allow(dead_code)
+)]
 #[path = "output_pool/network.rs"]
 pub mod network;
 #[cfg(any(test, feature = "aoip-output"))]
