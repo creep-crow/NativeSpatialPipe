@@ -518,6 +518,428 @@ mod native_packet_tests {
       }
     }
   }
+
+  #[test]
+  fn loopback_reconfigure_existing_flow_handles_control_fault_a_fault_b_and_sibling() {
+    use std::sync::Mutex;
+    struct RecordingSource {
+      prepares: Arc<Mutex<Vec<(usize, usize, usize, usize)>>>,
+      removes: Arc<Mutex<Vec<usize>>>,
+    }
+    impl super::super::PacketSource for RecordingSource {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        _ts: u64,
+        frames: usize,
+        mapping: &[Option<usize>],
+        bytes: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        assert_eq!(out.len(), frames * mapping.len() * bytes);
+        self.prepares.lock().unwrap().push((flow, frames, mapping.len(), bytes));
+        out.fill(0x4a);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {}
+      fn remove(&mut self, flow: usize) {
+        self.removes.lock().unwrap().push(flow);
+      }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      let prepares = Arc::new(Mutex::new(Vec::new()));
+      let removes = Arc::new(Mutex::new(Vec::new()));
+      let mut harness = LoopbackTransmitterHarness::new(
+        48000,
+        8,
+        Box::new(RecordingSource { prepares: prepares.clone(), removes: removes.clone() }),
+      );
+
+      let bind_peer = || {
+        let p = UdpSocket::bind("127.0.0.1:0").unwrap();
+        p.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        p
+      };
+      let sibling_peer = bind_peer();
+      let ctrl_peer = bind_peer();
+      let fault_a_peer = bind_peer();
+      let fault_b_peer = bind_peer();
+
+      let sibling_idx = harness
+        .add_unicast_flow(sibling_peer.local_addr().unwrap().port(), vec![Some(0), Some(1)], 32)
+        .await
+        .unwrap();
+      let ctrl_idx = harness
+        .add_unicast_flow(ctrl_peer.local_addr().unwrap().port(), vec![Some(0), Some(1)], 128)
+        .await
+        .unwrap();
+      let fault_a_idx = harness
+        .add_unicast_flow(fault_a_peer.local_addr().unwrap().port(), vec![Some(0), Some(1)], 64)
+        .await
+        .unwrap();
+      let fault_b_idx = harness
+        .add_unicast_flow(fault_b_peer.local_addr().unwrap().port(), vec![Some(0), Some(1)], 128)
+        .await
+        .unwrap();
+
+      let mut buf = [0u8; MTU];
+
+      // Initial baseline transmissions.
+      for idx in [sibling_idx, ctrl_idx, fault_a_idx, fault_b_idx] {
+        harness.set_flow_next_ts(idx, 1024);
+      }
+      harness.transmit(1024);
+      assert_eq!(sibling_peer.recv(&mut buf).unwrap(), 9 + 32 * 2 * 3); // 201 bytes
+      assert_eq!(ctrl_peer.recv(&mut buf).unwrap(), 777); // 9 + 128 * 2 * 3
+      assert_eq!(fault_a_peer.recv(&mut buf).unwrap(), 393); // 9 + 64 * 2 * 3
+      assert_eq!(fault_b_peer.recv(&mut buf).unwrap(), 777); // 9 + 128 * 2 * 3
+
+      // Control: fpp=128, 2ch -> fpp=128, 3ch (1161 bytes).
+      let ctrl_idx_2 = harness
+        .add_unicast_flow(
+          ctrl_peer.local_addr().unwrap().port(),
+          vec![Some(0), Some(1), Some(2)],
+          128,
+        )
+        .await
+        .unwrap();
+      assert_eq!(ctrl_idx_2, ctrl_idx);
+
+      // Fault A: fpp=64, 2ch -> fpp=32, 4ch (393 bytes with 32 frames, not 777 bytes).
+      let fault_a_idx_2 = harness
+        .add_unicast_flow(
+          fault_a_peer.local_addr().unwrap().port(),
+          vec![Some(0), Some(1), Some(2), Some(3)],
+          32,
+        )
+        .await
+        .unwrap();
+      assert_eq!(fault_a_idx_2, fault_a_idx);
+
+      // Fault B: fpp=128, 2ch -> fpp=32, 8ch (777 bytes with 32 frames, no panic).
+      let fault_b_idx_2 = harness
+        .add_unicast_flow(
+          fault_b_peer.local_addr().unwrap().port(),
+          (0..8).map(Some).collect(),
+          32,
+        )
+        .await
+        .unwrap();
+      assert_eq!(fault_b_idx_2, fault_b_idx);
+
+      prepares.lock().unwrap().clear();
+      for idx in [sibling_idx, ctrl_idx, fault_a_idx, fault_b_idx] {
+        harness.set_flow_next_ts(idx, 2048);
+      }
+      harness.transmit(2048);
+
+      assert_eq!(sibling_peer.recv(&mut buf).unwrap(), 9 + 32 * 2 * 3);
+      assert_eq!(ctrl_peer.recv(&mut buf).unwrap(), 1161);
+      assert_eq!(fault_a_peer.recv(&mut buf).unwrap(), 393);
+      assert_eq!(fault_b_peer.recv(&mut buf).unwrap(), 777);
+
+      let recorded = prepares.lock().unwrap().clone();
+      assert!(recorded.contains(&(sibling_idx, 32, 2, 3)));
+      assert!(recorded.contains(&(ctrl_idx, 128, 3, 3)));
+      assert!(recorded.contains(&(fault_a_idx, 32, 4, 3)));
+      assert!(recorded.contains(&(fault_b_idx, 32, 8, 3)));
+
+      // Sibling flow was never removed after initial AddFlow.
+      assert_eq!(removes.lock().unwrap().iter().filter(|&&id| id == sibling_idx).count(), 1);
+
+      // Subsequent 0x0102 set_channels validates against the synchronized FlowData.fpp (32),
+      // so updating Fault B's 8 channels succeeds instead of failing MTU against stale fpp=128.
+      let fault_b_handle = harness.flow_handle(fault_b_idx).unwrap();
+      harness
+        .set_channels(fault_b_handle, (0..8).rev().map(Some).collect())
+        .await
+        .unwrap();
+    });
+  }
+
+  #[test]
+  fn native_packet_source_reconfigure_removes_flow_updates_prepare_and_aligns_next_ts() {
+    use std::sync::Mutex;
+    struct TraceSource {
+      prepares: Arc<Mutex<Vec<(usize, usize, usize)>>>,
+      removes: Arc<AtomicUsize>,
+    }
+    impl super::super::PacketSource for TraceSource {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        _ts: u64,
+        frames: usize,
+        _mapping: &[Option<usize>],
+        bytes: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        self.prepares.lock().unwrap().push((flow, frames, bytes));
+        out.fill(0x55);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {}
+      fn remove(&mut self, _flow: usize) {
+        self.removes.fetch_add(1, Ordering::Relaxed);
+      }
+    }
+
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.connect(peer.local_addr().unwrap()).unwrap();
+    let (_, commands_receiver) = mpsc::channel(1);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let prepares = Arc::new(Mutex::new(Vec::new()));
+    let removes = Arc::new(AtomicUsize::new(0));
+    let mut s = FlowsTransmitterInternal::<OwnedBuffer<AtomicSample>> {
+      commands_receiver,
+      clock_recv,
+      sample_rate: 48000,
+      flows: vec![Some(Flow {
+        socket: sock,
+        channel_indices: vec![Some(0), Some(1)],
+        next_ts: 1024,
+        fpp: 64,
+        bytes_per_sample: 3,
+        expires: None,
+        expired: Arc::new(AtomicBool::new(false)),
+      })],
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(TraceSource {
+        prepares: prepares.clone(),
+        removes: removes.clone(),
+      })),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+
+    // Channel-only reconfiguration with unchanged format does NOT reset next_ts.
+    s.handle_command_at(
+      Command::ReconfigureFlow {
+        index: 0,
+        channel_indices: vec![Some(1), Some(0)],
+        fpp: 64,
+        bytes_per_sample: 3,
+      },
+      Some(1010),
+    );
+    assert_eq!(removes.load(Ordering::Relaxed), 1);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1024);
+
+    // Changing fpp calls remove(0), aligns next_ts to new fpp (1010 -> 1024 for fpp=32),
+    // and passes updated frames=32 to prepare.
+    s.handle_command_at(
+      Command::ReconfigureFlow {
+        index: 0,
+        channel_indices: vec![Some(1), Some(0)],
+        fpp: 32,
+        bytes_per_sample: 3,
+      },
+      Some(1010),
+    );
+    assert_eq!(removes.load(Ordering::Relaxed), 2);
+    assert_eq!(s.flows[0].as_ref().unwrap().fpp, 32);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1024);
+
+    let mut rng = SmallRng::seed_from_u64(1);
+    s.transmit(&mut rng, 1024, false);
+    assert_eq!(*prepares.lock().unwrap(), vec![(0, 32, 3)]);
+    let mut buf = [0u8; MTU];
+    assert_eq!(peer.recv(&mut buf).unwrap(), 9 + 32 * 2 * 3);
+
+    // Changing bytes_per_sample also calls remove(0), aligns next_ts, and passes updated bytes=4 to prepare.
+    s.handle_command_at(
+      Command::ReconfigureFlow {
+        index: 0,
+        channel_indices: vec![Some(1), Some(0)],
+        fpp: 32,
+        bytes_per_sample: 4,
+      },
+      Some(1040),
+    );
+    assert_eq!(removes.load(Ordering::Relaxed), 3);
+    assert_eq!(s.flows[0].as_ref().unwrap().bytes_per_sample, 4);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1056);
+
+    s.transmit(&mut rng, 1056, false);
+    assert_eq!(*prepares.lock().unwrap(), vec![(0, 32, 3), (0, 32, 4)]);
+    assert_eq!(peer.recv(&mut buf).unwrap(), 9 + 32 * 2 * 4);
+  }
+
+  #[test]
+  fn add_flow_existing_destination_returns_broken_pipe_when_receiver_dropped() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      let mut settings_map = BTreeMap::new();
+      settings_map.insert("SAMPLE_RATE".into(), "48000".into());
+      let mut settings = super::super::settings::Settings::new(
+        "NSP BrokenPipe Test",
+        "NSPBP",
+        Some(Ipv4Addr::LOCALHOST),
+        &settings_map,
+      );
+      settings.make_tx_channels(4);
+      let (tx, mut rx) = mpsc::channel(8);
+      let mut transmitter = FlowsTransmitter {
+        native_packets: true,
+        commands_sender: tx,
+        self_info: Arc::new(settings.self_info),
+        flow_seq_id: 0.into(),
+        flows: BTreeMap::new(),
+        ip_port_to_id: BTreeMap::new(),
+        flows_info: (0..MAX_FLOWS).map(|_| None).collect_vec(),
+      };
+      let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+      let port = peer.local_addr().unwrap().port();
+      let (idx, _) = transmitter
+        .add_flow(
+          FlowInfo {
+            rx_hostname: Some("rx".into()),
+            rx_flow_name: Some("f1".into()),
+            dst_addr: Ipv4Addr::LOCALHOST,
+            dst_port: port,
+            local_channel_indices: vec![Some(0), Some(1)],
+          },
+          64,
+          3,
+          None,
+          false,
+        )
+        .await
+        .unwrap();
+      assert!(rx.try_recv().is_ok());
+
+      // Drop commands_receiver to simulate a stopped "flows TX" thread.
+      drop(rx);
+
+      let err = transmitter
+        .add_flow(
+          FlowInfo {
+            rx_hostname: Some("rx".into()),
+            rx_flow_name: Some("f1".into()),
+            dst_addr: Ipv4Addr::LOCALHOST,
+            dst_port: port,
+            local_channel_indices: vec![Some(0), Some(1), Some(2), Some(3)],
+          },
+          32,
+          3,
+          None,
+          false,
+        )
+        .await
+        .unwrap_err();
+      assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+      // FlowData remains unchanged when send fails.
+      let flow_data = transmitter.flows.get(&(idx as u32)).unwrap();
+      assert_eq!(flow_data.fpp, 64);
+      assert_eq!(flow_data.bytes_per_sample, 3);
+    });
+  }
+
+  #[test]
+  fn transmit_mtu_bounds_guard_expires_only_oversized_flow_and_keeps_sibling_running() {
+    struct CountingSource {
+      commits: Arc<AtomicUsize>,
+      removes: Arc<AtomicUsize>,
+    }
+    impl super::super::PacketSource for CountingSource {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        _ts: u64,
+        _frames: usize,
+        _mapping: &[Option<usize>],
+        _bytes: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        assert_eq!(flow, 1, "oversized flow 0 must be guarded before prepare");
+        out.fill(0x66);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+      }
+      fn remove(&mut self, flow: usize) {
+        assert_eq!(flow, 0);
+        self.removes.fetch_add(1, Ordering::Relaxed);
+      }
+    }
+
+    let peer0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer0.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+    let sock0 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock0.connect(peer0.local_addr().unwrap()).unwrap();
+    let peer1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer1.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let sock1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock1.connect(peer1.local_addr().unwrap()).unwrap();
+    let (_, commands_receiver) = mpsc::channel(1);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let removes = Arc::new(AtomicUsize::new(0));
+    let mut s = FlowsTransmitterInternal::<OwnedBuffer<AtomicSample>> {
+      commands_receiver,
+      clock_recv,
+      sample_rate: 48000,
+      flows: vec![
+        Some(Flow {
+          socket: sock0,
+          // 9 + 128 * 8 * 3 = 3081 > MTU (1500)
+          channel_indices: (0..8).map(Some).collect(),
+          next_ts: 1000,
+          fpp: 128,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+        Some(Flow {
+          socket: sock1,
+          channel_indices: vec![Some(0), Some(1)],
+          next_ts: 1000,
+          fpp: 32,
+          bytes_per_sample: 3,
+          expires: None,
+          expired: Arc::new(AtomicBool::new(false)),
+        }),
+      ],
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(CountingSource {
+        commits: commits.clone(),
+        removes: removes.clone(),
+      })),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+
+    let mut rng = SmallRng::seed_from_u64(1);
+    s.transmit(&mut rng, 1000, false);
+
+    assert!(s.flows[0].as_ref().unwrap().expired.load(Ordering::Acquire));
+    assert!(!s.flows[1].as_ref().unwrap().expired.load(Ordering::Acquire));
+    assert_eq!(removes.load(Ordering::Relaxed), 1);
+    assert_eq!(commits.load(Ordering::Relaxed), 1);
+    assert!(peer0.recv(&mut [0u8; 256]).is_err());
+
+    let mut bytes = [0u8; 256];
+    let n = peer1.recv(&mut bytes).unwrap();
+    assert_eq!(n, 9 + 32 * 2 * 3);
+    assert!(bytes[9..n].iter().all(|&b| b == 0x66));
+  }
 }
 
 pub type SamplesRequestCallback = Box<dyn FnMut(Clock, usize, &mut [Sample]) + Send + 'static>;
@@ -592,6 +1014,12 @@ enum Command {
   SetChannels {
     index: usize,
     channel_indices: Vec<Option<usize>>,
+  },
+  ReconfigureFlow {
+    index: usize,
+    channel_indices: Vec<Option<usize>>,
+    fpp: usize,
+    bytes_per_sample: usize,
   },
 }
 
@@ -693,8 +1121,39 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
       };
       let flow = self.flows[flow_index].as_mut().unwrap();
       let channels_in_flow = flow.channel_indices.len();
-      let stride = channels_in_flow * flow.bytes_per_sample;
-      pbuff[9..9 + stride * flow.fpp].fill(0);
+      let stride = channels_in_flow.checked_mul(flow.bytes_per_sample);
+      let to_send = stride
+        .and_then(|s| s.checked_mul(flow.fpp))
+        .and_then(|payload| payload.checked_add(9));
+      let (Some(stride), Some(to_send)) = (stride, to_send) else {
+        error!(
+          "flow {flow_index} packet size overflow (channels={channels_in_flow}, fpp={}, bytes_per_sample={}); detaching and expiring flow",
+          flow.fpp, flow.bytes_per_sample
+        );
+        if let Some(source) = self.packet_source.as_mut() {
+          source.remove(flow_index);
+        }
+        flow.expired.store(true, Ordering::Release);
+        if flow_index < 32 {
+          blocked_mask |= 1u32 << flow_index;
+        }
+        continue;
+      };
+      if to_send > MTU || stride == 0 || flow.fpp == 0 || flow.fpp > FPP_MAX as usize {
+        error!(
+          "flow {flow_index} invalid packet framing (to_send={to_send}, mtu={MTU}, channels={channels_in_flow}, fpp={}, bytes_per_sample={}); detaching and expiring flow",
+          flow.fpp, flow.bytes_per_sample
+        );
+        if let Some(source) = self.packet_source.as_mut() {
+          source.remove(flow_index);
+        }
+        flow.expired.store(true, Ordering::Release);
+        if flow_index < 32 {
+          blocked_mask |= 1u32 << flow_index;
+        }
+        continue;
+      }
+      pbuff[9..to_send].fill(0);
       pbuff[0] = 2u8; // ???
       let packet_ts = flow.next_ts;
       let seconds = packet_ts / (sample_rate as LongClock);
@@ -704,7 +1163,7 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
       let start_ts = (flow.next_ts as Clock).wrapping_add_signed(self.timestamp_shift);
       if let Some(source) = self.packet_source.as_mut() {
         match source.prepare(flow_index, flow.next_ts, flow.fpp, &flow.channel_indices, flow.bytes_per_sample,
-                             &mut pbuff[9..9 + stride * flow.fpp]) {
+                             &mut pbuff[9..to_send]) {
           Ok(true) => {},
           Ok(false) => {
             flow.bootstrap_next_ts(now);
@@ -788,7 +1247,6 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
           }
         }
       } // legacy ring source
-      let to_send = 9 + stride * flow.fpp;
       if let Ok(written) = flow.socket.send(&pbuff[0..to_send]) {
         if written == to_send {
           let sent = Instant::now();
@@ -1036,6 +1494,50 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
     }
   }
   fn handle_command(&mut self, command: Command) -> bool {
+    let now_opt = self.now();
+    self.handle_command_at(command, now_opt)
+  }
+  fn update_flow(
+    &mut self,
+    index: usize,
+    channel_indices: Vec<Option<usize>>,
+    new_format: Option<(usize, usize)>,
+    now_opt: Option<LongClock>,
+  ) {
+    let Some(flow) = self.flows.get(index).and_then(|f| f.as_ref()) else {
+      warn!("ignoring flow update for missing flow index={index}");
+      return;
+    };
+    let was_empty = flow.channel_indices.is_empty();
+    let format_changed =
+      new_format.is_some_and(|(fpp, bps)| flow.fpp != fpp || flow.bytes_per_sample != bps);
+    let channels_changed = flow.channel_indices != channel_indices;
+    let was_expired = flow.expired.load(Ordering::Relaxed);
+    if channels_changed || format_changed || was_expired {
+      if let Some(source) = self.packet_source.as_mut() {
+        source.remove(index);
+      }
+    }
+    let flow = self.flows[index].as_mut().unwrap();
+    flow.channel_indices = channel_indices;
+    if let Some((fpp, bytes_per_sample)) = new_format {
+      flow.fpp = fpp;
+      flow.bytes_per_sample = bytes_per_sample;
+    }
+    flow.keep_alive(Instant::now());
+    if was_expired {
+      info!("resuscitating expired flow index={index}");
+      if let Some(now) = now_opt {
+        flow.bootstrap_next_ts(now);
+      }
+      flow.expired.store(false, Ordering::Release);
+    } else if format_changed || (was_empty && !flow.channel_indices.is_empty()) {
+      if let Some(now) = now_opt {
+        flow.bootstrap_next_ts(now);
+      }
+    }
+  }
+  fn handle_command_at(&mut self, command: Command, now_opt: Option<LongClock>) -> bool {
     match command {
       Command::Shutdown => {
         return false;
@@ -1059,7 +1561,7 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
           expires: if needs_keepalives { Some(Instant::now()) } else { None },
           expired,
         };
-        if let Some(now) = self.now() {
+        if let Some(now) = now_opt {
           flow.bootstrap_next_ts(now);
         }
         if needs_keepalives {
@@ -1073,28 +1575,10 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
         self.flows[index] = None; // TODO is freeing memory in realtime thread safe???
       }
       Command::SetChannels { index, channel_indices } => {
-        let was_empty = self.flows[index]
-          .as_ref()
-          .is_some_and(|f| f.channel_indices.is_empty());
-        if self.flows[index].as_ref().is_some_and(|f|
-            f.channel_indices != channel_indices || f.expired.load(Ordering::Relaxed)) {
-          if let Some(source) = self.packet_source.as_mut() { source.remove(index); }
-        }
-        let now_opt = self.now();
-        let flow = self.flows[index].as_mut().unwrap();
-        flow.channel_indices = channel_indices;
-        flow.keep_alive(Instant::now());
-        if flow.expired.load(Ordering::Relaxed) {
-          info!("resuscitating expired flow index={index}");
-          if let Some(now) = now_opt {
-            flow.bootstrap_next_ts(now);
-          }
-          flow.expired.store(false, Ordering::Release);
-        } else if was_empty && !flow.channel_indices.is_empty() {
-          if let Some(now) = now_opt {
-            flow.bootstrap_next_ts(now);
-          }
-        }
+        self.update_flow(index, channel_indices, None, now_opt);
+      }
+      Command::ReconfigureFlow { index, channel_indices, fpp, bytes_per_sample } => {
+        self.update_flow(index, channel_indices, Some((fpp, bytes_per_sample)), now_opt);
       }
       Command::NoOp => {}
     }
@@ -1350,17 +1834,23 @@ impl FlowsTransmitter {
         (flow_index, cookie)
       }
       Some(&flow_index) => {
-        warn!("got add flow request for already existing flow, setting channels instead");
-        // TODO FIXME what if fpp or bytes_per_sample change?
+        warn!(
+          "got add flow request for already existing flow {flow_index}, reconfiguring channels and format (fpp={fpp}, bytes_per_sample={bytes_per_sample})"
+        );
         self
           .commands_sender
-          .send(Command::SetChannels {
+          .send(Command::ReconfigureFlow {
             index: flow_index as usize,
             channel_indices: channel_indices.clone(),
+            fpp,
+            bytes_per_sample,
           })
           .await
-          .unwrap();
-        (flow_index, self.flows.get(&flow_index).unwrap().cookie)
+          .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        let flow = self.flows.get_mut(&flow_index).unwrap();
+        flow.fpp = fpp;
+        flow.bytes_per_sample = bytes_per_sample;
+        (flow_index, flow.cookie)
       }
     };
 
