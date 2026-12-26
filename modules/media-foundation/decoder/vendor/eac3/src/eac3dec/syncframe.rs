@@ -857,6 +857,14 @@ impl BlockSyntaxState {
         }
         self.first_cpl_leak = true;
     }
+
+    fn reset_for_new_frame(&mut self) {
+        self.first_cpl_coords.fill(true);
+        self.first_cpl_leak = true;
+        self.first_spx_coords.fill(true);
+        self.cpl_band_struct = DEF_CPL_BNDSTRC;
+        self.spx_band_struct = DEF_SPX_BNDSTRC;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1359,13 +1367,7 @@ pub(crate) fn inspect_access_unit_with_metadata_state(
             // coupling-strategy-update-mid-frame patterns. Symptom: a frame
             // that decodes cleanly with a fresh decoder errors on
             // invalid-header:chbwcod when run through the live PipeWire chain.
-            for first in &mut walk_state.first_cpl_coords {
-                *first = true;
-            }
-            walk_state.first_cpl_leak = true;
-            for first in &mut walk_state.first_spx_coords {
-                *first = true;
-            }
+            walk_state.reset_for_new_frame();
             match collect_skip_fields_without_block_start(
                 frame,
                 frame_type,
@@ -2613,6 +2615,12 @@ fn read_spx(
     fullband_channels: usize,
     state: &mut BlockSyntaxState,
 ) -> Result<(), ParseError> {
+    // ATSC A/52 Annex E E.2.3.1.24 / FFmpeg decode_band_structure: reset to
+    // the default table unconditionally on block 0 so a disabled block 0 does
+    // not leave a previous frame's custom table active for later blocks.
+    if block == 0 {
+        state.spx_band_struct = DEF_SPX_BNDSTRC;
+    }
     let spx_strategy_updates = if block == 0 {
         true
     } else {
@@ -2658,12 +2666,9 @@ fn read_spx(
                 return Err(ParseError::InvalidHeader("spx-copy-start"));
             }
 
-            // Banding structure (FFmpeg decode_band_structure): reset to the
-            // default table on block 0, optionally overridden from the
-            // bitstream, and persistent across the remaining blocks.
-            if block == 0 {
-                state.spx_band_struct = DEF_SPX_BNDSTRC;
-            }
+            // Banding structure (FFmpeg decode_band_structure): optionally
+            // overridden from the bitstream and persistent across the remaining
+            // blocks of the frame.
             if reader.read_bit().ok_or(ParseError::ShortPacket)? {
                 for subbnd in (begin_subbnd + 1)..end_subbnd {
                     let merged = reader.read_bit().ok_or(ParseError::ShortPacket)?;
@@ -2764,6 +2769,13 @@ fn read_coupling_strategy(
     audio_frame: &AudioFrameInfo,
     state: &mut BlockSyntaxState,
 ) -> Result<(), ParseError> {
+    // ATSC A/52 Annex E E.2.3.1.48: omitting cplbndstrc on block 0 selects the
+    // default coupling band structure table; reset unconditionally on block 0
+    // so a disabled block 0 or channel-mode change cannot leak a prior frame's
+    // custom table into later blocks.
+    if block == 0 {
+        state.cpl_band_struct = DEF_CPL_BNDSTRC;
+    }
     if channel_mode <= 1 {
         state.clear_coupling();
         return Ok(());
@@ -3667,13 +3679,7 @@ fn decode_core_pcm_frame_with_state_into(
     // a per-frame bit drift that re-introduces parser desync in stateful
     // streaming decode (the live PipeWire chain) even when fresh per-frame
     // decoding in tests passes.
-    for first in &mut block_syntax.first_cpl_coords {
-        *first = true;
-    }
-    block_syntax.first_cpl_leak = true;
-    for first in &mut block_syntax.first_spx_coords {
-        *first = true;
-    }
+    block_syntax.reset_for_new_frame();
 
     let audio_frame = match audio_frame {
         Some(audio_frame) => {
@@ -7137,5 +7143,376 @@ mod tests {
             rms_m15 / rms_m0,
             31.0 / 16.0
         );
+    }
+
+    /// Build a valid 1-block, 2/0 stereo Independent E-AC-3 syncframe with
+    /// coupling active over subbands `[0, 9)` (`cplbegf = 0, cplendf = 6`,
+    /// bins `37..145`). When `custom_band_struct` is `Some(bits)` (8 bits for
+    /// subbands `1..9`), `cplbndstrce = 1` is written; otherwise
+    /// `cplbndstrce = 0` selects `DEF_CPL_BNDSTRC` (`ncplbnd = 8`).
+    fn build_stereo_coupled_eac3_frame(custom_band_struct: Option<&[bool; 8]>) -> Vec<u8> {
+        const FRAME_SIZE: usize = 384;
+        const CPL_BEGF: usize = 0;
+        const CPL_ENDF: usize = 6;
+        const NCPLSUBND: usize = 3 + CPL_ENDF - CPL_BEGF; // 9
+
+        let ncplbnd = match custom_band_struct {
+            Some(custom) => NCPLSUBND - custom.iter().filter(|&&merged| merged).count(),
+            None => {
+                NCPLSUBND
+                    - (1..NCPLSUBND)
+                        .filter(|&band| super::DEF_CPL_BNDSTRC[CPL_BEGF + band])
+                        .count()
+            }
+        };
+
+        let mut bits = Vec::new();
+        let frmsiz = ((FRAME_SIZE / 2) - 1) as u32;
+
+        // Syncframe header
+        push_bits(&mut bits, 0x0B77, 16); // syncword
+        push_bits(&mut bits, 0, 2); // strmtyp = Independent
+        push_bits(&mut bits, 0, 3); // substreamid = 0
+        push_bits(&mut bits, frmsiz, 11);
+        push_bits(&mut bits, 0, 2); // fscod = 48 kHz
+        push_bits(&mut bits, 0, 2); // numblkscod = 0 (1 block)
+        push_bits(&mut bits, 2, 3); // acmod = 2 (2/0 stereo)
+        push_bits(&mut bits, 0, 1); // lfeon = false
+        push_bits(&mut bits, 16, 5); // bsid = 16 (E-AC-3)
+        push_bits(&mut bits, 31, 5); // dialnorm = -31 dB
+        push_bits(&mut bits, 0, 1); // compre = false
+        push_bits(&mut bits, 0, 1); // mixmdate = false
+        push_bits(&mut bits, 0, 1); // infomdate = false
+        push_bits(&mut bits, 0, 1); // convsync
+        push_bits(&mut bits, 0, 1); // addbsie = false
+
+        // Audio frame header (num_blocks == 1 -> embedded exponent strategies)
+        push_bits(&mut bits, 2, 2); // snroffststr = 2 (block-level per-channel SNR offset)
+        push_bits(&mut bits, 0, 1); // transproce = false
+        push_bits(&mut bits, 0, 1); // blkswe = false
+        push_bits(&mut bits, 1, 1); // dithflage = true (explicitly disable dither)
+        push_bits(&mut bits, 0, 1); // bamode = false
+        push_bits(&mut bits, 0, 1); // frmfgaincode = false
+        push_bits(&mut bits, 0, 1); // dbaflde = false
+        push_bits(&mut bits, 0, 1); // skipflde = false
+        push_bits(&mut bits, 0, 1); // spxattene = false
+        push_bits(&mut bits, 1, 1); // cplinu[0] = true
+        // Embedded exponent strategies: cplexpstr, chexpstr[0], chexpstr[1] = D45 (3)
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 0, 1); // convexpstre = false
+
+        // Audio block 0
+        push_bits(&mut bits, 0, 1); // dithflag[0] = false
+        push_bits(&mut bits, 0, 1); // dithflag[1] = false
+        push_bits(&mut bits, 0, 1); // dynrnge = false
+        push_bits(&mut bits, 0, 1); // spxinu = false (block 0 implies spxstre)
+
+        // Coupling strategy (block 0, acmod == 2)
+        push_bits(&mut bits, 0, 1); // ecplinu = false
+        push_bits(&mut bits, 0, 1); // phsflginu = false
+        push_bits(&mut bits, CPL_BEGF as u32, 4);
+        push_bits(&mut bits, CPL_ENDF as u32, 4);
+        if let Some(custom) = custom_band_struct {
+            push_bits(&mut bits, 1, 1); // cplbndstrce = 1
+            for &merged in custom {
+                push_bits(&mut bits, u32::from(merged), 1);
+            }
+        } else {
+            push_bits(&mut bits, 0, 1); // cplbndstrce = 0 (default table)
+        }
+
+        // Coupling coordinates (block 0 forces cplcoe = [true, true])
+        let ch0_coords: Vec<(u32, u32)> =
+            (0..ncplbnd).map(|b| (2, (4 + b as u32) & 0x0F)).collect();
+        let ch1_coords: Vec<(u32, u32)> =
+            (0..ncplbnd).map(|b| (2, (8 + b as u32) & 0x0F)).collect();
+        push_coupling_coords_bits(&mut bits, 0, &ch0_coords);
+        push_coupling_coords_bits(&mut bits, 0, &ch1_coords);
+
+        // Rematrixing flags (block 0, acmod == 2, cpl_start_freq == 37 -> 2 bands)
+        push_bits(&mut bits, 0, 1);
+        push_bits(&mut bits, 0, 1);
+
+        // Exponents (both channels in coupling -> no chbwcod)
+        let cpl_groups = super::grouped_exponent_count(NCPLSUBND * 12, ExpStrategy::D45)
+            .expect("D45 coupling exponent groups");
+        push_bits(&mut bits, 0, 4); // cplabsexp = 0
+        for _ in 0..cpl_groups {
+            push_bits(&mut bits, 62, 7); // deltas (0, 0, 0)
+        }
+        let ch_groups = super::grouped_exponent_count(37, ExpStrategy::D45)
+            .expect("D45 channel exponent groups");
+        for _ in 0..2 {
+            push_bits(&mut bits, 0, 4); // absexp = 0
+            for _ in 0..ch_groups {
+                push_bits(&mut bits, 62, 7); // deltas (0, 0, 0)
+            }
+            push_bits(&mut bits, 0, 2); // gainrng
+        }
+
+        // Block-level SNR offsets (snroffststr == 2)
+        push_bits(&mut bits, 1, 1); // snroffste = true
+        push_bits(&mut bits, 15, 6); // csnroffst = 15
+        push_bits(&mut bits, 15, 4); // cplfsnroffst = 15
+        push_bits(&mut bits, 15, 4); // fsnroffst[0] = 15
+        push_bits(&mut bits, 15, 4); // fsnroffst[1] = 15
+
+        // Independent frame convsnroffste = false
+        push_bits(&mut bits, 0, 1);
+
+        // Coupling leak info (first_cpl_leak == true -> no presence bit)
+        push_bits(&mut bits, 0, 3); // cplfleak
+        push_bits(&mut bits, 0, 3); // cplsleak
+
+        // Deterministic non-zero mantissa payload
+        let mut bytes = bits_to_bytes(&bits, FRAME_SIZE);
+        let mantissa_byte_start = bits.len().div_ceil(8);
+        for (idx, byte) in bytes[mantissa_byte_start..FRAME_SIZE.saturating_sub(2)]
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = ((idx.wrapping_mul(53).wrapping_add(0x5A)) & 0xFF) as u8;
+        }
+        bytes
+    }
+
+    #[test]
+    fn persistent_pcm_decoder_resets_coupling_band_struct_across_frames() {
+        // Frame 0 uses a custom coupling band structure merging all subbands
+        // (ncplbnd = 1), while Frame 1 omits cplbndstrc (cplbndstrce = 0) and
+        // expects DEF_CPL_BNDSTRC (ncplbnd = 8).
+        let custom_frame = build_stereo_coupled_eac3_frame(Some(&[true; 8]));
+        let default_frame = build_stereo_coupled_eac3_frame(None);
+
+        let mut persistent = crate::PcmDecoder::new();
+        persistent
+            .push_access_unit(&custom_frame)
+            .expect("custom cplbndstrce=1 frame should decode");
+        let persistent_first = persistent
+            .push_access_unit(&default_frame)
+            .expect("default cplbndstrce=0 frame should decode after custom frame");
+        let persistent_second = persistent
+            .push_access_unit(&default_frame)
+            .expect("second default frame should decode in persistent decoder");
+
+        let mut fresh = crate::PcmDecoder::new();
+        let fresh_first = fresh
+            .push_access_unit(&default_frame)
+            .expect("default frame should decode in fresh decoder");
+        let fresh_second = fresh
+            .push_access_unit(&default_frame)
+            .expect("second default frame should decode in fresh decoder");
+
+        let rms = |samples: &[f32]| -> f64 {
+            let sum_sq: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            (sum_sq / samples.len().max(1) as f64).sqrt()
+        };
+        for ch in 0..2 {
+            assert!(
+                rms(&persistent_first.pcm.fullband_channels[ch]) > 1e-3,
+                "channel {ch} must carry active decoded audio after custom->default transition"
+            );
+            assert!(
+                rms(&fresh_first.pcm.fullband_channels[ch]) > 1e-3,
+                "fresh reference channel {ch} must carry active decoded audio"
+            );
+        }
+
+        // After the first default frame aligns IMDCT overlap-add state, the
+        // persistent decoder must match the fresh decoder bit-for-bit.
+        assert_eq!(
+            persistent_second.pcm.fullband_channels, fresh_second.pcm.fullband_channels,
+            "persistent decoder default-band frame must match fresh control decoder bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn read_coupling_strategy_resets_band_struct_on_block_zero_even_when_disabled() {
+        let mut frame0 = single_block_audio_frame(2, true);
+        frame0.coupling_strategy_updates = vec![true];
+        frame0.coupling_in_use = vec![true];
+
+        let mut state = BlockSyntaxState::new(2, false, 0);
+
+        // Frame 0, block 0: custom band structure merges all 8 subbands (ncplbnd = 1).
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // ecplinu = 0
+        push_bits(&mut bits, 0, 1); // phsflginu = 0
+        push_bits(&mut bits, 0, 4); // cplbegf = 0
+        push_bits(&mut bits, 6, 4); // cplendf = 6 -> ncplsubnd = 9
+        push_bits(&mut bits, 1, 1); // cplbndstrce = 1
+        for _ in 0..8 {
+            push_bits(&mut bits, 1, 1); // merge every subband -> ncplbnd = 1
+        }
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_coupling_strategy(&mut reader, 0, 2, 2, &frame0, &mut state)
+            .expect("frame 0 block 0 strategy should parse");
+        assert_eq!(state.ncplbnd, 1);
+        assert_ne!(state.cpl_band_struct, super::DEF_CPL_BNDSTRC);
+
+        // Frame 1: block 0 disables coupling, block 1 enables coupling with cplbndstrce = 0,
+        // block 2 sends a narrow custom range, block 3 expands range with cplbndstrce = 0.
+        let mut frame1 = single_block_audio_frame(2, true);
+        frame1.coupling_strategy_updates = vec![true, true, true, true];
+        frame1.coupling_in_use = vec![false, true, true, true];
+
+        // Block 0 (cplinu = 0): must still reset cpl_band_struct to DEF_CPL_BNDSTRC.
+        let mut reader = super::BitReader::new(&[]);
+        super::read_coupling_strategy(&mut reader, 0, 2, 2, &frame1, &mut state)
+            .expect("frame 1 block 0 disabled strategy should succeed");
+        assert_eq!(state.cpl_band_struct, super::DEF_CPL_BNDSTRC);
+
+        // Block 1 (cplinu = 1, cplbndstrce = 0): must use DEF_CPL_BNDSTRC (ncplbnd = 8).
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // ecplinu = 0
+        push_bits(&mut bits, 0, 1); // phsflginu = 0
+        push_bits(&mut bits, 0, 4); // cplbegf = 0
+        push_bits(&mut bits, 6, 4); // cplendf = 6 -> ncplsubnd = 9
+        push_bits(&mut bits, 0, 1); // cplbndstrce = 0
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_coupling_strategy(&mut reader, 1, 2, 2, &frame1, &mut state)
+            .expect("frame 1 block 1 strategy should parse");
+        assert_eq!(state.cpl_band_struct, super::DEF_CPL_BNDSTRC);
+        assert_eq!(state.ncplbnd, 8);
+
+        // Block 2: narrow custom band structure on subbands [0, 3) (indices 1, 2 -> true).
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // ecplinu = 0
+        push_bits(&mut bits, 0, 1); // phsflginu = 0
+        push_bits(&mut bits, 0, 4); // cplbegf = 0
+        push_bits(&mut bits, 0, 4); // cplendf = 0 -> ncplsubnd = 3
+        push_bits(&mut bits, 1, 1); // cplbndstrce = 1
+        push_bits(&mut bits, 1, 1); // index 1 merged
+        push_bits(&mut bits, 1, 1); // index 2 merged -> ncplbnd = 1
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_coupling_strategy(&mut reader, 2, 2, 2, &frame1, &mut state)
+            .expect("frame 1 block 2 custom strategy should parse");
+        assert_eq!(state.ncplbnd, 1);
+
+        // Block 3: expands range to [0, 9) with cplbndstrce = 0. Indices 1..3 reuse
+        // block 2's custom entries (true, true) while indices 3..9 hold DEF_CPL_BNDSTRC
+        // (only index 8 is true) -> ncplbnd = 9 - 3 = 6.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // ecplinu = 0
+        push_bits(&mut bits, 0, 1); // phsflginu = 0
+        push_bits(&mut bits, 0, 4); // cplbegf = 0
+        push_bits(&mut bits, 6, 4); // cplendf = 6 -> ncplsubnd = 9
+        push_bits(&mut bits, 0, 1); // cplbndstrce = 0
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_coupling_strategy(&mut reader, 3, 2, 2, &frame1, &mut state)
+            .expect("frame 1 block 3 expanded strategy should parse");
+        assert_eq!(state.ncplbnd, 6);
+
+        // Verify reset_for_new_frame restores both tables and coordinate/leak flags.
+        state.first_cpl_coords.fill(false);
+        state.first_cpl_leak = false;
+        state.first_spx_coords.fill(false);
+        state.spx_band_struct = [true; super::SPX_MAX_SUBBANDS];
+        state.reset_for_new_frame();
+        assert!(state.first_cpl_coords.iter().all(|&f| f));
+        assert!(state.first_cpl_leak);
+        assert!(state.first_spx_coords.iter().all(|&f| f));
+        assert_eq!(state.cpl_band_struct, super::DEF_CPL_BNDSTRC);
+        assert_eq!(state.spx_band_struct, super::DEF_SPX_BNDSTRC);
+    }
+
+    #[test]
+    fn read_spx_resets_band_struct_on_block_zero_even_when_disabled() {
+        let mut state = BlockSyntaxState::new(1, false, 0);
+
+        // Helper to push an SPX block for mono (channel_mode = 1) with
+        // begin_subbnd = 6 (spxbegf = 4), end_subbnd = 15 (spxendf = 6).
+        // When `custom_merges` is Some, writes spxbndstrce = 1 + 8 merge bits;
+        // otherwise writes spxbndstrce = 0. Also writes `spxcoe = 1` when
+        // `send_coords_flag` is true.
+        let push_spx_block = |bits: &mut Vec<bool>,
+                              block: usize,
+                              custom_merges: Option<[bool; 8]>,
+                              nspxbnds: usize,
+                              send_coords_flag: bool| {
+            if block > 0 {
+                push_bits(bits, 1, 1); // spxstre = 1
+            }
+            push_bits(bits, 1, 1); // spxinu = 1
+            push_bits(bits, 0, 2); // dst_start_code = 0 -> dst_start_freq = 25
+            push_bits(bits, 4, 3); // spxbegf = 4 -> begin_subbnd = 6
+            push_bits(bits, 6, 3); // spxendf = 6 -> end_subbnd = 15
+            if let Some(merges) = custom_merges {
+                push_bits(bits, 1, 1); // spxbndstrce = 1
+                for merged in merges {
+                    push_bits(bits, u32::from(merged), 1);
+                }
+            } else {
+                push_bits(bits, 0, 1); // spxbndstrce = 0
+            }
+            if send_coords_flag {
+                push_bits(bits, 1, 1); // spxcoe = 1
+            }
+            push_bits(bits, 16, 5); // spxblnd
+            push_bits(bits, 0, 2); // mstrspxco
+            for _ in 0..nspxbnds {
+                push_bits(bits, 4, 4); // spxcoexp
+                push_bits(bits, 0, 2); // spxcomant
+            }
+        };
+
+        // Frame 0, block 0: custom SPX band structure merges all 8 subbands -> nspxbnds = 1.
+        let mut bits = Vec::new();
+        push_spx_block(&mut bits, 0, Some([true; 8]), 1, false);
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_spx(&mut reader, 0, 1, 1, &mut state)
+            .expect("frame 0 block 0 custom SPX should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert_eq!(state.nspxbnds, 1);
+        assert_ne!(state.spx_band_struct, super::DEF_SPX_BNDSTRC);
+
+        // Frame 1, block 0: spxinu = 0 (disabled). Must still reset spx_band_struct.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 1); // spxinu = 0
+        let bytes = bits_to_bytes(&bits, 1);
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_spx(&mut reader, 0, 1, 1, &mut state)
+            .expect("frame 1 block 0 disabled SPX should parse");
+        assert!(!state.spx_in_use);
+        assert_eq!(state.spx_band_struct, super::DEF_SPX_BNDSTRC);
+
+        // Frame 1, block 1: spxstre = 1, spxinu = 1, spxbndstrce = 0.
+        // DEF_SPX_BNDSTRC[7..15] has true at indices 8, 10, 12, 14 -> 4 merges -> nspxbnds = 5.
+        let mut bits = Vec::new();
+        push_spx_block(&mut bits, 1, None, 5, false);
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_spx(&mut reader, 1, 1, 1, &mut state)
+            .expect("frame 1 block 1 default SPX should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert_eq!(state.spx_band_struct, super::DEF_SPX_BNDSTRC);
+        assert_eq!(state.nspxbnds, 5);
+
+        // Frame 1, block 2: custom spxbndstrce = 1 merges all subbands -> nspxbnds = 1.
+        let mut bits = Vec::new();
+        push_spx_block(&mut bits, 2, Some([true; 8]), 1, true);
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_spx(&mut reader, 2, 1, 1, &mut state)
+            .expect("frame 1 block 2 custom SPX should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert_eq!(state.nspxbnds, 1);
+
+        // Frame 1, block 3: spxbndstrce = 0 must preserve block 2's intra-frame custom table.
+        let mut bits = Vec::new();
+        push_spx_block(&mut bits, 3, None, 1, true);
+        let bytes = bits_to_bytes(&bits, bits.len().div_ceil(8));
+        let mut reader = super::BitReader::new(&bytes);
+        super::read_spx(&mut reader, 3, 1, 1, &mut state)
+            .expect("frame 1 block 3 intra-frame reuse SPX should parse");
+        assert_eq!(reader.position(), bits.len());
+        assert_eq!(state.nspxbnds, 1);
     }
 }
