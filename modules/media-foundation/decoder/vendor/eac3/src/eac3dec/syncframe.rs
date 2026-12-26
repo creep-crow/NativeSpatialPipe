@@ -2474,22 +2474,12 @@ fn read_legacy_ac3_exponent_strategies(
 }
 
 fn decode_coupling_coordinate(exponent: i32, mantissa: i32, master_coord: i32) -> f32 {
-    let shift = if exponent != 15 {
-        15 - exponent - master_coord
+    let (base, power) = if exponent < 15 {
+        (mantissa + 16, -2 - exponent - master_coord)
     } else {
-        15 - master_coord
+        (mantissa, -16 - master_coord)
     };
-    let base = if exponent != 15 {
-        mantissa + 16
-    } else {
-        mantissa
-    };
-    let scaled = if shift >= 0 {
-        base.checked_shl(shift as u32).unwrap_or(0)
-    } else {
-        base >> (-shift) as u32
-    };
-    scaled as f32 / 131_072.0
+    (base as f32) * 2.0_f32.powi(power)
 }
 
 fn coupling_start_mantissa(state: &BlockSyntaxState) -> usize {
@@ -6925,5 +6915,227 @@ mod tests {
         );
         assert_eq!(right_coeffs[37], right_mag_0);
         assert_eq!(right_coeffs[49], right_mag_1);
+    }
+
+    #[test]
+    fn decode_coupling_coordinate_matches_a52_normal_subnormal_and_negative_shift() {
+        // Subnormal continuity across all master_coord values:
+        // (15, 15, m) = 15 * 2^(-16 - m) sits 1 LSB below (14, 0, m) = 16 * 2^(-16 - m).
+        for master_coord in [0, 3, 6, 9] {
+            let subnormal_max = super::decode_coupling_coordinate(15, 15, master_coord);
+            let normal_min = super::decode_coupling_coordinate(14, 0, master_coord);
+            assert_eq!(subnormal_max, 15.0 * 2.0_f32.powi(-16 - master_coord));
+            assert_eq!(normal_min, 16.0 * 2.0_f32.powi(-16 - master_coord));
+            assert!(subnormal_max < normal_min);
+            assert_eq!(subnormal_max / normal_min, 15.0 / 16.0);
+
+            // Exact positive zero for subnormal mantissa == 0.
+            let zero = super::decode_coupling_coordinate(15, 0, master_coord);
+            assert_eq!(zero.to_bits(), 0.0_f32.to_bits());
+        }
+
+        // Negative-shift preservation: previously base >> 8 collapsed (14, 0, 9) to 0.0.
+        assert_eq!(
+            super::decode_coupling_coordinate(14, 0, 9),
+            2.0_f32.powi(-21)
+        );
+        // Smallest positive subnormal coordinate: (15, 1, 9) = 2^-25.
+        assert_eq!(
+            super::decode_coupling_coordinate(15, 1, 9),
+            2.0_f32.powi(-25)
+        );
+
+        // Full 4-bit mantissa resolution under negative shift: (10, 0..=15, 9).
+        let mut prev = 0.0_f32;
+        for mantissa in 0..16 {
+            let coord = super::decode_coupling_coordinate(10, mantissa, 9);
+            let expected = (mantissa + 16) as f32 * 2.0_f32.powi(-21);
+            assert_eq!(coord, expected);
+            assert!(coord > prev);
+            prev = coord;
+        }
+
+        // Exact bit-for-bit compatibility with the prior integer-shift formula for all
+        // normal coordinates with shift >= 0.
+        for master_coord in [0, 3, 6, 9] {
+            for exponent in 0..15 {
+                let shift = 15 - exponent - master_coord;
+                if shift < 0 {
+                    continue;
+                }
+                for mantissa in 0..16 {
+                    let expected = ((mantissa + 16) << shift) as f32 / 131_072.0;
+                    let actual =
+                        super::decode_coupling_coordinate(exponent, mantissa, master_coord);
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    fn build_coupled_stereo_eac3_frame(
+        master_coord_code: u32,
+        exponent: u32,
+        mantissa: u32,
+    ) -> Vec<u8> {
+        const FRAME_SIZE: usize = 256;
+        let mut bits = Vec::new();
+        let frmsiz = ((FRAME_SIZE / 2) - 1) as u32;
+
+        // Syncframe header: 1-block 48 kHz 2/0 stereo independent E-AC-3 frame.
+        push_bits(&mut bits, 0x0B77, 16); // syncword
+        push_bits(&mut bits, 0, 2); // strmtyp = Independent
+        push_bits(&mut bits, 0, 3); // substreamid = 0
+        push_bits(&mut bits, frmsiz, 11);
+        push_bits(&mut bits, 0, 2); // fscod = 48 kHz
+        push_bits(&mut bits, 0, 2); // numblkscod = 0 (1 block)
+        push_bits(&mut bits, 2, 3); // acmod = 2 (2/0 stereo)
+        push_bits(&mut bits, 0, 1); // lfeon = false
+        push_bits(&mut bits, 16, 5); // bsid = 16 (E-AC-3)
+        push_bits(&mut bits, 31, 5); // dialnorm = -31 dB
+        push_bits(&mut bits, 0, 1); // compre = false
+        push_bits(&mut bits, 0, 1); // mixmdate = false
+        push_bits(&mut bits, 0, 1); // infomdate = false
+        push_bits(&mut bits, 0, 1); // convsync = false
+        push_bits(&mut bits, 0, 1); // addbsie = false
+
+        // Audio frame header.
+        push_bits(&mut bits, 2, 2); // snroffststr = 2 (block-level per-channel SNR offset)
+        push_bits(&mut bits, 0, 1); // transproce = false
+        push_bits(&mut bits, 0, 1); // blkswe = false
+        push_bits(&mut bits, 1, 1); // dithflage = true
+        push_bits(&mut bits, 0, 1); // bamode = false
+        push_bits(&mut bits, 0, 1); // frmfgaincode = false
+        push_bits(&mut bits, 0, 1); // dbaflde = false
+        push_bits(&mut bits, 0, 1); // skipflde = false
+        push_bits(&mut bits, 0, 1); // spxattene = false
+        push_bits(&mut bits, 1, 1); // cplinu[0] = true
+        // Embedded exponent strategies for block 0: cpl=D45, ch0=D45, ch1=D45.
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 0, 1); // convexpstre = false
+
+        // Audio block 0.
+        push_bits(&mut bits, 0, 1); // dithflag[0] = false
+        push_bits(&mut bits, 0, 1); // dithflag[1] = false
+        push_bits(&mut bits, 0, 1); // dynrnge = false
+        push_bits(&mut bits, 0, 1); // spxinu = false
+        // Coupling strategy (cplstre=true implied on block 0 when cplinu=true).
+        push_bits(&mut bits, 0, 1); // ecplinu = false
+        push_bits(&mut bits, 0, 1); // phsflginu = false
+        push_bits(&mut bits, 0, 4); // cplbegf = 0 (start bin 37)
+        push_bits(&mut bits, 0, 4); // cplendf = 0 (end bin 73, 3 subbands)
+        push_bits(&mut bits, 1, 1); // cplbndstrce = true
+        push_bits(&mut bits, 1, 1); // band 1 merged
+        push_bits(&mut bits, 1, 1); // band 2 merged -> ncplbnd = 1
+        // Coupling coordinates for ch0 and ch1 (first block forces cplcoe=[true, true]).
+        for _ in 0..2 {
+            push_bits(&mut bits, master_coord_code, 2);
+            push_bits(&mut bits, exponent, 4);
+            push_bits(&mut bits, mantissa, 4);
+        }
+        // Rematrixing (stereo, block 0, coupling active -> 2 rematrix bands since cplbegf=0).
+        push_bits(&mut bits, 0, 1);
+        push_bits(&mut bits, 0, 1);
+
+        // Exponents: coupling channel active (absexp=0, deltas=0), ch0/ch1 silent below cplbegf.
+        let cpl_groups = super::grouped_exponent_count(73 - 37, ExpStrategy::D45)
+            .expect("D45 coupling exponent groups");
+        push_bits(&mut bits, 0, 4); // cplabsexp = 0
+        for _ in 0..cpl_groups {
+            push_bits(&mut bits, 62, 7); // deltas (0, 0, 0)
+        }
+        let ch_groups =
+            super::grouped_exponent_count(37, ExpStrategy::D45).expect("D45 channel groups");
+        for _ in 0..2 {
+            push_bits(&mut bits, 15, 4); // absexp = 15
+            for _ in 0..ch_groups {
+                push_bits(&mut bits, 124, 7); // saturate at 24
+            }
+            push_bits(&mut bits, 0, 2); // gainrng
+        }
+
+        // Block-level SNR offsets (snroffststr == 2): active coupling channel, silent ch0/ch1.
+        push_bits(&mut bits, 1, 1); // snroffste = true
+        push_bits(&mut bits, 15, 6); // csnroffst = 15
+        push_bits(&mut bits, 15, 4); // cplfsnroffst = 15 (active)
+        push_bits(&mut bits, 0, 4); // fsnroffst[0] = 0 (zero BAP)
+        push_bits(&mut bits, 0, 4); // fsnroffst[1] = 0 (zero BAP)
+        // Coupling leak info (first block).
+        push_bits(&mut bits, 0, 3); // fgain / cplfleak
+        push_bits(&mut bits, 0, 3); // cplsleak
+        // Independent frame convsnroffste = false.
+        push_bits(&mut bits, 0, 1);
+
+        let mut bytes = bits_to_bytes(&bits, FRAME_SIZE);
+        let mantissa_byte_start = bits.len().div_ceil(8);
+        for (idx, byte) in bytes[mantissa_byte_start..FRAME_SIZE.saturating_sub(2)]
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = if idx % 2 == 0 { 0x5A } else { 0x3C };
+        }
+        bytes
+    }
+
+    #[test]
+    fn pcm_decoder_coupling_coordinate_preserves_subnormal_and_high_attenuation_gain() {
+        let decode_rms = |master_coord_code: u32, exponent: u32, mantissa: u32| -> f64 {
+            let frame = build_coupled_stereo_eac3_frame(master_coord_code, exponent, mantissa);
+            let mut decoder = crate::PcmDecoder::new();
+            let mut energy = 0.0f64;
+            let mut count = 0usize;
+            for i in 0..4 {
+                let res = decoder
+                    .push_access_unit(&frame)
+                    .expect("synthetic coupled E-AC-3 frame should decode");
+                if i >= 1 {
+                    for &sample in &res.pcm.fullband_channels[0] {
+                        energy += f64::from(sample) * f64::from(sample);
+                        count += 1;
+                    }
+                }
+            }
+            (energy / count as f64).sqrt()
+        };
+
+        // Subnormal continuity: (15, 15, 0) must be 15/16 of (14, 0, 0), not +84 dB overloaded.
+        let rms_normal_min = decode_rms(0, 14, 0);
+        let rms_subnormal_max = decode_rms(0, 15, 15);
+        assert!(rms_normal_min > 0.0);
+        assert!(
+            ((rms_subnormal_max / rms_normal_min) - (15.0 / 16.0)).abs() < 1e-5,
+            "subnormal/normal RMS ratio mismatch: got {}, expected {}",
+            rms_subnormal_max / rms_normal_min,
+            15.0 / 16.0
+        );
+
+        // Exact zero for (15, 0, 0).
+        let rms_subnormal_zero = decode_rms(0, 15, 0);
+        assert_eq!(rms_subnormal_zero, 0.0);
+
+        // High-attenuation negative shift: (14, 0, master_code=3 -> master_coord=9) must remain
+        // non-zero and exactly 2^-9 below (14, 0, master_code=0).
+        let rms_high_atten = decode_rms(3, 14, 0);
+        assert!(rms_high_atten > 0.0);
+        assert!(
+            ((rms_high_atten / rms_normal_min) - 2.0_f64.powi(-9)).abs() < 1e-7,
+            "high-attenuation RMS ratio mismatch: got {}, expected {}",
+            rms_high_atten / rms_normal_min,
+            2.0_f64.powi(-9)
+        );
+
+        // Mantissa resolution under negative shift: (10, 15, master_code=3) vs (10, 0, master_code=3)
+        // must preserve the exact 31/16 ratio instead of collapsing to 1.0.
+        let rms_m0 = decode_rms(3, 10, 0);
+        let rms_m15 = decode_rms(3, 10, 15);
+        assert!(rms_m0 > 0.0);
+        assert!(
+            ((rms_m15 / rms_m0) - (31.0 / 16.0)).abs() < 1e-5,
+            "negative-shift mantissa RMS ratio mismatch: got {}, expected {}",
+            rms_m15 / rms_m0,
+            31.0 / 16.0
+        );
     }
 }
