@@ -783,3 +783,148 @@ test "multichannel FIR convolution validates paths and gain while staying isolat
     try wasapi_cfg.validate();
     try std.testing.expect(!wasapi_cfg.processingConfig().conv_enabled);
 }
+
+const live_dp = @import("desktop_playback.zig");
+
+const FakeLivePipeline = struct {
+    dsp_updates: usize = 0,
+    conv_validations: usize = 0,
+    conv_updates: usize = 0,
+    last_master: f64 = 1.0,
+    conv_enabled: bool = true,
+    last_global_file: ?[]const u8 = "C:/room/initial.wav",
+    missing_file: ?[]const u8 = null,
+
+    pub fn validateOutputConvolution(
+        self: *FakeLivePipeline,
+        conv: live_dp.ConvolutionConfig,
+        labels: []const []const u8,
+    ) !u32 {
+        _ = labels;
+        self.conv_validations += 1;
+        if (conv.enabled) {
+            if (conv.globalFile) |path| {
+                if (self.missing_file) |missing| {
+                    if (std.mem.eql(u8, path, missing)) {
+                        return error.ConvolutionFileReadFailed;
+                    }
+                }
+            }
+        }
+        return if (conv.enabled and conv.hasAnyFile()) 1024 else 0;
+    }
+
+    pub fn setOutputConvolution(
+        self: *FakeLivePipeline,
+        conv: live_dp.ConvolutionConfig,
+        labels: []const []const u8,
+    ) !u32 {
+        _ = labels;
+        if (conv.enabled) {
+            if (conv.globalFile) |path| {
+                if (self.missing_file) |missing| {
+                    if (std.mem.eql(u8, path, missing)) {
+                        return error.ConvolutionFileReadFailed;
+                    }
+                }
+            }
+        }
+        self.conv_updates += 1;
+        self.conv_enabled = conv.enabled;
+        self.last_global_file = conv.globalFile;
+        return if (conv.enabled and conv.hasAnyFile()) 1024 else 0;
+    }
+
+    pub fn updateOutputDsp(self: *FakeLivePipeline, cfg: @import("output_processing.zig").Config) !void {
+        self.dsp_updates += 1;
+        self.last_master = cfg.master;
+    }
+};
+
+test "live DSP reload rejects missing WAV before publishing master gain" {
+    const labels = [_][]const u8{ "L", "R" };
+    var p0 = FakeLivePipeline{ .missing_file = "C:/room/missing.wav" };
+    var p1 = FakeLivePipeline{ .missing_file = "C:/room/missing.wav" };
+    const pipelines = [_]?*FakeLivePipeline{ &p0, &p1 };
+
+    const req_json =
+        \\{
+        \\  "revision": 2,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 0.5,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1.0, 1.0],
+        \\    "delayFrames": [0, 0],
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": 0.0,
+        \\      "globalFile": "C:/room/missing.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, req_json, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectError(
+        error.ConvolutionFileReadFailed,
+        live_dp.applyLiveDspReload(&pipelines, parsed.value, &labels, 2, true),
+    );
+    // Neither pipeline should have published the new master gain or mutated convolution.
+    try std.testing.expectEqual(@as(usize, 0), p0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 0), p1.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 0), p0.conv_updates);
+    try std.testing.expectEqual(@as(usize, 0), p1.conv_updates);
+    try std.testing.expectEqual(@as(f64, 1.0), p0.last_master);
+    try std.testing.expect(p0.conv_enabled);
+    try std.testing.expectEqualStrings("C:/room/initial.wav", p0.last_global_file.?);
+}
+
+test "live DSP reload applies explicit bypass for legacy preset missing convolution section" {
+    const labels = [_][]const u8{ "L", "R" };
+    var p0 = FakeLivePipeline{};
+    const pipelines = [_]?*FakeLivePipeline{&p0};
+
+    const legacy_req_json =
+        \\{
+        \\  "revision": 3,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 0.75,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1.0, 1.0],
+        \\    "delayFrames": [0, 0]
+        \\  }
+        \\}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, legacy_req_json, .{});
+    defer parsed.deinit();
+
+    try live_dp.applyLiveDspReload(&pipelines, parsed.value, &labels, 2, true);
+    try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
+    try std.testing.expectEqual(@as(usize, 1), p0.conv_updates);
+    try std.testing.expect(!p0.conv_enabled);
+    try std.testing.expect(p0.last_global_file == null);
+    try std.testing.expectEqual(@as(usize, 1), p0.dsp_updates);
+    try std.testing.expectEqual(@as(f64, 0.75), p0.last_master);
+
+    // When convolution is unsupported (WASAPI/LSAC), legacy preset updates DSP without calling convolution setter.
+    var wasapi_p = FakeLivePipeline{};
+    const wasapi_pipelines = [_]?*FakeLivePipeline{&wasapi_p};
+    try live_dp.applyLiveDspReload(&wasapi_pipelines, parsed.value, &labels, 2, false);
+    try std.testing.expectEqual(@as(usize, 0), wasapi_p.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), wasapi_p.conv_updates);
+    try std.testing.expectEqual(@as(usize, 1), wasapi_p.dsp_updates);
+    try std.testing.expectEqual(@as(f64, 0.75), wasapi_p.last_master);
+}

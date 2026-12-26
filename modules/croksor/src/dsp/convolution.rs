@@ -541,6 +541,45 @@ impl ChannelConvolver {
     }
 }
 
+/// Deterministic 128-bit content hasher computed on the control thread so the audio thread
+/// can detect unchanged impulse responses in O(1) without scanning FFT spectra.
+struct ImpulseHasher {
+    h1: u64,
+    h2: u64,
+}
+
+impl ImpulseHasher {
+    fn new() -> Self {
+        Self {
+            h1: 0xcbf2_9ce4_8422_2325,
+            h2: 0x1000_0000_01b3_55aa,
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.h1 ^= v;
+        self.h1 = self.h1.wrapping_mul(0x0100_0000_01b3);
+        self.h2 ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.h2 = self.h2.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+
+    fn finish(mut self) -> [u64; 2] {
+        self.h1 ^= self.h1 >> 33;
+        self.h1 = self.h1.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        self.h1 ^= self.h1 >> 33;
+        self.h2 ^= self.h2 >> 30;
+        self.h2 = self.h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        self.h2 ^= self.h2 >> 27;
+        [self.h1, self.h2]
+    }
+}
+
 /// Complete multichannel partitioned FFT convolver bank, constructed on the control thread.
 pub struct ConvolverBank {
     channels: Vec<ChannelConvolver>,
@@ -551,6 +590,7 @@ pub struct ConvolverBank {
     scratch: Vec<Complex32>,
     enabled: bool,
     max_taps: usize,
+    fingerprint: [u64; 2],
 }
 
 impl ConvolverBank {
@@ -586,6 +626,9 @@ impl ConvolverBank {
             .max(ifft.get_inplace_scratch_len());
         let mut scratch = vec![Complex32::default(); scratch_len];
 
+        let mut hasher = ImpulseHasher::new();
+        hasher.write_u64(impulses.len() as u64);
+
         let mut channels = Vec::with_capacity(impulses.len());
         let mut max_taps = 0usize;
         for maybe_ir in impulses {
@@ -597,12 +640,26 @@ impl ConvolverBank {
                         fft.as_ref(),
                         &mut scratch,
                     )?;
+                    hasher.write_u32(1);
+                    hasher.write_u64(ir.len() as u64);
+                    for &s in *ir {
+                        let scaled = (s as f64 * gain_linear) as f32;
+                        let bits = if scaled == 0.0 { 0 } else { scaled.to_bits() };
+                        hasher.write_u32(bits);
+                    }
                     max_taps = max_taps.max(ch.taps);
                     channels.push(ch);
                 }
-                None => channels.push(ChannelConvolver::bypass()),
+                None => {
+                    hasher.write_u32(0);
+                    channels.push(ChannelConvolver::bypass());
+                }
             }
         }
+
+        let effective_enabled = enabled && max_taps > 0;
+        hasher.write_u32(u32::from(effective_enabled));
+        let fingerprint = hasher.finish();
 
         Ok(Self {
             channels,
@@ -611,8 +668,9 @@ impl ConvolverBank {
             fft_buf: Box::new([Complex32::default(); FFT_SIZE]),
             accum: Box::new([Complex32::default(); HALF_BINS]),
             scratch,
-            enabled: enabled && max_taps > 0,
+            enabled: effective_enabled,
             max_taps,
+            fingerprint,
         })
     }
 
@@ -724,6 +782,11 @@ impl ConvolverBank {
     #[inline]
     pub fn max_taps(&self) -> usize {
         self.max_taps
+    }
+
+    #[inline]
+    pub fn fingerprint(&self) -> [u64; 2] {
+        self.fingerprint
     }
 
     #[inline]
