@@ -333,9 +333,19 @@ struct TransformBase {
     if (SUCCEEDED(hr)) {
       int result = decoder.push(decoder.context, data, size, pts);
       buffer->Unlock();
-      hr = result == -2 ? MF_E_NOTACCEPTING
-           : result     ? MF_E_INVALID_STREAM_DATA
-                        : S_OK;
+      if (result == -2) {
+        hr = MF_E_NOTACCEPTING;
+      } else if (result != 0) {
+        if (result == -4 && decoder.reset)
+          decoder.reset(decoder.context);
+        if (spatial)
+          spatial->flush();
+        discontinuity = true;
+        poses = {};
+        hr = MF_E_INVALID_STREAM_DATA;
+      } else {
+        hr = S_OK;
+      }
     }
     buffer->Release();
     if (SUCCEEDED(hr)) {

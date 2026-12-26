@@ -335,7 +335,7 @@ struct AsioRenderer::Impl {
             if(have)position=nextPosition;
             else if(clockSync&&config.advanceOnStarvation&&!silence&&trackStarvation)position+=callbackStep.load(std::memory_order_relaxed);
             if (!have) ++missing;
-            const bool ramp=armed&&!resetPending&&(have||held||gapRamp.InGap()||(clockSync&&trackStarvation));
+            const bool ramp=armed&&!resetPending&&(have||held||gapRamp.InGap()||trackStarvation);
             bool activeSample=have;
             if(ramp)activeSample=gapRamp.Process(callbackFrame,have);
             for (std::size_t c = 0; c < channels; ++c) {
