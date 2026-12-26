@@ -4718,4 +4718,234 @@ mod source_lease_tests {
 
         let _ = std::fs::remove_file(filter_path);
     }
+
+    #[test]
+    fn running_pipeline_live_convolution_preserves_unchanged_ir_and_crossfades_replaced_ir() {
+        fn write_mono_f32_wav(path: &std::path::Path, taps: &[f32]) {
+            let data_bytes = (taps.len() * 4) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+            wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+            wav.extend_from_slice(&48_000u32.to_le_bytes());
+            wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+            wav.extend_from_slice(&4u16.to_le_bytes());
+            wav.extend_from_slice(&32u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for &s in taps {
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+            std::fs::write(path, wav).unwrap();
+        }
+
+        struct Capture {
+            fl_samples: Mutex<Vec<f32>>,
+            blocks: AtomicUsize,
+        }
+
+        unsafe extern "C" fn capture_publish(
+            ctx: *mut c_void,
+            _first: u64,
+            pcm: *const f32,
+            frames: u32,
+            channels: u32,
+            _tail: u32,
+            token: *mut c_void,
+            release: crate::output_pool::Release,
+        ) -> i32 {
+            let cap = unsafe { &*(ctx as *const Capture) };
+            let ch = channels as usize;
+            let n = frames as usize;
+            let data = unsafe { slice::from_raw_parts(pcm, n * ch) };
+            {
+                let mut fl = cap.fl_samples.lock().unwrap();
+                for f in 0..n {
+                    fl.push(data[f * ch]);
+                }
+            }
+            cap.blocks.fetch_add(1, Ordering::Release);
+            if !token.is_null() {
+                unsafe { release(token) };
+            }
+            0
+        }
+
+        let pid = std::process::id();
+        let ir_neg1_path =
+            std::env::temp_dir().join(format!("nsp_croksor_live_conv_neg1_{pid}.wav"));
+        let ir_neg05_path =
+            std::env::temp_dir().join(format!("nsp_croksor_live_conv_neg05_{pid}.wav"));
+        write_mono_f32_wav(&ir_neg1_path, &[-1.0]);
+        write_mono_f32_wav(&ir_neg05_path, &[-0.5]);
+
+        let ir_neg1_c = std::ffi::CString::new(ir_neg1_path.to_str().unwrap()).unwrap();
+        let ir_neg05_c = std::ffi::CString::new(ir_neg05_path.to_str().unwrap()).unwrap();
+
+        let make_conv_cfg = |path: &std::ffi::CString| NativeConvolutionConfig {
+            size: std::mem::size_of::<NativeConvolutionConfig>() as u32,
+            version: CONVOLUTION_CONFIG_ABI_VERSION,
+            enabled: 1,
+            channel_file_count: 0,
+            gain_db: 0.0,
+            global_file: path.as_ptr(),
+            channel_files: std::ptr::null(),
+        };
+
+        let capture = Box::new(Capture {
+            fl_samples: Mutex::new(Vec::new()),
+            blocks: AtomicUsize::new(0),
+        });
+        let cap_ptr = (&*capture as *const Capture).cast_mut().cast::<c_void>();
+
+        let pipeline = unsafe {
+            nsp_pipeline_create_live(480, 16, 714, 0, 1.0, std::ptr::null(), c"".as_ptr(), 0)
+        };
+        assert!(!pipeline.is_null());
+
+        let dsp_cfg = crate::output_processing::Config {
+            channels: 12,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..crate::output_processing::Config::default()
+        };
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_set_native_pool_output(
+                    pipeline,
+                    &dsp_cfg,
+                    Some(capture_publish),
+                    cap_ptr,
+                )
+            },
+            0
+        );
+
+        let neg1_cfg = make_conv_cfg(&ir_neg1_c);
+        let neg05_cfg = make_conv_cfg(&ir_neg05_c);
+        let mut max_taps = 0u32;
+        assert_eq!(
+            unsafe { nsp_pipeline_set_output_convolution(pipeline, &neg1_cfg, &mut max_taps) },
+            0
+        );
+        assert_eq!(max_taps, 1);
+
+        let pkt = make_bed_packet(0.5);
+        let wait_for_blocks = |target: usize| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while capture.blocks.load(Ordering::Acquire) < target {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {target} published blocks (got {})",
+                    capture.blocks.load(Ordering::Acquire)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+
+        // Submit initial blocks so the writer thread takes ownership of `pool_sink`.
+        for seq in 0u64..2 {
+            assert_eq!(
+                unsafe { nsp_pipeline_submit(pipeline, seq, 1, pkt.as_ptr(), pkt.len()) },
+                0
+            );
+        }
+        wait_for_blocks(2);
+        {
+            let p_ref = unsafe { &*(pipeline as *const Pipeline) };
+            assert!(
+                p_ref.pool_sink.lock().unwrap().is_none(),
+                "writer thread should own pool_sink after first dequeue"
+            );
+        }
+        let phase1_len = {
+            let fl = capture.fl_samples.lock().unwrap();
+            assert_eq!(fl.len(), 2 * 480);
+            for (i, &s) in fl.iter().enumerate() {
+                assert!(
+                    (s - (-0.5)).abs() < 1e-5,
+                    "initial settled FL sample[{i}] expected -0.5, got {s}"
+                );
+            }
+            fl.len()
+        };
+
+        // 1) Resubmit unchanged IR on the running pipeline -> must reach live_conv and preserve -0.5.
+        max_taps = 0;
+        assert_eq!(
+            unsafe { nsp_pipeline_set_output_convolution(pipeline, &neg1_cfg, &mut max_taps) },
+            0
+        );
+        assert_eq!(max_taps, 1);
+        for seq in 2u64..4 {
+            assert_eq!(
+                unsafe { nsp_pipeline_submit(pipeline, seq, 1, pkt.as_ptr(), pkt.len()) },
+                0
+            );
+        }
+        wait_for_blocks(4);
+        let phase2_len = {
+            let fl = capture.fl_samples.lock().unwrap();
+            assert_eq!(fl.len(), 4 * 480);
+            for (i, &s) in fl[phase1_len..].iter().enumerate() {
+                assert!(
+                    s < 0.0 && (s - (-0.5)).abs() < 1e-5,
+                    "unchanged IR live reload perturbed running pipeline FL[{i}]: {s}"
+                );
+            }
+            fl.len()
+        };
+
+        // 2) Replace IR (-1.0 -> -0.5) on the running pipeline -> must reach live_conv and
+        //    crossfade smoothly from -0.5 to -0.25 without dipping to dry +0.5.
+        max_taps = 0;
+        assert_eq!(
+            unsafe { nsp_pipeline_set_output_convolution(pipeline, &neg05_cfg, &mut max_taps) },
+            0
+        );
+        assert_eq!(max_taps, 1);
+        for seq in 4u64..6 {
+            assert_eq!(
+                unsafe { nsp_pipeline_submit(pipeline, seq, 1, pkt.as_ptr(), pkt.len()) },
+                0
+            );
+        }
+        wait_for_blocks(6);
+        {
+            let fl = capture.fl_samples.lock().unwrap();
+            assert_eq!(fl.len(), 6 * 480);
+            let phase3 = &fl[phase2_len..];
+            let mut prev = fl[phase2_len - 1];
+            let mut max_step = 0.0_f32;
+            for (i, &s) in phase3.iter().enumerate() {
+                assert!(
+                    (-0.501..=-0.249).contains(&s),
+                    "replaced IR on running pipeline dipped outside [-0.5, -0.25] at frame {i}: {s}"
+                );
+                max_step = max_step.max((s - prev).abs());
+                prev = s;
+            }
+            assert!(
+                max_step < 0.005,
+                "unexpected click during running-pipeline IR replacement: max_step={max_step}"
+            );
+            for (i, &s) in phase3[300..].iter().enumerate() {
+                assert!(
+                    (s - (-0.25)).abs() < 1e-5,
+                    "running-pipeline IR replacement did not settle to -0.25 at frame {}: {s}",
+                    300 + i
+                );
+            }
+        }
+
+        let mut report = [0u8; 256];
+        let _ = unsafe { nsp_pipeline_finish(pipeline, report.as_mut_ptr(), report.len()) };
+        unsafe { nsp_pipeline_destroy(pipeline) };
+        let _ = std::fs::remove_file(ir_neg1_path);
+        let _ = std::fs::remove_file(ir_neg05_path);
+    }
 }
