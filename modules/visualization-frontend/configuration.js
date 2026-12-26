@@ -22,6 +22,7 @@ const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
 let eqScope='Global';
+let eqGraphScaleMode='auto';
 const openDisclosures=new Set();
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
 const errorGuidance={
@@ -1465,6 +1466,14 @@ function getEqBandsForScope(eq,scope,create=false){
 function scopeDisplayLabel(scope){
  return scope==='Global'?t('config.eq.scopeGlobal'):scope;
 }
+function eqBandUsesGain(type){
+ return type==='PK'||type==='LS'||type==='HS';
+}
+function formatSignedDb(db){
+ const val=Number.isFinite(Number(db))?Number(db):0;
+ const normalized=Math.abs(val)<0.05?0:val;
+ return `${normalized>0?'+':''}${normalized.toFixed(1)}`;
+}
 function renderParametricEq(channelLabels){
  if(eqScope!=='Global'&&!channelLabels.includes(eqScope))eqScope='Global';
  const eqBody=group(t('config.group.eq'),true);
@@ -1599,8 +1608,39 @@ function renderParametricEq(channelLabels){
  // Interactive logarithmic frequency-response graph
  const graphWrap=document.createElement('div');
  graphWrap.className='eq-graph-wrap';
+ const graphHeader=document.createElement('div');
+ graphHeader.className='eq-graph-header';
+ const legendEl=document.createElement('div');
+ legendEl.className='eq-graph-legend';
+ legendEl.dataset.eqLegend='true';
+ const scaleGroup=document.createElement('div');
+ scaleGroup.className='eq-scale-toggle';
+ scaleGroup.setAttribute('role','group');
+ scaleGroup.setAttribute('aria-label',t('config.eq.scaleAria'));
+ const scale15Btn=document.createElement('button');
+ scale15Btn.type='button';
+ scale15Btn.className='eq-scale-btn';
+ scale15Btn.dataset.eqScale='15';
+ scale15Btn.setAttribute('aria-pressed','true');
+ scale15Btn.textContent=t('config.eq.scale15');
+ const scale24Btn=document.createElement('button');
+ scale24Btn.type='button';
+ scale24Btn.className='eq-scale-btn';
+ scale24Btn.dataset.eqScale='24';
+ scale24Btn.setAttribute('aria-pressed','false');
+ scale24Btn.textContent=t('config.eq.scale24');
+ scale15Btn.addEventListener('click',()=>{
+  eqGraphScaleMode='15';
+  drawGraph();
+ });
+ scale24Btn.addEventListener('click',()=>{
+  eqGraphScaleMode='24';
+  drawGraph();
+ });
+ scaleGroup.append(scale15Btn,scale24Btn);
+ graphHeader.append(legendEl,scaleGroup);
  const svg=svgEl('svg',{class:'eq-graph-svg',viewBox:'0 0 920 240',role:'img','aria-label':t('config.eq.graphAria')});
- graphWrap.append(svg);
+ graphWrap.append(graphHeader,svg);
  eqBody.append(graphWrap);
 
  // Band table container
@@ -1614,19 +1654,127 @@ function renderParametricEq(channelLabels){
  statusEl.id='eqStatusText';
  eqBody.append(statusEl);
 
+ const svgViewW=920,svgViewH=240;
  const plotX0=48,plotX1=900,plotW=plotX1-plotX0;
  const plotY0=16,plotY1=212,plotMidY=114,plotHalfH=98;
  const logMin=Math.log10(20),logMax=Math.log10(20000);
+ let activeScaleDb=15;
+ let activeDragBandIndex=null;
  const freqToX=hz=>plotX0+plotW*((Math.log10(Math.min(20000,Math.max(20,hz)))-logMin)/(logMax-logMin));
  const xToFreq=x=>20*10**(((Math.min(plotX1,Math.max(plotX0,x))-plotX0)/plotW)*(logMax-logMin));
- const dbToY=db=>plotMidY-(Math.min(15,Math.max(-15,db))/15)*plotHalfH;
- const yToDb=y=>Math.min(24,Math.max(-24,((plotMidY-Math.min(plotY1,Math.max(plotY0,y)))/plotHalfH)*15));
+ const dbToY=(db,scaleDb=activeScaleDb)=>plotMidY-(Math.min(scaleDb,Math.max(-scaleDb,db))/scaleDb)*plotHalfH;
+ const yToDb=(y,scaleDb=activeScaleDb)=>((plotMidY-y)/plotHalfH)*scaleDb;
+ function clientToSvgPoint(clientX,clientY){
+  if(!Number.isFinite(clientX)||!Number.isFinite(clientY))return null;
+  if(typeof svg.getScreenCTM==='function'){
+   try{
+    const ctm=svg.getScreenCTM();
+    if(ctm&&typeof ctm.inverse==='function'){
+     const inv=ctm.inverse();
+     if(typeof svg.createSVGPoint==='function'){
+      const pt=svg.createSVGPoint();
+      pt.x=clientX;
+      pt.y=clientY;
+      const mapped=pt.matrixTransform(inv);
+      if(Number.isFinite(mapped?.x)&&Number.isFinite(mapped?.y))return {x:mapped.x,y:mapped.y};
+     }else if(typeof DOMPoint==='function'){
+      const mapped=new DOMPoint(clientX,clientY).matrixTransform(inv);
+      if(Number.isFinite(mapped?.x)&&Number.isFinite(mapped?.y))return {x:mapped.x,y:mapped.y};
+     }else if(
+      Number.isFinite(inv.a)&&Number.isFinite(inv.b)&&
+      Number.isFinite(inv.c)&&Number.isFinite(inv.d)&&
+      Number.isFinite(inv.e)&&Number.isFinite(inv.f)
+     ){
+      const x=inv.a*clientX+inv.c*clientY+inv.e;
+      const y=inv.b*clientX+inv.d*clientY+inv.f;
+      if(Number.isFinite(x)&&Number.isFinite(y))return {x,y};
+     }
+    }
+   }catch{}
+  }
+  const rect=svg.getBoundingClientRect?.();
+  if(!rect||rect.width<=0||rect.height<=0)return null;
+  const scale=Math.min(rect.width/svgViewW,rect.height/svgViewH);
+  if(!(scale>0))return null;
+  const offsetX=(rect.width-svgViewW*scale)/2;
+  const offsetY=(rect.height-svgViewH*scale)/2;
+  return {
+   x:(clientX-rect.left-offsetX)/scale,
+   y:(clientY-rect.top-offsetY)/scale
+  };
+ }
+
+ function appendLegendItem(swatchClass,labelText,kind){
+  const item=document.createElement('span');
+  item.className='eq-legend-item';
+  item.dataset.eqLegendItem=kind;
+  const swatch=document.createElement('span');
+  swatch.className=`eq-legend-swatch ${swatchClass}`;
+  swatch.setAttribute('aria-hidden','true');
+  const txt=document.createElement('span');
+  txt.textContent=labelText;
+  item.append(swatch,txt);
+  legendEl.append(item);
+ }
 
  function drawGraph(){
   const curEq=working.outputProcessing?.eq??null;
+  const globalBands=getEqBandsForScope(curEq,'Global',false);
   const bands=getEqBandsForScope(curEq,eqScope,false);
-  const curPreamp=eqScope==='Global'?(Number.isFinite(Number(curEq?.preampDb))?Number(curEq.preampDb):0):0;
+  const isChannelScope=eqScope!=='Global';
+  const effectiveBands=isChannelScope?[...globalBands,...bands]:globalBands;
+  const curPreamp=Number.isFinite(Number(curEq?.preampDb))?Number(curEq.preampDb):0;
   const sr=DSP_SAMPLE_RATE;
+
+  const steps=140;
+  const effectiveSamples=[];
+  const channelSamples=[];
+  let exceeds14Db=Math.abs(curPreamp)>14;
+  for(const band of effectiveBands){
+   if(!band||band.enabled===false)continue;
+   if(eqBandUsesGain(band.type)&&Math.abs(Number(band.gainDb)||0)>14){
+    exceeds14Db=true;
+    break;
+   }
+  }
+  for(let i=0;i<=steps;i++){
+   const hz=20*10**((i/steps)*(logMax-logMin));
+   const effDb=evaluateEqMagnitudeDb(effectiveBands,hz,curPreamp,sr);
+   effectiveSamples.push([hz,effDb]);
+   if(Math.abs(effDb)>14)exceeds14Db=true;
+   if(isChannelScope){
+    const chDb=evaluateEqMagnitudeDb(bands,hz,0,sr);
+    channelSamples.push([hz,chDb]);
+    if(Math.abs(chDb)>14)exceeds14Db=true;
+   }
+  }
+
+  activeScaleDb=eqGraphScaleMode==='24'?24:(eqGraphScaleMode==='15'?15:(exceeds14Db?24:15));
+  scale15Btn.setAttribute('aria-pressed',String(activeScaleDb===15));
+  scale24Btn.setAttribute('aria-pressed',String(activeScaleDb===24));
+  svg.setAttribute('data-scale-db',String(activeScaleDb));
+
+  legendEl.replaceChildren();
+  appendLegendItem(
+   'eq-legend-swatch-effective',
+   isChannelScope
+    ?t('config.eq.legendEffectiveChannel',{scope:scopeDisplayLabel(eqScope)})
+    :t('config.eq.legendEffectiveGlobal'),
+   'effective'
+  );
+  if(isChannelScope){
+   appendLegendItem(
+    'eq-legend-swatch-channel',
+    t('config.eq.legendChannelBands',{scope:scopeDisplayLabel(eqScope)}),
+    'channel'
+   );
+  }
+  appendLegendItem(
+   'eq-legend-swatch-preamp',
+   t('config.eq.legendPreamp',{db:formatSignedDb(curPreamp)}),
+   'preamp'
+  );
+
   svg.replaceChildren();
 
   const defs=svgEl('defs');
@@ -1642,7 +1790,8 @@ function renderParametricEq(channelLabels){
   // Horizontal dB gridlines
   const hGrid=svgEl('g',{stroke:'#3c4a46','stroke-width':'1'});
   const yLabels=svgEl('g',{fill:'#8fa4aa','font-size':'11','font-family':'Consolas, monospace','text-anchor':'end'});
-  for(const db of [15,10,5,0,-5,-10,-15]){
+  const gridSteps=activeScaleDb===24?[24,18,12,6,0,-6,-12,-18,-24]:[15,10,5,0,-5,-10,-15];
+  for(const db of gridSteps){
    const y=dbToY(db);
    hGrid.append(svgEl('line',{x1:plotX0,x2:plotX1,y1:y.toFixed(1),y2:y.toFixed(1),'stroke-opacity':db===0?'0.75':'0.35'}));
    const label=svgEl('text',{x:'40',y:(y+3.5).toFixed(1)});
@@ -1663,58 +1812,188 @@ function renderParametricEq(channelLabels){
   }
   svg.append(vGrid,xLabels);
 
-  // Composite curve
-  const pts=[];
-  const steps=140;
-  for(let i=0;i<=steps;i++){
-   const hz=20*10**((i/steps)*(logMax-logMin));
-   const db=evaluateEqMagnitudeDb(bands,hz,curPreamp,sr);
-   pts.push([freqToX(hz),dbToY(db)]);
+  // Subtle dashed preamp reference baseline
+  const preampY=dbToY(curPreamp);
+  svg.append(svgEl('line',{
+   'data-eq-curve':'preamp',
+   x1:plotX0,
+   x2:plotX1,
+   y1:preampY.toFixed(1),
+   y2:preampY.toFixed(1),
+   stroke:'#859490',
+   'stroke-dasharray':'3 4',
+   'stroke-opacity':'0.7',
+   'stroke-width':'1'
+  }));
+
+  // Secondary dashed curve for isolated channel bands on per-channel scopes
+  if(isChannelScope){
+   const chPath=channelSamples.map(([hz,db],i)=>`${i===0?'M':'L'} ${freqToX(hz).toFixed(1)},${dbToY(db).toFixed(1)}`).join(' ');
+   svg.append(svgEl('path',{
+    'data-eq-curve':'channel',
+    d:chPath,
+    fill:'none',
+    stroke:curEq?.enabled?'#4fdbc8':'#6d8085',
+    'stroke-dasharray':'5 4',
+    'stroke-opacity':'0.55',
+    'stroke-width':'1.5',
+    'stroke-linecap':'round'
+   }));
   }
-  const linePath=pts.map(([x,y],i)=>`${i===0?'M':'L'} ${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+
+  // Primary effective cascaded curve
+  const linePath=effectiveSamples.map(([hz,db],i)=>`${i===0?'M':'L'} ${freqToX(hz).toFixed(1)},${dbToY(db).toFixed(1)}`).join(' ');
   const fillPath=`${linePath} L ${plotX1},${plotMidY} L ${plotX0},${plotMidY} Z`;
   svg.append(
-   svgEl('path',{d:fillPath,fill:'url(#eqCurveFill)'}),
-   svgEl('path',{d:linePath,fill:'none',stroke:curEq?.enabled?'#2dd4bf':'#6d8085','stroke-width':'2.2','stroke-linecap':'round'})
+   svgEl('path',{'data-eq-curve':'effective-fill',d:fillPath,fill:'url(#eqCurveFill)'}),
+   svgEl('path',{'data-eq-curve':'effective',d:linePath,fill:'none',stroke:curEq?.enabled?'#57f1db':'#6d8085','stroke-width':'2.2','stroke-linecap':'round'})
   );
 
-  // Band handles
-  bands.forEach((band,idx)=>{
+  // Vertical connector stems from each handle to the effective composite curve
+  const stemGroup=svgEl('g',{class:'eq-band-stems',stroke:'#bacac5','stroke-dasharray':'2 3','stroke-width':'1'});
+  const handleMeta=bands.map((band,idx)=>{
+   const usesGain=eqBandUsesGain(band.type);
+   const handleDb=usesGain?(Number.isFinite(Number(band.gainDb))?Number(band.gainDb):0):0;
    const hx=freqToX(band.frequencyHz);
-   const hy=dbToY(evaluateEqMagnitudeDb(bands,band.frequencyHz,curPreamp,sr));
-   const g=svgEl('g',{class:'eq-band-handle',transform:`translate(${hx.toFixed(1)}, ${hy.toFixed(1)})`,'data-band-index':String(idx)});
-   g.append(
-    svgEl('circle',{r:'10',fill:'#0a0f13',stroke:band.enabled?'#dfe3e7':'#6d8085','stroke-width':'1.5'}),
-    (()=>{const tEl=svgEl('text',{fill:band.enabled?'#57f1db':'#8fa4aa','font-size':'11','font-family':'Consolas, monospace','text-anchor':'middle',y:'3.5'});tEl.textContent=String(idx+1);return tEl;})()
-   );
+   const hy=dbToY(handleDb);
+   const curveY=dbToY(evaluateEqMagnitudeDb(effectiveBands,band.frequencyHz,curPreamp,sr));
+   if(Math.abs(curveY-hy)>0.5){
+    stemGroup.append(svgEl('line',{
+     class:'eq-band-stem',
+     'data-band-index':String(idx),
+     x1:hx.toFixed(1),
+     x2:hx.toFixed(1),
+     y1:hy.toFixed(1),
+     y2:curveY.toFixed(1),
+     'stroke-opacity':band.enabled!==false?'0.7':'0.35'
+    }));
+   }
+   return {band,idx,usesGain,hx,hy};
+  });
+  svg.append(stemGroup);
+
+  // Band handles anchored to individual gain (or 0 dB for non-gain filters)
+  handleMeta.forEach(({band,idx,usesGain,hx,hy})=>{
+   const isActive=activeDragBandIndex===idx;
+   const g=svgEl('g',{
+    class:usesGain?'eq-band-handle':'eq-band-handle eq-band-handle-nogain',
+    transform:`translate(${hx.toFixed(1)}, ${hy.toFixed(1)})`,
+    'data-band-index':String(idx),
+    'data-band-uses-gain':String(usesGain)
+   });
+   if(isActive){
+    g.append(svgEl('circle',{r:'13',fill:'#2dd4bf','fill-opacity':'0.2'}));
+   }
+   if(usesGain){
+    g.append(
+     svgEl('circle',{
+      r:'10',
+      fill:isActive?'#2dd4bf':'#181c1f',
+      stroke:isActive?'#57f1db':(band.enabled!==false?'#4fdbc8':'#6d8085'),
+      'stroke-width':isActive?'2':'1.5'
+     }),
+     (()=>{
+      const tEl=svgEl('text',{
+       fill:isActive?'#00201c':(band.enabled!==false?'#e0e3e7':'#8fa4aa'),
+       'font-size':'11',
+       'font-family':'Consolas, monospace',
+       'font-weight':isActive?'700':'600',
+       'text-anchor':'middle',
+       y:'3.5'
+      });
+      tEl.textContent=String(idx+1);
+      return tEl;
+     })()
+    );
+   }else{
+    g.append(
+     svgEl('circle',{
+      r:'10',
+      fill:'#0a0f13',
+      stroke:isActive?'#57f1db':(band.enabled!==false?'#bccac1':'#6d8085'),
+      'stroke-width':'1.75',
+      'stroke-dasharray':'3 2'
+     }),
+     (()=>{
+      const tEl=svgEl('text',{
+       fill:isActive?'#57f1db':(band.enabled!==false?'#dfe3e7':'#8fa4aa'),
+       'font-size':'11',
+       'font-family':'Consolas, monospace',
+       'font-weight':'600',
+       'text-anchor':'middle',
+       y:'3.5'
+      });
+      tEl.textContent=String(idx+1);
+      return tEl;
+     })()
+    );
+   }
    g.addEventListener('pointerdown',event=>{
-    if(!svg.getBoundingClientRect)return;
+    const startPt=clientToSvgPoint(event.clientX,event.clientY);
+    if(!startPt)return;
+    const startBand=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
+    if(!startBand)return;
     event.preventDefault?.();
+    const pointerId=event.pointerId;
+    if(pointerId!==undefined&&typeof svg.setPointerCapture==='function'){
+     try{svg.setPointerCapture(pointerId);}catch{}
+    }
+    const anchorFreqHz=Number.isFinite(Number(startBand.frequencyHz))?Number(startBand.frequencyHz):1000;
+    const anchorFreqX=freqToX(anchorFreqHz);
+    const anchorPointerX=startPt.x;
+    let anchorGainDb=Number.isFinite(Number(startBand.gainDb))?Number(startBand.gainDb):0;
+    let anchorPointerDb=yToDb(startPt.y,activeScaleDb);
+    let finished=false;
+    activeDragBandIndex=idx;
+    drawGraph();
     const onMove=moveEvent=>{
-     const rect=svg.getBoundingClientRect();
-     if(!rect||rect.width<=0||rect.height<=0)return;
-     const sx=((moveEvent.clientX-rect.left)/rect.width)*920;
-     const sy=((moveEvent.clientY-rect.top)/rect.height)*240;
-     const nextFreq=Math.round(xToFreq(sx)*10)/10;
-     const nextGain=Math.round(yToDb(sy)*10)/10;
+     if(finished)return;
+     const pt=clientToSvgPoint(moveEvent.clientX,moveEvent.clientY);
+     if(!pt)return;
      const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
      if(!target)return;
-     target.frequencyHz=Math.min(23900,Math.max(10,nextFreq));
-     if(target.type==='PK'||target.type==='LS'||target.type==='HS')target.gainDb=Math.min(24,Math.max(-24,nextGain));
+     const dx=pt.x-anchorPointerX;
+     if(Math.abs(dx)<1e-6){
+      target.frequencyHz=anchorFreqHz;
+     }else{
+      const nextFreq=Math.round(xToFreq(anchorFreqX+dx)*10)/10;
+      target.frequencyHz=Math.min(23900,Math.max(10,nextFreq));
+     }
+     if(eqBandUsesGain(target.type)){
+      const pointerDb=yToDb(pt.y,activeScaleDb);
+      const nextGain=Math.round(Math.min(24,Math.max(-24,anchorGainDb+(pointerDb-anchorPointerDb)))*10)/10;
+      target.gainDb=nextGain;
+     }
      const fInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="frequencyHz"]`);
      const gInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="gainDb"]`);
      if(fInput)fInput.value=String(target.frequencyHz);
      if(gInput)gInput.value=String(target.gainDb);
+     const prevScale=activeScaleDb;
      drawGraph();
+     if(activeScaleDb!==prevScale&&eqBandUsesGain(target.type)){
+      anchorGainDb=target.gainDb;
+      anchorPointerDb=yToDb(pt.y,activeScaleDb);
+     }
      markDirty();
     };
-    const onUp=()=>{
+    const finishDrag=()=>{
+     if(finished)return;
+     finished=true;
      window.removeEventListener?.('pointermove',onMove);
-     window.removeEventListener?.('pointerup',onUp);
+     window.removeEventListener?.('pointerup',finishDrag);
+     window.removeEventListener?.('pointercancel',finishDrag);
+     svg.removeEventListener?.('lostpointercapture',finishDrag);
+     if(pointerId!==undefined&&typeof svg.releasePointerCapture==='function'){
+      try{svg.releasePointerCapture(pointerId);}catch{}
+     }
+     activeDragBandIndex=null;
+     drawGraph();
      updateActionButtons();
     };
     window.addEventListener?.('pointermove',onMove);
-    window.addEventListener?.('pointerup',onUp);
+    window.addEventListener?.('pointerup',finishDrag);
+    window.addEventListener?.('pointercancel',finishDrag);
+    svg.addEventListener?.('lostpointercapture',finishDrag);
    });
    svg.append(g);
   });
@@ -2069,7 +2348,7 @@ function collect(options){
 async function load(next=id){
  if(loading)return;if((dirty||rawDirty)&&!confirm(t('config.confirm.discard')))return;
  tabGeneration++;editGeneration++;writeGeneration++;loading=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
- try{const value=await api('config/'+next);id=next;loaded=value;dirty=false;working=null;
+ try{const value=await api('config/'+next);id=next;loaded=value;dirty=false;working=null;eqGraphScaleMode='auto';
   if(value.config&&typeof value.config==='object'&&!Array.isArray(value.config)){try{working=prepare(value.config,id);}catch{working=null;}}
   if(id==='playback'&&sessionRunning&&activeSessionRevision&&value.revision===activeSessionRevision){activePlaybackBaseline=structuredClone(value.config);}
   $('configTitle').textContent=t(id==='playback'?'config.tabs.playback':'config.tabs.backend');syncToggleGroup([$('playbackTab'),$('backendTab')],button=>button===$(id==='playback'?'playbackTab':'backendTab'));

@@ -1,10 +1,10 @@
 // DOM contract fixture only: does not drive a browser or operate the desktop.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
-import {hasStructuralChanges} from './configuration-model.js';
+import {evaluateEqMagnitudeDb,hasStructuralChanges} from './configuration-model.js';
 import {getLanguage,setLanguage} from './i18n.js';
 function normalizeWindowsPath(value){
  return String(value??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
@@ -57,8 +57,9 @@ class Element {
  focus(){this.focused=true;focusedElement=this;}
  scrollIntoView(){}
  remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(c=>c!==this);}
- addEventListener(key,fn){const previous=this.listeners[key];this.listeners[key]=previous?(...args)=>{previous(...args);return fn(...args);}:fn;}
- querySelectorAll(selector){const result=[];for(const child of this.children){const match=selector==='[data-path]'?Boolean(child.dataset.path):selector.startsWith('.')?String(child.className||'').split(/\s+/).includes(selector.slice(1)):child.tag===selector;if(match)result.push(child);result.push(...child.querySelectorAll(selector));}return result;}
+ addEventListener(key,fn){(this._listenerLists??={})[key]??=[];this._listenerLists[key].push(fn);this.listeners[key]=(...args)=>{let out;for(const handler of [...this._listenerLists[key]])out=handler(...args);return out;};}
+ removeEventListener(key,fn){const list=this._listenerLists?.[key];if(!list)return;this._listenerLists[key]=list.filter(h=>h!==fn);if(this._listenerLists[key].length===0)delete this.listeners[key];}
+ querySelectorAll(selector){const result=[];const attrMatches=selector.startsWith('[')?[...selector.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)]:null;for(const child of this.children){const match=selector==='[data-path]'?Boolean(child.dataset.path):attrMatches?.length?attrMatches.every(([,attr,expected])=>{const actual=attr.startsWith('data-')?(child.dataset[attr.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]??child.attrs[attr]):child.attrs[attr];return expected===undefined?actual!==undefined:String(actual)===expected;}):selector.startsWith('.')?String(child.className||child.attrs.class||'').split(/\s+/).includes(selector.slice(1)):child.tag===selector;if(match)result.push(child);result.push(...child.querySelectorAll(selector));}return result;}
  querySelector(selector){return this.querySelectorAll(selector)[0]??null;}
 }
 let focusedElement=null;
@@ -1335,7 +1336,7 @@ try{
  assert.equal(liveApplies,liveAppliesBeforeBlank+1,'Save & Apply Live succeeds after restoring valid EQ numbers');
  assert.equal(playback.outputProcessing.eq.preampDb,-2.0);
  assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,80);
- // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, y=212.0, not -7.27 dB / y~161.5).
+ // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, auto-expanding to ±24 dB with y=179.4, not 96 kHz -7.27 dB / y~161.5).
  playback={
   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
   bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
@@ -1349,13 +1350,24 @@ try{
  await element('reload').onclick();
  const eqSvg=element('fields').querySelector('svg');
  assert.ok(eqSvg,'EQ SVG graph renders for 96 kHz ASIO device');
- const curvePath=eqSvg.querySelectorAll('path').find(p=>p.attrs.fill==='none');
+ assert.equal(eqSvg.attrs['data-scale-db'],'24','Curve exceeding ±14 dB auto-expands graph scale to ±24 dB');
+ const curvePath=eqSvg.querySelectorAll('path').find(p=>p.attrs['data-eq-curve']==='effective');
  assert.ok(curvePath,'EQ composite curve path renders');
  const curveSegments=curvePath.attrs.d.trim().split(/\s+/);
  const lastCoord=curveSegments[curveSegments.length-1];
  const [lastX,lastY]=lastCoord.split(',').map(Number);
  assert.equal(lastX,900,'Last curve point is at 20 kHz right edge (x=900)');
- assert.equal(lastY,212,'20 kHz magnitude for 15 kHz LP Q=0.7 on 96 kHz ASIO device plots at 48 kHz DSP rate (-16.01 dB clamped to y=212, not 96 kHz y~161.5)');
+ assert.ok(Math.abs(lastY-179.4)<=0.2,`20 kHz magnitude for 15 kHz LP Q=0.7 on 96 kHz ASIO device plots at 48 kHz DSP rate (-16.01 dB on ±24 dB scale => y~179.4, got ${lastY})`);
+ // Locking ±15 dB clamps the -16.01 dB point to the bottom border (y=212).
+ const scale15Btn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='15');
+ const scale24Btn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='24');
+ assert.equal(scale24Btn.attrs['aria-pressed'],'true');
+ scale15Btn.listeners.click();
+ assert.equal(eqSvg.attrs['data-scale-db'],'15','Explicit ±15 dB lock overrides auto-expansion');
+ assert.equal(scale15Btn.attrs['aria-pressed'],'true');
+ const lockedPath=eqSvg.querySelectorAll('path').find(p=>p.attrs['data-eq-curve']==='effective');
+ const [,lockedLastY]=lockedPath.attrs.d.trim().split(/\s+/).at(-1).split(',').map(Number);
+ assert.equal(lockedLastY,212,'Explicit ±15 dB lock clamps -16.01 dB to bottom border y=212');
  // Regression: manual and automatic EQ scope switches must preserve unsaved form drafts (e.g. master) and block leaving a scope with a blank EQ field instead of silently reverting it.
  playback={
   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
@@ -1458,6 +1470,282 @@ try{
  assert.equal(liveApplies,liveAppliesBeforeCombined+1,'Save & Apply Live succeeds once both calibration and EQ fields are valid');
  assert.equal(playback.outputProcessing.delayFrames[0],96);
  assert.equal(playback.outputProcessing.eq.channelBands.L[0].frequencyHz,90);
+
+ // Parametric EQ graph: anchored handles with stems, zero-jump delta drag, ±15/±24 dB scale toggle,
+ // per-channel dual-curve evaluation, EN/ZH legend, touch-action: none, and pointercancel cleanup.
+ {
+  const configCssText=readFileSync(new URL('./configuration.css',import.meta.url),'utf8');
+  assert.match(configCssText,/\.eq-graph-svg\{[^}]*touch-action\s*:\s*none/,'configuration.css sets touch-action: none on .eq-graph-svg');
+
+  const winListeners=new Map();
+  const prevWin=globalThis.window;
+  globalThis.window={
+   addEventListener(type,fn){
+    if(!winListeners.has(type))winListeners.set(type,new Set());
+    winListeners.get(type).add(fn);
+   },
+   removeEventListener(type,fn){
+    winListeners.get(type)?.delete(fn);
+   }
+  };
+  const dispatchWindow=(type,event={})=>{
+   for(const fn of [...(winListeners.get(type)??[])])fn(event);
+  };
+  const parseTransform=node=>{
+   const match=String(node?.attrs?.transform??'').match(/translate\(\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\)/);
+   assert.ok(match,`Expected translate(x,y) transform, got ${node?.attrs?.transform}`);
+   return [Number(match[1]),Number(match[2])];
+  };
+  const dbToYFor=(db,scale)=>114-(Math.min(scale,Math.max(-scale,db))/scale)*98;
+  try{
+   playback={
+    renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+    bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+    sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+    mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+    recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+    outputProcessing:{
+     eq:{
+      enabled:true,
+      preampDb:-6,
+      globalBands:[
+       {enabled:true,type:'PK',frequencyHz:100,gainDb:4,q:1.4},
+       {enabled:true,type:'LS',frequencyHz:200,gainDb:3,q:0.71}
+      ],
+      channelBands:{
+       L:[
+        {enabled:true,type:'PK',frequencyHz:100,gainDb:3,q:1.4},
+        {enabled:true,type:'LS',frequencyHz:80,gainDb:4,q:0.71},
+        {enabled:true,type:'HS',frequencyHz:4000,gainDb:-5,q:0.8},
+        {enabled:true,type:'AP',frequencyHz:12000,gainDb:0,q:0.71}
+       ]
+      }
+     }
+    }
+   };
+   currentRevision='eq-graph-dual-curve-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+   await nextPoll();
+   await element('reload').onclick();
+   eqScopeBtn('Global').listeners.click();
+
+   // 1. Default Global scope starts at ±15 dB when all values stay within ±14 dB.
+   const graphSvg=()=>element('fields').querySelector('svg');
+   const scaleBtn=val=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale===String(val));
+   const legendItems=()=>element('fields').querySelectorAll('.eq-legend-item');
+   assert.equal(graphSvg().attrs['data-scale-db'],'15','Graph defaults to ±15 dB within ±14 dB range');
+   assert.equal(scaleBtn(15).attrs['aria-pressed'],'true');
+   assert.equal(scaleBtn(24).attrs['aria-pressed'],'false');
+   const yLabelTexts15=graphSvg().querySelectorAll('text').map(n=>n.textContent);
+   assert.ok(yLabelTexts15.includes('+15')&&yLabelTexts15.includes('-15')&&!yLabelTexts15.includes('+24'),'±15 dB gridlines render ±15, ±10, ±5, 0');
+
+   // 2. Switch to channel L: verify solid effective (Preamp + Global + L), dashed isolated L, preamp line, and EN legend.
+   eqScopeBtn('L').listeners.click();
+   const lSvg=graphSvg();
+   const effCurve=lSvg.querySelectorAll('path').find(p=>p.attrs['data-eq-curve']==='effective');
+   const chCurve=lSvg.querySelectorAll('path').find(p=>p.attrs['data-eq-curve']==='channel');
+   const preampLine=lSvg.querySelectorAll('line').find(l=>l.attrs['data-eq-curve']==='preamp');
+   assert.ok(effCurve,'Per-channel scope renders solid effective curve');
+   assert.ok(chCurve&&chCurve.attrs['stroke-dasharray'],'Per-channel scope renders dashed isolated channel curve');
+   assert.ok(preampLine&&preampLine.attrs['stroke-dasharray'],'Graph renders dashed preamp baseline');
+   assert.ok(Math.abs(Number(preampLine.attrs.y1)-dbToYFor(-6,15))<=0.2,'Preamp baseline sits at -6 dB');
+
+   // Verify 20 Hz first point of effective curve matches evaluateEqMagnitudeDb(global + L, 20, -6, 48000)
+   // and isolated channel curve matches evaluateEqMagnitudeDb(L, 20, 0, 48000).
+   const expectedEff20=evaluateEqMagnitudeDb(
+    [...playback.outputProcessing.eq.globalBands,...playback.outputProcessing.eq.channelBands.L],
+    20,-6,48000
+   );
+   const expectedCh20=evaluateEqMagnitudeDb(playback.outputProcessing.eq.channelBands.L,20,0,48000);
+   const effFirstY=Number(effCurve.attrs.d.trim().split(/\s+/)[1].split(',')[1]);
+   const chFirstY=Number(chCurve.attrs.d.trim().split(/\s+/)[1].split(',')[1]);
+   assert.ok(Math.abs(effFirstY-dbToYFor(expectedEff20,15))<=0.2,`Effective curve at 20 Hz matches cascaded Preamp+Global+L (${expectedEff20.toFixed(2)} dB)`);
+   assert.ok(Math.abs(chFirstY-dbToYFor(expectedCh20,15))<=0.2,`Channel curve at 20 Hz matches isolated L bands (${expectedCh20.toFixed(2)} dB)`);
+
+   const enLegendText=legendItems().map(i=>i.querySelectorAll('span')[1].textContent);
+   assert.deepEqual(enLegendText,['Effective (Global + L + Preamp)','Channel L bands','Preamp (-6.0 dB)'],'EN per-channel legend renders expected labels');
+
+   // 3. Handle anchoring: PK/LS/HS anchored to individual gainDb, LP anchored to 0 dB with dashed ring, and connector stems present.
+   const handles=lSvg.querySelectorAll('.eq-band-handle');
+   assert.equal(handles.length,4,'Four channel L handles render');
+   const [,pkY]=parseTransform(handles[0]);
+   const [,lsY]=parseTransform(handles[1]);
+   const [,hsY]=parseTransform(handles[2]);
+   const [,lpY]=parseTransform(handles[3]);
+   assert.ok(Math.abs(pkY-dbToYFor(3,15))<=0.2,'PK handle anchored to its own +3 dB gainDb');
+   assert.ok(Math.abs(lsY-dbToYFor(4,15))<=0.2,'LS handle anchored to its own +4 dB gainDb');
+   assert.ok(Math.abs(hsY-dbToYFor(-5,15))<=0.2,'HS handle anchored to its own -5 dB gainDb');
+   assert.ok(Math.abs(lpY-dbToYFor(0,15))<=0.2,'LP non-gain handle anchored to 0 dB');
+   assert.equal(handles[3].attrs['data-band-uses-gain'],'false');
+   assert.ok(handles[3].querySelector('circle').attrs['stroke-dasharray'],'Non-gain handle uses distinct dashed ring style');
+   const stems=lSvg.querySelectorAll('.eq-band-stem');
+   assert.ok(stems.length>=3,'Vertical connector stems render between offset handles and effective curve');
+
+   // 4. Zero-jump relative delta drag on PK handle with -6 dB preamp + overlapping Global PK at 100 Hz.
+   const capturedIds=[];
+   const releasedIds=[];
+   lSvg.getBoundingClientRect=()=>({left:0,top:0,width:920,height:240});
+   lSvg.setPointerCapture=pid=>capturedIds.push(pid);
+   lSvg.releasePointerCapture=pid=>releasedIds.push(pid);
+
+   const pkHandle=handles[0];
+   const [pkStartX,pkStartY]=parseTransform(pkHandle);
+   // Click slightly off-center (2 px below handle center) and verify zero initial jump on 0-delta move, then smooth +3 dB upward delta.
+   pkHandle.listeners.pointerdown({clientX:pkStartX,clientY:pkStartY+2,pointerId:7,preventDefault(){}});
+   assert.deepEqual(capturedIds,[7],'pointerdown captures pointer on persistent SVG element');
+   dispatchWindow('pointermove',{clientX:pkStartX,clientY:pkStartY+2});
+   const gainInput0=()=>element('fields').querySelector('[data-eq-row="0"][data-eq-prop="gainDb"]');
+   assert.equal(gainInput0().value,'3','Zero-delta pointermove produces zero initial jump in gainDb');
+   // Move up by 3 dB in ±15 dB mode: dy = -(3 / 15) * 98 = -19.6 px.
+   dispatchWindow('pointermove',{clientX:pkStartX,clientY:pkStartY+2-19.6});
+   assert.equal(gainInput0().value,'6','Upward pointer delta of 3 dB increases gainDb smoothly from +3 to +6 dB');
+   dispatchWindow('pointerup',{});
+   assert.deepEqual(releasedIds,[7],'pointerup releases pointer capture');
+   assert.equal(winListeners.get('pointermove')?.size??0,0,'pointerup removes window pointermove listener');
+   assert.equal(winListeners.get('pointerup')?.size??0,0,'pointerup removes window pointerup listener');
+   assert.equal(winListeners.get('pointercancel')?.size??0,0,'pointerup removes window pointercancel listener');
+
+   // 5. Dragging in ±24 dB mode to top/bottom borders reaches +24 dB and -24 dB.
+   scaleBtn(24).listeners.click();
+   assert.equal(lSvg.attrs['data-scale-db'],'24','Clicking ±24 dB switches vertical range');
+   const yLabelTexts24=lSvg.querySelectorAll('text').map(n=>n.textContent);
+   assert.ok(yLabelTexts24.includes('+24')&&yLabelTexts24.includes('+18')&&yLabelTexts24.includes('-24'),'±24 dB gridlines render ±24, ±18, ±12, ±6, 0');
+   const pkHandle24=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [pk24X,pk24Y]=parseTransform(pkHandle24);
+   pkHandle24.listeners.pointerdown({clientX:pk24X,clientY:pk24Y,pointerId:8,preventDefault(){}});
+   dispatchWindow('pointermove',{clientX:pk24X,clientY:16});
+   assert.equal(gainInput0().value,'24','Dragging to top border (y=16) in ±24 dB mode reaches +24 dB');
+   dispatchWindow('pointermove',{clientX:pk24X,clientY:212});
+   assert.equal(gainInput0().value,'-24','Dragging to bottom border (y=212) in ±24 dB mode reaches -24 dB');
+   // 6. Dispatching pointercancel mid-drag removes all window listeners and invokes updateActionButtons() (enabling saveApply).
+   element('saveApply').disabled=true;
+   dispatchWindow('pointercancel',{});
+   assert.equal(winListeners.get('pointermove')?.size??0,0,'pointercancel removes window pointermove listener');
+   assert.equal(winListeners.get('pointerup')?.size??0,0,'pointercancel removes window pointerup listener');
+   assert.equal(winListeners.get('pointercancel')?.size??0,0,'pointercancel removes window pointercancel listener');
+   assert.equal(lSvg.listeners.lostpointercapture,undefined,'pointercancel removes SVG lostpointercapture listener');
+   assert.equal(element('saveApply').disabled,false,'pointercancel triggers updateActionButtons()');
+
+   // 7. Dragging non-gain LP handle updates frequency without changing gainDb, and lostpointercapture cleans up.
+   const lpHandle=lSvg.querySelectorAll('.eq-band-handle')[3];
+   const [lpX,lpStartY]=parseTransform(lpHandle);
+   const lpGainInput=()=>element('fields').querySelector('[data-eq-row="3"][data-eq-prop="gainDb"]');
+   const lpFreqInput=()=>element('fields').querySelector('[data-eq-row="3"][data-eq-prop="frequencyHz"]');
+   lpHandle.listeners.pointerdown({clientX:lpX,clientY:lpStartY,pointerId:9,preventDefault(){}});
+   dispatchWindow('pointermove',{clientX:48,clientY:16});
+   assert.equal(lpGainInput().value,'0','Dragging LP handle does not modify gainDb');
+   assert.equal(lpFreqInput().value,'20','Dragging LP handle to left plot edge sets 20 Hz');
+   lSvg.listeners.lostpointercapture();
+   assert.equal(winListeners.get('pointermove')?.size??0,0,'lostpointercapture removes window pointermove listener');
+   assert.equal(winListeners.get('pointercancel')?.size??0,0,'lostpointercapture removes window pointercancel listener');
+
+   // 8. Non-920×240 letterboxed SVG drag tests (xMidYMid meet fallback + inverse getScreenCTM) preserving grab offset.
+   const freqInput0=()=>element('fields').querySelector('[data-eq-row="0"][data-eq-prop="frequencyHz"]');
+   const freqToXFor=hz=>48+852*((Math.log10(Math.min(20000,Math.max(20,hz)))-Math.log10(20))/(Math.log10(20000)-Math.log10(20)));
+   // Reset band 0 to 100 Hz, +3 dB and ±15 dB scale.
+   freqInput0().value='100';freqInput0().listeners.input();
+   gainInput0().value='3';gainInput0().listeners.input();
+   scaleBtn(15).listeners.click();
+   assert.equal(lSvg.attrs['data-scale-db'],'15');
+
+   // 8a. Wide rendered SVG (1200×210 at left=40, top=120): horizontal letterboxing padding = 197.5 px, scale = 0.875.
+   // Purely vertical drag on 100 Hz handle (grabbed off-center by +4 SVG x, +2 SVG y) must keep frequency at 100 Hz
+   // instead of jumping to ~176.8 Hz, and apply the exact +3 dB gain delta.
+   const wideLeft=40,wideTop=120,wideW=1200,wideH=210;
+   const wideScale=Math.min(wideW/920,wideH/240); // 0.875
+   const wideOffX=(wideW-920*wideScale)/2; // 197.5
+   const wideOffY=(wideH-240*wideScale)/2; // 0
+   const wideToClient=(sx,sy)=>({
+    clientX:wideLeft+wideOffX+sx*wideScale,
+    clientY:wideTop+wideOffY+sy*wideScale
+   });
+   delete lSvg.getScreenCTM;
+   delete lSvg.createSVGPoint;
+   lSvg.getBoundingClientRect=()=>({left:wideLeft,top:wideTop,width:wideW,height:wideH});
+   const wideHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [wideStartX,wideStartY]=parseTransform(wideHandle0);
+   const wideGrab=wideToClient(wideStartX+4,wideStartY+2);
+   wideHandle0.listeners.pointerdown({...wideGrab,pointerId:10,preventDefault(){}});
+   // Purely vertical move up by +3 dB in ±15 dB mode: -19.6 SVG units = -17.15 CSS px.
+   dispatchWindow('pointermove',{clientX:wideGrab.clientX,clientY:wideGrab.clientY-19.6*wideScale});
+   assert.equal(freqInput0().value,'100','Wide 1200×210 purely vertical drag keeps frequency at 100 Hz');
+   assert.equal(gainInput0().value,'6','Wide 1200×210 vertical drag scales gain accurately to +6 dB');
+   // Purely horizontal move from 100 Hz to 1000 Hz preserving the +4 SVG px grab offset.
+   const wideDxCss=(freqToXFor(1000)-freqToXFor(100))*wideScale;
+   dispatchWindow('pointermove',{clientX:wideGrab.clientX+wideDxCss,clientY:wideGrab.clientY-19.6*wideScale});
+   assert.equal(freqInput0().value,'1000','Wide 1200×210 horizontal drag maps accurately to 1000 Hz preserving grab offset');
+   assert.equal(gainInput0().value,'6','Wide 1200×210 horizontal drag keeps gain at +6 dB');
+   dispatchWindow('pointerup',{});
+
+   // 8b. Narrow rendered SVG (460×240 at left=16, top=80): vertical letterboxing padding = 60 px, scale = 0.5.
+   // Purely vertical drag must scale by 0.5 (not 1.0), and horizontal drag must preserve grab offset.
+   const narrowLeft=16,narrowTop=80,narrowW=460,narrowH=240;
+   const narrowScale=Math.min(narrowW/920,narrowH/240); // 0.5
+   const narrowOffX=(narrowW-920*narrowScale)/2; // 0
+   const narrowOffY=(narrowH-240*narrowScale)/2; // 60
+   const narrowToClient=(sx,sy)=>({
+    clientX:narrowLeft+narrowOffX+sx*narrowScale,
+    clientY:narrowTop+narrowOffY+sy*narrowScale
+   });
+   lSvg.getBoundingClientRect=()=>({left:narrowLeft,top:narrowTop,width:narrowW,height:narrowH});
+   const narrowHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [narrowStartX,narrowStartY]=parseTransform(narrowHandle0);
+   const narrowGrab=narrowToClient(narrowStartX-3,narrowStartY+2);
+   narrowHandle0.listeners.pointerdown({...narrowGrab,pointerId:11,preventDefault(){}});
+   // Purely vertical move down by -3 dB in ±15 dB mode: +19.6 SVG units = +9.8 CSS px.
+   dispatchWindow('pointermove',{clientX:narrowGrab.clientX,clientY:narrowGrab.clientY+19.6*narrowScale});
+   assert.equal(freqInput0().value,'1000','Narrow 460×240 purely vertical drag keeps frequency at 1000 Hz');
+   assert.equal(gainInput0().value,'3','Narrow 460×240 vertical drag accounts for vertical letterboxing (-3 dB -> +3 dB)');
+   // Purely horizontal move from 1000 Hz back to 100 Hz preserving the -3 SVG px grab offset.
+   const narrowDxCss=(freqToXFor(100)-freqToXFor(1000))*narrowScale;
+   dispatchWindow('pointermove',{clientX:narrowGrab.clientX+narrowDxCss,clientY:narrowGrab.clientY+19.6*narrowScale});
+   assert.equal(freqInput0().value,'100','Narrow 460×240 horizontal drag maps accurately back to 100 Hz');
+   assert.equal(gainInput0().value,'3','Narrow 460×240 horizontal drag keeps gain at +3 dB');
+   dispatchWindow('pointerup',{});
+
+   // 8c. Inverse SVG screen CTM path (getScreenCTM().inverse() + createSVGPoint) with 1200×210 letterboxed matrix.
+   let ctmCalls=0;
+   lSvg.getBoundingClientRect=()=>({left:0,top:0,width:1,height:1}); // Deliberately wrong rect to prove CTM is preferred.
+   lSvg.getScreenCTM=()=>{
+    ctmCalls++;
+    return {
+     a:wideScale,b:0,c:0,d:wideScale,e:wideLeft+wideOffX,f:wideTop+wideOffY,
+     inverse(){
+      return {
+       a:1/wideScale,b:0,c:0,d:1/wideScale,
+       e:-(wideLeft+wideOffX)/wideScale,f:-(wideTop+wideOffY)/wideScale
+      };
+     }
+    };
+   };
+   lSvg.createSVGPoint=()=>({
+    x:0,y:0,
+    matrixTransform(m){return {x:m.a*this.x+m.c*this.y+m.e,y:m.b*this.x+m.d*this.y+m.f};}
+   });
+   const ctmHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [ctmStartX,ctmStartY]=parseTransform(ctmHandle0);
+   const ctmGrab=wideToClient(ctmStartX+5,ctmStartY-2);
+   ctmHandle0.listeners.pointerdown({...ctmGrab,pointerId:12,preventDefault(){}});
+   dispatchWindow('pointermove',{clientX:ctmGrab.clientX,clientY:ctmGrab.clientY-19.6*wideScale});
+   assert.ok(ctmCalls>=2,'Both pointerdown and pointermove convert coordinates via getScreenCTM()');
+   assert.equal(freqInput0().value,'100','Screen CTM purely vertical drag keeps frequency at 100 Hz');
+   assert.equal(gainInput0().value,'6','Screen CTM vertical drag updates gain to +6 dB');
+   dispatchWindow('pointermove',{clientX:ctmGrab.clientX+(freqToXFor(500)-freqToXFor(100))*wideScale,clientY:ctmGrab.clientY-19.6*wideScale});
+   assert.equal(freqInput0().value,'500','Screen CTM horizontal drag updates frequency to 500 Hz preserving grab offset');
+   dispatchWindow('pointerup',{});
+   delete lSvg.getScreenCTM;
+   delete lSvg.createSVGPoint;
+
+   // 9. Verify Chinese legend & scale labels.
+   setLanguage('zh');
+   eqScopeBtn('Global').listeners.click();
+   eqScopeBtn('L').listeners.click();
+   const zhLegendText=legendItems().map(i=>i.querySelectorAll('span')[1].textContent);
+   assert.deepEqual(zhLegendText,['生效曲线（全局 + L + 前置增益）','L 声道频段','前置增益 (-6.0 dB)'],'ZH per-channel legend renders localized labels');
+   setLanguage('en');
+  }finally{
+   globalThis.window=prevWin;
+  }
+ }
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 
