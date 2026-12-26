@@ -940,6 +940,353 @@ mod native_packet_tests {
     assert_eq!(n, 9 + 32 * 2 * 3);
     assert!(bytes[9..n].iter().all(|&b| b == 0x66));
   }
+
+  #[test]
+  fn set_channels_active_flow_updates_in_place_without_remove_or_ts_reset() {
+    use std::sync::Mutex;
+    struct RecordingSource {
+      prepares: Arc<Mutex<Vec<(usize, u64, Vec<Option<usize>>)>>>,
+      removes: Arc<AtomicUsize>,
+    }
+    impl super::super::PacketSource for RecordingSource {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        ts: u64,
+        _frames: usize,
+        channels: &[Option<usize>],
+        _bytes: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        self.prepares.lock().unwrap().push((flow, ts, channels.to_vec()));
+        let fill = channels.first().and_then(|c| *c).map_or(0x10, |c| 0x40 + c as u8);
+        out.fill(fill);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {}
+      fn remove(&mut self, _flow: usize) {
+        self.removes.fetch_add(1, Ordering::Relaxed);
+      }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      let prepares = Arc::new(Mutex::new(Vec::new()));
+      let removes = Arc::new(AtomicUsize::new(0));
+      let mut harness = LoopbackTransmitterHarness::new(
+        48000,
+        4,
+        Box::new(RecordingSource { prepares: prepares.clone(), removes: removes.clone() }),
+      );
+      let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+      peer.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+      let idx = harness
+        .add_unicast_flow(peer.local_addr().unwrap().port(), vec![Some(0), Some(1)], 48)
+        .await
+        .unwrap();
+      let handle = harness.flow_handle(idx).unwrap();
+      assert_eq!(removes.load(Ordering::Relaxed), 1); // 1 on AddFlow
+
+      // Prime first packet at ts=1000 so flow advances to next_ts=1048.
+      harness.set_flow_next_ts(idx, 1000);
+      harness.transmit(1000);
+      let mut buf = [0u8; 2048];
+      let n = peer.recv(&mut buf).unwrap();
+      assert_eq!(n, 9 + 48 * 2 * 3);
+      assert!(buf[9..n].iter().all(|&b| b == 0x40));
+
+      // Live non-empty channel edit on an active flow must NOT call remove() or reset next_ts.
+      harness
+        .set_channels(handle, vec![Some(2), Some(3), Some(0)])
+        .await
+        .unwrap();
+      assert_eq!(removes.load(Ordering::Relaxed), 1, "active non-empty SetChannels must not call remove");
+
+      // Next transmit must run at continuous ts=1048 with the new 3-channel mapping immediately.
+      harness.transmit(1048);
+      let n = peer.recv(&mut buf).unwrap();
+      assert_eq!(n, 9 + 48 * 3 * 3);
+      assert!(buf[9..n].iter().all(|&b| b == 0x42));
+
+      let log = prepares.lock().unwrap().clone();
+      assert_eq!(
+        log,
+        vec![
+          (idx, 1000, vec![Some(0), Some(1)]),
+          (idx, 1048, vec![Some(2), Some(3), Some(0)]),
+        ]
+      );
+
+      // Resuscitating an expired flow with non-empty SetChannels MUST still call remove().
+      let expired_time = Instant::now() + Duration::from_secs(KEEPALIVE_TIMEOUT_SECONDS as u64 + 1);
+      harness.poll_keepalives(expired_time);
+      assert_eq!(harness.flow_expired(idx), Some(true));
+      harness.set_channels(handle, vec![Some(1), Some(2)]).await.unwrap();
+      assert_eq!(
+        removes.load(Ordering::Relaxed),
+        2,
+        "resuscitating an expired flow must call remove before resuscitation"
+      );
+      assert_eq!(harness.flow_expired(idx), Some(false));
+    });
+  }
+
+  #[test]
+  fn set_channels_after_failed_send_retries_same_ts_with_new_mapping_without_remove() {
+    use std::sync::Mutex;
+    struct RecordingSource {
+      prepares: Arc<Mutex<Vec<(usize, u64, Vec<Option<usize>>)>>>,
+      commits: Arc<AtomicUsize>,
+      removes: Arc<AtomicUsize>,
+    }
+    impl super::super::PacketSource for RecordingSource {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        ts: u64,
+        _frames: usize,
+        channels: &[Option<usize>],
+        _bytes: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        self.prepares.lock().unwrap().push((flow, ts, channels.to_vec()));
+        let fill = channels.first().and_then(|c| *c).map_or(0x10, |c| 0x50 + c as u8);
+        out.fill(fill);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+      }
+      fn remove(&mut self, _flow: usize) {
+        self.removes.fetch_add(1, Ordering::Relaxed);
+      }
+    }
+
+    let (_, commands_receiver) = mpsc::channel(1);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let prepares = Arc::new(Mutex::new(Vec::new()));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let removes = Arc::new(AtomicUsize::new(0));
+
+    // Unconnected socket causes send() to fail (simulating transient UDP send failure).
+    let failing_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut s = FlowsTransmitterInternal::<OwnedBuffer<AtomicSample>> {
+      commands_receiver,
+      clock_recv,
+      sample_rate: 48000,
+      flows: vec![Some(Flow {
+        socket: failing_sock,
+        channel_indices: vec![Some(0), Some(1)],
+        next_ts: 2000,
+        fpp: 48,
+        bytes_per_sample: 3,
+        expires: None,
+        expired: Arc::new(AtomicBool::new(false)),
+      })],
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(RecordingSource {
+        prepares: prepares.clone(),
+        commits: commits.clone(),
+        removes: removes.clone(),
+      })),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+    let mut rng = SmallRng::seed_from_u64(1);
+    s.transmit(&mut rng, 2000, false);
+    assert_eq!(commits.load(Ordering::Relaxed), 0);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 2000);
+
+    // Connect socket so retry succeeds, then apply live non-empty SetChannels.
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    s.flows[0].as_ref().unwrap().socket.connect(peer.local_addr().unwrap()).unwrap();
+
+    assert!(s.handle_command(Command::SetChannels {
+      index: 0,
+      channel_indices: vec![Some(2), Some(3)],
+    }));
+    assert_eq!(removes.load(Ordering::Relaxed), 0);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 2000);
+
+    s.transmit(&mut rng, 2000, false);
+    assert_eq!(commits.load(Ordering::Relaxed), 1);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 2048);
+    let mut buf = [0u8; 2048];
+    let n = peer.recv(&mut buf).unwrap();
+    assert_eq!(n, 9 + 48 * 2 * 3);
+    assert!(buf[9..n].iter().all(|&b| b == 0x52));
+    assert_eq!(
+      *prepares.lock().unwrap(),
+      vec![
+        (0, 2000, vec![Some(0), Some(1)]),
+        (0, 2000, vec![Some(2), Some(3)]),
+      ]
+    );
+  }
+
+  #[test]
+  fn set_channels_in_place_then_reconfigure_format_back_to_back() {
+    use std::sync::Mutex;
+    struct TraceSource {
+      prepares: Arc<Mutex<Vec<(usize, u64, usize, Vec<Option<usize>>, usize)>>>,
+      removes: Arc<AtomicUsize>,
+    }
+    impl super::super::PacketSource for TraceSource {
+      fn prepare(
+        &mut self,
+        flow: usize,
+        ts: u64,
+        frames: usize,
+        channels: &[Option<usize>],
+        bytes: usize,
+        out: &mut [u8],
+      ) -> Result<bool, super::super::PacketSourceError> {
+        self.prepares.lock().unwrap().push((flow, ts, frames, channels.to_vec(), bytes));
+        let fill = channels.first().and_then(|c| *c).map_or(0x10, |c| 0x60 + c as u8);
+        out.fill(fill);
+        Ok(true)
+      }
+      fn commit(&mut self, _flow: usize) {}
+      fn remove(&mut self, _flow: usize) {
+        self.removes.fetch_add(1, Ordering::Relaxed);
+      }
+    }
+
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.connect(peer.local_addr().unwrap()).unwrap();
+    let (_, commands_receiver) = mpsc::channel(1);
+    let (_, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let prepares = Arc::new(Mutex::new(Vec::new()));
+    let removes = Arc::new(AtomicUsize::new(0));
+    let mut s = FlowsTransmitterInternal::<OwnedBuffer<AtomicSample>> {
+      commands_receiver,
+      clock_recv,
+      sample_rate: 48000,
+      flows: vec![Some(Flow {
+        socket: sock,
+        channel_indices: vec![Some(0), Some(1)],
+        next_ts: 1008,
+        fpp: 48,
+        bytes_per_sample: 3,
+        expires: None,
+        expired: Arc::new(AtomicBool::new(false)),
+      })],
+      clock: MediaClock::new(false),
+      channels_sources: vec![],
+      packet_source: Some(Box::new(TraceSource {
+        prepares: prepares.clone(),
+        removes: removes.clone(),
+      })),
+      send_latency_samples: 0,
+      max_lag_samples: 192,
+      timestamp_shift: 0,
+      tx_source_bit_depth: 32,
+      current_timestamp: Arc::new(AtomicUsize::new(0)),
+      on_transfer: None,
+      diagnostics: TxDiagnostics::default(),
+    };
+    let mut rng = SmallRng::seed_from_u64(1);
+    let mut buf = [0u8; MTU];
+
+    // 1. Baseline transmit at ts=1008 (fpp=48, bps=3, 2ch) advances next_ts to 1056.
+    s.transmit(&mut rng, 1008, false);
+    let n = peer.recv(&mut buf).unwrap();
+    assert_eq!(n, 9 + 48 * 2 * 3);
+    assert!(buf[9..n].iter().all(|&b| b == 0x60));
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1056);
+
+    // 2. Channel-only SetChannels takes the in-place path: 0 removes, next_ts stays 1056
+    // (would have re-bootstrapped to 1008 from now=1000 if it had reset).
+    s.handle_command_at(
+      Command::SetChannels { index: 0, channel_indices: vec![Some(2), Some(3), Some(0)] },
+      Some(1000),
+    );
+    assert_eq!(removes.load(Ordering::Relaxed), 0);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1056);
+
+    s.transmit(&mut rng, 1056, false);
+    let n = peer.recv(&mut buf).unwrap();
+    assert_eq!(n, 9 + 48 * 3 * 3);
+    assert!(buf[9..n].iter().all(|&b| b == 0x62));
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1104);
+
+    // 3. Back-to-back ReconfigureFlow changing fpp (48 -> 32) takes #128's remove/re-bootstrap
+    // path and realigns next_ts from now=1070 to 1088 (next 32-frame boundary).
+    s.handle_command_at(
+      Command::ReconfigureFlow {
+        index: 0,
+        channel_indices: vec![Some(0), Some(1), Some(2), Some(3)],
+        fpp: 32,
+        bytes_per_sample: 3,
+      },
+      Some(1070),
+    );
+    assert_eq!(removes.load(Ordering::Relaxed), 1);
+    assert_eq!(s.flows[0].as_ref().unwrap().fpp, 32);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1088);
+
+    s.transmit(&mut rng, 1088, false);
+    let n = peer.recv(&mut buf).unwrap();
+    assert_eq!(n, 9 + 32 * 4 * 3);
+    assert!(buf[9..n].iter().all(|&b| b == 0x60));
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1120);
+
+    // 4. Back-to-back ReconfigureFlow changing bytes_per_sample (3 -> 4) also calls remove
+    // and realigns next_ts from now=1130 to 1152.
+    s.handle_command_at(
+      Command::ReconfigureFlow {
+        index: 0,
+        channel_indices: vec![Some(1), Some(0)],
+        fpp: 32,
+        bytes_per_sample: 4,
+      },
+      Some(1130),
+    );
+    assert_eq!(removes.load(Ordering::Relaxed), 2);
+    assert_eq!(s.flows[0].as_ref().unwrap().bytes_per_sample, 4);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1152);
+
+    s.transmit(&mut rng, 1152, false);
+    let n = peer.recv(&mut buf).unwrap();
+    assert_eq!(n, 9 + 32 * 2 * 4);
+    assert!(buf[9..n].iter().all(|&b| b == 0x61));
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1184);
+
+    // 5. Subsequent channel-only SetChannels on the reconfigured flow stays in-place again:
+    // 0 additional removes, continuous next_ts=1184, new mapping at fpp=32, bps=4.
+    s.handle_command_at(
+      Command::SetChannels { index: 0, channel_indices: vec![Some(3), Some(2)] },
+      Some(1160),
+    );
+    assert_eq!(removes.load(Ordering::Relaxed), 2);
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1184);
+
+    s.transmit(&mut rng, 1184, false);
+    let n = peer.recv(&mut buf).unwrap();
+    assert_eq!(n, 9 + 32 * 2 * 4);
+    assert!(buf[9..n].iter().all(|&b| b == 0x63));
+    assert_eq!(s.flows[0].as_ref().unwrap().next_ts, 1216);
+
+    assert_eq!(
+      *prepares.lock().unwrap(),
+      vec![
+        (0, 1008, 48, vec![Some(0), Some(1)], 3),
+        (0, 1056, 48, vec![Some(2), Some(3), Some(0)], 3),
+        (0, 1088, 32, vec![Some(0), Some(1), Some(2), Some(3)], 3),
+        (0, 1152, 32, vec![Some(1), Some(0)], 4),
+        (0, 1184, 32, vec![Some(3), Some(2)], 4),
+      ]
+    );
+  }
 }
 
 pub type SamplesRequestCallback = Box<dyn FnMut(Clock, usize, &mut [Sample]) + Send + 'static>;
@@ -1513,7 +1860,11 @@ impl<P: ProxyToSamplesBuffer> FlowsTransmitterInternal<P> {
       new_format.is_some_and(|(fpp, bps)| flow.fpp != fpp || flow.bytes_per_sample != bps);
     let channels_changed = flow.channel_indices != channel_indices;
     let was_expired = flow.expired.load(Ordering::Relaxed);
-    if channels_changed || format_changed || was_expired {
+    let should_remove = channel_indices.is_empty()
+      || format_changed
+      || was_expired
+      || (new_format.is_some() && channels_changed);
+    if should_remove {
       if let Some(source) = self.packet_source.as_mut() {
         source.remove(index);
       }

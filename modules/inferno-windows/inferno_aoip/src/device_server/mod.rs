@@ -69,7 +69,9 @@ impl std::fmt::Display for PacketSourceError {
 impl std::error::Error for PacketSourceError {}
 
 /// Owned, interleaved datagram payload source; invoked only on the TX thread.
-/// prepare must not consume samples. commit follows a complete successful send.
+/// `prepare` must not consume samples and accepts dynamic `channels` slices on an attached flow.
+/// `commit` follows a complete successful send.
+/// `remove` signals flow pause (empty channel list), format reconfiguration, expiration, or teardown.
 pub trait PacketSource: Send + 'static {
   fn poll(&mut self) {}
   fn prepare(&mut self, flow: usize, timestamp: u64, frames: usize, channels: &[Option<usize>],

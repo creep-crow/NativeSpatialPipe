@@ -1136,6 +1136,7 @@ impl Adapter {
         self.refresh_round_ts();
         if self.flows.iter().all(Option::is_none) {
             self.anchor = None;
+            self.reset_asrc_state();
         }
         if self.pending_msg.is_some() && !self.is_round_active() {
             self.poll();
@@ -4895,5 +4896,112 @@ mod tests {
         adapter.remove(2);
         adapter.poll();
         assert!(free_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn remove_last_flow_resets_asrc_state_and_restarts_48f_prebuffer_without_extra_silence() {
+        const CHANNELS: usize = 2;
+        const FPP: usize = 48;
+        const PREBUFFER: usize = 48;
+        const CAPACITY: usize = 16;
+
+        let (tx, rx) = sync_channel(32);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(32);
+        let map = [Some(0), Some(1)];
+        let mut payload = vec![0u8; FPP * CHANNELS * 3];
+
+        // Start two flows and drive enough packets for PI controller to populate state,
+        // then simulate clock drift that moves asrc_ratio away from 1.0.
+        adapter.prepare(0, 0, FPP, &map, 3, &mut payload).unwrap();
+        adapter.commit(0);
+        adapter.prepare(1, 0, FPP, &map, 3, &mut payload).unwrap();
+        adapter.commit(1);
+
+        for i in 0..6u64 {
+            publisher
+                .publish(
+                    i * FPP as u64,
+                    FPP,
+                    false,
+                    make_frame_indexed_block(i * FPP as u64, FPP, CHANNELS, &free_tx),
+                )
+                .unwrap();
+        }
+        let mut ts = FPP as u64;
+        for _ in 0..4 {
+            adapter.prepare(0, ts, FPP, &map, 3, &mut payload).unwrap();
+            adapter.commit(0);
+            adapter.prepare(1, ts, FPP, &map, 3, &mut payload).unwrap();
+            adapter.commit(1);
+            ts += FPP as u64;
+        }
+        // Explicitly perturb ASRC/PI state as occurs under sustained clock skew.
+        adapter.asrc_ratio = 1.0001;
+        adapter.pi_error_lpf = 12.5;
+        adapter.pi_integral = 4.25;
+        adapter.pi_packets = 100;
+        adapter.pi_integrated_frames = 4800;
+
+        // Removing one flow while another remains active must preserve anchor and ASRC state.
+        adapter.remove(1);
+        assert!(adapter.anchor.is_some());
+        assert_eq!(adapter.asrc_ratio, 1.0001);
+        assert_eq!(adapter.pi_packets, 100);
+
+        // Removing the last active flow must clear anchor and reset all ASRC/PI/timeline state.
+        adapter.remove(0);
+        assert!(adapter.anchor.is_none());
+        assert_eq!(adapter.asrc_ratio, 1.0);
+        assert_eq!(adapter.pi_error_lpf, 0.0);
+        assert_eq!(adapter.pi_integral, 0.0);
+        assert_eq!(adapter.pi_packets, 0);
+        assert_eq!(adapter.pi_integrated_frames, 0);
+        assert!(adapter.timeline_next_net.is_none());
+        assert_eq!(adapter.timeline_next_src, 0.0);
+        assert!(adapter.timeline.iter().all(Option::is_none));
+
+        // Drain recycled blocks from the first session.
+        while free_rx.try_recv().is_ok() {}
+
+        // Reconnect flow 0 on a 48-frame prebuffer:
+        // Tick 1 registers flow 0 at next_frame() (emits 1 initial silence packet before data).
+        let silence_before_reconnect = metrics.silence_packets.load(Ordering::Relaxed);
+        adapter.prepare(0, ts, FPP, &map, 3, &mut payload).unwrap();
+        adapter.commit(0);
+        assert_eq!(
+            metrics.silence_packets.load(Ordering::Relaxed),
+            silence_before_reconnect + 1
+        );
+        ts += FPP as u64;
+
+        // Publish a single 48-frame block (matching prebuffer=48). With clean asrc_ratio==1.0,
+        // the very next prepare() must emit audio immediately with 0 extra silence ticks
+        // (stale asrc_ratio != 1.0 would have required >48 frames and emitted 2 extra silence ticks).
+        let next_in = adapter.source.next_frame();
+        publisher
+            .publish(
+                next_in,
+                FPP,
+                false,
+                make_frame_indexed_block(next_in, FPP, CHANNELS, &free_tx),
+            )
+            .unwrap();
+        adapter.prepare(0, ts, FPP, &map, 3, &mut payload).unwrap();
+        adapter.commit(0);
+        assert!(
+            payload.iter().any(|&b| b != 0),
+            "48-frame prebuffer reconnect must emit audio immediately with clean ASRC state"
+        );
+        assert_eq!(
+            metrics.silence_packets.load(Ordering::Relaxed),
+            silence_before_reconnect + 1,
+            "reconnect must add 0 extra silence ticks after publishing 48 frames"
+        );
     }
 }

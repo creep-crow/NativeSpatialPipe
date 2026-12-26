@@ -1243,4 +1243,203 @@ mod loopback_recovery_tests {
             assert_eq!(count_returned_blocks(&free_rx), POOL_SIZE);
         });
     }
+
+    #[test]
+    fn loopback_live_set_channels_updates_in_place_without_eviction_or_silence() {
+        const TEST_CHANNELS: usize = 4;
+        const TEST_FPP: usize = 48;
+        const BLOCK_FRAMES: usize = 480;
+        const TEST_POOL_BLOCKS: usize = 32;
+        // Distinct per-channel 24-bit PCM amplitudes so each channel is uniquely identifiable.
+        const CH_AMPS: [f32; TEST_CHANNELS] = [0.125, 0.25, 0.5, 0.75];
+
+        let recv_var_pcm = |peer: &UdpSocket, expected_channels: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; 2048];
+            let n = peer
+                .recv(&mut buf)
+                .expect("expected loopback UDP AoIP packet");
+            assert_eq!(n, 9 + TEST_FPP * expected_channels * 3);
+            buf.truncate(n);
+            buf[9..].to_vec()
+        };
+        let decode_s24_be = |bytes: &[u8]| -> f32 {
+            let raw =
+                ((bytes[0] as i32) << 24 | (bytes[1] as i32) << 16 | (bytes[2] as i32) << 8) >> 8;
+            (raw as f32) / 8_388_608.0
+        };
+        let assert_channels = |pcm: &[u8], expected: &[usize], label: &str| {
+            let nch = expected.len();
+            assert_eq!(
+                pcm.len(),
+                TEST_FPP * nch * 3,
+                "{label}: unexpected payload len"
+            );
+            for (slot, &ch) in expected.iter().enumerate() {
+                let off = slot * 3;
+                let sample = decode_s24_be(&pcm[off..off + 3]);
+                assert!(
+                    (sample - CH_AMPS[ch]).abs() < 1e-4,
+                    "{label}: slot {slot} (ch {ch}) got {sample}, expected {}",
+                    CH_AMPS[ch]
+                );
+            }
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for prebuffer_frames in [960usize, 4800usize] {
+                let (tx, rx) = mpsc::sync_channel(TEST_POOL_BLOCKS);
+                let metrics = Arc::new(Metrics::default());
+                let publisher = Publisher {
+                    tx,
+                    metrics: metrics.clone(),
+                };
+                let adapter = Adapter::new(
+                    TEST_CHANNELS,
+                    TEST_POOL_BLOCKS,
+                    prebuffer_frames,
+                    rx,
+                    metrics.clone(),
+                )
+                .unwrap();
+                let prebuffer_blocks = prebuffer_frames / BLOCK_FRAMES;
+                let pool_blocks = prebuffer_blocks + 2;
+                let (free_tx, free_rx) = mpsc::sync_channel(pool_blocks);
+                for _ in 0..pool_blocks {
+                    free_tx
+                        .send(Box::new(Block {
+                            channels: TEST_CHANNELS,
+                            data: vec![0.0; BLOCK_FRAMES * TEST_CHANNELS],
+                            recycle: free_tx.clone(),
+                        }))
+                        .unwrap();
+                }
+
+                let mut harness = LoopbackTransmitterHarness::new(
+                    SAMPLE_RATE,
+                    TEST_CHANNELS,
+                    Box::new(NativeSource(adapter)),
+                );
+                let peer = bind_loopback_peer();
+                let flow_idx = harness
+                    .add_unicast_flow(
+                        peer.local_addr().unwrap().port(),
+                        vec![Some(0), Some(1)],
+                        TEST_FPP,
+                    )
+                    .await
+                    .unwrap();
+                let handle = harness.flow_handle(flow_idx).unwrap();
+
+                let mut now = 0u64;
+                harness.set_flow_next_ts(flow_idx, now);
+
+                // Register flow on Adapter at tick 0 (initial silence packet before blocks arrive).
+                harness.transmit(now);
+                assert!(recv_var_pcm(&peer, 2).iter().all(|&b| b == 0));
+                now += TEST_FPP as u64;
+
+                // Publish enough 480-frame blocks to fill the prebuffer plus 2 cadence blocks.
+                let mut next_in = 0u64;
+                let fill_block = |blk: &mut Block| {
+                    for f in 0..BLOCK_FRAMES {
+                        for c in 0..TEST_CHANNELS {
+                            blk.data[f * TEST_CHANNELS + c] = CH_AMPS[c];
+                        }
+                    }
+                };
+                for _ in 0..pool_blocks {
+                    let mut blk = free_rx.try_recv().unwrap();
+                    fill_block(&mut blk);
+                    publisher
+                        .publish(next_in, BLOCK_FRAMES, false, blk)
+                        .unwrap();
+                    next_in += BLOCK_FRAMES as u64;
+                }
+
+                // Stream 13 ticks (1 full 480-frame block + 3 packets into the next block)
+                // so we are in steady state mid-block with prebuffer queued.
+                for _ in 0..13usize {
+                    harness.transmit(now);
+                    let pcm = recv_var_pcm(&peer, 2);
+                    assert_channels(&pcm, &[0, 1], "pre-edit");
+                    now += TEST_FPP as u64;
+                    while let Ok(mut blk) = free_rx.try_recv() {
+                        fill_block(&mut blk);
+                        publisher
+                            .publish(next_in, BLOCK_FRAMES, false, blk)
+                            .unwrap();
+                        next_in += BLOCK_FRAMES as u64;
+                    }
+                }
+
+                // Snapshot silence count and confirm no blocks are sitting in free_rx before edit.
+                let silence_before_edit = metrics.silence_packets.load(Ordering::Relaxed);
+                assert!(
+                    free_rx.try_recv().is_err(),
+                    "prebuffer={prebuffer_frames}: expected 0 idle blocks mid-block before edit"
+                );
+
+                // Perform live non-empty Dante SetChannels edit (remap & expand to channels [2, 3, 0]).
+                harness
+                    .set_channels(handle, vec![Some(2), Some(3), Some(0)])
+                    .await
+                    .unwrap();
+
+                // 0 queued blocks must be evicted by SetChannels.
+                let mut evicted = 0usize;
+                while free_rx.try_recv().is_ok() {
+                    evicted += 1;
+                }
+                assert_eq!(
+                    evicted, 0,
+                    "prebuffer={prebuffer_frames}: live non-empty SetChannels must evict 0 queued blocks"
+                );
+
+                // Very first transmitted packet after SetChannels must carry the new channels
+                // immediately with 0 silence packets.
+                harness.transmit(now);
+                let update_pcm = recv_var_pcm(&peer, 3);
+                assert_channels(&update_pcm, &[2, 3, 0], "update tick");
+                assert_eq!(
+                    metrics.silence_packets.load(Ordering::Relaxed),
+                    silence_before_edit,
+                    "prebuffer={prebuffer_frames}: update tick must emit 0 silence packets"
+                );
+                now += TEST_FPP as u64;
+
+                // Continue streaming for 30 more ticks (30 ms / 3 producer blocks) to confirm
+                // 0 silence packets, 0 underflows, and continuous updated channel audio.
+                for _ in 0..30 {
+                    while let Ok(mut blk) = free_rx.try_recv() {
+                        fill_block(&mut blk);
+                        publisher
+                            .publish(next_in, BLOCK_FRAMES, false, blk)
+                            .unwrap();
+                        next_in += BLOCK_FRAMES as u64;
+                    }
+                    harness.transmit(now);
+                    let pcm = recv_var_pcm(&peer, 3);
+                    assert_channels(&pcm, &[2, 3, 0], "post-edit");
+                    now += TEST_FPP as u64;
+                }
+
+                assert_eq!(
+                    metrics.silence_packets.load(Ordering::Relaxed),
+                    silence_before_edit,
+                    "prebuffer={prebuffer_frames}: expected 0 silence packets after live SetChannels"
+                );
+                assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+                assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+                assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+                // Teardown must recycle all allocated blocks cleanly.
+                harness.remove_all_flows();
+                assert_eq!(count_returned_blocks(&free_rx), pool_blocks);
+            }
+        });
+    }
 }
