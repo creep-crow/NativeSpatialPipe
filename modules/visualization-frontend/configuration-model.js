@@ -273,7 +273,12 @@ export function parseEqFilterText(text){
     unsupportedDirectives.push(line);
     continue;
    }
-   preampDb=parsedPreamp.value;
+   const nextPreamp=Number(((preampDb??0)+parsedPreamp.value).toFixed(9))||0;
+   if(nextPreamp<-24||nextPreamp>24){
+    unsupportedDirectives.push(line);
+    continue;
+   }
+   preampDb=nextPreamp;
    continue;
   }
   if(/^Filter\b/i.test(line)){
@@ -316,7 +321,7 @@ export function parseEqFilterText(text){
      invalid=true;break;
     }
    }
-   const defaultQ=(type==='LS'||type==='HS'||type==='LP'||type==='HP')?0.707:1.41;
+   const defaultQ=type==='NO'?30:(type==='LS'||type==='HS'||type==='LP'||type==='HP')?0.707:1.41;
    const finalGain=gainDb===null?0:gainDb;
    const finalQ=q===null?defaultQ:q;
    if(invalid||frequencyHz===null||frequencyHz<10||frequencyHz>23900||finalGain<-24||finalGain>24||finalQ<0.1||finalQ>30){
