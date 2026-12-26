@@ -23,6 +23,8 @@ let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=nu
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
 let eqScope='Global';
 const soloChannels=new Set();
+const confirmedSoloChannels=new Set();
+let soloSyncPromise=null,soloSyncInFlight=false,soloSyncQueued=false,soloTransitionContext=null,lastPlaybackRevision=null;
 let clearSoloBtnEl=null,calibrationRows=[];
 const openDisclosures=new Set();
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
@@ -579,17 +581,20 @@ async function activatePreset(name){
    return;
   }
   loaded=activated;
+  if(activated.revision)lastPlaybackRevision=activated.revision;
   if(activated.appliedLive){
    sessionRunning=true;
    activeSessionRevision=activated.activeConfigurationRevision??activated.revision;
    pendingSessionRevision=null;
    dspReloadError=null;
    activePlaybackBaseline=structuredClone(activated.config);
+   confirmedSoloChannels.clear();
   }else if(activated.pendingLive){
    sessionRunning=true;
    activeSessionRevision=activated.activeConfigurationRevision??activeSessionRevision;
    pendingSessionRevision=activated.pendingConfigurationRevision??activated.revision;
    dspReloadError=null;
+   confirmedSoloChannels.clear();
    schedulePoll(250);
   }else if(activated.requiresRestart||activated.apply==='restart-required'){
    pendingSessionRevision=null;
@@ -610,7 +615,9 @@ async function activatePreset(name){
    return;
   }
   working=prepare(activated.config,'playback');dirty=false;rawDirty=false;editGeneration++;
+  const hadLiveSolo=confirmedSoloChannels.size>0;
   soloChannels.clear();
+  if(hadLiveSolo&&sessionRunning)soloSyncQueued=true;
   $('fileInfo').textContent=t('config.file.existing',{path:activated.path});
   $('rawConfig').value=JSON.stringify(activated.config,null,2);
   render();
@@ -640,7 +647,7 @@ async function activatePreset(name){
   await loadPresets(name);
  }catch(error){
   if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
- }finally{presetBusy=false;updateActionButtons();}
+ }finally{presetBusy=false;updateActionButtons();flushQueuedSoloSync();}
 }
 async function deleteSelectedPreset(){
  if(!loaded||loading||presetBusy||writeBusy)return;
@@ -919,7 +926,11 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
     if(next.lsac)next.lsac.enabled=false;
    }
    if(path==='outputLayout'){delete next.preservedOutputLayout;next=migrateLayout(next,working.outputLayout,next.outputLayout);}
-   if(backendChanged||path==='outputLayout')soloChannels.clear();
+   if(backendChanged||path==='outputLayout'){
+    const hadSolo=soloChannels.size>0||confirmedSoloChannels.size>0;
+    soloChannels.clear();
+    if(hadSolo&&sessionRunning)void scheduleSoloSync();
+   }
    if(backendChanged||path==='renderer'||path==='sourcePolicy'||path==='outputLayout')updateSourceSelection(next,backendChanged);
    working=prepare(next,id);render();markDirty();
   }catch(error){message(error.message,true);}
@@ -995,9 +1006,32 @@ function setButtonPressed(button,pressed){
  button.dataset.pressed=value;
  button.setAttribute('aria-pressed',value);
 }
+function setsEqual(a,b){
+ if(a.size!==b.size)return false;
+ for(const item of a)if(!b.has(item))return false;
+ return true;
+}
+function replaceSet(target,source){
+ target.clear();
+ for(const item of source)target.add(item);
+}
+function activeSoloBaseConfig(){
+ if(activePlaybackBaseline)return structuredClone(activePlaybackBaseline);
+ if(lastStatus?.backend?.session?.playback)return structuredClone(lastStatus.backend.session.playback);
+ if(id==='playback'&&loaded?.config)return structuredClone(loaded.config);
+ return null;
+}
+function activeSoloRevision(){
+ if(id==='playback'&&loaded?.revision)return loaded.revision;
+ return lastPlaybackRevision;
+}
+function activeSoloArrayFromSet(set,channelCount){
+ if(set.size===0)return null;
+ const mask=Array.from({length:channelCount},(_,i)=>set.has(i));
+ return mask.some(Boolean)?mask:null;
+}
 function activeSoloArray(channelCount){
- if(soloChannels.size===0)return null;
- return Array.from({length:channelCount},(_,i)=>soloChannels.has(i));
+ return activeSoloArrayFromSet(soloChannels,channelCount);
 }
 function syncCalibrationSoloUi(){
  const count=soloChannels.size;
@@ -1016,34 +1050,103 @@ function syncCalibrationSoloUi(){
   else delete entry.row.dataset.soloDimmed;
  }
 }
-async function applyTransientSoloLive(cleared=false){
- if(id!=='playback'||!loaded||!working||loading||presetBusy||writeBusy||!sessionRunning)return;
- const channelCount=deviceChannels(working).length;
- let baseConfig;
- try{
-  const candidate=collect();
-  baseConfig=hasStructuralChanges(loaded.config,candidate)?structuredClone(loaded.config):candidate;
- }catch{
-  baseConfig=structuredClone(loaded.config);
+function flushQueuedSoloSync(){
+ if(soloSyncQueued&&!soloSyncInFlight&&!loading&&!presetBusy&&!writeBusy&&sessionRunning){
+  void scheduleSoloSync();
  }
- const solo=activeSoloArray(channelCount);
- const startTabGen=tabGeneration;
- const startWriteGen=++writeGeneration;
+}
+function scheduleSoloSync(transitionContext=null){
+ if(transitionContext)soloTransitionContext=transitionContext;
+ soloSyncQueued=true;
+ if(soloSyncPromise)return soloSyncPromise;
+ if(!sessionRunning){
+  soloSyncQueued=false;
+  soloTransitionContext=null;
+  return Promise.resolve();
+ }
+ if((loading&&!soloTransitionContext)||presetBusy||writeBusy)return Promise.resolve();
+ soloSyncPromise=drainSoloSync();
+ return soloSyncPromise;
+}
+async function drainSoloSync(){
+ soloSyncInFlight=true;
  writeBusy=true;
+ updateActionButtons();
  try{
-  const applied=await ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify({revision:loaded.revision,config:baseConfig,solo,persist:false})});
-  if(id!=='playback'||tabGeneration!==startTabGen||writeGeneration!==startWriteGen)return;
-  if(applied.pendingLive)schedulePoll(250);
-  if(applied.dspReloadError){
-   dspReloadError=applied.dspReloadError;
-   message(t('config.result.liveFailed',{error:applied.dspReloadError}),true);
-  }else if(applied.appliedLive||applied.pendingLive){
-   dspReloadError=null;
-   message(t(cleared?'config.result.soloCleared':'config.result.soloApplied'),false);
+  while(true){
+   if(!sessionRunning){
+    soloSyncQueued=false;
+    confirmedSoloChannels.clear();
+    break;
+   }
+   const isTransition=Boolean(soloTransitionContext);
+   if(!isTransition&&(id!=='playback'||!loaded||loading||presetBusy)){
+    soloSyncQueued=false;
+    break;
+   }
+   const targetSolo=new Set(soloChannels);
+   soloSyncQueued=false;
+   if(setsEqual(targetSolo,confirmedSoloChannels))break;
+   const baseConfig=soloTransitionContext?.config?structuredClone(soloTransitionContext.config):activeSoloBaseConfig();
+   const revision=soloTransitionContext?.revision??activeSoloRevision();
+   if(!baseConfig||!revision){
+    replaceSet(soloChannels,confirmedSoloChannels);
+    syncCalibrationSoloUi();
+    break;
+   }
+   const channelCount=deviceChannels(baseConfig).length;
+   const solo=activeSoloArrayFromSet(targetSolo,channelCount);
+   const startWriteGen=++writeGeneration;
+   try{
+    const applied=await ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify({revision,config:baseConfig,solo,persist:false})});
+    if(applied.dspReloadError){
+     dspReloadError=applied.dspReloadError;
+     updateSyncStatus();
+     if(id==='playback'&&!isTransition&&writeGeneration===startWriteGen){
+      message(t('config.result.liveFailed',{error:applied.dspReloadError}),true);
+     }
+     if(setsEqual(soloChannels,targetSolo)){
+      replaceSet(soloChannels,confirmedSoloChannels);
+      syncCalibrationSoloUi();
+      break;
+     }
+     if(setsEqual(soloChannels,confirmedSoloChannels)){
+      syncCalibrationSoloUi();
+      break;
+     }
+     continue;
+    }
+    if(applied.appliedLive||applied.pendingLive){
+     replaceSet(confirmedSoloChannels,targetSolo);
+     dspReloadError=null;
+     if(applied.pendingLive)schedulePoll(250);
+     updateSyncStatus();
+     if(id==='playback'&&!isTransition&&writeGeneration===startWriteGen){
+      message(t(targetSolo.size===0?'config.result.soloCleared':'config.result.soloApplied'),false);
+     }
+    }else{
+     confirmedSoloChannels.clear();
+     break;
+    }
+   }catch(error){
+    if(id==='playback'&&!isTransition&&writeGeneration===startWriteGen){
+     applyValidationError(error);
+    }
+    if(setsEqual(soloChannels,targetSolo)){
+     replaceSet(soloChannels,confirmedSoloChannels);
+     syncCalibrationSoloUi();
+     break;
+    }
+    if(setsEqual(soloChannels,confirmedSoloChannels)){
+     syncCalibrationSoloUi();
+     break;
+    }
+   }
   }
- }catch(error){
-  if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
  }finally{
+  soloSyncInFlight=false;
+  soloSyncPromise=null;
+  soloTransitionContext=null;
   writeBusy=false;
   updateActionButtons();
  }
@@ -1377,10 +1480,10 @@ function render(){
  clearSoloBtnEl.disabled=soloChannels.size===0;
  clearSoloBtnEl.textContent=t('config.calibration.clearSolo',{count:soloChannels.size});
  clearSoloBtnEl.onclick=()=>{
-  if(soloChannels.size===0)return;
+  if(soloChannels.size===0&&confirmedSoloChannels.size===0)return;
   soloChannels.clear();
   syncCalibrationSoloUi();
-  void applyTransientSoloLive(true);
+  void scheduleSoloSync();
  };
  calUnitBar.append(calUnitLeft,clearSoloBtnEl);
  calibrationPanel.append(calUnitBar);
@@ -1428,7 +1531,7 @@ function render(){
      if(soloChannels.has(i))soloChannels.delete(i);
      else soloChannels.add(i);
      syncCalibrationSoloUi();
-     void applyTransientSoloLive(soloChannels.size===0);
+     void scheduleSoloSync();
     };
    }
    cell.append(btn);
@@ -2207,8 +2310,18 @@ function collect(options){
 }
 async function load(next=id){
  if(loading)return;if((dirty||rawDirty)&&!confirm(t('config.confirm.discard')))return;
+ const shouldClearSolo=id==='playback'&&sessionRunning&&(soloChannels.size>0||confirmedSoloChannels.size>0||soloSyncInFlight);
+ const transitionContext=shouldClearSolo?{revision:activeSoloRevision(),config:activeSoloBaseConfig()}:null;
  tabGeneration++;editGeneration++;writeGeneration++;loading=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
- try{const value=await api('config/'+next);id=next;loaded=value;dirty=false;working=null;soloChannels.clear();
+ try{
+  if(shouldClearSolo){
+   soloChannels.clear();
+   syncCalibrationSoloUi();
+   await scheduleSoloSync(transitionContext);
+  }
+  const value=await api('config/'+next);id=next;loaded=value;if(id==='playback'&&value?.revision)lastPlaybackRevision=value.revision;dirty=false;working=null;
+  if(sessionRunning)replaceSet(soloChannels,confirmedSoloChannels);
+  else soloChannels.clear();
   if(value.config&&typeof value.config==='object'&&!Array.isArray(value.config)){try{working=prepare(value.config,id);}catch{working=null;}}
   if(id==='playback'&&sessionRunning&&activeSessionRevision&&value.revision===activeSessionRevision){activePlaybackBaseline=structuredClone(value.config);}
   $('configTitle').textContent=t(id==='playback'?'config.tabs.playback':'config.tabs.backend');syncToggleGroup([$('playbackTab'),$('backendTab')],button=>button===$(id==='playback'?'playbackTab':'backendTab'));
@@ -2235,15 +2348,18 @@ async function applyLive(){
  try{
   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
   const config=collect();
-  const solo=soloChannels.size>0?activeSoloArray(deviceChannels(config).length):undefined;
+  const soloSnapshot=new Set(soloChannels);
+  const solo=soloSnapshot.size>0?activeSoloArrayFromSet(soloSnapshot,deviceChannels(config).length):undefined;
   const applied=await ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify(solo?{revision:loaded.revision,config,solo}:{revision:loaded.revision,config})});
   const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   const newerEdits=editGeneration!==startEditGen;
+  if(applied.appliedLive||applied.pendingLive)replaceSet(confirmedSoloChannels,soloSnapshot);
   if(!currentRequest){
    if(applied.pendingLive)schedulePoll(250);
    return;
   }
   loaded=applied;
+  if(applied.revision)lastPlaybackRevision=applied.revision;
   if(applied.appliedLive){
    sessionRunning=true;
    activeSessionRevision=applied.activeConfigurationRevision??applied.revision;
@@ -2296,7 +2412,7 @@ async function applyLive(){
   await loadPresets();
  }catch(error){
   if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
- }finally{writeBusy=false;updateActionButtons();}
+ }finally{writeBusy=false;updateActionButtons();flushQueuedSoloSync();}
 }
 if($('saveApply'))$('saveApply').onclick=applyLive;
 if($('presetSelect'))$('presetSelect').addEventListener('change',()=>{selectedPresetName=$('presetSelect').value;renderPresetBar();});
@@ -2333,6 +2449,7 @@ $('configForm').addEventListener('submit',async event=>{
   const currentRequest=id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   if(!currentRequest)return;
   loaded=saved;
+  if(targetId==='playback'&&saved?.revision)lastPlaybackRevision=saved.revision;
   if(editGeneration!==startEditGen){
    if(saved.path)$('fileInfo').textContent=t('config.file.existing',{path:saved.path});
    updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
@@ -2342,7 +2459,7 @@ $('configForm').addEventListener('submit',async event=>{
   working=prepare(saved.config,targetId);dirty=false;editGeneration++;syncUnitInputsFromWorking();$('dirtyState').dataset.tone='saved';announceStatus($('dirtyState'),'config.dirty.savedManual');$('fileInfo').textContent=t('config.file.existing',{path:saved.path});$('rawConfig').value=JSON.stringify(saved.config,null,2);updateSyncStatus();updateCalibrationHighlights();if(lastStatus)renderRuntimeSummary(lastStatus);if(targetId==='playback')await loadPresets();message(t(targetId==='playback'?'config.result.savedPlayback':'config.result.savedBackend'));
  }catch(error){
   if(id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
- }finally{writeBusy=false;updateActionButtons();}
+ }finally{writeBusy=false;updateActionButtons();flushQueuedSoloSync();}
 });
 $('playbackTab').onclick=()=>{if(!loaded)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded)return;return load('backend');};$('reload').onclick=()=>!loaded?bootstrap():load();
 $('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){message(error.message,true);}};
@@ -2423,7 +2540,7 @@ async function poll(){
   pendingSessionRevision=state.pendingConfigurationRevision??null;
   dspReloadError=state.dspReloadError??null;
   if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}
-  if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;}
+  if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;confirmedSoloChannels.clear();}
   const dot=$('statusDot');
   if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}
   const runtime=$('runtime');
