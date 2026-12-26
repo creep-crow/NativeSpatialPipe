@@ -1090,7 +1090,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "8f3ca84a7a9412710ce1568daf1a1c41497bf255923dd5cfce096d61abb7ea52"
+      "sha256": "bda9a166f28358fb438f6f8e0a598919bc3d628a8b3273709221519c42540f8e"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -5357,13 +5357,13 @@
       "path": "modules/zig-scheduler/output_processing.zig",
       "sourcePath": "modules/zig-scheduler/output_processing.zig",
       "sourceSha256": "197d21fcf1b03ec85f23ce25e6372fb7c83ba069cc48002c51c2c11ab383013b",
-      "sha256": "d888da8e2b036d25816ccd9dc68ece1181519bda62f1a0201afae623bbcfd38a"
+      "sha256": "7442cd00fc418b57d265efe8e5fb9d8a6a6e15e4dc12fa6680657a702a3e8e59"
     },
     {
       "path": "modules/zig-scheduler/output_processing_config_tests.zig",
       "sourcePath": "modules/zig-scheduler/output_processing_config_tests.zig",
       "sourceSha256": "93690ded7c7b5e276f836adfb162018aca4db0e0e410ce6f275b4ec2b664b457",
-      "sha256": "9e7ae423ce71f3ec398f70a86d836ce2c95a566f9f54ace4c79a5d95ce1562b2"
+      "sha256": "0167bde0469aebf54c7bc41a844f6054b417766d28661b2381a390d78dbbdac0"
     },
     {
       "path": "modules/zig-scheduler/output_route.zig",
