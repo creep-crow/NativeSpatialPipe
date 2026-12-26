@@ -1751,7 +1751,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
  el('savePresetInline').hidden=true;
  el('savePresetAs').setAttribute('aria-expanded','false');
  let tsNextPoll=null;
- let sessionRunning=false;
+ let sessionRunning=false,backendNull=false,failStopMode=null,failStatusMode=null;
  let serverToken='ts-tok-1';
  let bootstrapCalls=0;
  let startCalls=[],stopCalls=0,statusCalls=0,liveApplyCalls=0;
@@ -1785,11 +1785,13 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   if(url.endsWith('/test-signal/status')&&method==='GET'){
    statusCalls++;
    if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
+   if(failStatusMode==='503')return {ok:false,status:503,headers:jsonHeaders,json:async()=>({error:'TestSignalUnavailable'})};
+   if(failStatusMode==='network')throw Error('socket reset');
    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
   }
   if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({
    fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
-   backend:sessionRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep',playback:structuredClone(cfg)}}:null,
+   backend:backendNull?null:(sessionRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep',playback:structuredClone(cfg)}}:{sessionState:'idle',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:null}),
    activeConfigurationRevision:sessionRunning?rev:null,pendingConfigurationRevision:null,dspReloadError:null
   })};
   if(url.endsWith('/presets')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[],sessionRunning,activeRevision:sessionRunning?rev:null})};
@@ -1804,6 +1806,11 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   if(url.endsWith('/test-signal/stop')&&method==='POST'){
    if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
    stopCalls++;
+   if(failStopMode==='503')return {ok:false,status:503,headers:jsonHeaders,json:async()=>({error:'TestSignalStopFailed'})};
+   if(failStopMode==='network-applied'){
+    testState={...testState,active:false,remainingSeconds:0};
+    throw Error('connection dropped after stop');
+   }
    testState={...testState,active:false,remainingSeconds:0};
    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
   }
@@ -1896,13 +1903,54 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(bootstrapCalls,bsBeforeStatus+1,'test-signal/status refreshed token once on 403');
   assert.ok(statusCalls>=2,'test-signal/status retried with refreshed token');
 
+  // 9. Stop IPC failure (503) must NOT confirm silence or disable Stop; retry after recovery confirms stop.
+  failStopMode='503';
+  failStatusMode='503';
+  const stopBeforeFail=stopCalls;
+  await findStopBtn().onclick();
+  assert.equal(stopCalls,stopBeforeFail+1,'stop request attempted');
+  assert.equal(findStopBtn().disabled,false,'Stop button MUST remain enabled for retry after 503 stop failure');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,2,'Active row highlights preserved when stop is unconfirmed');
+  assert.equal(el('result').dataset.error,'true','Stop failure surfaced as error');
+  // Even if /status returns backend:null during a transient backend IPC outage, poll must NOT falsely clear active state or disable Stop.
+  backendNull=true;
+  await tsNextPoll();
+  assert.equal(findStopBtn().disabled,false,'Stop button remains enabled while backend status is unconfirmed');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,2,'Active state preserved during backend IPC outage');
+  // Backend status recovers and confirms tone is still playing -> Stop stays enabled and no keepalive start is sent after failed stop.
+  backendNull=false;
+  failStatusMode=null;
+  const startsBeforeReconcile=startCalls.length;
+  await tsNextPoll();
+  assert.equal(startCalls.length,startsBeforeReconcile,'Failed stop must not auto-extend lease on poll');
+  assert.equal(findStopBtn().disabled,false,'Stop button stays enabled when reconciled status is still active');
+  // Retry Stop after backend recovers (with mid-session token rotation) -> confirmed silence.
+  failStopMode=null;
   serverToken='ts-tok-3';
   const bsBeforeStop=bootstrapCalls;
   await findStopBtn().onclick();
   assert.equal(bootstrapCalls,bsBeforeStop+1,'test-signal/stop refreshed token once on 403');
-  assert.equal(stopCalls,1);
-  assert.equal(findStopBtn().disabled,true,'Stop button disabled after stopping');
-  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0,'Row highlights cleared after stop');
+  assert.equal(stopCalls,stopBeforeFail+2,'Retry Stop succeeded');
+  assert.equal(findStopBtn().disabled,true,'Stop button disabled after verified stop');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0,'Row highlights cleared after verified stop');
+
+  // 10. Transport failure after stop actually took effect on server -> immediate status reconciliation confirms silence.
+  await calCh2Btn.onclick();
+  assert.equal(findStopBtn().disabled,false);
+  failStopMode='network-applied';
+  await findStopBtn().onclick();
+  failStopMode=null;
+  assert.equal(findStopBtn().disabled,true,'Status reconciliation after transport drop confirmed server-side stop');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0,'Row highlights cleared after reconciled stop');
+
+  // 11. Confirmed absent session (backend.sessionState === 'idle') clears active state and disables Stop.
+  await calCh2Btn.onclick();
+  assert.equal(findStopBtn().disabled,false);
+  sessionRunning=false;
+  testState={...testState,running:false,active:false,remainingSeconds:0};
+  await tsNextPoll();
+  assert.equal(findStopBtn().disabled,true,'Stop button disabled when session is confirmed idle');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0);
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;

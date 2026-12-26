@@ -25,7 +25,7 @@ let eqScope='Global';
 const TEST_SIGNAL_MIN_LEVEL=-60,TEST_SIGNAL_MAX_LEVEL=-6,TEST_SIGNAL_DEFAULT_LEVEL=-20;
 const TEST_SIGNAL_MIN_FREQ=20,TEST_SIGNAL_MAX_FREQ=20000,TEST_SIGNAL_DEFAULT_FREQ=1000;
 const TEST_SIGNAL_LEASE_SECONDS=60,TEST_SIGNAL_KEEPALIVE_MS=30000;
-const testSignal={active:false,busy:false,waveform:'pink',channel:null,frequencyHz:TEST_SIGNAL_DEFAULT_FREQ,levelDbfs:TEST_SIGNAL_DEFAULT_LEVEL,remainingSeconds:0,expiresAtMs:0,lastLeaseRefreshMs:0};
+const testSignal={active:false,busy:false,stopFailed:false,needsReconcile:false,waveform:'pink',channel:null,frequencyHz:TEST_SIGNAL_DEFAULT_FREQ,levelDbfs:TEST_SIGNAL_DEFAULT_LEVEL,remainingSeconds:0,expiresAtMs:0,lastLeaseRefreshMs:0};
 let testSignalCountdownTimer=null;
 let testSignalUi={waveButtons:[],freqWrap:null,freqInput:null,levelInput:null,indicator:null,indicatorLabel:null,countdownEl:null,stopBtn:null,hintEl:null,rowBindings:[]};
 const openDisclosures=new Set();
@@ -93,6 +93,7 @@ const errorGuidance={
  WriteAuthorizationRequired:{field:null,key:'config.err.WriteAuthorizationRequired'},
  SessionNotRunning:{field:null,key:'config.err.SessionNotRunning'},
  TestSignalUnavailable:{field:null,key:'config.err.TestSignalUnavailable'},
+ TestSignalStopFailed:{field:null,key:'config.err.TestSignalStopFailed'},
  InvalidTestSignalConfig:{field:null,key:'config.err.InvalidTestSignalConfig'},
  InvalidTestSignalWaveform:{field:null,key:'config.err.InvalidTestSignalWaveform'},
  InvalidTestSignalChannel:{field:null,key:'config.err.InvalidTestSignalChannel'},
@@ -205,6 +206,15 @@ function stopTestSignalCountdown(){
   testSignalCountdownTimer=null;
  }
 }
+function clearTestSignalState(){
+ testSignal.active=false;
+ testSignal.channel=null;
+ testSignal.remainingSeconds=0;
+ testSignal.expiresAtMs=0;
+ testSignal.stopFailed=false;
+ testSignal.needsReconcile=false;
+ stopTestSignalCountdown();
+}
 function startTestSignalCountdown(){
  stopTestSignalCountdown();
  if(!testSignal.active||typeof setInterval!=='function')return;
@@ -213,9 +223,13 @@ function startTestSignalCountdown(){
   const left=Math.max(0,Math.ceil((testSignal.expiresAtMs-Date.now())/1000));
   testSignal.remainingSeconds=left;
   if(left===0){
-   testSignal.active=false;
-   testSignal.channel=null;
    stopTestSignalCountdown();
+   if(testSignal.stopFailed||testSignal.needsReconcile){
+    testSignal.needsReconcile=true;
+    void reconcileTestSignalStatus();
+   }else{
+    clearTestSignalState();
+   }
   }
   updateTestSignalUi();
  },1000);
@@ -225,6 +239,7 @@ function applyTestSignalServerState(data){
  if(!data||typeof data!=='object')return;
  const running=Boolean(data.running??sessionRunning);
  const active=Boolean(data.active)&&running;
+ testSignal.needsReconcile=false;
  testSignal.active=active;
  if(active){
   if(typeof data.waveform==='string'&&['pink','white','sine'].includes(data.waveform))testSignal.waveform=data.waveform;
@@ -236,12 +251,18 @@ function applyTestSignalServerState(data){
   testSignal.expiresAtMs=Date.now()+rem*1000;
   startTestSignalCountdown();
  }else{
-  testSignal.channel=null;
-  testSignal.remainingSeconds=0;
-  testSignal.expiresAtMs=0;
-  stopTestSignalCountdown();
+  clearTestSignalState();
  }
  updateTestSignalUi();
+}
+async function reconcileTestSignalStatus(){
+ try{
+  const tsStatus=await ensureAuthorizedGet('test-signal/status');
+  applyTestSignalServerState(tsStatus);
+  return true;
+ }catch{
+  return false;
+ }
 }
 function parsedTestSignalLevel(){
  const raw=Number(testSignalUi.levelInput?.value??testSignal.levelDbfs);
@@ -277,7 +298,7 @@ function updateTestSignalUi(){
   }
  }
  if(testSignalUi.stopBtn){
-  testSignalUi.stopBtn.disabled=!testSignal.active||testSignal.busy;
+  testSignalUi.stopBtn.disabled=!(testSignal.active||testSignal.needsReconcile)||testSignal.busy;
  }
  if(testSignalUi.hintEl){
   testSignalUi.hintEl.hidden=canRun;
@@ -287,7 +308,7 @@ function updateTestSignalUi(){
   const chIndex=binding.getChannel();
   const isRowActive=testSignal.active&&testSignal.channel===chIndex;
   const label=binding.getLabel();
-  binding.button.disabled=!canRun||testSignal.busy;
+  binding.button.disabled=(isRowActive?false:!canRun)||testSignal.busy;
   binding.button.textContent=t(isRowActive?'config.testSignal.stop':'config.testSignal.test');
   binding.button.setAttribute('aria-pressed',String(isRowActive));
   binding.button.setAttribute('aria-label',t(isRowActive?'config.testSignal.stopChannelAria':'config.testSignal.testChannelAria',{channel:label}));
@@ -317,12 +338,17 @@ async function startTestSignal(channelIndex,{silent=false}={}){
    levelDbfs:testSignal.levelDbfs
   };
   const reply=await ensureAuthorizedWrite('test-signal/start',{method:'POST',body:JSON.stringify(payload)});
+  testSignal.stopFailed=false;
+  testSignal.needsReconcile=false;
   testSignal.lastLeaseRefreshMs=Date.now();
   applyTestSignalServerState({...reply,running:true,active:reply.active??true,channel:reply.channel??channelIndex});
  }catch(error){
   if(!silent)applyValidationError(error);
   if(error?.code==='SessionNotRunning'){
-   testSignal.active=false;testSignal.channel=null;stopTestSignalCountdown();
+   clearTestSignalState();
+  }else if(error?.offline||(typeof error?.status==='number'&&error.status>=500)){
+   testSignal.needsReconcile=true;
+   await reconcileTestSignalStatus();
   }
  }finally{
   testSignal.busy=false;
@@ -334,10 +360,24 @@ async function stopTestSignal({silent=false}={}){
  updateTestSignalUi();
  try{
   const reply=await ensureAuthorizedWrite('test-signal/stop',{method:'POST',body:'{}'});
-  applyTestSignalServerState({...reply,active:false});
+  const confirmedSilent=Boolean(reply&&typeof reply==='object'&&(reply.active===false||reply.running===false));
+  if(confirmedSilent){
+   applyTestSignalServerState(reply);
+  }else{
+   testSignal.stopFailed=true;
+   testSignal.needsReconcile=true;
+   applyTestSignalServerState(reply);
+   if(!silent)applyValidationError({code:'TestSignalStopFailed'});
+  }
  }catch(error){
-  testSignal.active=false;testSignal.channel=null;testSignal.remainingSeconds=0;stopTestSignalCountdown();
-  if(!silent)applyValidationError(error);
+  if(error?.code==='SessionNotRunning'){
+   clearTestSignalState();
+  }else{
+   testSignal.stopFailed=true;
+   testSignal.needsReconcile=true;
+   if(!silent)applyValidationError(error);
+   await reconcileTestSignalStatus();
+  }
  }finally{
   testSignal.busy=false;
   updateTestSignalUi();
@@ -2625,7 +2665,8 @@ async function poll(){
   pendingSessionRevision=state.pendingConfigurationRevision??null;
   dspReloadError=state.dspReloadError??null;
   if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}
-  if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;if(testSignal.active){testSignal.active=false;testSignal.channel=null;testSignal.remainingSeconds=0;stopTestSignalCountdown();}}
+  const backendAbsentConfirmed=state.backend!==null&&state.backend!==undefined&&state.backend.sessionState!=='running'&&state.backend.sessionState!=='starting';
+  if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;if(backendAbsentConfirmed&&(testSignal.active||testSignal.needsReconcile)){clearTestSignalState();}}
   const dot=$('statusDot');
   if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}
   const runtime=$('runtime');
@@ -2635,14 +2676,11 @@ async function poll(){
   }
   $('endpointInfo').textContent=fsa.endpoint?t('config.runtime.activeEndpointLine',{endpoint:fsa.endpoint}):'';
   renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();updateTestSignalUi();
-  if(sessionRunning&&testSignal.active&&!testSignal.busy&&id==='playback'){
-   if(Date.now()-testSignal.lastLeaseRefreshMs>=TEST_SIGNAL_KEEPALIVE_MS&&testSignal.channel!=null){
+  if((testSignal.active||testSignal.needsReconcile)&&!testSignal.busy&&id==='playback'){
+   if(sessionRunning&&testSignal.active&&!testSignal.stopFailed&&!testSignal.needsReconcile&&Date.now()-testSignal.lastLeaseRefreshMs>=TEST_SIGNAL_KEEPALIVE_MS&&testSignal.channel!=null){
     await startTestSignal(testSignal.channel,{silent:true});
    }else{
-    try{
-     const tsStatus=await ensureAuthorizedGet('test-signal/status');
-     applyTestSignalServerState(tsStatus);
-    }catch{}
+    await reconcileTestSignalStatus();
    }
   }
   if(id==='playback'&&(prevRunning!==sessionRunning||prevActiveRev!==activeSessionRevision))await loadPresets();

@@ -840,40 +840,48 @@ fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !voi
     defer a.free(reply);
     try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
-fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
+fn sendInactiveTestSignal(stream: std.net.Stream) !void {
     const op = @import("output_processing.zig");
-    const reply = backend.request(ctx.home, "test-signal-stop", .{}) catch {
-        return send(stream, 200, .{
-            .active = false,
-            .running = false,
-            .channelCount = @as(u32, 0),
-            .waveform = "pink",
-            .channel = @as(u32, 0),
-            .frequencyHz = @as(f64, 1000.0),
-            .levelDbfs = op.test_signal_default_level_dbfs,
-            .remainingSeconds = @as(u64, 0),
-            .leaseSeconds = op.test_signal_default_lease_seconds,
-            .@"error" = @as(?[]const u8, null),
-        });
+    return send(stream, 200, .{
+        .active = false,
+        .running = false,
+        .channelCount = @as(u32, 0),
+        .waveform = "pink",
+        .channel = @as(u32, 0),
+        .frequencyHz = @as(f64, 1000.0),
+        .levelDbfs = op.test_signal_default_level_dbfs,
+        .remainingSeconds = @as(u64, 0),
+        .leaseSeconds = op.test_signal_default_lease_seconds,
+        .@"error" = @as(?[]const u8, null),
+    });
+}
+fn sessionConfirmedAbsent(home: []const u8) bool {
+    const reply = backend.request(home, "status", .{}) catch |err| {
+        return err == error.FileNotFound;
+    };
+    defer a.free(reply);
+    var observed = u.parse(reply) catch return false;
+    defer observed.deinit();
+    const state = u.string(u.field(observed.value, "sessionState")) catch return false;
+    if (state.len == 0) return false;
+    return !std.mem.eql(u8, state, "running") and !std.mem.eql(u8, state, "starting");
+}
+fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
+    const reply = backend.request(ctx.home, "test-signal-stop", .{}) catch |err| {
+        if (err == error.FileNotFound or sessionConfirmedAbsent(ctx.home)) {
+            return sendInactiveTestSignal(stream);
+        }
+        return send(stream, 503, .{ .@"error" = "TestSignalStopFailed" });
     };
     defer a.free(reply);
     try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
 fn testSignalStatus(ctx: Context, stream: std.net.Stream) !void {
-    const op = @import("output_processing.zig");
-    const reply = backend.request(ctx.home, "test-signal-status", .{}) catch {
-        return send(stream, 200, .{
-            .active = false,
-            .running = false,
-            .channelCount = @as(u32, 0),
-            .waveform = "pink",
-            .channel = @as(u32, 0),
-            .frequencyHz = @as(f64, 1000.0),
-            .levelDbfs = op.test_signal_default_level_dbfs,
-            .remainingSeconds = @as(u64, 0),
-            .leaseSeconds = op.test_signal_default_lease_seconds,
-            .@"error" = @as(?[]const u8, null),
-        });
+    const reply = backend.request(ctx.home, "test-signal-status", .{}) catch |err| {
+        if (err == error.FileNotFound) {
+            return sendInactiveTestSignal(stream);
+        }
+        return send(stream, 503, .{ .@"error" = "TestSignalUnavailable" });
     };
     defer a.free(reply);
     try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);

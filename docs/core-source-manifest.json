@@ -1090,7 +1090,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "80578d2ab81ef53ce808f123104ccdcc8d6d87daffad0fd1ae30162fd17696d7"
+      "sha256": "1a9534de95d7e95ca04fec589acad0d2839fdb26eba1399c1e4ad21c48e676b8"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -4806,7 +4806,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "b9a8fa9235051be9c9dbbd637ee832fccb46d0f50911ebf3ab4dab7fed204ab0"
+      "sha256": "1b6cd9893839cd7552546aa111255340248e4b6337170b9ca35bc757d0aa670d"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4830,7 +4830,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "002fb5c9bcb4a8058aa387916c235edd2855b18a67791ef8ea2cbdfef4deb816"
+      "sha256": "b353aab6f826698172ae3cf91ab86222056b442afe62fff933d5e01eb08d8189"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4965,7 +4965,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "6dd802697bc56db454c778c941b6d8af7f63e0a437a2445e2e736dbe39548b71",
+      "sha256": "ce18d567ab5e49185253b6122781f35885012ee00f0ee0b477d19d286f44c969",
       "bytes": 65691
     },
     {
@@ -5176,7 +5176,7 @@
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "2d97e7bf1c7675c2b08d1a5946cf924464da13ed15762adff40970b9f945e02e",
+      "sha256": "8b2ed79f24c52088f14430d2e3cdb31d94627f91cf4ce899069ef1f4932e24e5",
       "bytes": 72102
     },
     {
@@ -5502,7 +5502,7 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "31aa536735aaa1265c8b46e6a5816c6aa67ab67f0dd202b89f4916ff7e35a861"
+      "sha256": "9a66dabd16037f8b11d3d3a1cea11e34591dac752503e219b4ddc5c27b0ad383"
     },
     {
       "path": "ruff.toml",

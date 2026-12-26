@@ -4089,103 +4089,24 @@ impl TestSignalControl {
     }
 }
 
-/// Real-time-safe in-pipeline signal generator supporting Pink Noise, White Noise,
-/// and Sine Wave with 20 ms linear fade-in, fade-out, and channel-switch ramps.
-struct TestSignalGenerator {
-    sample_rate: f64,
-    ramp_step: f64,
-    active: bool,
+#[derive(Clone, Copy)]
+struct SignalOscillator {
     waveform: u32,
-    channel: usize,
     frequency_hz: f64,
-    current_amplitude: f64,
-    target_amplitude: f64,
-    amplitude_step: f64,
-    program_gain: f64,
-    target_program_gain: f64,
-    gen_gain: f64,
-    target_gen_gain: f64,
-    outgoing_channel: Option<usize>,
-    outgoing_gain: f64,
     rng_state: u64,
     pink_b: [f64; 7],
     sine_phase: f64,
 }
 
-impl TestSignalGenerator {
-    fn new(sample_rate: u32) -> Self {
-        let sr = (sample_rate.max(1)) as f64;
-        let ramp_frames = (sr * TEST_SIGNAL_RAMP_MS * 0.001).round().max(1.0);
-        let default_amp = 10.0_f64.powf(TEST_SIGNAL_DEFAULT_LEVEL_DBFS / 20.0);
+impl SignalOscillator {
+    fn new(rng_state: u64) -> Self {
         Self {
-            sample_rate: sr,
-            ramp_step: 1.0 / ramp_frames,
-            active: false,
             waveform: TEST_SIGNAL_WAVEFORM_PINK,
-            channel: 0,
             frequency_hz: 1000.0,
-            current_amplitude: default_amp,
-            target_amplitude: default_amp,
-            amplitude_step: 0.0,
-            program_gain: 1.0,
-            target_program_gain: 1.0,
-            gen_gain: 0.0,
-            target_gen_gain: 0.0,
-            outgoing_channel: None,
-            outgoing_gain: 0.0,
-            rng_state: 0x9E37_79B9_7F4A_7C15,
+            rng_state: rng_state | 1,
             pink_b: [0.0; 7],
             sine_phase: 0.0,
         }
-    }
-
-    #[inline]
-    fn is_active_or_ramping(&self) -> bool {
-        self.active || self.program_gain < 1.0 || self.gen_gain > 0.0 || self.outgoing_gain > 0.0
-    }
-
-    fn apply_config(&mut self, cfg: TestSignalConfig, channels: usize) {
-        if cfg.active == 0 {
-            self.active = false;
-            self.target_program_gain = 1.0;
-            self.target_gen_gain = 0.0;
-            return;
-        }
-        let target_ch = (cfg.channel as usize).min(channels.saturating_sub(1));
-        let clamped_db = cfg
-            .level_dbfs
-            .clamp(TEST_SIGNAL_MIN_LEVEL_DBFS, TEST_SIGNAL_MAX_LEVEL_DBFS);
-        let target_amp = 10.0_f64.powf(clamped_db / 20.0);
-        let target_freq = cfg
-            .frequency_hz
-            .clamp(TEST_SIGNAL_MIN_FREQ_HZ, TEST_SIGNAL_MAX_FREQ_HZ);
-
-        let was_active = self.active || self.gen_gain > 0.0;
-        if was_active && target_ch != self.channel {
-            self.outgoing_channel = Some(self.channel);
-            self.outgoing_gain = self.gen_gain;
-            self.channel = target_ch;
-            self.gen_gain = 0.0;
-            self.current_amplitude = target_amp;
-            self.target_amplitude = target_amp;
-            self.amplitude_step = 0.0;
-        } else {
-            self.channel = target_ch;
-            if !was_active {
-                self.current_amplitude = target_amp;
-                self.target_amplitude = target_amp;
-                self.amplitude_step = 0.0;
-                self.sine_phase = 0.0;
-            } else if (target_amp - self.current_amplitude).abs() > f64::EPSILON {
-                self.target_amplitude = target_amp;
-                self.amplitude_step = (target_amp - self.current_amplitude).abs() * self.ramp_step;
-            }
-        }
-        self.active = true;
-        self.waveform = cfg.waveform.min(TEST_SIGNAL_WAVEFORM_SINE);
-        self.frequency_hz = target_freq;
-        self.target_program_gain = 0.0;
-        self.target_gen_gain = 1.0;
     }
 
     #[inline]
@@ -4202,12 +4123,12 @@ impl TestSignalGenerator {
     }
 
     #[inline]
-    fn next_raw_sample(&mut self) -> f64 {
+    fn next_raw_sample(&mut self, sample_rate: f64) -> f64 {
         match self.waveform {
             TEST_SIGNAL_WAVEFORM_WHITE => self.next_white(),
             TEST_SIGNAL_WAVEFORM_SINE => {
                 let sample = self.sine_phase.sin();
-                self.sine_phase += std::f64::consts::TAU * self.frequency_hz / self.sample_rate;
+                self.sine_phase += std::f64::consts::TAU * self.frequency_hz / sample_rate;
                 if self.sine_phase >= std::f64::consts::TAU {
                     self.sine_phase -= std::f64::consts::TAU;
                 }
@@ -4236,6 +4157,122 @@ impl TestSignalGenerator {
                 pink.clamp(-1.0, 1.0)
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutgoingTestSignal {
+    channel: usize,
+    gain: f64,
+    amplitude: f64,
+    osc: SignalOscillator,
+}
+
+/// Real-time-safe in-pipeline signal generator supporting Pink Noise, White Noise,
+/// and Sine Wave with 20 ms linear fade-in, fade-out, and channel-switch ramps.
+struct TestSignalGenerator {
+    sample_rate: f64,
+    ramp_step: f64,
+    active: bool,
+    channel: usize,
+    current_amplitude: f64,
+    target_amplitude: f64,
+    amplitude_step: f64,
+    program_gain: f64,
+    target_program_gain: f64,
+    gen_gain: f64,
+    target_gen_gain: f64,
+    osc: SignalOscillator,
+    outgoing: Option<OutgoingTestSignal>,
+}
+
+impl TestSignalGenerator {
+    fn new(sample_rate: u32) -> Self {
+        let sr = (sample_rate.max(1)) as f64;
+        let ramp_frames = (sr * TEST_SIGNAL_RAMP_MS * 0.001).round().max(1.0);
+        let default_amp = 10.0_f64.powf(TEST_SIGNAL_DEFAULT_LEVEL_DBFS / 20.0);
+        Self {
+            sample_rate: sr,
+            ramp_step: 1.0 / ramp_frames,
+            active: false,
+            channel: 0,
+            current_amplitude: default_amp,
+            target_amplitude: default_amp,
+            amplitude_step: 0.0,
+            program_gain: 1.0,
+            target_program_gain: 1.0,
+            gen_gain: 0.0,
+            target_gen_gain: 0.0,
+            osc: SignalOscillator::new(0x9E37_79B9_7F4A_7C15),
+            outgoing: None,
+        }
+    }
+
+    #[inline]
+    fn is_active_or_ramping(&self) -> bool {
+        self.active || self.program_gain < 1.0 || self.gen_gain > 0.0 || self.outgoing.is_some()
+    }
+
+    fn apply_config(&mut self, cfg: TestSignalConfig, channels: usize) {
+        if cfg.active == 0 {
+            self.active = false;
+            self.target_program_gain = 1.0;
+            self.target_gen_gain = 0.0;
+            return;
+        }
+        let target_ch = (cfg.channel as usize).min(channels.saturating_sub(1));
+        let clamped_db = cfg
+            .level_dbfs
+            .clamp(TEST_SIGNAL_MIN_LEVEL_DBFS, TEST_SIGNAL_MAX_LEVEL_DBFS);
+        let max_amp = 10.0_f64.powf(TEST_SIGNAL_MAX_LEVEL_DBFS / 20.0);
+        let target_amp = 10.0_f64.powf(clamped_db / 20.0).min(max_amp);
+        let target_freq = cfg
+            .frequency_hz
+            .clamp(TEST_SIGNAL_MIN_FREQ_HZ, TEST_SIGNAL_MAX_FREQ_HZ);
+        let target_waveform = cfg.waveform.min(TEST_SIGNAL_WAVEFORM_SINE);
+
+        let was_active = self.active || self.gen_gain > 0.0;
+        if was_active && target_ch != self.channel {
+            self.outgoing = Some(OutgoingTestSignal {
+                channel: self.channel,
+                gain: self.gen_gain,
+                amplitude: self.current_amplitude.min(max_amp),
+                osc: self.osc,
+            });
+            self.channel = target_ch;
+            self.gen_gain = 0.0;
+            self.current_amplitude = target_amp;
+            self.target_amplitude = target_amp;
+            self.amplitude_step = 0.0;
+            let next_seed = self
+                .osc
+                .rng_state
+                .wrapping_add(0x9E37_79B9_7F4A_7C15)
+                .max(1);
+            self.osc = SignalOscillator {
+                waveform: target_waveform,
+                frequency_hz: target_freq,
+                rng_state: next_seed | 1,
+                pink_b: [0.0; 7],
+                sine_phase: 0.0,
+            };
+        } else {
+            self.channel = target_ch;
+            if !was_active {
+                self.current_amplitude = target_amp;
+                self.target_amplitude = target_amp;
+                self.amplitude_step = 0.0;
+                self.osc.sine_phase = 0.0;
+            } else if (target_amp - self.current_amplitude).abs() > f64::EPSILON {
+                self.target_amplitude = target_amp;
+                self.amplitude_step = (target_amp - self.current_amplitude).abs() * self.ramp_step;
+            }
+            self.osc.waveform = target_waveform;
+            self.osc.frequency_hz = target_freq;
+        }
+        self.active = true;
+        self.target_program_gain = 0.0;
+        self.target_gen_gain = 1.0;
     }
 
     fn apply_to_buffer(&mut self, samples: &mut [f32], channels: usize) {
@@ -4271,16 +4308,14 @@ impl TestSignalGenerator {
                 }
             }
             // Advance outgoing channel fade-out ramp (on channel switch)
-            if self.outgoing_gain > 0.0 {
-                if self.outgoing_gain <= step {
-                    self.outgoing_gain = 0.0;
-                    self.outgoing_channel = None;
+            if let Some(ref mut out) = self.outgoing {
+                if out.gain <= step {
+                    self.outgoing = None;
                 } else {
-                    self.outgoing_gain -= step;
+                    out.gain -= step;
                 }
             }
 
-            let raw = self.next_raw_sample();
             let amp = self.current_amplitude.min(max_amp);
             let prog = self.program_gain;
 
@@ -4293,15 +4328,18 @@ impl TestSignalGenerator {
             }
 
             if self.gen_gain > 0.0 && self.channel < channels {
+                let raw = self.osc.next_raw_sample(self.sample_rate);
                 let gen_sample = raw * amp * self.gen_gain;
                 frame[self.channel] = (frame[self.channel] as f64 + gen_sample) as f32;
             }
-            if let Some(out_ch) = self.outgoing_channel
-                && self.outgoing_gain > 0.0
-                && out_ch < channels
+            if let Some(ref mut out) = self.outgoing
+                && out.gain > 0.0
+                && out.channel < channels
             {
-                let out_sample = raw * amp * self.outgoing_gain;
-                frame[out_ch] = (frame[out_ch] as f64 + out_sample) as f32;
+                let out_raw = out.osc.next_raw_sample(self.sample_rate);
+                let out_amp = out.amplitude.min(max_amp);
+                let out_sample = out_raw * out_amp * out.gain;
+                frame[out.channel] = (frame[out.channel] as f64 + out_sample) as f32;
             }
         }
     }
@@ -6026,6 +6064,115 @@ mod test_signal_tests {
         assert!(
             limited_peak <= 0.505,
             "safety limiter must clamp active test signal to ceiling 0.5, got {limited_peak}"
+        );
+    }
+
+    #[test]
+    fn test_signal_channel_switch_preserves_outgoing_level_and_generator_state() {
+        let cfg = Config {
+            channels: 2,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        let mut processor = Processor::new(cfg).unwrap();
+        let test_ctrl = processor.attach_test_signal_control();
+
+        // Start L (ch 0) with a 400 Hz sine at -60 dBFS (amp = 0.001)
+        let amp_neg60 = 10.0_f64.powf(-60.0 / 20.0);
+        let amp_neg6 = 10.0_f64.powf(-6.0 / 20.0);
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_SINE,
+                channel: 0,
+                frequency_hz: 400.0,
+                level_dbfs: -60.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut block1 = vec![0.0_f32; 2400 * 2];
+        processor.process(&mut block1).unwrap();
+        let l_steady_peak = peak_of_channel(&block1[1200 * 2..], 2, 0);
+        assert!(
+            (l_steady_peak - amp_neg60).abs() < 5e-5,
+            "expected L steady peak near -60 dBFS ({amp_neg60}), got {l_steady_peak}"
+        );
+
+        // Switch immediately to R (ch 1) with white noise at -6 dBFS (+54 dB higher)
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_WHITE,
+                channel: 1,
+                frequency_hz: 2000.0,
+                level_dbfs: -6.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut block2 = vec![0.0_f32; 2400 * 2];
+        processor.process(&mut block2).unwrap();
+
+        // Outgoing channel L must stay strictly bounded by its previous -60 dBFS amplitude
+        // throughout the 20 ms fade-out (no +54 dB jump) and preserve continuous sine phase.
+        let l_fade_peak = peak_of_channel(&block2, 2, 0);
+        assert!(
+            l_fade_peak <= amp_neg60 + 1e-5,
+            "outgoing channel L jumped above -60 dBFS during fade-out: peak={l_fade_peak}, limit={amp_neg60}"
+        );
+
+        // Check continuity across the switch boundary on L (400 Hz sine at -60 dBFS max slope ~5.24e-5)
+        let mut max_step_l = 0.0_f64;
+        let last_block1_l = block1[block1.len() - 2] as f64;
+        max_step_l = max_step_l.max((block2[0] as f64 - last_block1_l).abs());
+        for f in 1..(block2.len() / 2) {
+            let prev = block2[(f - 1) * 2] as f64;
+            let curr = block2[f * 2] as f64;
+            max_step_l = max_step_l.max((curr - prev).abs());
+        }
+        assert!(
+            max_step_l < 1e-4,
+            "outgoing channel L had waveform/phase discontinuity during fade-out: max_step={max_step_l}"
+        );
+
+        // After 20 ms fade, L is silent and R has ramped up to -6 dBFS white noise
+        assert!(peak_of_channel(&block2[1200 * 2..], 2, 0) < 1e-6);
+        let r_peak = peak_of_channel(&block2[1200 * 2..], 2, 1);
+        assert!(
+            r_peak > 0.35 && r_peak <= amp_neg6 + 0.005,
+            "incoming channel R did not reach -6 dBFS cleanly: peak={r_peak}"
+        );
+
+        // Also verify pink noise at -60 dBFS -> sine at -6 dBFS bounds outgoing channel peak
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_PINK,
+                channel: 0,
+                frequency_hz: 1000.0,
+                level_dbfs: -60.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut block3 = vec![0.0_f32; 2400 * 2];
+        processor.process(&mut block3).unwrap();
+
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_SINE,
+                channel: 1,
+                frequency_hz: 1000.0,
+                level_dbfs: -6.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut block4 = vec![0.0_f32; 2400 * 2];
+        processor.process(&mut block4).unwrap();
+        let l_pink_fade_peak = peak_of_channel(&block4, 2, 0);
+        assert!(
+            l_pink_fade_peak <= amp_neg60 + 1e-5,
+            "outgoing pink-noise channel L jumped above -60 dBFS during fade-out: peak={l_pink_fade_peak}"
         );
     }
 }

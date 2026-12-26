@@ -942,6 +942,12 @@ def main():
                             }
                             reply = mock_state["test_signal"]
                         elif self.path == "/api/backend/test-signal-stop":
+                            if mock_state.get("fail_test_signal_stop"):
+                                self.send_response(500)
+                                self.send_header("Content-Length", "0")
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                return
                             mock_state["test_signal"] = {
                                 "active": False,
                                 "running": True,
@@ -956,6 +962,12 @@ def main():
                             }
                             reply = mock_state["test_signal"]
                         elif self.path == "/api/backend/test-signal-status":
+                            if mock_state.get("fail_test_signal_status"):
+                                self.send_response(500)
+                                self.send_header("Content-Length", "0")
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                return
                             reply = mock_state.get(
                                 "test_signal",
                                 {
@@ -1762,6 +1774,27 @@ def main():
                         "GET", "/api/web/test-signal/status", "", headers
                     )
                     assert code == 200 and json.loads(body)["active"] is True
+                    # Stop IPC failure while session is running must return 503 (never 200 active=false).
+                    mock_state["fail_test_signal_stop"] = True
+                    code, body, _ = request(
+                        "POST", "/api/web/test-signal/stop", "{}", headers
+                    )
+                    assert code == 503
+                    assert json.loads(body)["error"] == "TestSignalStopFailed"
+                    code, body, _ = request(
+                        "GET", "/api/web/test-signal/status", "", headers
+                    )
+                    assert code == 200 and json.loads(body)["active"] is True
+                    # Status IPC failure must also return 503 instead of fabricating active=false.
+                    mock_state["fail_test_signal_status"] = True
+                    code, body, _ = request(
+                        "GET", "/api/web/test-signal/status", "", headers
+                    )
+                    assert code == 503
+                    assert json.loads(body)["error"] == "TestSignalUnavailable"
+                    # Retry Stop after backend IPC recovers -> confirmed 200 active=false.
+                    mock_state["fail_test_signal_stop"] = False
+                    mock_state["fail_test_signal_status"] = False
                     code, body, _ = request(
                         "POST", "/api/web/test-signal/stop", "{}", headers
                     )
@@ -1773,6 +1806,16 @@ def main():
                     mock_server.server_close()
                     mock_thread.join(timeout=2)
                     (home / "runtime.json").unlink(missing_ok=True)
+                # Absent backend/session (no runtime.json) confirms silence with HTTP 200 active=false.
+                code, body, _ = request(
+                    "POST", "/api/web/test-signal/stop", "{}", headers
+                )
+                assert code == 200
+                absent_stop = json.loads(body)
+                assert (
+                    absent_stop["active"] is False and absent_stop["running"] is False
+                )
+                checks.append("test-signal-stop-failure-retry-and-absent-session")
             finally:
                 host.terminate()
                 host.wait(timeout=5)
