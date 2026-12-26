@@ -3,7 +3,7 @@
   "files": [
     {
       "path": "src\\asio_backend.cpp",
-      "sha256": "3a8bc716d29062e5c2c98a349006400e547b112803ae7b6396414e8cacd91b43"
+      "sha256": "5a8c114804830855cdf6f130653176823d106df77158dfba49b74d8e709298e3"
     },
     {
       "path": "src\\asio_backend.h",
@@ -135,7 +135,7 @@
     },
     {
       "path": "tests\\asio_runtime_tests.cpp",
-      "sha256": "c92a26cfb41980780bb2df1b733b2f6d7fbee4413ca715156b6f4d77be5d8190"
+      "sha256": "10223fc7d9dbc1456159cbe986822d26528e842f2427ead8fcdc549a284323d6"
     },
     {
       "path": "tests\\asio_test_driver.h",

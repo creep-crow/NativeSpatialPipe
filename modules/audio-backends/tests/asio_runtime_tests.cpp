@@ -107,11 +107,26 @@ int main() {
             Expect(!current->running && !renderer.IsStarted(),"pause did not stop callbacks");
             Expect(renderer.Stats()[0].clockSeconds==beforePause,"pause advanced the hardware clock");
             renderer.Start();
-            // Producer pause drains two periods, then emits zeros and counts exact missing frames.
+            // Producer pause drains two periods, then fades out over 2 ms (96 frames at 48 kHz)
+            // before holding exact silence and counting exact missing frames.
             current->Tick(1); current->Tick();
             Expect(renderer.Stats()[0].starvationFrames==128,"underrun count mismatch");
-            for(auto& channel:current->memory) for(float value:channel) (void)value;
-            for(int c=0;c<16;++c) for(float x:current->memory[c*2]) Expect(x==0,"underrun was not silent");
+            for(int c=0;c<16;++c){
+                const double edge=double(c+1)/32.0;
+                float prev=static_cast<float>(edge);
+                for(int f=0;f<96;++f){
+                    const double x=double(f+1)/96.0;
+                    const double w=x*x*(3.0-2.0*x);
+                    const float expected=static_cast<float>(edge*(1.0-w));
+                    const float actual=current->memory[c*2][static_cast<std::size_t>(f)];
+                    Expect(std::abs(actual-expected)<1e-6f,"underrun fade-out did not match 2 ms smoothstep");
+                    Expect(actual>=0.0f&&actual<=prev,"underrun fade-out was not monotonic");
+                    prev=actual;
+                }
+                for(int f=96;f<128;++f){
+                    Expect(current->memory[c*2][static_cast<std::size_t>(f)]==0.0f,"underrun tail after 2 ms fade-out was not silent");
+                }
+            }
             // Buffer-size/reset requests rebuild on Service, preserving source at callback consumption.
             preferred=64;
             Expect(current->callbacks.asioMessage(kAsioBufferSizeChange,64,nullptr,nullptr)==1,"reset not acknowledged");
@@ -1465,6 +1480,225 @@ int main() {
             }
             testClockNs = 0;
             std::cout << "ASIO unified armed/held/realStarvation clock-sync gating tests passed\n" << std::flush;
+        }
+        {
+            // Fixed-clock (clockSync=false) live underrun regression tests:
+            // 1) Live underrun -> Hold(1) -> Hold(0): smooth 2 ms fade-out, exact 0.0f during
+            //    Hold(1) with no phantom spike from stale AudioGapRamp state, and smooth 2 ms
+            //    fade-in on Hold(0) resume.
+            // 2) Live underrun -> direct resume before Hold(1): smooth 2 ms fade-out during
+            //    underrun and smooth 2 ms fade-in on direct resume with no hard step jump.
+            preferred = 128; driverRate = 48000.0; testClockNs = 0;
+            AsioDeviceConfig fixedCfg;
+            fixedCfg.name = L"FixedClockUnderrunRamp";
+            fixedCfg.endpointFilter = L"asio:test";
+            fixedCfg.sourceChannels = 2;
+            fixedCfg.sourceChannelIndices = {0, 1};
+            fixedCfg.physicalChannels = {0, 1};
+            fixedCfg.asioSampleRate = 48000.0;
+            fixedCfg.asioBufferFrames = 128;
+            fixedCfg.reopenOnReset = false;
+            fixedCfg.legacyOutputClamp = false;
+
+            const unsigned rampLength = 96; // 2 ms at 48 kHz
+            const float levelL = 0.5f;
+            const float levelR = -0.25f;
+
+            // Case 1: fixed-clock live underrun -> Hold(1) -> Hold(0).
+            {
+                AsioRenderer dev(fixedCfg);
+                InterleavedPcmQueue pcm(2);
+                auto appendConstant = [&](std::size_t frames) {
+                    std::vector<float> block(frames * 2);
+                    for (std::size_t i = 0; i < frames; ++i) {
+                        block[i * 2] = levelL;
+                        block[i * 2 + 1] = levelR;
+                    }
+                    pcm.AppendFloat(std::move(block));
+                };
+                appendConstant(256);
+                dev.Prime(pcm);
+                dev.Start();
+                dev.Service(pcm, true, 0);
+                // Drain the two primed periods cleanly.
+                current->Tick(0);
+                current->Tick(1);
+                Expect(dev.Stats()[0].starvationFrames == 0, "Fixed-clock hold test starved during primed drain");
+                Expect(current->memory[1][127] == levelL && current->memory[3][127] == levelR,
+                       "Fixed-clock hold test healthy PCM mismatch");
+
+                // Trigger live underrun (no Hold yet): expect 2 ms smoothstep fade-out then exact 0.0f.
+                current->Tick(0);
+                Expect(dev.Stats()[0].starvationFrames == 128, "Fixed-clock hold test underrun count mismatch");
+                float prev = levelL;
+                for (unsigned f = 0; f < 128; ++f) {
+                    const float vL = current->memory[0][f];
+                    const float vR = current->memory[2][f];
+                    if (f < rampLength) {
+                        const double x = double(f + 1) / double(rampLength);
+                        const double w = x * x * (3.0 - 2.0 * x);
+                        const float expL = static_cast<float>(double(levelL) * (1.0 - w));
+                        const float expR = static_cast<float>(double(levelR) * (1.0 - w));
+                        Expect(std::abs(vL - expL) < 1e-6f && std::abs(vR - expR) < 1e-6f,
+                               "Fixed-clock underrun fade-out mismatch before Hold(1)");
+                        Expect(vL >= 0.0f && vL <= prev && prev - vL < 0.8f / double(rampLength),
+                               "Fixed-clock underrun fade-out had a hard edge");
+                        prev = vL;
+                    } else {
+                        Expect(vL == 0.0f && vR == 0.0f,
+                               "Fixed-clock underrun tail after 2 ms fade-out was not exact zero");
+                    }
+                }
+
+                // Assert Hold(1) after starvation: must output exact 0.0f with no delayed phantom spike.
+                dev.Hold(true);
+                for (unsigned k = 0; k < 3; ++k) {
+                    current->Tick(static_cast<int>(k & 1));
+                    for (unsigned f = 0; f < 128; ++f) {
+                        Expect(current->memory[k & 1][f] == 0.0f && current->memory[2 + (k & 1)][f] == 0.0f,
+                               "Fixed-clock Hold(1) after underrun emitted phantom spike");
+                    }
+                }
+                Expect(dev.Stats()[0].starvationFrames == 128, "Fixed-clock Hold(1) counted extra starvation");
+
+                // Refill PCM and release Hold(0): expect smooth 2 ms fade-in to exact healthy PCM.
+                appendConstant(512);
+                dev.Service(pcm, true, 0);
+                dev.Hold(false);
+                current->Tick(0);
+                prev = 0.0f;
+                for (unsigned f = 0; f < 128; ++f) {
+                    const float vL = current->memory[0][f];
+                    const float vR = current->memory[2][f];
+                    if (f < rampLength) {
+                        const double x = double(f + 1) / double(rampLength);
+                        const double w = x * x * (3.0 - 2.0 * x);
+                        const float expL = static_cast<float>(double(levelL) * w);
+                        const float expR = static_cast<float>(double(levelR) * w);
+                        Expect(std::abs(vL - expL) < 1e-6f && std::abs(vR - expR) < 1e-6f,
+                               "Fixed-clock Hold(0) resume fade-in mismatch");
+                        Expect(vL >= prev && vL <= levelL && vL - prev < 0.8f / double(rampLength),
+                               "Fixed-clock Hold(0) resume fade-in had a hard edge");
+                        prev = vL;
+                    } else {
+                        Expect(vL == levelL && vR == levelR,
+                               "Fixed-clock Hold(0) resume did not reach exact healthy PCM");
+                    }
+                }
+                dev.Pause();
+            }
+
+            // Case 2: fixed-clock live underrun -> direct resume before Hold(1).
+            {
+                AsioRenderer dev(fixedCfg);
+                InterleavedPcmQueue pcm(2);
+                auto appendConstant = [&](std::size_t frames) {
+                    std::vector<float> block(frames * 2);
+                    for (std::size_t i = 0; i < frames; ++i) {
+                        block[i * 2] = levelL;
+                        block[i * 2 + 1] = levelR;
+                    }
+                    pcm.AppendFloat(std::move(block));
+                };
+                appendConstant(256);
+                dev.Prime(pcm);
+                dev.Start();
+                dev.Service(pcm, true, 0);
+                current->Tick(0);
+                current->Tick(1);
+                Expect(dev.Stats()[0].starvationFrames == 0, "Fixed-clock direct-resume test starved during primed drain");
+
+                // Trigger live underrun without Hold(1).
+                current->Tick(0);
+                Expect(dev.Stats()[0].starvationFrames == 128, "Fixed-clock direct-resume underrun count mismatch");
+                for (unsigned f = rampLength; f < 128; ++f) {
+                    Expect(current->memory[0][f] == 0.0f && current->memory[2][f] == 0.0f,
+                           "Fixed-clock direct-resume underrun tail was not exact zero");
+                }
+
+                // Resume audio directly before Hold(1): must fade in over 2 ms with no hard step jump.
+                appendConstant(512);
+                dev.Service(pcm, true, 0);
+                current->Tick(1);
+                float prev = 0.0f;
+                for (unsigned f = 0; f < 128; ++f) {
+                    const float vL = current->memory[1][f];
+                    const float vR = current->memory[3][f];
+                    if (f < rampLength) {
+                        const double x = double(f + 1) / double(rampLength);
+                        const double w = x * x * (3.0 - 2.0 * x);
+                        const float expL = static_cast<float>(double(levelL) * w);
+                        const float expR = static_cast<float>(double(levelR) * w);
+                        Expect(std::abs(vL - expL) < 1e-6f && std::abs(vR - expR) < 1e-6f,
+                               "Fixed-clock direct-resume fade-in mismatch");
+                        Expect(vL >= prev && vL <= levelL && vL - prev < 0.8f / double(rampLength),
+                               "Fixed-clock direct-resume fade-in had a hard step jump");
+                        prev = vL;
+                    } else {
+                        Expect(vL == levelL && vR == levelR,
+                               "Fixed-clock direct-resume did not reach exact healthy PCM");
+                    }
+                }
+                dev.Pause();
+            }
+
+            // Case 3: fixed-clock live underrun with Hold(1) arriving mid-fade-out (64-frame buffer).
+            {
+                preferred = 64;
+                AsioDeviceConfig shortCfg = fixedCfg;
+                shortCfg.asioBufferFrames = 64;
+                AsioRenderer dev(shortCfg);
+                InterleavedPcmQueue pcm(2);
+                std::vector<float> block(128 * 2);
+                for (std::size_t i = 0; i < 128; ++i) {
+                    block[i * 2] = levelL;
+                    block[i * 2 + 1] = levelR;
+                }
+                pcm.AppendFloat(std::move(block));
+                dev.Prime(pcm);
+                dev.Start();
+                dev.Service(pcm, true, 0);
+                current->Tick(0);
+                current->Tick(1);
+                Expect(dev.Stats()[0].starvationFrames == 0, "Fixed-clock mid-fade test starved during primed drain");
+
+                // First 64 starved frames execute frames 0..63 of the 96-frame smoothstep fade-out.
+                current->Tick(0);
+                Expect(dev.Stats()[0].starvationFrames == 64, "Fixed-clock mid-fade starvation count mismatch");
+                float prev = levelL;
+                for (unsigned f = 0; f < 64; ++f) {
+                    const double x = double(f + 1) / double(rampLength);
+                    const double w = x * x * (3.0 - 2.0 * x);
+                    const float expL = static_cast<float>(double(levelL) * (1.0 - w));
+                    const float vL = current->memory[0][f];
+                    Expect(std::abs(vL - expL) < 1e-6f && vL <= prev,
+                           "Fixed-clock mid-fade first callback mismatch");
+                    prev = vL;
+                }
+
+                // Assert Hold(1) mid-fade-out: remaining 32 frames (64..95) continue cleanly to 0,
+                // then frames 32..63 of this callback are exact 0.0f.
+                dev.Hold(true);
+                current->Tick(1);
+                for (unsigned f = 0; f < 64; ++f) {
+                    const float vL = current->memory[1][f];
+                    const unsigned totalIdx = 64 + f;
+                    if (totalIdx < rampLength) {
+                        const double x = double(totalIdx + 1) / double(rampLength);
+                        const double w = x * x * (3.0 - 2.0 * x);
+                        const float expL = static_cast<float>(double(levelL) * (1.0 - w));
+                        Expect(std::abs(vL - expL) < 1e-6f && vL <= prev && prev - vL < 0.8f / double(rampLength),
+                               "Fixed-clock mid-fade Hold(1) jumped instead of continuing fade-out");
+                        prev = vL;
+                    } else {
+                        Expect(vL == 0.0f && current->memory[3][f] == 0.0f,
+                               "Fixed-clock mid-fade Hold(1) tail was not exact zero");
+                    }
+                }
+                dev.Pause();
+                preferred = 128;
+            }
+            std::cout << "ASIO fixed-clock underrun ramp (Hold(1)/Hold(0), direct resume, mid-fade Hold) passed\n" << std::flush;
         }
         Expect(opens==releases,"Non-48 kHz / fractional delay tests leaked driver");
         LogStage("asio-runtime", "all 10 stages completed");

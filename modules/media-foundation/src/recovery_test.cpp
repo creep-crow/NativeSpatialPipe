@@ -82,6 +82,8 @@ struct MockDecoderContext {
   UINT64 nextIndex = 0;
   UINT32 nextObjectId = 100u;
   std::atomic<UINT64> released{0};
+  int32_t nextPushResult = 0;
+  UINT32 resetCount = 0;
 };
 
 static NspDecoder *mockCreate(uint32_t) {
@@ -94,10 +96,20 @@ static int32_t mockReset(NspDecoder *dec) {
   auto *ctx = reinterpret_cast<MockDecoderContext *>(dec);
   ctx->frames.clear();
   ctx->nextIndex = 0;
+  ctx->resetCount++;
   return 0;
 }
 static int32_t mockPush(NspDecoder *dec, const uint8_t *, size_t, int64_t pts) {
   auto *ctx = reinterpret_cast<MockDecoderContext *>(dec);
+  if (ctx->nextPushResult != 0) {
+    int32_t res = ctx->nextPushResult;
+    ctx->nextPushResult = 0;
+    if (res == -3) {
+      ctx->frames.clear();
+      ctx->nextIndex = 0;
+    }
+    return res;
+  }
   ctx->frames.push_back(
       makeSyntheticFrame(ctx->nextIndex++, pts, ctx->nextObjectId));
   return 0;
@@ -2583,6 +2595,208 @@ static void testDeferredOamdLabelWaitAndBounds() {
   puts("{\"test\":\"deferredOamdLabelWaitAndBounds\",\"passed\":true}");
 }
 
+static void testDecodeErrorFlushesSpatialAndSetsDiscontinuity() {
+  TransformBase mft;
+  mft.preview = false;
+  mft.spatialEnabled = true;
+  mft.asynchronous = true;
+  mft.bits = 32;
+  mft.async = std::make_unique<AsyncMftState>();
+  assert(SUCCEEDED(mft.async->init([&] {
+    std::lock_guard guard(mft.mutex);
+    mft.pumpLocked();
+  })));
+  assert(SUCCEEDED(MFCreateMediaType(&mft.input)));
+  assert(SUCCEEDED(MFCreateMediaType(&mft.output)));
+  auto *decCtx = new MockDecoderContext();
+  wireMockDecoder(mft.decoder, decCtx);
+
+  MockAudioHarness harness;
+  harness.periodFrames.store(kFrameSamples);
+  auto *clock = new MockClock();
+  mft.spatial =
+      std::make_unique<SpatialSubmitter>(mft.decoder, mft.async->progress);
+  mft.spatial->createEnumerator = [&](IMMDeviceEnumerator **out) -> HRESULT {
+    *out = new MockDeviceEnumerator(&harness);
+    return S_OK;
+  };
+  assert(SUCCEEDED(mft.spatial->bind(clock, L"mock-endpoint", 0)));
+  assert(harness.activations.load() == 1);
+
+  assert(SUCCEEDED(mft.handleMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)));
+
+  auto nextEvent = [&](DWORD timeoutMs, MediaEventType &kind,
+                       HRESULT &status) -> bool {
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+      IMFMediaEvent *ev = nullptr;
+      HRESULT hr = mft.async->events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+      if (SUCCEEDED(hr)) {
+        ev->GetType(&kind);
+        ev->GetStatus(&status);
+        ev->Release();
+        return true;
+      }
+      if (std::chrono::steady_clock::now() >= deadline)
+        return false;
+      Sleep(1);
+    }
+  };
+
+  auto makeInputSample = [](LONGLONG pts) -> IMFSample * {
+    IMFSample *inSample = nullptr;
+    IMFMediaBuffer *inBuf = nullptr;
+    assert(SUCCEEDED(MFCreateSample(&inSample)));
+    assert(SUCCEEDED(MFCreateMemoryBuffer(16, &inBuf)));
+    BYTE *p = nullptr;
+    assert(SUCCEEDED(inBuf->Lock(&p, nullptr, nullptr)));
+    memset(p, 0x22, 16);
+    inBuf->Unlock();
+    inBuf->SetCurrentLength(16);
+    inSample->AddBuffer(inBuf);
+    inBuf->Release();
+    inSample->SetSampleTime(pts);
+    return inSample;
+  };
+
+  // Phase 1: Stream valid frames so SpatialSubmitter advances its cursor well
+  // past sample 0 (5 * 480 = 2400 samples).
+  constexpr UINT32 kPreErrorFrames = 5;
+  for (UINT32 i = 0; i < kPreErrorFrames; i++) {
+    MediaEventType kind = MEUnknown;
+    HRESULT status = S_OK;
+    assert(nextEvent(2000, kind, status));
+    assert(SUCCEEDED(status) && kind == METransformNeedInput);
+
+    LONGLONG pts = LONGLONG(i) * kFrameSamples * 10000000LL / kRate;
+    IMFSample *inSample = makeInputSample(pts);
+    assert(SUCCEEDED(mft.consume(0, inSample, 0)));
+    inSample->Release();
+
+    assert(nextEvent(2000, kind, status));
+    assert(SUCCEEDED(status) && kind == METransformHaveOutput);
+
+    MFT_OUTPUT_DATA_BUFFER out{};
+    DWORD outStatus = 0;
+    assert(SUCCEEDED(mft.produce(0, 1, &out, &outStatus)));
+    assert(out.pSample != nullptr);
+    UINT32 disc = 0;
+    HRESULT discHr =
+        out.pSample->GetUINT32(MFSampleExtension_Discontinuity, &disc);
+    if (i == 0) {
+      assert(SUCCEEDED(discHr) && disc == TRUE);
+    } else {
+      assert(FAILED(discHr) || disc == FALSE);
+    }
+    out.pSample->Release();
+
+    clock->time100ns.store(pts);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  }
+  assert(mft.spatial->lateFramesDropped.load() == 0);
+  assert(mft.spatial->nonzero.load() > 0);
+  assert(mft.spatial->error.load() == S_OK);
+
+  // Consume the METransformNeedInput emitted after the last pre-error output.
+  {
+    MediaEventType kind = MEUnknown;
+    HRESULT status = S_OK;
+    assert(nextEvent(2000, kind, status));
+    assert(SUCCEEDED(status) && kind == METransformNeedInput);
+  }
+
+  // Phase 2: Inject a -3 decode error. TransformBase::consume must return
+  // MF_E_INVALID_STREAM_DATA, flush SpatialSubmitter, clear poses, set
+  // discontinuity, and leave async->needInput == true.
+  mft.poses[0] = {0.75, 0.25};
+  decCtx->nextPushResult = -3;
+  {
+    LONGLONG errPts =
+        LONGLONG(kPreErrorFrames) * kFrameSamples * 10000000LL / kRate;
+    IMFSample *badSample = makeInputSample(errPts);
+    assert(mft.consume(0, badSample, 0) == MF_E_INVALID_STREAM_DATA);
+    badSample->Release();
+  }
+  assert(mft.discontinuity);
+  assert(mft.poses[0].pan == 0.0 && mft.poses[0].gain == 1.0);
+  assert(mft.async->needInput);
+  assert(decCtx->resetCount == 0);
+
+  // Phase 3: Feed post-reset frames starting at decoder sample 0 with
+  // continuing presentation clock timestamps. Verify first output carries
+  // MFSampleExtension_Discontinuity and SpatialSubmitter drops zero late
+  // frames.
+  UINT64 nonzeroBeforePostReset = mft.spatial->nonzero.load();
+  constexpr UINT32 kPostResetFrames = 3;
+  for (UINT32 i = 0; i < kPostResetFrames; i++) {
+    if (i > 0) {
+      MediaEventType kind = MEUnknown;
+      HRESULT status = S_OK;
+      assert(nextEvent(2000, kind, status));
+      assert(SUCCEEDED(status) && kind == METransformNeedInput);
+    }
+    LONGLONG pts = LONGLONG(kPreErrorFrames + 1 + i) * kFrameSamples *
+                   10000000LL / kRate;
+    IMFSample *inSample = makeInputSample(pts);
+    assert(SUCCEEDED(mft.consume(0, inSample, 0)));
+    inSample->Release();
+
+    MediaEventType kind = MEUnknown;
+    HRESULT status = S_OK;
+    assert(nextEvent(2000, kind, status));
+    assert(SUCCEEDED(status) && kind == METransformHaveOutput);
+
+    MFT_OUTPUT_DATA_BUFFER out{};
+    DWORD outStatus = 0;
+    assert(SUCCEEDED(mft.produce(0, 1, &out, &outStatus)));
+    assert(out.pSample != nullptr);
+    UINT32 disc = 0;
+    HRESULT discHr =
+        out.pSample->GetUINT32(MFSampleExtension_Discontinuity, &disc);
+    if (i == 0) {
+      assert(SUCCEEDED(discHr) && disc == TRUE);
+    } else {
+      assert(FAILED(discHr) || disc == FALSE);
+    }
+    out.pSample->Release();
+
+    clock->time100ns.store(pts);
+    harness.triggerCycle();
+    assert(WaitForSingleObject(harness.cycleDoneEvent, 2000) == WAIT_OBJECT_0);
+  }
+  assert(mft.spatial->lateFramesDropped.load() == 0);
+  assert(mft.spatial->nonzero.load() > nonzeroBeforePostReset);
+  assert(mft.spatial->error.load() == S_OK);
+
+  // Phase 4: Verify -4 (panic guard) additionally invokes decoder.reset()
+  // before flushing SpatialSubmitter.
+  {
+    MediaEventType kind = MEUnknown;
+    HRESULT status = S_OK;
+    assert(nextEvent(2000, kind, status));
+    assert(SUCCEEDED(status) && kind == METransformNeedInput);
+  }
+  decCtx->nextPushResult = -4;
+  {
+    LONGLONG errPts = LONGLONG(kPreErrorFrames + 1 + kPostResetFrames) *
+                      kFrameSamples * 10000000LL / kRate;
+    IMFSample *panicSample = makeInputSample(errPts);
+    assert(mft.consume(0, panicSample, 0) == MF_E_INVALID_STREAM_DATA);
+    panicSample->Release();
+  }
+  assert(decCtx->resetCount == 1);
+  assert(decCtx->nextIndex == 0);
+  assert(mft.discontinuity);
+  assert(mft.async->needInput);
+
+  assert(SUCCEEDED(mft.shutdownMft()));
+  clock->Release();
+  assert(harness.liveObjects.load() == 0);
+  puts("{\"test\":\"decodeErrorFlushesSpatialAndSetsDiscontinuity\",\"passed\":true}");
+}
+
 } // namespace
 
 int main() {
@@ -2600,6 +2814,7 @@ int main() {
   testDeviceRecoveryClockJumpDroppedFrameDrcAndLayout();
   testDeviceRecoveryNewSegmentOpenerSkippedAndPartiallyRendered();
   testDeferredOamdLabelWaitAndBounds();
+  testDecodeErrorFlushesSpatialAndSetsDiscontinuity();
   MFShutdown();
   CoUninitialize();
   puts("{\"allRecoveryTestsPassed\":true}");

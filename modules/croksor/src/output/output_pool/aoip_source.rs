@@ -520,7 +520,8 @@ impl Adapter {
         if let Some(rts) = self.round_ts
             && self.round_pending != 0
         {
-            self.round_ts = Some(rts.min(timestamp));
+            let round_start = rts.min(timestamp);
+            self.round_ts = Some(round_start);
             self.round_high_ts = self.round_high_ts.max(end_ts);
             self.round_pending |= 1u32 << flow;
             for (i, other) in self.flows.iter().enumerate() {
@@ -531,7 +532,7 @@ impl Adapter {
                     && (other.next_ts.is_none()
                         || other
                             .next_ts
-                            .is_some_and(|nt| nt >= rts && nt < self.round_high_ts))
+                            .is_some_and(|nt| nt >= round_start && nt < self.round_high_ts))
                 {
                     self.round_pending |= 1u32 << i;
                 }
@@ -544,7 +545,10 @@ impl Adapter {
                 continue;
             }
             if let Some(other) = other
-                && (other.next_ts.is_none() || other.next_ts == Some(timestamp))
+                && (other.next_ts.is_none()
+                    || other
+                        .next_ts
+                        .is_some_and(|nt| nt >= timestamp && nt < end_ts))
             {
                 mask |= 1u32 << i;
             }
@@ -4521,5 +4525,405 @@ mod tests {
             returned += 1;
         }
         assert_eq!(returned, 3);
+    }
+
+    #[test]
+    fn staggered_mixed_fpp_flows_under_full_queue_preserve_alignment_without_underflow() {
+        // Staggered mixed-FPP regression: Flow 0 (8 ch, fpp=48) bootstraps to next_ts=1008 and
+        // Flow 1 (4 ch, fpp=32) bootstraps to next_ts=1024. Under full-queue overflow pressure
+        // (both 48-frame and 960-frame prebuffers), starting a new round at [1008, 1056) must
+        // include Flow 1 in round_pending so eviction is deferred until Flow 1 commits.
+        const CHANNELS: usize = 12;
+        const BLOCK_FRAMES: usize = 480;
+        const CAPACITY: usize = 2;
+        const POOL_SIZE: usize = 8;
+        const FPP_0: usize = 48;
+        const FPP_1: usize = 32;
+
+        let map_0: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_1: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+
+        for &prebuffer in &[48usize, 960usize] {
+            let (tx, rx) = sync_channel(8);
+            let metrics = Arc::new(Metrics::default());
+            let publisher = Publisher {
+                tx,
+                metrics: metrics.clone(),
+            };
+            let mut adapter =
+                Adapter::new(CHANNELS, CAPACITY, prebuffer, rx, metrics.clone()).unwrap();
+            let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+            for i in 0..POOL_SIZE {
+                free_tx
+                    .send(make_frame_indexed_block(
+                        (i * BLOCK_FRAMES) as u64,
+                        BLOCK_FRAMES,
+                        CHANNELS,
+                        &free_tx,
+                    ))
+                    .unwrap();
+            }
+
+            let mut payload_0 = vec![0u8; FPP_0 * 8 * 3];
+            let mut payload_1 = vec![0u8; FPP_1 * 4 * 3];
+
+            // Bootstrap staggered flows before audio starts:
+            // Flow 0 (fpp=48) at ts=960 -> next_ts=1008; Flow 1 (fpp=32) at ts=992 -> next_ts=1024.
+            adapter
+                .prepare(0, 960, FPP_0, &map_0, 3, &mut payload_0)
+                .unwrap();
+            adapter.commit(0);
+            adapter
+                .prepare(1, 992, FPP_1, &map_1, 3, &mut payload_1)
+                .unwrap();
+            adapter.commit(1);
+            let initial_silence = metrics.silence_packets.load(Ordering::Relaxed);
+
+            // Fill Source to capacity=2 (960 frames, meeting both 48 and 960 prebuffers).
+            let mut next_block_first = 0u64;
+            for _ in 0..CAPACITY {
+                publisher
+                    .publish(
+                        next_block_first,
+                        BLOCK_FRAMES,
+                        false,
+                        free_rx.try_recv().unwrap(),
+                    )
+                    .unwrap();
+                next_block_first += BLOCK_FRAMES as u64;
+            }
+            adapter.poll();
+            assert!(adapter.source.is_full());
+
+            // Round 1 (staggered): Flow 0 starts [1008, 1056), Flow 1 is staggered at 1024.
+            adapter
+                .prepare(0, 1008, FPP_0, &map_0, 3, &mut payload_0)
+                .unwrap();
+            assert!(
+                payload_0.iter().any(|&b| b != 0),
+                "prebuffer={prebuffer}: expected audio on Flow 0 at ts=1008"
+            );
+
+            // Enqueue an overflowing block before Flow 0 commits.
+            publisher
+                .publish(
+                    next_block_first,
+                    BLOCK_FRAMES,
+                    false,
+                    free_rx.try_recv().unwrap(),
+                )
+                .unwrap();
+            next_block_first += BLOCK_FRAMES as u64;
+
+            adapter.commit(0);
+            assert_eq!(
+                metrics.overflows.load(Ordering::Acquire),
+                0,
+                "prebuffer={prebuffer}: eviction must be deferred while staggered Flow 1 is pending"
+            );
+
+            // Flow 1 prepares at 1024..1056: must read aligned frames 16..48 of Flow 0's packet.
+            payload_1.fill(0);
+            adapter
+                .prepare(1, 1024, FPP_1, &map_1, 3, &mut payload_1)
+                .unwrap();
+            assert!(
+                payload_1.iter().any(|&b| b != 0),
+                "prebuffer={prebuffer}: expected audio on Flow 1 at ts=1024"
+            );
+            assert_flows_aligned(&payload_0[16 * 8 * 3..], 8, &payload_1, 4, FPP_1);
+            assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+
+            // Committing Flow 1 completes [1008, 1056) and flushes the deferred eviction cleanly.
+            adapter.commit(1);
+            assert_eq!(metrics.overflows.load(Ordering::Acquire), 1);
+            assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+            assert_eq!(
+                metrics.silence_packets.load(Ordering::Relaxed),
+                initial_silence
+            );
+
+            // Round 2 (aligned start at 1056, then symmetric stagger: Flow 1 at 1088, Flow 0 at 1104).
+            let mut payload_0_1056 = vec![0u8; FPP_0 * 8 * 3];
+            let mut payload_1_1056 = vec![0u8; FPP_1 * 4 * 3];
+            adapter
+                .prepare(0, 1056, FPP_0, &map_0, 3, &mut payload_0_1056)
+                .unwrap();
+            adapter.commit(0);
+            adapter
+                .prepare(1, 1056, FPP_1, &map_1, 3, &mut payload_1_1056)
+                .unwrap();
+            assert_flows_aligned(&payload_0_1056, 8, &payload_1_1056, 4, FPP_1);
+            adapter.commit(1);
+
+            // Now Flow 0 has next_ts=1104 and Flow 1 has next_ts=1088.
+            // Flow 1 starts [1088, 1120) which contains Flow 0's next_ts=1104.
+            let mut payload_1_1088 = vec![0u8; FPP_1 * 4 * 3];
+            let mut payload_0_1104 = vec![0u8; FPP_0 * 8 * 3];
+            adapter
+                .prepare(1, 1088, FPP_1, &map_1, 3, &mut payload_1_1088)
+                .unwrap();
+            assert_flows_aligned(&payload_0_1056[32 * 8 * 3..], 8, &payload_1_1088, 4, 16);
+
+            // Enqueue another overflowing block while Flow 0 is staggered inside [1088, 1120).
+            publisher
+                .publish(
+                    next_block_first,
+                    BLOCK_FRAMES,
+                    false,
+                    free_rx.try_recv().unwrap(),
+                )
+                .unwrap();
+            adapter.commit(1);
+            assert_eq!(
+                metrics.overflows.load(Ordering::Acquire),
+                1,
+                "prebuffer={prebuffer}: eviction must be deferred while staggered Flow 0 (1104) is pending"
+            );
+
+            // Flow 0 prepares 1104..1152: first 16 frames align with second half of Flow 1's 1088..1120.
+            // Expanding round_high_ts to 1152 pulls Flow 1 (next_ts=1120) into the active round,
+            // keeping eviction deferred until Flow 1 finishes 1120..1152.
+            adapter
+                .prepare(0, 1104, FPP_0, &map_0, 3, &mut payload_0_1104)
+                .unwrap();
+            assert_flows_aligned(&payload_0_1104, 8, &payload_1_1088[16 * 4 * 3..], 4, 16);
+            adapter.commit(0);
+            assert_eq!(metrics.overflows.load(Ordering::Acquire), 1);
+
+            // Finish with Flow 1 (1120..1152) aligning with Flow 0's 1104..1152 tail; committing
+            // completes the LCM boundary at 1152 and flushes the deferred eviction.
+            let mut payload_1_1120 = vec![0u8; FPP_1 * 4 * 3];
+            adapter
+                .prepare(1, 1120, FPP_1, &map_1, 3, &mut payload_1_1120)
+                .unwrap();
+            assert_flows_aligned(&payload_0_1104[16 * 8 * 3..], 8, &payload_1_1120, 4, FPP_1);
+            adapter.commit(1);
+            assert_eq!(metrics.overflows.load(Ordering::Acquire), 2);
+
+            assert_eq!(
+                metrics.underflows.load(Ordering::Acquire),
+                0,
+                "prebuffer={prebuffer}: expected 0 underflows"
+            );
+            assert_eq!(
+                metrics.silence_packets.load(Ordering::Relaxed),
+                initial_silence,
+                "prebuffer={prebuffer}: expected 0 silence dropouts"
+            );
+            assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
+            assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+            adapter.remove(0);
+            adapter.remove(1);
+            adapter.poll();
+            let mut returned = 0usize;
+            while free_rx.try_recv().is_ok() {
+                returned += 1;
+            }
+            assert_eq!(returned, POOL_SIZE);
+        }
+    }
+
+    #[test]
+    fn stale_peer_below_round_start_stays_excluded_after_round_expiration() {
+        // After expire_stale_round_for_prepare clears a stale round caused by a stalled peer
+        // (next_ts < timestamp), starting a new round on the active flow must NOT re-include
+        // the stale peer in round_pending or re-pin full-queue evictions.
+        const CHANNELS: usize = 12;
+        const BLOCK_FRAMES: usize = 480;
+        const CAPACITY: usize = 2;
+        const PREBUFFER: usize = 48;
+        const POOL_SIZE: usize = 8;
+        const FPP_0: usize = 48;
+        const FPP_1: usize = 32;
+
+        let (tx, rx) = sync_channel(8);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(POOL_SIZE);
+        for i in 0..POOL_SIZE {
+            free_tx
+                .send(make_frame_indexed_block(
+                    (i * BLOCK_FRAMES) as u64,
+                    BLOCK_FRAMES,
+                    CHANNELS,
+                    &free_tx,
+                ))
+                .unwrap();
+        }
+
+        let map_0: [Option<usize>; 8] = std::array::from_fn(Some);
+        let map_1: [Option<usize>; 4] = std::array::from_fn(|i| Some(8 + i));
+        let mut payload_0 = vec![0u8; FPP_0 * 8 * 3];
+        let mut payload_1 = vec![0u8; FPP_1 * 4 * 3];
+
+        // Register Flow 0 (next_ts=1008) and Flow 1 (next_ts=1024).
+        adapter
+            .prepare(0, 960, FPP_0, &map_0, 3, &mut payload_0)
+            .unwrap();
+        adapter.commit(0);
+        adapter
+            .prepare(1, 992, FPP_1, &map_1, 3, &mut payload_1)
+            .unwrap();
+        adapter.commit(1);
+
+        // Fill Source to capacity=2.
+        let mut next_block_first = 0u64;
+        for _ in 0..CAPACITY {
+            publisher
+                .publish(
+                    next_block_first,
+                    BLOCK_FRAMES,
+                    false,
+                    free_rx.try_recv().unwrap(),
+                )
+                .unwrap();
+            next_block_first += BLOCK_FRAMES as u64;
+        }
+        adapter.poll();
+
+        // Flow 0 starts at 1008 (including staggered Flow 1 at 1024), then Flow 1 stalls.
+        adapter
+            .prepare(0, 1008, FPP_0, &map_0, 3, &mut payload_0)
+            .unwrap();
+        adapter.commit(0);
+        assert!(adapter.is_round_active());
+
+        // Queue an overflow while Flow 1 is stalled at next_ts=1024.
+        publisher
+            .publish(
+                next_block_first,
+                BLOCK_FRAMES,
+                false,
+                free_rx.try_recv().unwrap(),
+            )
+            .unwrap();
+        next_block_first += BLOCK_FRAMES as u64;
+
+        // Advance Flow 0 until expire_stale_round_for_prepare releases the stale round (ts - 1024 > 256).
+        let mut ts = 1056u64;
+        while ts.saturating_sub(1024) <= MAX_CATCHUP_LAG_FRAMES {
+            adapter
+                .prepare(0, ts, FPP_0, &map_0, 3, &mut payload_0)
+                .unwrap();
+            assert_eq!(metrics.overflows.load(Ordering::Acquire), 0);
+            adapter.commit(0);
+            ts += FPP_0 as u64;
+        }
+
+        // This prepare expires the stale round and triggers eviction 1; the new round starts at `ts`
+        // where stale Flow 1 has next_ts=1024 < ts, so Flow 1 must stay excluded.
+        adapter
+            .prepare(0, ts, FPP_0, &map_0, 3, &mut payload_0)
+            .unwrap();
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 1);
+        assert_eq!(adapter.round_pending, 1u32 << 0);
+        adapter.commit(0);
+        assert!(!adapter.is_round_active());
+        ts += FPP_0 as u64;
+
+        // Subsequent overflow must evict immediately without being re-pinned by stale Flow 1.
+        publisher
+            .publish(
+                next_block_first,
+                BLOCK_FRAMES,
+                false,
+                free_rx.try_recv().unwrap(),
+            )
+            .unwrap();
+        adapter
+            .prepare(0, ts, FPP_0, &map_0, 3, &mut payload_0)
+            .unwrap();
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 2);
+        assert_eq!(adapter.round_pending, 1u32 << 0);
+        adapter.commit(0);
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+        adapter.remove(0);
+        adapter.remove(1);
+        adapter.poll();
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, POOL_SIZE);
+    }
+
+    #[test]
+    fn joining_earlier_flow_expands_active_round_lower_bound_for_peers() {
+        // When an active round has round_ts=1024 and a flow joins with an earlier timestamp=1008,
+        // round_start becomes 1008 and any peer with next_ts in [1008, 1024) must be included in
+        // round_pending.
+        const CHANNELS: usize = 12;
+        const BLOCK_FRAMES: usize = 480;
+        const CAPACITY: usize = 2;
+        const PREBUFFER: usize = 48;
+
+        let (tx, rx) = sync_channel(8);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
+        let (free_tx, free_rx) = sync_channel(4);
+
+        let map_0: [Option<usize>; 4] = [Some(0), Some(1), Some(2), Some(3)];
+        let map_1: [Option<usize>; 4] = [Some(4), Some(5), Some(6), Some(7)];
+        let map_2: [Option<usize>; 4] = [Some(8), Some(9), Some(10), Some(11)];
+        let mut payload_48 = vec![0u8; 48 * 4 * 3];
+        let mut payload_32 = vec![0u8; 32 * 4 * 3];
+        let mut payload_16 = vec![0u8; 16 * 4 * 3];
+
+        // Register Flow 0 (next_ts=1008), Flow 1 (next_ts=1024), Flow 2 (next_ts=1016).
+        adapter
+            .prepare(0, 960, 48, &map_0, 3, &mut payload_48)
+            .unwrap();
+        adapter.commit(0);
+        adapter
+            .prepare(1, 992, 32, &map_1, 3, &mut payload_32)
+            .unwrap();
+        adapter.commit(1);
+        adapter
+            .prepare(2, 1000, 16, &map_2, 3, &mut payload_16)
+            .unwrap();
+        adapter.commit(2);
+
+        publisher
+            .publish(
+                0,
+                BLOCK_FRAMES,
+                false,
+                make_frame_indexed_block(0, BLOCK_FRAMES, CHANNELS, &free_tx),
+            )
+            .unwrap();
+        adapter.poll();
+
+        // Flow 0 anchors at 1008, then simulate Flow 1 starting an active round at 1024..1056
+        // before Flow 0 joins with earlier timestamp 1008..1056.
+        adapter.begin_or_join_round(1, 1024, 32);
+        assert_eq!(adapter.round_ts, Some(1024));
+        assert_eq!(adapter.round_high_ts, 1056);
+        assert_eq!(adapter.round_pending, 1u32 << 1);
+
+        // Flow 0 joins with earlier timestamp 1008..1056: round_start=1008 must pull in Flow 2 (1016).
+        adapter.begin_or_join_round(0, 1008, 48);
+        assert_eq!(adapter.round_ts, Some(1008));
+        assert_eq!(adapter.round_high_ts, 1056);
+        assert_eq!(
+            adapter.round_pending,
+            (1u32 << 0) | (1u32 << 1) | (1u32 << 2)
+        );
+
+        adapter.remove(0);
+        adapter.remove(1);
+        adapter.remove(2);
+        adapter.poll();
+        assert!(free_rx.try_recv().is_ok());
     }
 }
