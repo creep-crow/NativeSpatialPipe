@@ -2,7 +2,7 @@
 //! Port of the validated N06 algorithm; no device timing or SRC here.
 pub const MAX_EQ_BANDS: usize = 16;
 pub const MAX_EQ_STAGES_PER_CHANNEL: usize = MAX_EQ_BANDS * 2;
-pub const MAX_EQ_TAIL_FRAMES: u32 = 4800;
+pub const MAX_EQ_TAIL_FRAMES: u32 = 96_000;
 pub const CONFIG_ABI_VERSION: u32 = 2;
 
 pub const EQ_FILTER_PK: u32 = 0;
@@ -35,6 +35,14 @@ impl Default for EqBand {
     }
 }
 
+fn eq_band_pole_tail_frames(frequency_hz: f64, gain_db: f64, q: f64, sample_rate: u32) -> u32 {
+    let sr = sample_rate as f64;
+    let f_eff = frequency_hz.min(sr * 0.5 - frequency_hz).max(1.0);
+    let q_eff = q.max(0.5 / q) * (1.0 + gain_db.abs() / 8.0);
+    let raw = ((14.0 * q_eff * sr) / (std::f64::consts::PI * f_eff)).ceil();
+    raw.clamp(16.0, MAX_EQ_TAIL_FRAMES as f64) as u32
+}
+
 impl EqBand {
     pub fn validate(&self) -> Result<(), String> {
         if self.enabled > 1
@@ -58,11 +66,7 @@ impl EqBand {
         if self.filter_type <= EQ_FILTER_HS && self.gain_db == 0.0 {
             return 0;
         }
-        let sr = sample_rate as f64;
-        let f_eff = self.frequency_hz.min(sr * 0.5 - self.frequency_hz).max(1.0);
-        let q_eff = self.q.max(0.5 / self.q) * (1.0 + self.gain_db.abs() / 8.0);
-        let raw = ((14.0 * q_eff * sr) / (std::f64::consts::PI * f_eff)).ceil();
-        raw.clamp(16.0, MAX_EQ_TAIL_FRAMES as f64) as u32
+        eq_band_pole_tail_frames(self.frequency_hz, self.gain_db, self.q, sample_rate)
     }
 }
 
@@ -2901,7 +2905,7 @@ mod tests {
             tail[(drained - 1) * 2]
         );
 
-        // Extreme low-frequency high-Q filter is bounded to MAX_EQ_TAIL_FRAMES (4800).
+        // Extreme low-frequency high-Q filter is bounded to MAX_EQ_TAIL_FRAMES (96000).
         cfg.eq_global_bands[0] = EqBand {
             enabled: 1,
             filter_type: EQ_FILTER_LP,
@@ -3129,6 +3133,425 @@ mod tests {
     }
 
     #[test]
+    fn eq_resonant_low_frequency_drains_below_minus_60_dbfs() {
+        let mut cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 30.0,
+            gain_db: 0.0,
+            q: 10.0,
+        };
+        let expected_tail = cfg.eq_tail_frames();
+        assert!(
+            expected_tail > 4800 && expected_tail < MAX_EQ_TAIL_FRAMES,
+            "expected resonant 30 Hz Q=10 LP tail between 4800 and MAX_EQ_TAIL_FRAMES, got {expected_tail}"
+        );
+
+        let mut p = Processor::new(cfg).unwrap();
+        let mut burst = vec![0.0_f32; 1600];
+        for (i, sample) in burst.iter_mut().enumerate() {
+            let t = i as f64 / 48000.0;
+            *sample = (2.0 * std::f64::consts::PI * 30.0 * t).sin() as f32 * 0.5;
+        }
+        p.process(&mut burst).unwrap();
+        p.finish();
+
+        let mut tail = vec![0.0_f32; expected_tail as usize + 64];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, expected_tail as usize);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
+
+        let peak_at_old_cap = tail[4800..5056]
+            .iter()
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            peak_at_old_cap > 1e-3,
+            "expected resonant ringing above -60 dBFS at old 4800-frame cap, got {peak_at_old_cap}"
+        );
+
+        let final_peak = tail[drained - 256..drained]
+            .iter()
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            final_peak > 0.0 && final_peak < 1e-3,
+            "expected resonant 30 Hz Q=10 tail to remain nonzero yet decay below -60 dBFS, got {final_peak}"
+        );
+        assert!(
+            tail[drained - 1] != 0.0,
+            "expected final drained sample to be nonzero"
+        );
+    }
+
+    #[test]
+    fn eq_queued_resonant_pending_config_does_not_drain_silent_unprimed_tail() {
+        let mut cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+        let lp1k_tail = cfg.eq_tail_frames() as usize;
+
+        let mut lp2k = cfg;
+        lp2k.eq_global_bands[0].frequency_hz = 2000.0;
+        let lp2k_tail = lp2k.eq_tail_frames() as usize;
+
+        let mut resonant = lp2k;
+        resonant.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 30.0,
+            gain_db: 0.0,
+            q: 10.0,
+        };
+        let resonant_tail = resonant.eq_tail_frames() as usize;
+        assert!(resonant_tail > 4800 && resonant_tail < MAX_EQ_TAIL_FRAMES as usize);
+
+        // 1) Resonant 30 Hz/Q10 config queued as pending during an in-flight crossfade has
+        // processed zero input and must not add ~1.48 s of silent drain.
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+        let mut warmup = vec![0.0_f32; 64];
+        p.process(&mut warmup).unwrap();
+        live.publish(lp2k).unwrap();
+        let mut mid = vec![0.0_f32; 64];
+        p.process(&mut mid).unwrap();
+        live.publish(resonant).unwrap();
+        let mut one_zero = [0.0_f32; 1];
+        p.process(&mut one_zero).unwrap();
+        let mut impulse = [1.0_f32; 1];
+        p.process(&mut impulse).unwrap();
+
+        p.finish();
+        let mut tail = vec![0.0_f32; lp1k_tail + 64];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, lp1k_tail);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
+        assert!(
+            tail[drained - 1].abs() > 0.0 && tail[drained - 1].abs() < 1e-5,
+            "expected final drained sample to be nonzero and decayed, got {}",
+            tail[drained - 1]
+        );
+
+        // 2) Resonant pending bank promoted at the very end of finish_frame() before
+        // processing any input also has no history and must not add silent drain.
+        let mut p_boundary = Processor::new(cfg).unwrap();
+        let live_boundary = p_boundary.attach_live_control();
+        let mut w = vec![0.0_f32; 16];
+        p_boundary.process(&mut w).unwrap();
+        live_boundary.publish(lp2k).unwrap();
+        let mut first_half = vec![0.0_f32; 64];
+        p_boundary.process(&mut first_half).unwrap();
+        live_boundary.publish(resonant).unwrap();
+        let mut rest = vec![0.0_f32; (XFADE_FRAMES - 64) as usize];
+        *rest.last_mut().unwrap() = 1.0;
+        p_boundary.process(&mut rest).unwrap();
+
+        p_boundary.finish();
+        let mut boundary_tail = vec![0.0_f32; lp2k_tail + 64];
+        let boundary_drained = p_boundary.drain(&mut boundary_tail).unwrap();
+        assert_eq!(boundary_drained, lp2k_tail);
+        assert_eq!(p_boundary.drain(&mut boundary_tail).unwrap(), 0);
+        assert!(
+            boundary_tail[boundary_drained - 1].abs() > 0.0
+                && boundary_tail[boundary_drained - 1].abs() < 1e-5,
+            "expected final boundary drained sample to be nonzero and decayed, got {}",
+            boundary_tail[boundary_drained - 1]
+        );
+
+        // 3) Once a promoted resonant bank processes real input, its full tail drains.
+        let mut p_primed = Processor::new(cfg).unwrap();
+        let live_primed = p_primed.attach_live_control();
+        let mut wp = vec![0.0_f32; 16];
+        p_primed.process(&mut wp).unwrap();
+        live_primed.publish(lp2k).unwrap();
+        let mut fh = vec![0.0_f32; 64];
+        p_primed.process(&mut fh).unwrap();
+        live_primed.publish(resonant).unwrap();
+        let mut finish_first = vec![0.0_f32; (XFADE_FRAMES - 64) as usize];
+        p_primed.process(&mut finish_first).unwrap();
+        let mut excite = [1.0_f32; 1];
+        p_primed.process(&mut excite).unwrap();
+
+        p_primed.finish();
+        let mut primed_tail = vec![0.0_f32; resonant_tail + 64];
+        let primed_drained = p_primed.drain(&mut primed_tail).unwrap();
+        assert_eq!(primed_drained, resonant_tail);
+        assert_eq!(p_primed.drain(&mut primed_tail).unwrap(), 0);
+        assert!(
+            primed_tail[primed_drained - 1] != 0.0,
+            "expected final drained sample of primed resonant bank to be nonzero"
+        );
+
+        // 4) An active resonant bank WITH history while a pending config is queued drains
+        // only through its actual nonzero crossfade contribution window.
+        let mut p_active_res = Processor::new(cfg).unwrap();
+        let live_active_res = p_active_res.attach_live_control();
+        let mut wa = vec![0.0_f32; 16];
+        p_active_res.process(&mut wa).unwrap();
+        live_active_res.publish(resonant).unwrap();
+        let mut excite_res = vec![0.0_f32; 64];
+        excite_res[0] = 1.0;
+        p_active_res.process(&mut excite_res).unwrap();
+        live_active_res.publish(lp2k).unwrap();
+        let mut one_frame = [0.0_f32; 1];
+        p_active_res.process(&mut one_frame).unwrap();
+
+        p_active_res.finish();
+        let expected_window = ((XFADE_FRAMES - 64 - 1) + (XFADE_FRAMES - 1)) as usize;
+        let mut window_tail = vec![0.0_f32; expected_window + 64];
+        let window_drained = p_active_res.drain(&mut window_tail).unwrap();
+        assert_eq!(window_drained, expected_window);
+        assert_eq!(p_active_res.drain(&mut window_tail).unwrap(), 0);
+        assert!(
+            window_tail[window_drained - 1].abs() > 0.0,
+            "expected final sample of active resonant crossfade window to be nonzero, got {}",
+            window_tail[window_drained - 1]
+        );
+    }
+
+    #[test]
+    fn eq_in_place_retune_to_zero_db_drains_resonant_tail_matching_continuous_render() {
+        let mut cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 60.0,
+            gain_db: 12.0,
+            q: 10.0,
+        };
+
+        let mut p_drain = Processor::new(cfg).unwrap();
+        let live_drain = p_drain.attach_live_control();
+        let mut p_cont = Processor::new(cfg).unwrap();
+        let live_cont = p_cont.attach_live_control();
+
+        // Feed a 1-second 60 Hz sine to fully excite the resonant peaking filter.
+        let mut sine = vec![0.0_f32; 48000];
+        for (i, sample) in sine.iter_mut().enumerate() {
+            let t = i as f64 / 48000.0;
+            *sample = (2.0 * std::f64::consts::PI * 60.0 * t).sin() as f32 * 0.25;
+        }
+        let mut sine_cont = sine.clone();
+        p_drain.process(&mut sine).unwrap();
+        p_cont.process(&mut sine_cont).unwrap();
+
+        // Retune the peaking band to 0 dB in place and process 256 silent frames so the ramp completes.
+        let mut zero_db_cfg = cfg;
+        zero_db_cfg.eq_global_bands[0].gain_db = 0.0;
+        live_drain.publish(zero_db_cfg).unwrap();
+        live_cont.publish(zero_db_cfg).unwrap();
+
+        let mut ramp_silence_drain = vec![0.0_f32; EQ_PARAM_RAMP_FRAMES as usize];
+        let mut ramp_silence_cont = vec![0.0_f32; EQ_PARAM_RAMP_FRAMES as usize];
+        p_drain.process(&mut ramp_silence_drain).unwrap();
+        p_cont.process(&mut ramp_silence_cont).unwrap();
+        assert!(p_drain.is_settled());
+        assert!(p_cont.is_settled());
+
+        // Drain p_drain to completion and compare against continuous rendering in p_cont.
+        p_drain.finish();
+        let mut drained_samples = Vec::new();
+        let mut chunk = vec![0.0_f32; 1024];
+        loop {
+            let n = p_drain.drain(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            drained_samples.extend_from_slice(&chunk[..n]);
+        }
+        let drained = drained_samples.len();
+        assert!(
+            drained > 4800 && drained <= MAX_EQ_TAIL_FRAMES as usize,
+            "expected resonant retune decay tail between 4800 and MAX_EQ_TAIL_FRAMES, got {drained}"
+        );
+
+        let mut cont_tail = vec![0.0_f32; drained];
+        p_cont.process(&mut cont_tail).unwrap();
+        assert!(
+            cont_tail[0].abs() > 0.1,
+            "expected strong resonant ringing on first post-ramp frame, got {}",
+            cont_tail[0]
+        );
+        for (idx, (&d, &c)) in drained_samples.iter().zip(cont_tail.iter()).enumerate() {
+            assert!(
+                (d - c).abs() <= 1e-6,
+                "drained sample mismatch at frame {idx}: drain={d}, cont={c}"
+            );
+        }
+
+        // Verify continuous rendering immediately past the end of drain is decayed well below -60 dBFS.
+        let mut post_tail = vec![0.0_f32; 256];
+        p_cont.process(&mut post_tail).unwrap();
+        let post_tail_peak = post_tail.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            post_tail_peak < 1e-4,
+            "expected continuous-render output after drain end to be below -80 dBFS, got {post_tail_peak}"
+        );
+
+        // Once the warm state decay budget has elapsed in continuous rendering, finish/drain emits 0.
+        p_cont.finish();
+        assert_eq!(p_cont.drain(&mut chunk).unwrap(), 0);
+    }
+
+    #[test]
+    fn eq_queued_in_place_retune_during_crossfade_drains_matching_continuous_render() {
+        let base_cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 0,
+            eq_global_count: 0,
+            ..Config::default()
+        };
+        let mut boost_cfg = base_cfg;
+        boost_cfg.eq_enabled = 1;
+        boost_cfg.eq_global_count = 1;
+        boost_cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 60.0,
+            gain_db: 12.0,
+            q: 10.0,
+        };
+        let mut zero_db_cfg = boost_cfg;
+        zero_db_cfg.eq_global_bands[0].gain_db = 0.0;
+
+        // Subcase 1: finish() while the structural crossfade is still in flight and the in-place
+        // 0 dB retune is queued in pending_config.
+        // Subcase 2: feed silent frames through the remainder of the crossfade + queued 256-frame
+        // retune ramp, then finish() once settled.
+        for &finish_after_settle in &[false, true] {
+            let mut p_drain = Processor::new(base_cfg).unwrap();
+            let live_drain = p_drain.attach_live_control();
+            let mut p_cont = Processor::new(base_cfg).unwrap();
+            let live_cont = p_cont.attach_live_control();
+
+            // Prime with a short 60 Hz sine before triggering the structural EQ-on crossfade.
+            let mut lead = vec![0.0_f32; 256];
+            for (i, sample) in lead.iter_mut().enumerate() {
+                let t = i as f64 / 48000.0;
+                *sample = (2.0 * std::f64::consts::PI * 60.0 * t).sin() as f32 * 0.25;
+            }
+            let mut lead_cont = lead.clone();
+            p_drain.process(&mut lead).unwrap();
+            p_cont.process(&mut lead_cont).unwrap();
+
+            // Trigger structural crossfade from EQ off -> 60 Hz / Q=10 / +12 dB PK, then feed
+            // 128 frames of 60 Hz sine so active_bank has warm state while xfade_left == 128.
+            live_drain.publish(boost_cfg).unwrap();
+            live_cont.publish(boost_cfg).unwrap();
+            let mut mid_sine = vec![0.0_f32; (XFADE_FRAMES / 2) as usize];
+            for (i, sample) in mid_sine.iter_mut().enumerate() {
+                let t = (256 + i) as f64 / 48000.0;
+                *sample = (2.0 * std::f64::consts::PI * 60.0 * t).sin() as f32 * 0.25;
+            }
+            let mut mid_sine_cont = mid_sine.clone();
+            p_drain.process(&mut mid_sine).unwrap();
+            p_cont.process(&mut mid_sine_cont).unwrap();
+            assert!(!p_drain.is_settled());
+
+            // Queue an in-place retune to 0 dB while the crossfade is still active, and process
+            // 1 frame so both processors ingest the live update into EqState.pending_config.
+            live_drain.publish(zero_db_cfg).unwrap();
+            live_cont.publish(zero_db_cfg).unwrap();
+            let mut ingest_drain = [0.0_f32; 1];
+            let mut ingest_cont = [0.0_f32; 1];
+            p_drain.process(&mut ingest_drain).unwrap();
+            p_cont.process(&mut ingest_cont).unwrap();
+            assert!(!p_drain.is_settled());
+
+            if finish_after_settle {
+                // Feed silent frames for the remaining crossfade + queued in-place ramp.
+                let settle_frames = (XFADE_FRAMES / 2 - 1 + EQ_PARAM_RAMP_FRAMES) as usize;
+                let mut silence_drain = vec![0.0_f32; settle_frames];
+                let mut silence_cont = vec![0.0_f32; settle_frames];
+                p_drain.process(&mut silence_drain).unwrap();
+                p_cont.process(&mut silence_cont).unwrap();
+                assert!(p_drain.is_settled());
+                assert!(p_cont.is_settled());
+            }
+
+            p_drain.finish();
+            let mut drained_samples = Vec::new();
+            let mut chunk = vec![0.0_f32; 1024];
+            loop {
+                let n = p_drain.drain(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                drained_samples.extend_from_slice(&chunk[..n]);
+            }
+            let drained = drained_samples.len();
+            assert!(
+                drained > 4800 && drained <= MAX_EQ_TAIL_FRAMES as usize,
+                "expected queued-retune tail between 4800 and MAX_EQ_TAIL_FRAMES (settled={finish_after_settle}), got {drained}"
+            );
+
+            let mut cont_tail = vec![0.0_f32; drained];
+            p_cont.process(&mut cont_tail).unwrap();
+            let first_cycle_peak = cont_tail[..800.min(drained)]
+                .iter()
+                .fold(0.0_f32, |m, &s| m.max(s.abs()));
+            assert!(
+                first_cycle_peak > 1e-2,
+                "expected significant ringing in first 60 Hz cycle (settled={finish_after_settle}), got {first_cycle_peak}"
+            );
+            for (idx, (&d, &c)) in drained_samples.iter().zip(cont_tail.iter()).enumerate() {
+                assert!(
+                    (d - c).abs() <= 1e-6,
+                    "queued-retune drained mismatch at frame {idx} (settled={finish_after_settle}): drain={d}, cont={c}"
+                );
+            }
+
+            let mut post_tail = vec![0.0_f32; 256];
+            p_cont.process(&mut post_tail).unwrap();
+            let post_tail_peak = post_tail.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+            assert!(
+                post_tail_peak < 1e-4,
+                "expected continuous-render output after drain end below -80 dBFS (settled={finish_after_settle}), got {post_tail_peak}"
+            );
+
+            if finish_after_settle {
+                p_cont.finish();
+                assert_eq!(p_cont.drain(&mut chunk).unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn ffi_boundary_rejects_legacy_v1_440_byte_config_before_copy() {
         #[repr(C)]
         struct LegacyConfigV1 {
@@ -3191,6 +3614,415 @@ mod tests {
         let handle = unsafe { nsp_output_dsp_create(&valid) };
         assert!(!handle.is_null());
         unsafe { nsp_output_dsp_destroy(handle) };
+    }
+
+    #[test]
+    fn live_eq_edit_on_channel_r_causes_zero_transient_error_on_untouched_channel_l() {
+        for &gain_db in &[-12.0_f64, 12.0_f64] {
+            let mut cfg = Config {
+                channels: 2,
+                sample_rate: 48000,
+                master: 1.0,
+                limiter: 0,
+                lookahead_frames: 0,
+                eq_enabled: 1,
+                ..Config::default()
+            };
+            cfg.eq_channel_counts[0] = 1;
+            cfg.eq_channel_bands[0][0] = EqBand {
+                enabled: 1,
+                filter_type: EQ_FILTER_PK,
+                frequency_hz: 60.0,
+                gain_db,
+                q: 10.0,
+            };
+            cfg.eq_channel_counts[1] = 1;
+            cfg.eq_channel_bands[1][0] = EqBand {
+                enabled: 1,
+                filter_type: EQ_FILTER_PK,
+                frequency_hz: 1000.0,
+                gain_db: 3.0,
+                q: 2.0,
+            };
+
+            let mut p_edit = Processor::new(cfg).unwrap();
+            let live = p_edit.attach_live_control();
+            let mut p_ref = Processor::new(cfg).unwrap();
+
+            let make_stereo = |start: usize, frames: usize| -> Vec<f32> {
+                let mut buf = vec![0.0_f32; frames * 2];
+                for f in 0..frames {
+                    let t = (start + f) as f64 / 48000.0;
+                    buf[f * 2] = (0.1 * (std::f64::consts::TAU * 60.0 * t).sin()) as f32;
+                    buf[f * 2 + 1] = (0.1 * (std::f64::consts::TAU * 1000.0 * t).sin()) as f32;
+                }
+                buf
+            };
+
+            // Warm up 1.0 s (48000 frames) so the 60 Hz Q=10 filter reaches full steady state.
+            let mut warm_edit = make_stereo(0, 48000);
+            let mut warm_ref = warm_edit.clone();
+            p_edit.process(&mut warm_edit).unwrap();
+            p_ref.process(&mut warm_ref).unwrap();
+
+            // 1) In-place retune on channel R only.
+            let mut cfg_r_retune = cfg;
+            cfg_r_retune.eq_channel_bands[1][0].gain_db = -6.0;
+            cfg_r_retune.eq_channel_bands[1][0].frequency_hz = 1200.0;
+            live.publish(cfg_r_retune).unwrap();
+
+            let mut blk1_edit = make_stereo(48000, 16000);
+            let mut blk1_ref = blk1_edit.clone();
+            p_edit.process(&mut blk1_edit).unwrap();
+            p_ref.process(&mut blk1_ref).unwrap();
+
+            let mut max_err_l = 0.0_f64;
+            for f in 0..16000 {
+                max_err_l = max_err_l.max((blk1_edit[f * 2] - blk1_ref[f * 2]).abs() as f64);
+            }
+            assert_eq!(
+                max_err_l, 0.0,
+                "untouched channel L (gain={gain_db} dB) deviated during in-place edit on R: {max_err_l}"
+            );
+
+            // 2) Structural edit (add stage + change filter type) on channel R only.
+            let mut cfg_r_struct = cfg_r_retune;
+            cfg_r_struct.eq_channel_counts[1] = 2;
+            cfg_r_struct.eq_channel_bands[1][0].filter_type = EQ_FILTER_HS;
+            cfg_r_struct.eq_channel_bands[1][1] = EqBand {
+                enabled: 1,
+                filter_type: EQ_FILTER_LP,
+                frequency_hz: 6000.0,
+                gain_db: 0.0,
+                q: 0.707,
+            };
+            live.publish(cfg_r_struct).unwrap();
+
+            let mut blk2_edit = make_stereo(64000, 16000);
+            let mut blk2_ref = blk2_edit.clone();
+            p_edit.process(&mut blk2_edit).unwrap();
+            p_ref.process(&mut blk2_ref).unwrap();
+
+            let mut max_err_l_struct = 0.0_f64;
+            for f in 0..16000 {
+                max_err_l_struct =
+                    max_err_l_struct.max((blk2_edit[f * 2] - blk2_ref[f * 2]).abs() as f64);
+            }
+            assert_eq!(
+                max_err_l_struct, 0.0,
+                "untouched channel L (gain={gain_db} dB) deviated during structural edit on R: {max_err_l_struct}"
+            );
+            assert!(p_edit.is_settled());
+        }
+    }
+
+    #[test]
+    fn live_eq_same_band_retune_60hz_q10_is_monotonic_without_rms_dip() {
+        let mut cfg = Config {
+            channels: 2,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            ..Config::default()
+        };
+        cfg.eq_channel_counts[0] = 1;
+        cfg.eq_channel_bands[0][0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 60.0,
+            gain_db: 12.0,
+            q: 10.0,
+        };
+
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let make_block = |start: usize, frames: usize| -> Vec<f32> {
+            let mut buf = vec![0.0_f32; frames * 2];
+            for f in 0..frames {
+                let t = (start + f) as f64 / 48000.0;
+                let s = (0.1 * (std::f64::consts::TAU * 60.0 * t).sin()) as f32;
+                buf[f * 2] = s;
+                buf[f * 2 + 1] = s;
+            }
+            buf
+        };
+
+        // Warm up 1.5 s so 60 Hz Q=10 is fully settled.
+        let mut warm = make_block(0, 72000);
+        p.process(&mut warm).unwrap();
+
+        let rms_db = |samples: &[f32], start_f: usize, len_f: usize| -> f64 {
+            let mut sum_sq = 0.0_f64;
+            for f in start_f..(start_f + len_f) {
+                let v = samples[f * 2] as f64;
+                sum_sq += v * v;
+            }
+            let rms = (sum_sq / len_f as f64).sqrt();
+            20.0 * (rms / (0.1 / std::f64::consts::SQRT_2)).log10()
+        };
+
+        // One exact 60 Hz cycle is 800 frames at 48 kHz.
+        let pre_rms_db = rms_db(&warm, 72000 - 800, 800);
+        assert!(
+            (pre_rms_db - 12.0).abs() < 0.05,
+            "unexpected pre-retune steady-state gain: {pre_rms_db} dB"
+        );
+
+        // Retune +12.0 dB -> +12.5 dB.
+        let mut next = cfg;
+        next.eq_channel_bands[0][0].gain_db = 12.5;
+        live.publish(next).unwrap();
+
+        // Check is_settled is false mid-ramp.
+        let mut mid = make_block(72000, 64);
+        p.process(&mut mid).unwrap();
+        assert!(
+            !p.is_settled(),
+            "Processor::is_settled should be false while biquad parameter ramp is active"
+        );
+
+        let mut post = make_block(72064, 48000 - 64);
+        p.process(&mut post).unwrap();
+        assert!(p.is_settled());
+
+        let mut full_post = Vec::with_capacity(48000 * 2);
+        full_post.extend_from_slice(&mid);
+        full_post.extend_from_slice(&post);
+
+        let mut min_post_db = f64::INFINITY;
+        let mut max_post_db = f64::NEG_INFINITY;
+        let mut prev_db = pre_rms_db;
+        for w in 0..(48000 / 800) {
+            let db = rms_db(&full_post, w * 800, 800);
+            min_post_db = min_post_db.min(db);
+            max_post_db = max_post_db.max(db);
+            assert!(
+                db >= prev_db - 0.05,
+                "non-monotonic RMS dip at window {w}: prev={prev_db:.3} dB, cur={db:.3} dB"
+            );
+            prev_db = db;
+        }
+        assert!(
+            min_post_db >= pre_rms_db - 0.05,
+            "post-update RMS dipped below steady state: pre={pre_rms_db:.3} dB, min={min_post_db:.3} dB"
+        );
+        assert!(
+            max_post_db <= 12.5 + 0.5,
+            "post-update RMS overshot target by >0.5 dB: max={max_post_db:.3} dB"
+        );
+        let settled_db = rms_db(&full_post, 48000 - 800, 800);
+        assert!(
+            (settled_db - 12.5).abs() < 0.05,
+            "post-update RMS did not settle at +12.5 dB: {settled_db:.3} dB"
+        );
+    }
+
+    #[test]
+    fn live_eq_preamp_only_change_ramps_smoothly_without_resetting_biquad_states() {
+        let mut cfg = Config {
+            channels: 2,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_preamp_db: 0.0,
+            ..Config::default()
+        };
+        cfg.eq_channel_counts[0] = 1;
+        cfg.eq_channel_bands[0][0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 60.0,
+            gain_db: 12.0,
+            q: 10.0,
+        };
+
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let make_block = |start: usize, frames: usize| -> Vec<f32> {
+            let mut buf = vec![0.0_f32; frames * 2];
+            for f in 0..frames {
+                let t = (start + f) as f64 / 48000.0;
+                let s = (0.1 * (std::f64::consts::TAU * 60.0 * t).sin()) as f32;
+                buf[f * 2] = s;
+                buf[f * 2 + 1] = s;
+            }
+            buf
+        };
+
+        let mut warm = make_block(0, 72000);
+        p.process(&mut warm).unwrap();
+
+        // Change only eq_preamp_db from 0.0 dB to -3.0 dB.
+        let mut next = cfg;
+        next.eq_preamp_db = -3.0;
+        live.publish(next).unwrap();
+
+        let mut mid = make_block(72000, 64);
+        p.process(&mut mid).unwrap();
+        assert!(
+            !p.is_settled(),
+            "Processor::is_settled should be false during preamp ramp"
+        );
+
+        let mut rest = make_block(72064, 24000 - 64);
+        p.process(&mut rest).unwrap();
+        assert!(p.is_settled());
+
+        let mut full = Vec::with_capacity(24000 * 2);
+        full.extend_from_slice(&mid);
+        full.extend_from_slice(&rest);
+
+        // Channel L should transition cleanly from +12 dB to +9 dB without any cold-reset dropout.
+        let rms_db = |samples: &[f32], start_f: usize, len_f: usize| -> f64 {
+            let mut sum_sq = 0.0_f64;
+            for f in start_f..(start_f + len_f) {
+                let v = samples[f * 2] as f64;
+                sum_sq += v * v;
+            }
+            let rms = (sum_sq / len_f as f64).sqrt();
+            20.0 * (rms / (0.1 / std::f64::consts::SQRT_2)).log10()
+        };
+
+        for w in 0..(24000 / 800) {
+            let db = rms_db(&full, w * 800, 800);
+            assert!(
+                (8.9..=12.1).contains(&db),
+                "preamp-only change caused biquad reset transient at window {w}: {db:.3} dB"
+            );
+        }
+        let final_db = rms_db(&full, 24000 - 800, 800);
+        assert!(
+            (final_db - 9.0).abs() < 0.05,
+            "expected +9.0 dB after -3 dB preamp change, got {final_db:.3} dB"
+        );
+    }
+
+    #[test]
+    fn live_eq_all_seven_filter_types_stay_stable_and_finite_during_parameter_ramps() {
+        let all_types = [
+            EQ_FILTER_PK,
+            EQ_FILTER_LS,
+            EQ_FILTER_HS,
+            EQ_FILTER_LP,
+            EQ_FILTER_HP,
+            EQ_FILTER_NO,
+            EQ_FILTER_AP,
+        ];
+        // Sweep across validated ranges (10..=23900 Hz, -24..=24 dB, 0.1..=30.0 Q)
+        // using in-place retune steps and verify every sample remains finite and bounded.
+        let steps: &[(f64, f64, f64)] = &[
+            (10.0, -24.0, 0.1),
+            (14.0, -12.0, 0.2),
+            (20.0, 0.0, 0.4),
+            (1000.0, 12.0, 10.0),
+            (1400.0, 24.0, 18.0),
+            (18000.0, -18.0, 25.0),
+            (23900.0, 24.0, 30.0),
+            (17000.0, 6.0, 16.0),
+        ];
+
+        for &ftype in &all_types {
+            let mut cfg = Config {
+                channels: 1,
+                sample_rate: 48000,
+                master: 1.0,
+                limiter: 0,
+                lookahead_frames: 0,
+                eq_enabled: 1,
+                eq_global_count: 1,
+                ..Config::default()
+            };
+            cfg.eq_global_bands[0] = EqBand {
+                enabled: 1,
+                filter_type: ftype,
+                frequency_hz: steps[0].0,
+                gain_db: steps[0].1,
+                q: steps[0].2,
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let mut frame_cursor = 0usize;
+            for &(freq, gain, q) in &steps[1..] {
+                cfg.eq_global_bands[0].frequency_hz = freq;
+                cfg.eq_global_bands[0].gain_db = gain;
+                cfg.eq_global_bands[0].q = q;
+                live.publish(cfg).unwrap();
+
+                let mut block = vec![0.0_f32; 512];
+                for (i, sample) in block.iter_mut().enumerate() {
+                    let t = (frame_cursor + i) as f64 / 48000.0;
+                    *sample = (0.05
+                        * ((std::f64::consts::TAU * 80.0 * t).sin()
+                            + (std::f64::consts::TAU * 1500.0 * t).sin()
+                            + (std::f64::consts::TAU * 12000.0 * t).sin()))
+                        as f32;
+                }
+                p.process(&mut block).unwrap();
+                frame_cursor += 512;
+
+                for (i, &s) in block.iter().enumerate() {
+                    assert!(
+                        s.is_finite() && s.abs() < 1e4,
+                        "unstable/non-finite output for filter_type={ftype} at step ({freq}, {gain}, {q}), sample {i}: {s}"
+                    );
+                }
+                assert!(
+                    p.is_settled(),
+                    "filter_type={ftype} did not settle within 512 frames after retune to ({freq}, {gain}, {q})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_eq_full_bypass_applies_immediately_and_is_settled() {
+        let mut cfg = Config {
+            channels: 2,
+            sample_rate: 48000,
+            bypass: 1,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_preamp_db: 0.0,
+            ..Config::default()
+        };
+        cfg.eq_channel_counts[0] = 1;
+        cfg.eq_channel_bands[0][0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 60.0,
+            gain_db: 6.0,
+            q: 4.0,
+        };
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+
+        let mut next = cfg;
+        next.eq_preamp_db = -6.0;
+        next.eq_channel_bands[0][0].gain_db = 9.0;
+        next.eq_channel_counts[1] = 1;
+        next.eq_channel_bands[1][0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 2000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+        live.publish(next).unwrap();
+
+        let mut blk = vec![0.25_f32; 4 * 2];
+        p.process(&mut blk).unwrap();
+        assert!(
+            p.is_settled(),
+            "Full-bypass live EQ update must apply immediately without ramping or crossfading"
+        );
     }
 }
 impl Default for Config {
@@ -3314,6 +4146,7 @@ impl Config {
         }
         true
     }
+    #[cfg(test)]
     fn eq_bank_tail_frames(&self) -> u32 {
         if self.eq_enabled == 0 {
             return 0;
@@ -3377,6 +4210,12 @@ pub(crate) unsafe fn read_config_checked(config: *const Config) -> Result<Config
     Ok(unsafe { std::ptr::read_unaligned(config) })
 }
 
+const EQ_PREAMP_RAMP_FRAMES: u32 = XFADE_FRAMES;
+const EQ_PARAM_RAMP_FRAMES: u32 = XFADE_FRAMES;
+const EQ_INPLACE_MAX_FREQ_RATIO: f64 = 1.5;
+const EQ_INPLACE_MAX_Q_RATIO: f64 = 2.0;
+const EQ_INPLACE_MAX_GAIN_DELTA_DB: f64 = 18.0;
+
 #[derive(Clone, Copy, Default)]
 struct BiquadStage {
     b0: f64,
@@ -3386,18 +4225,29 @@ struct BiquadStage {
     a2: f64,
     z1: f64,
     z2: f64,
+    filter_type: u32,
+    ramp_left: u32,
+    cur_freq_hz: f64,
+    cur_gain_db: f64,
+    cur_q: f64,
+    target_freq_hz: f64,
+    target_gain_db: f64,
+    target_q: f64,
+    freq_mul: f64,
+    gain_step: f64,
+    q_mul: f64,
 }
 
 impl BiquadStage {
-    fn from_band(band: &EqBand, sample_rate: f64) -> Self {
-        let omega = std::f64::consts::TAU * band.frequency_hz / sample_rate;
+    fn compute_coeffs(&mut self, sample_rate: f64) {
+        let omega = std::f64::consts::TAU * self.cur_freq_hz / sample_rate;
         let sin_w = omega.sin();
         let cos_w = omega.cos();
-        let alpha = sin_w / (2.0 * band.q);
-        let a_lin = 10.0_f64.powf(band.gain_db / 40.0);
+        let alpha = sin_w / (2.0 * self.cur_q);
+        let a_lin = 10.0_f64.powf(self.cur_gain_db / 40.0);
         let two_sqrt_a_alpha = 2.0 * a_lin.sqrt() * alpha;
 
-        let (b0, b1, b2, a0, a1, a2) = match band.filter_type {
+        let (b0, b1, b2, a0, a1, a2) = match self.filter_type {
             EQ_FILTER_PK => (
                 1.0 + alpha * a_lin,
                 -2.0 * cos_w,
@@ -3457,19 +4307,127 @@ impl BiquadStage {
             _ => (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
         };
         let inv_a0 = 1.0 / a0;
-        Self {
-            b0: b0 * inv_a0,
-            b1: b1 * inv_a0,
-            b2: b2 * inv_a0,
-            a1: a1 * inv_a0,
-            a2: a2 * inv_a0,
-            z1: 0.0,
-            z2: 0.0,
+        self.b0 = b0 * inv_a0;
+        self.b1 = b1 * inv_a0;
+        self.b2 = b2 * inv_a0;
+        self.a1 = a1 * inv_a0;
+        self.a2 = a2 * inv_a0;
+    }
+
+    fn from_band(band: &EqBand, sample_rate: f64) -> Self {
+        let mut stage = Self {
+            filter_type: band.filter_type,
+            cur_freq_hz: band.frequency_hz,
+            cur_gain_db: band.gain_db,
+            cur_q: band.q,
+            target_freq_hz: band.frequency_hz,
+            target_gain_db: band.gain_db,
+            target_q: band.q,
+            freq_mul: 1.0,
+            gain_step: 0.0,
+            q_mul: 1.0,
+            ..Self::default()
+        };
+        stage.compute_coeffs(sample_rate);
+        stage
+    }
+
+    fn matches_target(&self, band: &EqBand) -> bool {
+        self.filter_type == band.filter_type
+            && self.target_freq_hz.to_bits() == band.frequency_hz.to_bits()
+            && self.target_gain_db.to_bits() == band.gain_db.to_bits()
+            && self.target_q.to_bits() == band.q.to_bits()
+    }
+
+    fn can_retune_in_place(&self, band: &EqBand) -> bool {
+        if self.filter_type != band.filter_type {
+            return false;
         }
+        if self.matches_target(band) {
+            return true;
+        }
+        let freq_min = self.cur_freq_hz.min(band.frequency_hz);
+        let freq_max = self.cur_freq_hz.max(band.frequency_hz);
+        if freq_min <= 0.0 || freq_max > freq_min * EQ_INPLACE_MAX_FREQ_RATIO {
+            return false;
+        }
+        let q_min = self.cur_q.min(band.q);
+        let q_max = self.cur_q.max(band.q);
+        if q_min <= 0.0 || q_max > q_min * EQ_INPLACE_MAX_Q_RATIO {
+            return false;
+        }
+        if (band.gain_db - self.cur_gain_db).abs() > EQ_INPLACE_MAX_GAIN_DELTA_DB {
+            return false;
+        }
+        true
+    }
+
+    fn retune_to(&mut self, band: &EqBand, sample_rate: f64, ramp_frames: u32) {
+        if self.matches_target(band) {
+            return;
+        }
+        self.target_freq_hz = band.frequency_hz;
+        self.target_gain_db = band.gain_db;
+        self.target_q = band.q;
+        if ramp_frames == 0
+            || (self.cur_freq_hz.to_bits() == band.frequency_hz.to_bits()
+                && self.cur_gain_db.to_bits() == band.gain_db.to_bits()
+                && self.cur_q.to_bits() == band.q.to_bits())
+        {
+            self.cur_freq_hz = band.frequency_hz;
+            self.cur_gain_db = band.gain_db;
+            self.cur_q = band.q;
+            self.ramp_left = 0;
+            self.freq_mul = 1.0;
+            self.gain_step = 0.0;
+            self.q_mul = 1.0;
+            self.compute_coeffs(sample_rate);
+            return;
+        }
+        let inv_n = 1.0 / ramp_frames as f64;
+        self.freq_mul = (band.frequency_hz / self.cur_freq_hz).powf(inv_n);
+        self.gain_step = (band.gain_db - self.cur_gain_db) * inv_n;
+        self.q_mul = (band.q / self.cur_q).powf(inv_n);
+        self.ramp_left = ramp_frames;
     }
 
     #[inline]
-    fn process(&mut self, x: f64) -> f64 {
+    fn advance_ramp(&mut self, sample_rate: f64) {
+        self.ramp_left -= 1;
+        if self.ramp_left == 0 {
+            self.cur_freq_hz = self.target_freq_hz;
+            self.cur_gain_db = self.target_gain_db;
+            self.cur_q = self.target_q;
+            self.freq_mul = 1.0;
+            self.gain_step = 0.0;
+            self.q_mul = 1.0;
+        } else {
+            self.cur_freq_hz *= self.freq_mul;
+            self.cur_gain_db += self.gain_step;
+            self.cur_q *= self.q_mul;
+        }
+        self.compute_coeffs(sample_rate);
+    }
+
+    #[inline]
+    fn has_nonzero_state(&self) -> bool {
+        self.z1 != 0.0 || self.z2 != 0.0
+    }
+
+    fn target_pole_tail_frames(&self, sample_rate: f64) -> u32 {
+        eq_band_pole_tail_frames(
+            self.target_freq_hz,
+            self.target_gain_db,
+            self.target_q,
+            sample_rate.round() as u32,
+        )
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64, sample_rate: f64) -> f64 {
+        if self.ramp_left > 0 {
+            self.advance_ramp(sample_rate);
+        }
         let y = self.b0 * x + self.z1;
         let next_z1 = self.b1 * x - self.a1 * y + self.z2;
         let next_z2 = self.b2 * x - self.a2 * y;
@@ -3479,168 +4437,509 @@ impl BiquadStage {
     }
 }
 
-struct EqBank {
+#[derive(Clone, Copy)]
+struct ChannelBankMeta {
     active: bool,
+    has_history: bool,
+    eq_enabled: bool,
+    stage_count: usize,
     tail_frames: u32,
+    target_tail_frames: u32,
+    state_decay_frames: u32,
+    stage_ramp_left: u32,
     preamp_linear: f64,
-    stage_counts: [usize; 32],
-    stages: Box<[BiquadStage]>,
+    preamp_target: f64,
+    preamp_step: f64,
+    preamp_ramp_left: u32,
 }
 
-impl EqBank {
-    fn new_empty() -> Self {
+impl Default for ChannelBankMeta {
+    fn default() -> Self {
         Self {
             active: false,
+            has_history: false,
+            eq_enabled: false,
+            stage_count: 0,
             tail_frames: 0,
+            target_tail_frames: 0,
+            state_decay_frames: 0,
+            stage_ramp_left: 0,
             preamp_linear: 1.0,
-            stage_counts: [0; 32],
-            stages: vec![BiquadStage::default(); 32 * MAX_EQ_STAGES_PER_CHANNEL].into_boxed_slice(),
+            preamp_target: 1.0,
+            preamp_step: 0.0,
+            preamp_ramp_left: 0,
         }
     }
+}
 
-    fn configure_from(&mut self, config: &Config) {
-        self.active = config.eq_active();
-        if !self.active {
-            self.tail_frames = 0;
-            self.preamp_linear = 1.0;
-            self.stage_counts = [0; 32];
-            return;
+impl ChannelBankMeta {
+    #[inline]
+    fn refresh_active(&mut self) {
+        self.active = self.eq_enabled
+            && (self.stage_count > 0 || self.preamp_ramp_left > 0 || self.preamp_linear != 1.0);
+    }
+
+    #[inline]
+    fn effective_tail_frames(&self) -> u32 {
+        if self.has_history {
+            self.tail_frames
+        } else {
+            0
         }
-        self.tail_frames = config.eq_bank_tail_frames();
-        self.preamp_linear = if config.eq_preamp_db == 0.0 {
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChannelEqState {
+    banks: [ChannelBankMeta; 2],
+    active_bank: usize,
+    xfade_left: u32,
+    has_pending: bool,
+}
+
+struct ChannelEqTarget {
+    eq_enabled: bool,
+    preamp_linear: f64,
+    bands: [EqBand; MAX_EQ_STAGES_PER_CHANNEL],
+    count: usize,
+    tail_frames: u32,
+}
+
+impl ChannelEqTarget {
+    fn from_config(config: &Config, ch: usize) -> Self {
+        let eq_enabled = config.eq_enabled != 0;
+        let mut bands = [EqBand::default(); MAX_EQ_STAGES_PER_CHANNEL];
+        if !eq_enabled {
+            return Self {
+                eq_enabled: false,
+                preamp_linear: 1.0,
+                bands,
+                count: 0,
+                tail_frames: 0,
+            };
+        }
+        let preamp_linear = if config.eq_preamp_db == 0.0 {
             1.0
         } else {
             10.0_f64.powf(config.eq_preamp_db / 20.0)
         };
-        let sr = config.sample_rate as f64;
-        let channels = (config.channels as usize).min(32);
+        let mut count = 0usize;
+        let mut tail_frames = 0u32;
         let gcount = (config.eq_global_count as usize).min(MAX_EQ_BANDS);
-        for ch in 0..channels {
-            let base = ch * MAX_EQ_STAGES_PER_CHANNEL;
-            let mut idx = 0usize;
-            for band in config.eq_global_bands[..gcount].iter() {
-                if band.enabled != 0 && idx < MAX_EQ_STAGES_PER_CHANNEL {
-                    self.stages[base + idx] = BiquadStage::from_band(band, sr);
-                    idx += 1;
-                }
+        for band in &config.eq_global_bands[..gcount] {
+            if band.enabled != 0 && count < MAX_EQ_STAGES_PER_CHANNEL {
+                bands[count] = *band;
+                tail_frames = tail_frames
+                    .saturating_add(band.tail_frames(config.sample_rate))
+                    .min(MAX_EQ_TAIL_FRAMES);
+                count += 1;
             }
-            let ccount = (config.eq_channel_counts[ch] as usize).min(MAX_EQ_BANDS);
-            for band in config.eq_channel_bands[ch][..ccount].iter() {
-                if band.enabled != 0 && idx < MAX_EQ_STAGES_PER_CHANNEL {
-                    self.stages[base + idx] = BiquadStage::from_band(band, sr);
-                    idx += 1;
-                }
+        }
+        let ccount = (config.eq_channel_counts[ch] as usize).min(MAX_EQ_BANDS);
+        for band in &config.eq_channel_bands[ch][..ccount] {
+            if band.enabled != 0 && count < MAX_EQ_STAGES_PER_CHANNEL {
+                bands[count] = *band;
+                tail_frames = tail_frames
+                    .saturating_add(band.tail_frames(config.sample_rate))
+                    .min(MAX_EQ_TAIL_FRAMES);
+                count += 1;
             }
-            self.stage_counts[ch] = idx;
         }
-    }
-
-    #[inline]
-    fn process_sample(&mut self, ch: usize, x: f64) -> f64 {
-        if !self.active {
-            return x;
+        Self {
+            eq_enabled,
+            preamp_linear,
+            bands,
+            count,
+            tail_frames,
         }
-        let mut y = x * self.preamp_linear;
-        let count = self.stage_counts[ch];
-        let base = ch * MAX_EQ_STAGES_PER_CHANNEL;
-        for stage in &mut self.stages[base..base + count] {
-            y = stage.process(y);
-        }
-        y
     }
 }
 
+#[inline]
+fn stage_slice_range(bank_idx: usize, ch: usize) -> std::ops::Range<usize> {
+    let base = (bank_idx * 32 + ch) * MAX_EQ_STAGES_PER_CHANNEL;
+    base..base + MAX_EQ_STAGES_PER_CHANNEL
+}
+
+#[inline]
+fn process_channel_bank(
+    bank: &mut ChannelBankMeta,
+    stages: &mut [BiquadStage],
+    x: f64,
+    sample_rate: f64,
+) -> f64 {
+    if !bank.active {
+        return x;
+    }
+    bank.has_history = true;
+    if bank.preamp_ramp_left > 0 {
+        bank.preamp_ramp_left -= 1;
+        if bank.preamp_ramp_left == 0 {
+            bank.preamp_linear = bank.preamp_target;
+            bank.preamp_step = 0.0;
+        } else {
+            bank.preamp_linear += bank.preamp_step;
+        }
+    }
+    let mut y = x * bank.preamp_linear;
+    let count = bank.stage_count;
+    for stage in &mut stages[..count] {
+        y = stage.process(y, sample_rate);
+    }
+    y
+}
+
 struct EqState {
-    banks: [EqBank; 2],
-    active_bank: usize,
-    xfade_left: u32,
+    sample_rate: f64,
+    num_channels: usize,
+    stages: Box<[BiquadStage]>,
+    channel_states: [ChannelEqState; 32],
     pending_config: Config,
-    has_pending: bool,
 }
 
 impl EqState {
     fn new(config: &Config) -> Box<Self> {
+        let num_channels = (config.channels as usize).min(32);
         let mut state = Box::new(Self {
-            banks: [EqBank::new_empty(), EqBank::new_empty()],
-            active_bank: 0,
-            xfade_left: 0,
+            sample_rate: config.sample_rate as f64,
+            num_channels,
+            stages: vec![BiquadStage::default(); 2 * 32 * MAX_EQ_STAGES_PER_CHANNEL]
+                .into_boxed_slice(),
+            channel_states: [ChannelEqState::default(); 32],
             pending_config: *config,
-            has_pending: false,
         });
-        state.banks[0].configure_from(config);
+        for ch in 0..num_channels {
+            let target = ChannelEqTarget::from_config(config, ch);
+            state.configure_channel_bank(ch, 0, &target);
+        }
         state
     }
 
-    fn update(&mut self, config: &Config, crossfade: bool) {
+    fn configure_channel_bank(&mut self, ch: usize, bank_idx: usize, target: &ChannelEqTarget) {
+        let range = stage_slice_range(bank_idx, ch);
+        let stages = &mut self.stages[range];
+        for (i, band) in target.bands[..target.count].iter().enumerate() {
+            stages[i] = BiquadStage::from_band(band, self.sample_rate);
+        }
+        let meta = &mut self.channel_states[ch].banks[bank_idx];
+        meta.has_history = false;
+        meta.eq_enabled = target.eq_enabled;
+        meta.stage_count = target.count;
+        meta.tail_frames = target.tail_frames;
+        meta.target_tail_frames = target.tail_frames;
+        meta.state_decay_frames = 0;
+        meta.stage_ramp_left = 0;
+        meta.preamp_linear = target.preamp_linear;
+        meta.preamp_target = target.preamp_linear;
+        meta.preamp_step = 0.0;
+        meta.preamp_ramp_left = 0;
+        meta.refresh_active();
+    }
+
+    fn channel_matches_target(&self, ch: usize, bank_idx: usize, target: &ChannelEqTarget) -> bool {
+        let meta = &self.channel_states[ch].banks[bank_idx];
+        if meta.eq_enabled != target.eq_enabled
+            || meta.preamp_target.to_bits() != target.preamp_linear.to_bits()
+            || meta.stage_count != target.count
+        {
+            return false;
+        }
+        let stages = &self.stages[stage_slice_range(bank_idx, ch)];
+        for (stage, band) in stages[..target.count]
+            .iter()
+            .zip(&target.bands[..target.count])
+        {
+            if !stage.matches_target(band) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn can_retune_channel_in_place(
+        &self,
+        ch: usize,
+        bank_idx: usize,
+        target: &ChannelEqTarget,
+    ) -> bool {
+        let meta = &self.channel_states[ch].banks[bank_idx];
+        if meta.eq_enabled != target.eq_enabled || meta.stage_count != target.count {
+            return false;
+        }
+        let stages = &self.stages[stage_slice_range(bank_idx, ch)];
+        for (stage, band) in stages[..target.count]
+            .iter()
+            .zip(&target.bands[..target.count])
+        {
+            if !stage.can_retune_in_place(band) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn apply_channel_target(&mut self, ch: usize, target: &ChannelEqTarget, crossfade: bool) {
+        let active_idx = self.channel_states[ch].active_bank;
         if !crossfade {
-            self.banks[self.active_bank].configure_from(config);
-            self.xfade_left = 0;
-            self.has_pending = false;
-        } else if self.xfade_left > 0 {
-            // Coalesce updates arriving during an in-flight crossfade instead of
+            self.configure_channel_bank(ch, active_idx, target);
+            self.channel_states[ch].xfade_left = 0;
+            self.channel_states[ch].has_pending = false;
+            return;
+        }
+
+        if self.channel_matches_target(ch, active_idx, target) {
+            self.channel_states[ch].has_pending = false;
+            return;
+        }
+
+        if self.channel_states[ch].xfade_left > 0 {
+            // Coalesce updates arriving during an in-flight per-channel crossfade instead of
             // overwriting the outgoing bank while it still contributes to output.
-            self.pending_config = *config;
-            self.has_pending = true;
-        } else {
-            let next_bank = 1 - self.active_bank;
-            self.banks[next_bank].configure_from(config);
-            self.active_bank = next_bank;
-            self.xfade_left = XFADE_FRAMES;
-            self.has_pending = false;
+            self.channel_states[ch].has_pending = true;
+            return;
+        }
+
+        if self.can_retune_channel_in_place(ch, active_idx, target) {
+            let sr = self.sample_rate;
+            let stages = &mut self.stages[stage_slice_range(active_idx, ch)];
+            let mut max_stage_ramp = 0u32;
+            let mut post_ramp_pole_tail = 0u32;
+            for (stage, band) in stages[..target.count]
+                .iter_mut()
+                .zip(&target.bands[..target.count])
+            {
+                stage.retune_to(band, sr, EQ_PARAM_RAMP_FRAMES);
+                max_stage_ramp = max_stage_ramp.max(stage.ramp_left);
+                if stage.ramp_left > 0 || stage.has_nonzero_state() {
+                    post_ramp_pole_tail = post_ramp_pole_tail
+                        .saturating_add(stage.target_pole_tail_frames(sr))
+                        .min(MAX_EQ_TAIL_FRAMES);
+                }
+            }
+            let meta = &mut self.channel_states[ch].banks[active_idx];
+            meta.stage_ramp_left = max_stage_ramp;
+            meta.target_tail_frames = target.tail_frames;
+            if max_stage_ramp > 0 {
+                let ramp_and_decay = max_stage_ramp
+                    .saturating_add(post_ramp_pole_tail)
+                    .min(MAX_EQ_TAIL_FRAMES);
+                meta.tail_frames = meta
+                    .tail_frames
+                    .max(target.tail_frames)
+                    .max(ramp_and_decay)
+                    .min(MAX_EQ_TAIL_FRAMES);
+            } else {
+                if post_ramp_pole_tail > target.tail_frames {
+                    meta.state_decay_frames = meta.state_decay_frames.max(post_ramp_pole_tail);
+                }
+                meta.tail_frames = target
+                    .tail_frames
+                    .max(meta.state_decay_frames)
+                    .min(MAX_EQ_TAIL_FRAMES);
+            }
+            if meta.preamp_target.to_bits() != target.preamp_linear.to_bits() {
+                meta.preamp_target = target.preamp_linear;
+                if meta.preamp_linear.to_bits() == target.preamp_linear.to_bits() {
+                    meta.preamp_ramp_left = 0;
+                    meta.preamp_step = 0.0;
+                } else {
+                    meta.preamp_ramp_left = EQ_PREAMP_RAMP_FRAMES;
+                    meta.preamp_step =
+                        (target.preamp_linear - meta.preamp_linear) / EQ_PREAMP_RAMP_FRAMES as f64;
+                }
+            }
+            meta.refresh_active();
+            self.channel_states[ch].has_pending = false;
+            return;
+        }
+
+        let next_bank = 1 - active_idx;
+        self.configure_channel_bank(ch, next_bank, target);
+        self.channel_states[ch].active_bank = next_bank;
+        self.channel_states[ch].xfade_left = XFADE_FRAMES;
+        self.channel_states[ch].has_pending = false;
+    }
+
+    fn update(&mut self, config: &Config, crossfade: bool) {
+        self.pending_config = *config;
+        for ch in 0..self.num_channels {
+            let target = ChannelEqTarget::from_config(config, ch);
+            self.apply_channel_target(ch, &target, crossfade);
         }
     }
 
     #[inline]
     fn needs_processing(&self) -> bool {
-        self.xfade_left > 0 || self.has_pending || self.banks[self.active_bank].active
-    }
-
-    fn active_tail_frames(&self) -> u32 {
-        let active_tail = self.banks[self.active_bank].tail_frames;
-        if self.xfade_left == 0 {
-            return active_tail.min(MAX_EQ_TAIL_FRAMES);
+        for ch_state in &self.channel_states[..self.num_channels] {
+            if ch_state.xfade_left > 0
+                || ch_state.has_pending
+                || ch_state.banks[ch_state.active_bank].active
+            {
+                return true;
+            }
         }
-        let prev_idx = 1 - self.active_bank;
-        // Outgoing bank contributes with non-zero weight while xfade_left > 1
-        // (on the final crossfade frame xfade_left == 1, eq_xfade_t == 1.0).
-        let prev_contrib = self.banks[prev_idx]
-            .tail_frames
-            .min(self.xfade_left.saturating_sub(1));
-        let active_contrib = if self.has_pending {
-            // Active bank contributes through the remainder of the current crossfade
-            // and then as the outgoing bank during the queued XFADE_FRAMES crossfade.
-            let pending_active_window = self
-                .xfade_left
-                .saturating_add(XFADE_FRAMES.saturating_sub(1));
-            active_tail.min(pending_active_window)
-        } else {
-            active_tail
-        };
-        active_contrib.max(prev_contrib).min(MAX_EQ_TAIL_FRAMES)
+        false
     }
 
     #[inline]
-    fn process_sample(&mut self, ch: usize, x: f64, xfade_t: f64) -> f64 {
-        if self.xfade_left > 0 {
-            let prev_idx = 1 - self.active_bank;
-            let y_prev = self.banks[prev_idx].process_sample(ch, x);
-            let y_new = self.banks[self.active_bank].process_sample(ch, x);
+    fn is_settled(&self) -> bool {
+        for ch_state in &self.channel_states[..self.num_channels] {
+            let active = &ch_state.banks[ch_state.active_bank];
+            if ch_state.xfade_left > 0
+                || ch_state.has_pending
+                || active.preamp_ramp_left > 0
+                || active.stage_ramp_left > 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn active_tail_frames(&self) -> u32 {
+        let mut max_tail = 0u32;
+        for (ch, ch_state) in self.channel_states[..self.num_channels].iter().enumerate() {
+            let active_tail = ch_state.banks[ch_state.active_bank].effective_tail_frames();
+            let ch_tail = if ch_state.xfade_left == 0 {
+                active_tail
+            } else {
+                let prev_idx = 1 - ch_state.active_bank;
+                // Outgoing bank contributes with non-zero weight while xfade_left > 1
+                // (on the final crossfade frame xfade_left == 1, xfade_t == 1.0).
+                let prev_contrib = ch_state.banks[prev_idx]
+                    .effective_tail_frames()
+                    .min(ch_state.xfade_left.saturating_sub(1));
+                let active_contrib = if ch_state.has_pending {
+                    let pending_target = ChannelEqTarget::from_config(&self.pending_config, ch);
+                    if self.can_retune_channel_in_place(ch, ch_state.active_bank, &pending_target) {
+                        // Queued update will retune active_bank in place once xfade_left reaches 0,
+                        // preserving its warm z1/z2 state instead of crossfading it out.
+                        let mut post_ramp_pole_tail = 0u32;
+                        let sr = self.sample_rate.round() as u32;
+                        let stages = &self.stages[stage_slice_range(ch_state.active_bank, ch)];
+                        for (stage, band) in stages[..pending_target.count]
+                            .iter()
+                            .zip(&pending_target.bands[..pending_target.count])
+                        {
+                            if stage.has_nonzero_state() || active_tail > 0 {
+                                post_ramp_pole_tail = post_ramp_pole_tail
+                                    .saturating_add(eq_band_pole_tail_frames(
+                                        band.frequency_hz,
+                                        band.gain_db,
+                                        band.q,
+                                        sr,
+                                    ))
+                                    .min(MAX_EQ_TAIL_FRAMES);
+                            }
+                        }
+                        let pending_inplace_tail = if active_tail > 0 {
+                            ch_state
+                                .xfade_left
+                                .saturating_add(EQ_PARAM_RAMP_FRAMES)
+                                .saturating_add(post_ramp_pole_tail)
+                        } else {
+                            0
+                        };
+                        active_tail.max(pending_inplace_tail)
+                    } else {
+                        // Active bank contributes through the remainder of the current crossfade
+                        // and then as the outgoing bank during the queued XFADE_FRAMES crossfade.
+                        // A newly created cold pending bank receives only zero input during drain,
+                        // so it contributes no tail.
+                        let pending_active_window = ch_state
+                            .xfade_left
+                            .saturating_add(XFADE_FRAMES.saturating_sub(1));
+                        active_tail.min(pending_active_window)
+                    }
+                } else {
+                    active_tail
+                };
+                active_contrib.max(prev_contrib)
+            };
+            max_tail = max_tail.max(ch_tail);
+        }
+        max_tail.min(MAX_EQ_TAIL_FRAMES)
+    }
+
+    #[inline]
+    fn process_sample(&mut self, ch: usize, x: f64) -> f64 {
+        let ch_state = &mut self.channel_states[ch];
+        let active_idx = ch_state.active_bank;
+        if ch_state.xfade_left > 0 {
+            let xfade_t = (XFADE_FRAMES - ch_state.xfade_left + 1) as f64 / XFADE_FRAMES as f64;
+            let prev_idx = 1 - active_idx;
+            let y_prev = process_channel_bank(
+                &mut ch_state.banks[prev_idx],
+                &mut self.stages[stage_slice_range(prev_idx, ch)],
+                x,
+                self.sample_rate,
+            );
+            let y_new = process_channel_bank(
+                &mut ch_state.banks[active_idx],
+                &mut self.stages[stage_slice_range(active_idx, ch)],
+                x,
+                self.sample_rate,
+            );
             y_prev * (1.0 - xfade_t) + y_new * xfade_t
         } else {
-            self.banks[self.active_bank].process_sample(ch, x)
+            process_channel_bank(
+                &mut ch_state.banks[active_idx],
+                &mut self.stages[stage_slice_range(active_idx, ch)],
+                x,
+                self.sample_rate,
+            )
         }
     }
 
     #[inline]
     fn finish_frame(&mut self) {
-        if self.xfade_left > 0 {
-            self.xfade_left -= 1;
-            if self.xfade_left == 0 && self.has_pending {
-                let next_bank = 1 - self.active_bank;
-                self.banks[next_bank].configure_from(&self.pending_config);
-                self.active_bank = next_bank;
-                self.xfade_left = XFADE_FRAMES;
-                self.has_pending = false;
+        for ch in 0..self.num_channels {
+            let active_idx = self.channel_states[ch].active_bank;
+            let active_meta = &mut self.channel_states[ch].banks[active_idx];
+            if active_meta.stage_ramp_left > 0 {
+                active_meta.stage_ramp_left -= 1;
+                if active_meta.stage_ramp_left == 0 {
+                    let stages = &self.stages[stage_slice_range(active_idx, ch)];
+                    let mut decay_tail = 0u32;
+                    for stage in &stages[..active_meta.stage_count] {
+                        if stage.has_nonzero_state() {
+                            decay_tail = decay_tail
+                                .saturating_add(stage.target_pole_tail_frames(self.sample_rate))
+                                .min(MAX_EQ_TAIL_FRAMES);
+                        }
+                    }
+                    active_meta.state_decay_frames = if decay_tail > active_meta.target_tail_frames
+                    {
+                        decay_tail
+                    } else {
+                        0
+                    };
+                    active_meta.tail_frames = active_meta
+                        .target_tail_frames
+                        .max(active_meta.state_decay_frames)
+                        .min(MAX_EQ_TAIL_FRAMES);
+                }
+            } else if active_meta.state_decay_frames > 0 {
+                active_meta.state_decay_frames -= 1;
+                active_meta.tail_frames = active_meta
+                    .target_tail_frames
+                    .max(active_meta.state_decay_frames)
+                    .min(MAX_EQ_TAIL_FRAMES);
+            }
+            active_meta.refresh_active();
+
+            if self.channel_states[ch].xfade_left > 0 {
+                let prev_idx = 1 - active_idx;
+                let prev_meta = &mut self.channel_states[ch].banks[prev_idx];
+                if prev_meta.stage_ramp_left > 0 {
+                    prev_meta.stage_ramp_left -= 1;
+                }
+                self.channel_states[ch].xfade_left -= 1;
+                if self.channel_states[ch].xfade_left == 0 && self.channel_states[ch].has_pending {
+                    self.channel_states[ch].has_pending = false;
+                    let target = ChannelEqTarget::from_config(&self.pending_config, ch);
+                    self.apply_channel_target(ch, &target, true);
+                }
             }
         }
     }
@@ -4205,8 +5504,7 @@ impl Processor {
             || self.bypass_mix != self.target_bypass_mix
             || self.delay_xfade_left != 0
             || self.lookahead_xfade_left != 0
-            || self.eq.xfade_left != 0
-            || self.eq.has_pending
+            || !self.eq.is_settled()
         {
             return false;
         }
@@ -4578,11 +5876,6 @@ impl Processor {
                     }
                     let boost = self.boost_linear;
                     let eq_active = self.eq.needs_processing();
-                    let eq_xfade_t = if self.eq.xfade_left > 0 {
-                        (XFADE_FRAMES - self.eq.xfade_left + 1) as f64 / XFADE_FRAMES as f64
-                    } else {
-                        1.0
-                    };
                     let mut aligned = [0f32; 32];
                     let delay_ready;
                     if use_delay_ring {
@@ -4605,7 +5898,7 @@ impl Processor {
                             } else {
                                 let scaled = dry_s as f64 * gain;
                                 let eq_out = if eq_active {
-                                    self.eq.process_sample(ch, scaled, eq_xfade_t)
+                                    self.eq.process_sample(ch, scaled)
                                 } else {
                                     scaled
                                 };
@@ -4650,7 +5943,7 @@ impl Processor {
                             } else {
                                 let scaled = dry_s as f64 * gain;
                                 let eq_out = if eq_active {
-                                    self.eq.process_sample(ch, scaled, eq_xfade_t)
+                                    self.eq.process_sample(ch, scaled)
                                 } else {
                                     scaled
                                 };
@@ -4778,11 +6071,6 @@ impl Processor {
                 || self.serial_pending_valid_frames >= self.lookahead as u64;
             let boost = self.boost_linear;
             let eq_active = self.eq.needs_processing();
-            let eq_xfade_t = if self.eq.xfade_left > 0 {
-                (XFADE_FRAMES - self.eq.xfade_left + 1) as f64 / XFADE_FRAMES as f64
-            } else {
-                1.0
-            };
             let mut aligned = [0f32; 32];
             let mut aligned_valid = true;
             let mut peak = 0f64;
@@ -4803,7 +6091,7 @@ impl Processor {
                     } else {
                         let gained = output[ch] as f64 * gain;
                         let eq_out = if eq_active {
-                            self.eq.process_sample(ch, gained, eq_xfade_t)
+                            self.eq.process_sample(ch, gained)
                         } else {
                             gained
                         };
@@ -4841,7 +6129,7 @@ impl Processor {
                     } else {
                         let gained = output[ch] as f64 * gain;
                         let eq_out = if eq_active {
-                            self.eq.process_sample(ch, gained, eq_xfade_t)
+                            self.eq.process_sample(ch, gained)
                         } else {
                             gained
                         };
