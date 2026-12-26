@@ -928,3 +928,114 @@ test "live DSP reload applies explicit bypass for legacy preset missing convolut
     try std.testing.expectEqual(@as(usize, 1), wasapi_p.dsp_updates);
     try std.testing.expectEqual(@as(f64, 0.75), wasapi_p.last_master);
 }
+
+test "live DSP reload preserves 7.1.4 to stereo WASAPI LSAC device channel count and labels" {
+    const lsac_profile_json =
+        \\{
+        \\  "outputBackend": "wasapi",
+        \\  "outputLayout": "7.1.4",
+        \\  "bridgeDll": "C:/nsp/build/render-bridge/nsp_render_bridge.dll",
+        \\  "wasapi": {
+        \\    "dllPath": "C:/nsp/build/wasapi-output/nsp_wasapi_output.dll",
+        \\    "endpointId": "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}",
+        \\    "mode": "shared"
+        \\  },
+        \\  "lsac": {
+        \\    "enabled": true,
+        \\    "filterFile": "C:/nsp/filters/lsac-714.json"
+        \\  },
+        \\  "master": 1.0,
+        \\  "outputProcessing": {
+        \\    "limiter": { "enabled": true, "ceiling": 0.99, "releaseMs": 50.0, "lookaheadFrames": 48 }
+        \\  }
+        \\}
+    ;
+    var parsed_profile = try live_dp.parse(std.testing.allocator, lsac_profile_json);
+    defer parsed_profile.deinit();
+
+    // Production 7.1.4 renderer + stereo LSAC processing: renderer preset has 12 channels,
+    // while device DSP processing and liveDspTarget() use 2 stereo channels ("L", "R").
+    const renderer_preset = try parsed_profile.value.preset();
+    try std.testing.expectEqual(@as(usize, 12), renderer_preset.labels.len);
+    const proc_cfg = parsed_profile.value.processingConfig();
+    try std.testing.expectEqual(@as(u32, 2), proc_cfg.channels);
+
+    const target = try parsed_profile.value.liveDspTarget();
+    try std.testing.expectEqual(@as(u32, 2), target.channels);
+    try std.testing.expectEqualStrings("L", target.labels[0]);
+    try std.testing.expectEqualStrings("R", target.labels[1]);
+    try std.testing.expect(!target.convolution_supported);
+
+    const live_edit_json =
+        \\{
+        \\  "revision": 4,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 0.6,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1.0, 0.9],
+        \\    "delayFrames": [0, 0],
+        \\    "eq": {
+        \\      "enabled": true,
+        \\      "preampDb": -1.5,
+        \\      "globalBands": [
+        \\        { "enabled": true, "type": "PK", "frequencyHz": 1000.0, "gainDb": -2.0, "q": 1.4 }
+        \\      ]
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed_req = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, live_edit_json, .{});
+    defer parsed_req.deinit();
+
+    var p = FakeLivePipeline{};
+    const pipelines = [_]?*FakeLivePipeline{&p};
+    try live_dp.applyLiveDspReload(
+        &pipelines,
+        parsed_req.value,
+        target.labels[0..target.channels],
+        target.channels,
+        target.convolution_supported,
+    );
+    try std.testing.expectEqual(@as(usize, 0), p.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), p.conv_updates);
+    try std.testing.expectEqual(@as(usize, 1), p.dsp_updates);
+    try std.testing.expectEqual(@as(f64, 0.6), p.last_master);
+
+    // A 12-channel reload request must still be rejected against the 2-channel LSAC target.
+    const mismatch_req_json =
+        \\{
+        \\  "revision": 5,
+        \\  "processing": {
+        \\    "channels": 12,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 0.6,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1,1,1,1,1,1,1,1,1,1,1,1],
+        \\    "delayFrames": [0,0,0,0,0,0,0,0,0,0,0,0]
+        \\  }
+        \\}
+    ;
+    var parsed_mismatch = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, mismatch_req_json, .{});
+    defer parsed_mismatch.deinit();
+    try std.testing.expectError(
+        error.OutputDspChannelMismatch,
+        live_dp.applyLiveDspReload(
+            &pipelines,
+            parsed_mismatch.value,
+            target.labels[0..target.channels],
+            target.channels,
+            target.convolution_supported,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 1), p.dsp_updates);
+}

@@ -425,6 +425,22 @@ pub const Config = struct {
         }
         return indices;
     }
+    pub const LiveDspTarget = struct {
+        channels: u32,
+        labels: [16][]const u8 = [_][]const u8{""} ** 16,
+        convolution_supported: bool,
+    };
+    pub fn liveDspTarget(self: Config) !LiveDspTarget {
+        const stereo = [_][]const u8{ "L", "R" };
+        const definition = try self.preset();
+        const device_labels: []const []const u8 = if (self.lsacEnabled()) &stereo else definition.labels;
+        var target = LiveDspTarget{
+            .channels = @intCast(device_labels.len),
+            .convolution_supported = !std.mem.eql(u8, self.outputBackend, "wasapi"),
+        };
+        @memcpy(target.labels[0..device_labels.len], device_labels);
+        return target;
+    }
     pub fn labels(self: Config) ![16][]const u8 {
         var result: [16][]const u8 = [_][]const u8{""} ** 16;
         const definition = try self.preset();

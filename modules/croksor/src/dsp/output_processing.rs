@@ -3473,6 +3473,97 @@ mod tests {
         // Reclaim retired old bank cleanly on control thread.
         live_conv.reclaim_retired();
     }
+
+    #[test]
+    fn live_convolution_mid_crossfade_reversal_preserves_continuity_and_bounded_work() {
+        let cfg = Config {
+            channels: 2,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        let mut processor = Processor::new(cfg).unwrap();
+        let _live_dsp = processor.attach_live_control();
+        let live_conv = processor.attach_live_convolution();
+
+        let make_bank = |tap: f32| {
+            let ir = [tap];
+            Box::new(
+                crate::convolution::ConvolverBank::from_impulses(
+                    &[Some(&ir), Some(&ir)],
+                    true,
+                    0.0,
+                )
+                .unwrap(),
+            )
+        };
+
+        // Keep input at +0.5, warm a single [-1] tap for 512 frames -> settled at -0.5.
+        processor.set_convolution(Some(make_bank(-1.0))).unwrap();
+        let mut warmup = vec![0.5_f32; 512 * 2];
+        processor.process(&mut warmup).unwrap();
+        assert!(warmup.iter().all(|&s| (s - (-0.5)).abs() < 1e-6));
+
+        // Change to [+1] for 64 frames -> crosses -0.5 toward +0.5, reaching -0.25 at frame 63.
+        live_conv.publish(Some(make_bank(1.0))).unwrap();
+        let mut mid = vec![0.5_f32; 64 * 2];
+        processor.process(&mut mid).unwrap();
+        assert!(
+            (mid[63 * 2] - (-0.25)).abs() < 1e-5,
+            "expected -0.25 at frame 63, got {}",
+            mid[63 * 2]
+        );
+        assert_eq!(processor.conv_xfade_left, XFADE_FRAMES - 64);
+
+        // Publish an intermediate IR and then switch back to [-1] mid-crossfade.
+        // Coalescing drops superseded unconsumed banks on the control thread while keeping
+        // at most two ConvolverBanks (conv + conv_prev) active on the audio thread.
+        live_conv.publish(Some(make_bank(0.25))).unwrap();
+        live_conv.publish(Some(make_bank(-1.0))).unwrap();
+
+        let mut after = vec![0.5_f32; 512 * 2];
+        processor.process(&mut after).unwrap();
+
+        // Check continuity across the 64 -> 65 boundary (no jump from -0.25 to +0.49609375).
+        let boundary_step = (after[0] - mid[63 * 2]).abs();
+        let max_expected_step = (1.0 / XFADE_FRAMES as f32) + 1e-5;
+        assert!(
+            boundary_step <= max_expected_step,
+            "discontinuity at mid-fade reversal boundary: prev={} next={} step={}",
+            mid[63 * 2],
+            after[0],
+            boundary_step
+        );
+
+        // Check frame-to-frame continuity across the entire 512-frame completion + reversal.
+        let mut max_step = boundary_step;
+        for f in 1..512 {
+            let step = (after[f * 2] - after[(f - 1) * 2]).abs();
+            max_step = max_step.max(step);
+            assert!(
+                after[f * 2].is_finite(),
+                "non-finite sample at frame {f}: {}",
+                after[f * 2]
+            );
+        }
+        assert!(
+            max_step <= max_expected_step,
+            "excessive step during mid-fade reversal: max_step={max_step}"
+        );
+
+        // After the remaining 192 frames of [-1]->[+1] plus 256 frames of [+1]->[-1] (448 frames),
+        // the output must settle cleanly back to -0.5 with conv_prev retired.
+        assert_eq!(processor.conv_xfade_left, 0);
+        assert!(processor.conv_prev.is_none());
+        for f in 450..512 {
+            assert!(
+                (after[f * 2] - (-0.5)).abs() < 1e-6,
+                "post-reversal sample at frame {f} did not settle to -0.5: {}",
+                after[f * 2]
+            );
+        }
+        live_conv.reclaim_retired();
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -4583,68 +4674,80 @@ impl Processor {
         true
     }
 
-    fn poll_live_config(&mut self) {
-        if let Some(live_conv) = self.live_conv.as_ref()
-            && let Some(next_bank) = live_conv.poll()
-        {
-            let next_active = next_bank.as_ref().is_some_and(|b| b.enabled());
-            if next_active {
-                let incoming = next_bank.unwrap();
-                let same_ir = self.conv.as_ref().is_some_and(|active| {
-                    active.enabled() && active.fingerprint() == incoming.fingerprint()
-                });
-                if same_ir {
-                    // Unchanged IR: reuse active bank and preserve delay/FDL history.
-                    live_conv.retire(incoming);
-                    self.target_conv_mix = 1.0;
-                    self.conv_pending_retire = false;
-                } else if self.conv.is_some() && self.conv_mix > 0.0 {
-                    // Active IR replacement: crossfade smoothly from old bank to new bank.
-                    if let Some(older_bank) = self.conv_prev.take() {
-                        live_conv.retire(older_bank);
-                    }
-                    self.conv_prev = self.conv.take();
-                    self.conv = Some(incoming);
-                    self.conv_xfade_left = XFADE_FRAMES;
-                    self.target_conv_mix = 1.0;
-                    self.conv_dirty = false;
-                    self.conv_pending_retire = false;
-                } else {
-                    if let Some(old_bank) = self.conv.take() {
-                        live_conv.retire(old_bank);
-                    }
-                    if let Some(prev_bank) = self.conv_prev.take() {
-                        live_conv.retire(prev_bank);
-                    }
-                    self.conv = Some(incoming);
-                    self.conv_xfade_left = 0;
-                    self.conv_mix = 0.0;
-                    self.target_conv_mix = 1.0;
-                    self.conv_dirty = false;
-                    self.conv_pending_retire = false;
+    fn poll_live_convolution(&mut self) {
+        if self.conv_xfade_left > 0 {
+            // Coalesce updates arriving during an in-flight IR crossfade in `live_conv.pending`
+            // so the outgoing bank is never dropped mid-fade and at most two ConvolverBanks run
+            // concurrently on the audio thread.
+            return;
+        }
+        let Some(live_conv) = self.live_conv.as_ref() else {
+            return;
+        };
+        let Some(next_bank) = live_conv.poll() else {
+            return;
+        };
+        let next_active = next_bank.as_ref().is_some_and(|b| b.enabled());
+        if next_active {
+            let incoming = next_bank.unwrap();
+            let same_ir = self.conv.as_ref().is_some_and(|active| {
+                active.enabled() && active.fingerprint() == incoming.fingerprint()
+            });
+            if same_ir {
+                // Unchanged IR: reuse active bank and preserve delay/FDL history.
+                live_conv.retire(incoming);
+                self.target_conv_mix = 1.0;
+                self.conv_pending_retire = false;
+            } else if self.conv.is_some() && self.conv_mix > 0.0 {
+                // Active IR replacement: crossfade smoothly from old bank to new bank.
+                if let Some(older_bank) = self.conv_prev.take() {
+                    live_conv.retire(older_bank);
                 }
+                self.conv_prev = self.conv.take();
+                self.conv = Some(incoming);
+                self.conv_xfade_left = XFADE_FRAMES;
+                self.target_conv_mix = 1.0;
+                self.conv_dirty = false;
+                self.conv_pending_retire = false;
             } else {
-                // Disabling: retire the unused incoming bank (if any) on the control thread later
-                // and smoothly fade out the active bank over XFADE_FRAMES before retiring it.
-                if let Some(unused) = next_bank {
-                    live_conv.retire(unused);
+                if let Some(old_bank) = self.conv.take() {
+                    live_conv.retire(old_bank);
                 }
-                self.target_conv_mix = 0.0;
-                if self.conv_mix == 0.0 {
-                    if let Some(old_bank) = self.conv.take() {
-                        live_conv.retire(old_bank);
-                    }
-                    if let Some(prev_bank) = self.conv_prev.take() {
-                        live_conv.retire(prev_bank);
-                    }
-                    self.conv_xfade_left = 0;
-                    self.conv_dirty = false;
-                    self.conv_pending_retire = false;
-                } else {
-                    self.conv_pending_retire = true;
+                if let Some(prev_bank) = self.conv_prev.take() {
+                    live_conv.retire(prev_bank);
                 }
+                self.conv = Some(incoming);
+                self.conv_xfade_left = 0;
+                self.conv_mix = 0.0;
+                self.target_conv_mix = 1.0;
+                self.conv_dirty = false;
+                self.conv_pending_retire = false;
+            }
+        } else {
+            // Disabling: retire the unused incoming bank (if any) on the control thread later
+            // and smoothly fade out the active bank over XFADE_FRAMES before retiring it.
+            if let Some(unused) = next_bank {
+                live_conv.retire(unused);
+            }
+            self.target_conv_mix = 0.0;
+            if self.conv_mix == 0.0 {
+                if let Some(old_bank) = self.conv.take() {
+                    live_conv.retire(old_bank);
+                }
+                if let Some(prev_bank) = self.conv_prev.take() {
+                    live_conv.retire(prev_bank);
+                }
+                self.conv_xfade_left = 0;
+                self.conv_dirty = false;
+                self.conv_pending_retire = false;
+            } else {
+                self.conv_pending_retire = true;
             }
         }
+    }
+
+    fn poll_live_config(&mut self) {
+        self.poll_live_convolution();
         let Some(live) = self.live.as_ref() else {
             return;
         };
@@ -5438,11 +5541,15 @@ impl Processor {
             self.eq.finish_frame();
             if conv_swap_active {
                 self.conv_xfade_left -= 1;
-                if self.conv_xfade_left == 0
-                    && let Some(old_bank) = self.conv_prev.take()
-                    && let Some(live_conv) = self.live_conv.as_ref()
-                {
-                    live_conv.retire(old_bank);
+                if self.conv_xfade_left == 0 {
+                    if let Some(old_bank) = self.conv_prev.take()
+                        && let Some(live_conv) = self.live_conv.as_ref()
+                    {
+                        live_conv.retire(old_bank);
+                    }
+                    if !self.finishing {
+                        self.poll_live_convolution();
+                    }
                 }
             }
             if use_pending_ring

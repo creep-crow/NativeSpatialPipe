@@ -234,7 +234,7 @@ const Bridge = struct {
                                     @import("desktop_playback.zig").applyLiveDspReload(
                                         self.dspPipelines[0..self.dspPipelineCount],
                                         parsed.value,
-                                        &self.dspLabels,
+                                        self.dspLabels[0..self.dspChannels],
                                         self.dspChannels,
                                         self.dspConvolutionSupported,
                                     ) catch |err| {
@@ -688,8 +688,14 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
     var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected };
-    @memcpy(bridge.dspLabels[0..output_channels], preset.labels);
-    bridge.dspChannels = @intCast(output_channels);
+    if (desktop) |settings| {
+        const dsp_target = try settings.value.liveDspTarget();
+        bridge.dspLabels = dsp_target.labels;
+        bridge.dspChannels = dsp_target.channels;
+    } else {
+        @memcpy(bridge.dspLabels[0..output_channels], preset.labels);
+        bridge.dspChannels = @intCast(output_channels);
+    }
     if (aoip_enabled) {
         for (pipelines, 0..) |*pipeline, i| {
             bridge.dspPipelines[i] = pipeline;
