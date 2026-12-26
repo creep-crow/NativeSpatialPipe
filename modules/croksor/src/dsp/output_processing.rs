@@ -3573,8 +3573,13 @@ mod tests {
                 eq_global_count: global_count as u32,
                 ..Config::default()
             };
-            for i in 0..global_count {
-                cfg.eq_global_bands[i] = EqBand {
+            for (i, band) in cfg
+                .eq_global_bands
+                .iter_mut()
+                .enumerate()
+                .take(global_count)
+            {
+                *band = EqBand {
                     enabled: 1,
                     filter_type: (i as u32) % 7,
                     frequency_hz: 80.0 * 1.35_f64.powi(i as i32),
@@ -3583,8 +3588,8 @@ mod tests {
                 };
             }
             cfg.eq_channel_counts[target_ch] = MAX_EQ_BANDS as u32;
-            for b in 0..MAX_EQ_BANDS {
-                cfg.eq_channel_bands[target_ch][b] = EqBand {
+            for (b, band) in cfg.eq_channel_bands[target_ch].iter_mut().enumerate() {
+                *band = EqBand {
                     enabled: 1,
                     filter_type: ((target_ch + b) as u32) % 7,
                     frequency_hz: 100.0 * 1.26_f64.powi(b as i32),
@@ -3592,8 +3597,8 @@ mod tests {
                     q: 1.4 + 0.15 * b as f64,
                 };
             }
-            for ch in 0..channels {
-                cfg.trim[ch] = 0.9 + 0.01 * ch as f64;
+            for (ch, trim) in cfg.trim.iter_mut().enumerate().take(channels) {
+                *trim = 0.9 + 0.01 * ch as f64;
             }
 
             let mut p = Processor::new(cfg).unwrap();
@@ -4191,8 +4196,8 @@ impl EqBank {
             }
         }
         let mut sparse_count = 0usize;
-        for ch in 0..channels {
-            if self.stage_counts[ch] > dense_stages {
+        for (ch, &count) in self.stage_counts[..channels].iter().enumerate() {
+            if count > dense_stages {
                 self.sparse_channels[sparse_count] = ch;
                 sparse_count += 1;
             }
@@ -4276,8 +4281,8 @@ impl EqBank {
                 }
             }
         }
-        for i in 0..self.sparse_channel_count {
-            let ch = self.sparse_channels[i];
+        let sparse_channels = self.sparse_channels;
+        for &ch in &sparse_channels[..self.sparse_channel_count] {
             let count = self.stage_counts[ch];
             for s in self.dense_stages..count {
                 let pos = s * channels + ch;
@@ -5542,7 +5547,7 @@ impl Processor {
                 let eq_buf = &mut self.eq_tile[..tile_frames * channels];
                 let gains_settled = self.boost_db == target_boost
                     && self.current_master == self.config.master
-                    && (0..channels).all(|ch| self.current_trim[ch] == self.config.trim[ch]);
+                    && self.current_trim[..channels] == self.config.trim[..channels];
                 if gains_settled {
                     let mut ch_gain = [0.0_f64; 32];
                     for ch in 0..channels {
@@ -5606,19 +5611,17 @@ impl Processor {
                 if crossfading_bypass {
                     dry[..channels].copy_from_slice(output);
                 }
-                let frame_boost_db;
                 let mut eq_active = false;
                 let mut eq_xfade_t = 1.0;
                 let mut boost = 1.0;
-                if steady_eq {
-                    frame_boost_db = tile_boost_db[f_idx];
+                let frame_boost_db = if steady_eq {
+                    tile_boost_db[f_idx]
                 } else {
                     if self.boost_db != target_boost {
                         self.boost_db +=
                             (target_boost - self.boost_db).clamp(-12. / 2400., 12. / 2400.);
                         self.boost_linear = 10f64.powf(self.boost_db / 20.);
                     }
-                    frame_boost_db = self.boost_db;
                     if self.current_master != self.config.master {
                         let delta = self.config.master - self.current_master;
                         if delta.abs() <= self.master_step {
@@ -5634,7 +5637,8 @@ impl Processor {
                     } else {
                         1.0
                     };
-                }
+                    self.boost_db
+                };
                 let delay_primed = active_max_delay == 0
                     || !use_delay_ring
                     || self.delay_valid_frames >= active_max_delay as u64;
