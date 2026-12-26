@@ -1825,11 +1825,15 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
    if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
    stopCalls++;
    if(failStopMode==='503')return {ok:false,status:503,headers:jsonHeaders,json:async()=>({error:'TestSignalStopFailed'})};
+   if(failStopMode==='pending'){
+    testState={...testState,active:true,stopPending:true,error:null};
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
+   }
    if(failStopMode==='network-applied'){
-    testState={...testState,active:false,remainingSeconds:0};
+    testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
     throw Error('connection dropped after stop');
    }
-   testState={...testState,active:false,remainingSeconds:0};
+   testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
   }
   if(url.endsWith('/dsp/apply')&&method==='POST'){
@@ -1965,9 +1969,48 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   await calCh2Btn.onclick();
   assert.equal(findStopBtn().disabled,false);
   sessionRunning=false;
-  testState={...testState,running:false,active:false,remainingSeconds:0};
+  testState={...testState,running:false,active:false,stopPending:false,remainingSeconds:0,error:null};
   await tsNextPoll();
   assert.equal(findStopBtn().disabled,true,'Stop button disabled when session is confirmed idle');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0);
+
+  // 12. Delayed host acknowledgement after successful stop request write keeps Stop retryable until host confirms silence.
+  sessionRunning=true;
+  await tsNextPoll();
+  await calCh2Btn.onclick();
+  assert.equal(findStopBtn().disabled,false);
+  failStopMode='pending';
+  await findStopBtn().onclick();
+  assert.equal(findStopBtn().disabled,false,'Stop button MUST stay enabled while stopPending awaits host confirmation');
+  assert.equal(calCh2Btn.disabled,false,'Active row Stop button stays enabled while stopPending');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,2,'Active row highlights preserved while stopPending');
+  const startsDuringPending=startCalls.length;
+  await tsNextPoll();
+  assert.equal(startCalls.length,startsDuringPending,'Pending stop must not send keepalive start');
+  assert.equal(findStopBtn().disabled,false,'Stop stays enabled until host status confirms inactive');
+  testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
+  await tsNextPoll();
+  assert.equal(findStopBtn().disabled,true,'Stop button disabled once delayed host acknowledgement confirms inactive');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0);
+
+  // 13. Host apply failure after successful stop request write preserves active state, surfaces error, and allows Retry Stop.
+  await calCh2Btn.onclick();
+  assert.equal(findStopBtn().disabled,false);
+  failStopMode='pending';
+  await findStopBtn().onclick();
+  assert.equal(findStopBtn().disabled,false);
+  testState={...testState,active:true,stopPending:false,remainingSeconds:55,error:'TestSignalUpdateFailed'};
+  await tsNextPoll();
+  assert.equal(findStopBtn().disabled,false,'Stop button stays enabled after host apply failure');
+  assert.equal(calCh2Btn.disabled,false,'Active row Stop button stays enabled after host apply failure');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,2,'Active row highlights preserved after host apply failure');
+  assert.equal(el('result').dataset.error,'true','Host stop apply failure surfaced as error');
+  const startsAfterHostFail=startCalls.length;
+  await tsNextPoll();
+  assert.equal(startCalls.length,startsAfterHostFail,'Host apply failure must not trigger keepalive lease extension');
+  failStopMode=null;
+  await findStopBtn().onclick();
+  assert.equal(findStopBtn().disabled,true,'Retry Stop disables Stop button after host confirms silence');
   assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0);
  }finally{
   setLanguage(previousLanguage);

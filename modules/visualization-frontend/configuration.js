@@ -25,7 +25,7 @@ let eqScope='Global';
 const TEST_SIGNAL_MIN_LEVEL=-60,TEST_SIGNAL_MAX_LEVEL=-6,TEST_SIGNAL_DEFAULT_LEVEL=-20;
 const TEST_SIGNAL_MIN_FREQ=20,TEST_SIGNAL_MAX_FREQ=20000,TEST_SIGNAL_DEFAULT_FREQ=1000;
 const TEST_SIGNAL_LEASE_SECONDS=60,TEST_SIGNAL_KEEPALIVE_MS=30000;
-const testSignal={active:false,busy:false,stopFailed:false,needsReconcile:false,waveform:'pink',channel:null,frequencyHz:TEST_SIGNAL_DEFAULT_FREQ,levelDbfs:TEST_SIGNAL_DEFAULT_LEVEL,remainingSeconds:0,expiresAtMs:0,lastLeaseRefreshMs:0};
+const testSignal={active:false,busy:false,stopPending:false,stopFailed:false,needsReconcile:false,waveform:'pink',channel:null,frequencyHz:TEST_SIGNAL_DEFAULT_FREQ,levelDbfs:TEST_SIGNAL_DEFAULT_LEVEL,remainingSeconds:0,expiresAtMs:0,lastLeaseRefreshMs:0};
 let testSignalCountdownTimer=null;
 let testSignalUi={waveButtons:[],freqWrap:null,freqInput:null,levelInput:null,indicator:null,indicatorLabel:null,countdownEl:null,stopBtn:null,hintEl:null,rowBindings:[]};
 const openDisclosures=new Set();
@@ -211,6 +211,7 @@ function clearTestSignalState(){
  testSignal.channel=null;
  testSignal.remainingSeconds=0;
  testSignal.expiresAtMs=0;
+ testSignal.stopPending=false;
  testSignal.stopFailed=false;
  testSignal.needsReconcile=false;
  stopTestSignalCountdown();
@@ -224,7 +225,7 @@ function startTestSignalCountdown(){
   testSignal.remainingSeconds=left;
   if(left===0){
    stopTestSignalCountdown();
-   if(testSignal.stopFailed||testSignal.needsReconcile){
+   if(testSignal.stopFailed||testSignal.stopPending||testSignal.needsReconcile){
     testSignal.needsReconcile=true;
     void reconcileTestSignalStatus();
    }else{
@@ -239,9 +240,15 @@ function applyTestSignalServerState(data){
  if(!data||typeof data!=='object')return;
  const running=Boolean(data.running??sessionRunning);
  const active=Boolean(data.active)&&running;
- testSignal.needsReconcile=false;
+ const stopPending=Boolean(data.stopPending)&&running;
+ const serverError=typeof data.error==='string'&&data.error.length>0?data.error:null;
+ const hadStopFailure=testSignal.stopFailed;
+ testSignal.stopPending=stopPending;
  testSignal.active=active;
  if(active){
+  const failedApply=Boolean(serverError);
+  if(failedApply)testSignal.stopFailed=true;
+  testSignal.needsReconcile=stopPending||failedApply;
   if(typeof data.waveform==='string'&&['pink','white','sine'].includes(data.waveform))testSignal.waveform=data.waveform;
   if(Number.isInteger(data.channel)&&data.channel>=0)testSignal.channel=data.channel;
   if(Number.isFinite(Number(data.frequencyHz)))testSignal.frequencyHz=Number(data.frequencyHz);
@@ -250,6 +257,12 @@ function applyTestSignalServerState(data){
   testSignal.remainingSeconds=rem;
   testSignal.expiresAtMs=Date.now()+rem*1000;
   startTestSignalCountdown();
+  if(failedApply&&!hadStopFailure){
+   applyValidationError({code:'TestSignalStopFailed'});
+  }
+ }else if(stopPending){
+  testSignal.needsReconcile=true;
+  stopTestSignalCountdown();
  }else{
   clearTestSignalState();
  }
@@ -298,7 +311,7 @@ function updateTestSignalUi(){
   }
  }
  if(testSignalUi.stopBtn){
-  testSignalUi.stopBtn.disabled=!(testSignal.active||testSignal.needsReconcile)||testSignal.busy;
+  testSignalUi.stopBtn.disabled=!(testSignal.active||testSignal.stopPending||testSignal.needsReconcile)||testSignal.busy;
  }
  if(testSignalUi.hintEl){
   testSignalUi.hintEl.hidden=canRun;
@@ -338,6 +351,7 @@ async function startTestSignal(channelIndex,{silent=false}={}){
    levelDbfs:testSignal.levelDbfs
   };
   const reply=await ensureAuthorizedWrite('test-signal/start',{method:'POST',body:JSON.stringify(payload)});
+  testSignal.stopPending=false;
   testSignal.stopFailed=false;
   testSignal.needsReconcile=false;
   testSignal.lastLeaseRefreshMs=Date.now();
@@ -360,9 +374,15 @@ async function stopTestSignal({silent=false}={}){
  updateTestSignalUi();
  try{
   const reply=await ensureAuthorizedWrite('test-signal/stop',{method:'POST',body:'{}'});
-  const confirmedSilent=Boolean(reply&&typeof reply==='object'&&(reply.active===false||reply.running===false));
+  const stopPending=Boolean(reply&&typeof reply==='object'&&reply.stopPending&&reply.running!==false);
+  const confirmedSilent=Boolean(reply&&typeof reply==='object'&&!stopPending&&(reply.active===false||reply.running===false));
   if(confirmedSilent){
    applyTestSignalServerState(reply);
+  }else if(stopPending&&!reply.error){
+   testSignal.stopPending=true;
+   testSignal.needsReconcile=true;
+   applyTestSignalServerState(reply);
+   schedulePoll(250);
   }else{
    testSignal.stopFailed=true;
    testSignal.needsReconcile=true;
@@ -2666,7 +2686,7 @@ async function poll(){
   dspReloadError=state.dspReloadError??null;
   if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}
   const backendAbsentConfirmed=state.backend!==null&&state.backend!==undefined&&state.backend.sessionState!=='running'&&state.backend.sessionState!=='starting';
-  if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;if(backendAbsentConfirmed&&(testSignal.active||testSignal.needsReconcile)){clearTestSignalState();}}
+  if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;if(backendAbsentConfirmed&&(testSignal.active||testSignal.stopPending||testSignal.needsReconcile)){clearTestSignalState();}}
   const dot=$('statusDot');
   if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}
   const runtime=$('runtime');
@@ -2676,8 +2696,8 @@ async function poll(){
   }
   $('endpointInfo').textContent=fsa.endpoint?t('config.runtime.activeEndpointLine',{endpoint:fsa.endpoint}):'';
   renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();updateTestSignalUi();
-  if((testSignal.active||testSignal.needsReconcile)&&!testSignal.busy&&id==='playback'){
-   if(sessionRunning&&testSignal.active&&!testSignal.stopFailed&&!testSignal.needsReconcile&&Date.now()-testSignal.lastLeaseRefreshMs>=TEST_SIGNAL_KEEPALIVE_MS&&testSignal.channel!=null){
+  if((testSignal.active||testSignal.stopPending||testSignal.needsReconcile)&&!testSignal.busy&&id==='playback'){
+   if(sessionRunning&&testSignal.active&&!testSignal.stopFailed&&!testSignal.stopPending&&!testSignal.needsReconcile&&Date.now()-testSignal.lastLeaseRefreshMs>=TEST_SIGNAL_KEEPALIVE_MS&&testSignal.channel!=null){
     await startTestSignal(testSignal.channel,{silent:true});
    }else{
     await reconcileTestSignalStatus();

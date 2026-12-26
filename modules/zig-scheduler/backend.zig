@@ -296,6 +296,160 @@ test "reload-dsp accepts live WASAPI trim and delay updates and rejects structur
     try std.testing.expectError(error.RestartRequiredForStructuralChange, controller.command("reload-dsp", structural_filter.value));
 }
 
+test "test-signal-stop awaits matching host revision across delayed ack, host apply failure, retry, and session absence" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "ts-stop-test" });
+    defer a.free(output);
+    const initial_playback = Playback{ .bridgeDll = "C:\\fixture\\bridge.dll", .asioDll = "C:\\fixture\\asio.dll", .driver = "asio:{00000000-0000-0000-0000-000000000000}", .master = 1.0 };
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0, .state = "running", .session = .{ .id = "ts-stop-test", .outputDirectory = output, .config = .{}, .ownerPid = 123, .endpoint = "fixture", .orchestratorPid = 456, .playback = initial_playback } };
+
+    const req_path = try u.join(&.{ output, "observed", "test-signal-request.json" });
+    defer a.free(req_path);
+    const status_path = try u.join(&.{ output, "observed", "test-signal-status.json" });
+    defer a.free(status_path);
+
+    var start_req = try u.parse("{\"waveform\":\"pink\",\"channel\":0,\"frequencyHz\":1000,\"levelDbfs\":-20}");
+    defer start_req.deinit();
+    var empty_obj = try u.parse("{}");
+    defer empty_obj.deinit();
+
+    // 1. Start test signal and confirm host start status.
+    const start_reply = try controller.command("test-signal-start", start_req.value);
+    defer a.free(start_reply);
+    const rev_start_1 = controller.test_signal_revision;
+    try std.testing.expect(rev_start_1 > 0);
+    try u.writeJson(status_path, .{
+        .revision = rev_start_1,
+        .active = true,
+        .waveform = "pink",
+        .channel = @as(u32, 0),
+        .frequencyHz = @as(f64, 1000.0),
+        .levelDbfs = @as(f64, -20.0),
+        .remainingMs = @as(u64, 58000),
+        .@"error" = @as(?[]const u8, null),
+    });
+
+    // 2. Successful stop request write followed by delayed host acknowledgement:
+    //    controller must NOT report inactive while host status still has stale rev_start_1.
+    const stop_reply_1 = try controller.command("test-signal-stop", empty_obj.value);
+    defer a.free(stop_reply_1);
+    const rev_stop_1 = controller.test_signal_revision;
+    try std.testing.expect(rev_stop_1 > rev_start_1);
+    {
+        var req_file = try u.load(req_path);
+        defer req_file.deinit();
+        try std.testing.expectEqual(rev_stop_1, try u.number(u.field(req_file.value, "revision")));
+        try std.testing.expect(!u.yes(u.field(req_file.value, "active")));
+    }
+    {
+        var parsed = try u.parse(stop_reply_1);
+        defer parsed.deinit();
+        try std.testing.expect(u.yes(u.field(parsed.value, "active")));
+        try std.testing.expect(u.yes(u.field(parsed.value, "stopPending")));
+        try std.testing.expect(u.field(parsed.value, "error") == .null);
+    }
+    const status_before_ack = try controller.command("test-signal-status", empty_obj.value);
+    defer a.free(status_before_ack);
+    {
+        var parsed = try u.parse(status_before_ack);
+        defer parsed.deinit();
+        try std.testing.expect(u.yes(u.field(parsed.value, "active")));
+        try std.testing.expect(u.yes(u.field(parsed.value, "stopPending")));
+    }
+    // Host eventually acknowledges rev_stop_1 as inactive -> confirmed silent.
+    try u.writeJson(status_path, .{
+        .revision = rev_stop_1,
+        .active = false,
+        .waveform = "pink",
+        .channel = @as(u32, 0),
+        .frequencyHz = @as(f64, 1000.0),
+        .levelDbfs = @as(f64, -20.0),
+        .remainingMs = @as(u64, 0),
+        .@"error" = @as(?[]const u8, null),
+    });
+    const status_after_ack = try controller.command("test-signal-status", empty_obj.value);
+    defer a.free(status_after_ack);
+    {
+        var parsed = try u.parse(status_after_ack);
+        defer parsed.deinit();
+        try std.testing.expect(!u.yes(u.field(parsed.value, "active")));
+        try std.testing.expect(!u.yes(u.field(parsed.value, "stopPending")));
+        try std.testing.expect(u.field(parsed.value, "error") == .null);
+    }
+
+    // 3. Successful stop request write followed by host apply failure (active=true + error):
+    //    status must NOT be masked as inactive, and retry Stop must be able to confirm silence.
+    const start_reply_2 = try controller.command("test-signal-start", start_req.value);
+    defer a.free(start_reply_2);
+    const stop_reply_2 = try controller.command("test-signal-stop", empty_obj.value);
+    defer a.free(stop_reply_2);
+    const rev_stop_2 = controller.test_signal_revision;
+    try u.writeJson(status_path, .{
+        .revision = rev_stop_2,
+        .active = true,
+        .waveform = "pink",
+        .channel = @as(u32, 0),
+        .frequencyHz = @as(f64, 1000.0),
+        .levelDbfs = @as(f64, -20.0),
+        .remainingMs = @as(u64, 55000),
+        .@"error" = "TestSignalUpdateFailed",
+    });
+    const status_after_fail = try controller.command("test-signal-status", empty_obj.value);
+    defer a.free(status_after_fail);
+    {
+        var parsed = try u.parse(status_after_fail);
+        defer parsed.deinit();
+        try std.testing.expect(u.yes(u.field(parsed.value, "active")));
+        try std.testing.expect(!u.yes(u.field(parsed.value, "stopPending")));
+        try std.testing.expect((try u.number(u.field(parsed.value, "remainingSeconds"))) > 0);
+        try std.testing.expectEqualStrings("TestSignalUpdateFailed", try u.string(u.field(parsed.value, "error")));
+    }
+    // Retry Stop writes a higher revision and confirms silence once host applies it.
+    const stop_reply_3 = try controller.command("test-signal-stop", empty_obj.value);
+    defer a.free(stop_reply_3);
+    const rev_stop_3 = controller.test_signal_revision;
+    try std.testing.expect(rev_stop_3 > rev_stop_2);
+    try u.writeJson(status_path, .{
+        .revision = rev_stop_3,
+        .active = false,
+        .waveform = "pink",
+        .channel = @as(u32, 0),
+        .frequencyHz = @as(f64, 1000.0),
+        .levelDbfs = @as(f64, -20.0),
+        .remainingMs = @as(u64, 0),
+        .@"error" = @as(?[]const u8, null),
+    });
+    const status_after_retry = try controller.command("test-signal-status", empty_obj.value);
+    defer a.free(status_after_retry);
+    {
+        var parsed = try u.parse(status_after_retry);
+        defer parsed.deinit();
+        try std.testing.expect(!u.yes(u.field(parsed.value, "active")));
+        try std.testing.expect(!u.yes(u.field(parsed.value, "stopPending")));
+        try std.testing.expect(u.field(parsed.value, "error") == .null);
+    }
+
+    // 4. Confirmed session absence clears pending stop immediately.
+    const start_reply_3 = try controller.command("test-signal-start", start_req.value);
+    defer a.free(start_reply_3);
+    const stop_reply_4 = try controller.command("test-signal-stop", empty_obj.value);
+    defer a.free(stop_reply_4);
+    try std.testing.expect(controller.test_signal_pending_stop_revision != null);
+    controller.state = "stopped";
+    const status_after_session_stop = try controller.command("test-signal-status", empty_obj.value);
+    defer a.free(status_after_session_stop);
+    {
+        var parsed = try u.parse(status_after_session_stop);
+        defer parsed.deinit();
+        try std.testing.expect(!u.yes(u.field(parsed.value, "active")));
+        try std.testing.expect(!u.yes(u.field(parsed.value, "running")));
+        try std.testing.expect(!u.yes(u.field(parsed.value, "stopPending")));
+    }
+}
+
 const Playback = @import("desktop_playback.zig").Config;
 
 pub fn sha256Hex(bytes: []const u8) [64]u8 {
@@ -354,6 +508,7 @@ pub const Controller = struct {
     exitRequested: bool = false,
     audioPid: *const fn () anyerror!u32 = u.audioPid,
     test_signal_revision: u64 = 0,
+    test_signal_pending_stop_revision: ?u64 = null,
     test_signal_active: bool = false,
     test_signal_waveform: []const u8 = "pink",
     test_signal_channel: u32 = 0,
@@ -540,30 +695,63 @@ pub const Controller = struct {
         const now = c.GetTickCount64();
         if (!std.mem.eql(u8, self.state, "running")) {
             self.test_signal_active = false;
+            self.test_signal_pending_stop_revision = null;
             self.test_signal_expires_at_ms = 0;
             self.test_signal_error = null;
             return;
         }
-        if (self.test_signal_active and now >= self.test_signal_expires_at_ms) {
-            self.test_signal_active = false;
-            self.test_signal_expires_at_ms = 0;
-        }
         const session = self.session orelse return;
         const status_path = u.join(&.{ session.outputDirectory, "observed", "test-signal-status.json" }) catch return;
         defer a.free(status_path);
-        if (!u.exists(status_path)) return;
-        var parsed = u.load(status_path) catch return;
-        defer parsed.deinit();
-        const rev = u.number(u.field(parsed.value, "revision")) catch return;
-        if (rev < self.test_signal_revision) return;
-        self.test_signal_active = u.yes(u.field(parsed.value, "active"));
-        if (!self.test_signal_active) {
-            self.test_signal_expires_at_ms = 0;
+        var synced_from_host = false;
+        if (u.exists(status_path)) {
+            if (u.load(status_path)) |parsed_val| {
+                var parsed = parsed_val;
+                defer parsed.deinit();
+                if (u.number(u.field(parsed.value, "revision"))) |rev| {
+                    if (rev >= self.test_signal_revision) {
+                        synced_from_host = true;
+                        const host_active = u.yes(u.field(parsed.value, "active"));
+                        self.test_signal_active = host_active;
+                        if (host_active) {
+                            if (u.number(u.field(parsed.value, "remainingMs"))) |host_rem_ms| {
+                                self.test_signal_expires_at_ms = if (host_rem_ms > 0) now + host_rem_ms else now;
+                            } else |_| {}
+                            if (u.string(u.field(parsed.value, "waveform"))) |wf| {
+                                if (std.mem.eql(u8, wf, "pink")) {
+                                    self.test_signal_waveform = "pink";
+                                } else if (std.mem.eql(u8, wf, "white")) {
+                                    self.test_signal_waveform = "white";
+                                } else if (std.mem.eql(u8, wf, "sine")) {
+                                    self.test_signal_waveform = "sine";
+                                }
+                            } else |_| {}
+                            if (u.number(u.field(parsed.value, "channel"))) |ch| {
+                                if (std.math.cast(u32, ch)) |ch32| self.test_signal_channel = ch32;
+                            } else |_| {}
+                        } else {
+                            self.test_signal_expires_at_ms = 0;
+                        }
+                        if (u.string(u.field(parsed.value, "error"))) |err_msg| {
+                            self.test_signal_error = if (std.mem.eql(u8, err_msg, "NoDspPipelineAvailable"))
+                                "NoDspPipelineAvailable"
+                            else
+                                "TestSignalUpdateFailed";
+                        } else |_| {
+                            self.test_signal_error = null;
+                        }
+                        if (self.test_signal_pending_stop_revision) |pending_rev| {
+                            if (rev >= pending_rev) {
+                                self.test_signal_pending_stop_revision = null;
+                            }
+                        }
+                    }
+                } else |_| {}
+            } else |_| {}
         }
-        if (u.string(u.field(parsed.value, "error"))) |err_msg| {
-            self.test_signal_error = if (std.mem.eql(u8, err_msg, "NoDspPipelineAvailable")) "NoDspPipelineAvailable" else "TestSignalUpdateFailed";
-        } else |_| {
-            self.test_signal_error = null;
+        if (!synced_from_host and self.test_signal_pending_stop_revision == null and self.test_signal_active and self.test_signal_expires_at_ms > 0 and now >= self.test_signal_expires_at_ms) {
+            self.test_signal_active = false;
+            self.test_signal_expires_at_ms = 0;
         }
     }
     fn testSignalStatusJson(self: *Controller) ![]u8 {
@@ -579,9 +767,12 @@ pub const Controller = struct {
         else
             0;
         const remaining_seconds: u64 = if (remaining_ms == 0) 0 else (remaining_ms + 999) / 1000;
+        const stop_pending = running and self.test_signal_pending_stop_revision != null;
+        const active = running and self.test_signal_active and (remaining_ms > 0 or stop_pending or self.test_signal_error != null);
         return u.json(.{
-            .active = running and self.test_signal_active and remaining_ms > 0,
+            .active = active,
             .running = running,
+            .stopPending = stop_pending,
             .channelCount = channel_count,
             .waveform = self.test_signal_waveform,
             .channel = self.test_signal_channel,
@@ -856,6 +1047,7 @@ pub const Controller = struct {
                 .leaseSeconds = op.test_signal_default_lease_seconds,
             });
             self.test_signal_revision = revision;
+            self.test_signal_pending_stop_revision = null;
             self.test_signal_active = true;
             self.test_signal_waveform = wf.toName();
             self.test_signal_channel = channel;
@@ -888,9 +1080,14 @@ pub const Controller = struct {
                         .active = false,
                     });
                     self.test_signal_revision = revision;
+                    self.test_signal_pending_stop_revision = revision;
+                    self.test_signal_error = null;
+                    self.syncTestSignalStatus();
+                    return self.testSignalStatusJson();
                 }
             }
             self.test_signal_active = false;
+            self.test_signal_pending_stop_revision = null;
             self.test_signal_expires_at_ms = 0;
             self.test_signal_error = null;
             return self.testSignalStatusJson();

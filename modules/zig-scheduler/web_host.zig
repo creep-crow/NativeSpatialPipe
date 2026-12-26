@@ -845,6 +845,7 @@ fn sendInactiveTestSignal(stream: std.net.Stream) !void {
     return send(stream, 200, .{
         .active = false,
         .running = false,
+        .stopPending = false,
         .channelCount = @as(u32, 0),
         .waveform = "pink",
         .channel = @as(u32, 0),
