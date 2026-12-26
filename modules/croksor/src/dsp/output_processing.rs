@@ -3183,8 +3183,151 @@ mod tests {
             .iter()
             .fold(0.0_f32, |m, &s| m.max(s.abs()));
         assert!(
-            final_peak < 1e-3,
-            "expected resonant 30 Hz Q=10 tail to decay below -60 dBFS, got {final_peak}"
+            final_peak > 0.0 && final_peak < 1e-3,
+            "expected resonant 30 Hz Q=10 tail to remain nonzero yet decay below -60 dBFS, got {final_peak}"
+        );
+        assert!(
+            tail[drained - 1] != 0.0,
+            "expected final drained sample to be nonzero"
+        );
+    }
+
+    #[test]
+    fn eq_queued_resonant_pending_config_does_not_drain_silent_unprimed_tail() {
+        let mut cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        };
+        let lp1k_tail = cfg.eq_tail_frames() as usize;
+
+        let mut lp2k = cfg;
+        lp2k.eq_global_bands[0].frequency_hz = 2000.0;
+        let lp2k_tail = lp2k.eq_tail_frames() as usize;
+
+        let mut resonant = lp2k;
+        resonant.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_LP,
+            frequency_hz: 30.0,
+            gain_db: 0.0,
+            q: 10.0,
+        };
+        let resonant_tail = resonant.eq_tail_frames() as usize;
+        assert!(resonant_tail > 4800 && resonant_tail < MAX_EQ_TAIL_FRAMES as usize);
+
+        // 1) Resonant 30 Hz/Q10 config queued as pending during an in-flight crossfade has
+        // processed zero input and must not add ~1.48 s of silent drain.
+        let mut p = Processor::new(cfg).unwrap();
+        let live = p.attach_live_control();
+        let mut warmup = vec![0.0_f32; 64];
+        p.process(&mut warmup).unwrap();
+        live.publish(lp2k).unwrap();
+        let mut mid = vec![0.0_f32; 64];
+        p.process(&mut mid).unwrap();
+        live.publish(resonant).unwrap();
+        let mut one_zero = [0.0_f32; 1];
+        p.process(&mut one_zero).unwrap();
+        let mut impulse = [1.0_f32; 1];
+        p.process(&mut impulse).unwrap();
+
+        p.finish();
+        let mut tail = vec![0.0_f32; lp1k_tail + 64];
+        let drained = p.drain(&mut tail).unwrap();
+        assert_eq!(drained, lp1k_tail);
+        assert_eq!(p.drain(&mut tail).unwrap(), 0);
+        assert!(
+            tail[drained - 1].abs() > 0.0 && tail[drained - 1].abs() < 1e-5,
+            "expected final drained sample to be nonzero and decayed, got {}",
+            tail[drained - 1]
+        );
+
+        // 2) Resonant pending bank promoted at the very end of finish_frame() before
+        // processing any input also has no history and must not add silent drain.
+        let mut p_boundary = Processor::new(cfg).unwrap();
+        let live_boundary = p_boundary.attach_live_control();
+        let mut w = vec![0.0_f32; 16];
+        p_boundary.process(&mut w).unwrap();
+        live_boundary.publish(lp2k).unwrap();
+        let mut first_half = vec![0.0_f32; 64];
+        p_boundary.process(&mut first_half).unwrap();
+        live_boundary.publish(resonant).unwrap();
+        let mut rest = vec![0.0_f32; (XFADE_FRAMES - 64) as usize];
+        *rest.last_mut().unwrap() = 1.0;
+        p_boundary.process(&mut rest).unwrap();
+
+        p_boundary.finish();
+        let mut boundary_tail = vec![0.0_f32; lp2k_tail + 64];
+        let boundary_drained = p_boundary.drain(&mut boundary_tail).unwrap();
+        assert_eq!(boundary_drained, lp2k_tail);
+        assert_eq!(p_boundary.drain(&mut boundary_tail).unwrap(), 0);
+        assert!(
+            boundary_tail[boundary_drained - 1].abs() > 0.0
+                && boundary_tail[boundary_drained - 1].abs() < 1e-5,
+            "expected final boundary drained sample to be nonzero and decayed, got {}",
+            boundary_tail[boundary_drained - 1]
+        );
+
+        // 3) Once a promoted resonant bank processes real input, its full tail drains.
+        let mut p_primed = Processor::new(cfg).unwrap();
+        let live_primed = p_primed.attach_live_control();
+        let mut wp = vec![0.0_f32; 16];
+        p_primed.process(&mut wp).unwrap();
+        live_primed.publish(lp2k).unwrap();
+        let mut fh = vec![0.0_f32; 64];
+        p_primed.process(&mut fh).unwrap();
+        live_primed.publish(resonant).unwrap();
+        let mut finish_first = vec![0.0_f32; (XFADE_FRAMES - 64) as usize];
+        p_primed.process(&mut finish_first).unwrap();
+        let mut excite = [1.0_f32; 1];
+        p_primed.process(&mut excite).unwrap();
+
+        p_primed.finish();
+        let mut primed_tail = vec![0.0_f32; resonant_tail + 64];
+        let primed_drained = p_primed.drain(&mut primed_tail).unwrap();
+        assert_eq!(primed_drained, resonant_tail);
+        assert_eq!(p_primed.drain(&mut primed_tail).unwrap(), 0);
+        assert!(
+            primed_tail[primed_drained - 1] != 0.0,
+            "expected final drained sample of primed resonant bank to be nonzero"
+        );
+
+        // 4) An active resonant bank WITH history while a pending config is queued drains
+        // only through its actual nonzero crossfade contribution window.
+        let mut p_active_res = Processor::new(cfg).unwrap();
+        let live_active_res = p_active_res.attach_live_control();
+        let mut wa = vec![0.0_f32; 16];
+        p_active_res.process(&mut wa).unwrap();
+        live_active_res.publish(resonant).unwrap();
+        let mut excite_res = vec![0.0_f32; 64];
+        excite_res[0] = 1.0;
+        p_active_res.process(&mut excite_res).unwrap();
+        live_active_res.publish(lp2k).unwrap();
+        let mut one_frame = [0.0_f32; 1];
+        p_active_res.process(&mut one_frame).unwrap();
+
+        p_active_res.finish();
+        let expected_window = ((XFADE_FRAMES - 64 - 1) + (XFADE_FRAMES - 1)) as usize;
+        let mut window_tail = vec![0.0_f32; expected_window + 64];
+        let window_drained = p_active_res.drain(&mut window_tail).unwrap();
+        assert_eq!(window_drained, expected_window);
+        assert_eq!(p_active_res.drain(&mut window_tail).unwrap(), 0);
+        assert!(
+            window_tail[window_drained - 1].abs() > 0.0,
+            "expected final sample of active resonant crossfade window to be nonzero, got {}",
+            window_tail[window_drained - 1]
         );
     }
 
@@ -4297,6 +4440,7 @@ impl BiquadStage {
 #[derive(Clone, Copy)]
 struct ChannelBankMeta {
     active: bool,
+    has_history: bool,
     eq_enabled: bool,
     stage_count: usize,
     tail_frames: u32,
@@ -4313,6 +4457,7 @@ impl Default for ChannelBankMeta {
     fn default() -> Self {
         Self {
             active: false,
+            has_history: false,
             eq_enabled: false,
             stage_count: 0,
             tail_frames: 0,
@@ -4332,6 +4477,15 @@ impl ChannelBankMeta {
     fn refresh_active(&mut self) {
         self.active = self.eq_enabled
             && (self.stage_count > 0 || self.preamp_ramp_left > 0 || self.preamp_linear != 1.0);
+    }
+
+    #[inline]
+    fn effective_tail_frames(&self) -> u32 {
+        if self.has_history {
+            self.tail_frames
+        } else {
+            0
+        }
     }
 }
 
@@ -4417,6 +4571,7 @@ fn process_channel_bank(
     if !bank.active {
         return x;
     }
+    bank.has_history = true;
     if bank.preamp_ramp_left > 0 {
         bank.preamp_ramp_left -= 1;
         if bank.preamp_ramp_left == 0 {
@@ -4467,6 +4622,7 @@ impl EqState {
             stages[i] = BiquadStage::from_band(band, self.sample_rate);
         }
         let meta = &mut self.channel_states[ch].banks[bank_idx];
+        meta.has_history = false;
         meta.eq_enabled = target.eq_enabled;
         meta.stage_count = target.count;
         meta.tail_frames = target.tail_frames;
@@ -4643,7 +4799,7 @@ impl EqState {
     fn active_tail_frames(&self) -> u32 {
         let mut max_tail = 0u32;
         for (ch, ch_state) in self.channel_states[..self.num_channels].iter().enumerate() {
-            let active_tail = ch_state.banks[ch_state.active_bank].tail_frames;
+            let active_tail = ch_state.banks[ch_state.active_bank].effective_tail_frames();
             let ch_tail = if ch_state.xfade_left == 0 {
                 active_tail
             } else {
@@ -4651,7 +4807,7 @@ impl EqState {
                 // Outgoing bank contributes with non-zero weight while xfade_left > 1
                 // (on the final crossfade frame xfade_left == 1, xfade_t == 1.0).
                 let prev_contrib = ch_state.banks[prev_idx]
-                    .tail_frames
+                    .effective_tail_frames()
                     .min(ch_state.xfade_left.saturating_sub(1));
                 let active_contrib = if ch_state.has_pending {
                     let pending_target = ChannelEqTarget::from_config(&self.pending_config, ch);
