@@ -39,6 +39,9 @@ impl Biquad {
         self.z[1] = self.b[2] * x - self.a[1] * y;
         y
     }
+    fn reset(&mut self) {
+        self.z = [0.; 2];
+    }
 }
 
 struct Band {
@@ -73,6 +76,14 @@ impl Band {
         self.dc
             .run(self.envelope * (0.40 * second + 0.38 * third + 0.22 * fourth))
     }
+    fn reset(&mut self) {
+        self.hp.reset();
+        for bq in &mut self.lp {
+            bq.reset();
+        }
+        self.envelope = 0.;
+        self.dc.reset();
+    }
 }
 
 struct Channel {
@@ -95,6 +106,20 @@ impl Channel {
             self.delay_pos = 0;
         }
         out
+    }
+    fn reset(&mut self) {
+        for bq in &mut self.pre_lp {
+            bq.reset();
+        }
+        for band in &mut self.bands {
+            band.reset();
+        }
+        for bq in &mut self.hp {
+            bq.reset();
+        }
+        self.shape.reset();
+        self.delay.fill(0.);
+        self.delay_pos = 0;
     }
 }
 
@@ -153,6 +178,14 @@ impl VirtualBass {
 
     pub fn latency_frames(&self) -> usize {
         self.latency
+    }
+
+    pub fn reset(&mut self) {
+        for channel in &mut self.channels {
+            channel.reset();
+        }
+        self.lfe_harmonics.fill(0.);
+        self.center_sum.fill(0.);
     }
 
     pub fn process(&mut self, pcm: &mut [f32], n: usize) {

@@ -1,4 +1,59 @@
-use super::{Engine, Mapping, Packet, err, telemetry};
+use super::{BlockDiscontinuity, Engine, Mapping, Packet, err, telemetry};
+
+#[derive(Clone, Copy)]
+pub(super) struct StageLaneState {
+    active_lanes: u16,
+    absent_frames: [usize; crate::unified_input::LANES],
+}
+
+impl Default for StageLaneState {
+    fn default() -> Self {
+        Self {
+            active_lanes: 0,
+            absent_frames: [0; crate::unified_input::LANES],
+        }
+    }
+}
+
+impl StageLaneState {
+    fn should_reset(
+        &mut self,
+        block: BlockDiscontinuity,
+        block_frames: usize,
+        tail_frames: usize,
+    ) -> bool {
+        let mut drained_lanes = 0u16;
+        for lane in 0..crate::unified_input::LANES {
+            let bit = 1u16 << lane;
+            if self.active_lanes & bit != 0 && self.absent_frames[lane] >= tail_frames {
+                drained_lanes |= bit;
+            }
+        }
+        let retained_lanes = self.active_lanes & !drained_lanes;
+        let live_lanes = retained_lanes | block.accepted_lanes;
+        let full_discontinuity =
+            block.seq_gap || (block.accepted_lanes != 0 && block.discontinuous_lanes == live_lanes);
+
+        if full_discontinuity {
+            self.active_lanes = block.accepted_lanes;
+            self.absent_frames = [0; crate::unified_input::LANES];
+        } else {
+            self.active_lanes = live_lanes;
+            for lane in 0..crate::unified_input::LANES {
+                let bit = 1u16 << lane;
+                if block.accepted_lanes & bit != 0 {
+                    self.absent_frames[lane] = 0;
+                } else if self.active_lanes & bit != 0 {
+                    self.absent_frames[lane] =
+                        self.absent_frames[lane].saturating_add(block_frames);
+                } else {
+                    self.absent_frames[lane] = 0;
+                }
+            }
+        }
+        full_discontinuity
+    }
+}
 
 pub(super) enum RoarMode {
     Olr(Engine),
@@ -6,7 +61,13 @@ pub(super) enum RoarMode {
 pub(super) enum Backend {
     Roar(RoarMode),
     Lira(crate::spatial_input::Spatial, Mapping),
-    Lsac(Box<Backend>, nsp_lsac_adapter::Stage, Vec<f32>, Vec<f32>),
+    Lsac(
+        Box<Backend>,
+        nsp_lsac_adapter::Stage,
+        Vec<f32>,
+        Vec<f32>,
+        StageLaneState,
+    ),
 }
 impl Backend {
     pub(super) fn layout(&self) -> OutputLayout {
@@ -60,23 +121,43 @@ impl Backend {
                 m.frames += (out.len() / channels) as u64;
                 Ok(None)
             }
-            Self::Lsac(core, stage, interleaved, planar) => {
+            Self::Lsac(core, stage, interleaved, planar, lanes) => {
                 let n = out.len() / 2;
                 let pcm = if let Self::Roar(RoarMode::Olr(engine)) = core.as_mut() {
-                    let rendered = engine.process_sources(
+                    engine.process_sources(
                         seq,
                         &[(0, count, data, 0)],
                         Some(object_tap),
                         false,
                         None,
                     )?;
-                    stage.process(rendered)
+                    if lanes.should_reset(
+                        engine.last_block_discontinuity,
+                        engine.n,
+                        stage.tail_frames(),
+                    ) {
+                        stage.reset();
+                    }
+                    stage.process(&mut engine.output)
                 } else {
+                    let resync_before = if let Self::Lira(spatial, _) = core.as_ref() {
+                        Some(spatial.resync_count())
+                    } else {
+                        None
+                    };
                     core.process_into(seq, count, data, object_tap, interleaved)?;
+                    let resynced = if let Self::Lira(spatial, _) = core.as_ref() {
+                        resync_before.is_some_and(|before| spatial.resync_count() != before)
+                    } else {
+                        false
+                    };
                     for (frame, row) in interleaved.chunks_exact(12).enumerate() {
                         for (channel, sample) in row.iter().enumerate() {
                             planar[channel * n + frame] = *sample;
                         }
+                    }
+                    if resynced {
+                        stage.reset();
                     }
                     stage.process(planar)
                 };
@@ -137,13 +218,19 @@ impl Backend {
                 }
                 Ok(Some(pcm))
             }
-            Self::Lsac(core, stage, ..) => {
+            Self::Lsac(core, stage, _, _, lanes) => {
                 let Self::Roar(RoarMode::Olr(engine)) = core.as_mut() else {
                     return err("Unified notebook input requires ROAR OLR");
                 };
-                let rendered =
-                    engine.process_sources(seq, &sources[..len], Some(tap), true, upmixed_bed)?;
-                let pcm = stage.process(rendered);
+                engine.process_sources(seq, &sources[..len], Some(tap), true, upmixed_bed)?;
+                if lanes.should_reset(
+                    engine.last_block_discontinuity,
+                    engine.n,
+                    stage.tail_frames(),
+                ) {
+                    stage.reset();
+                }
+                let pcm = stage.process(&mut engine.output);
                 let frames = output.len() / 2;
                 for (frame, dst) in output.chunks_exact_mut(2).enumerate() {
                     dst.copy_from_slice(&[pcm[frame], pcm[frames + frame]]);
@@ -157,7 +244,9 @@ impl Backend {
         match self {
             Self::Roar(_) => Ok(Vec::new()),
             Self::Lira(e, _) => e.finish(),
-            Self::Lsac(core, stage, _, planar) => Ok(finish_stage(stage, planar, &core.finish()?)),
+            Self::Lsac(core, stage, _, planar, _) => {
+                Ok(finish_stage(stage, planar, &core.finish()?))
+            }
         }
     }
     pub(super) fn mapping(self) -> Mapping {
