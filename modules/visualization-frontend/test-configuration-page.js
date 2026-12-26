@@ -1769,7 +1769,12 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
  el('savePresetInline').hidden=true;
  el('savePresetAs').setAttribute('aria-expanded','false');
  let calRev='cal-rev-1';
+ let calActiveRev=calRev;
+ let calPendingRev=null;
+ let calDspReloadError=null;
+ let calLiveApplyMode='applied';
  let calRunning=true;
+ let calNextPoll=null;
  let holdNextCalDsp=null;
  let nextCalDspHttpError=null;
  let nextCalDspReloadError=null;
@@ -1796,13 +1801,13 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
  globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
  globalThis.window={addEventListener(){}};
  globalThis.confirm=()=>true;
- globalThis.setTimeout=fn=>1;
+ globalThis.setTimeout=fn=>{calNextPoll=fn;return 1;};
  globalThis.clearTimeout=()=>{};
  globalThis.fetch=async(url,options={})=>{
   if(url.endsWith('/bootstrap'))return {ok:true,json:async()=>({token:'cal-tok'})};
   if(url.endsWith('/drivers'))return {ok:true,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
   if(url.endsWith('/endpoints'))return {ok:true,json:async()=>({endpoints:structuredClone(mockEndpoints)})};
-  if(url.endsWith('/status'))return {ok:true,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'fixture'},backend:calRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(activeCalCfg)}}:null,activeConfigurationRevision:calRev,pendingConfigurationRevision:null,dspReloadError:null})};
+  if(url.endsWith('/status'))return {ok:true,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'fixture'},backend:calRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(activeCalCfg)}}:null,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:calDspReloadError})};
   if(url.endsWith('/config/playback')){
    if(options.method==='PUT'){
     const req=JSON.parse(options.body);
@@ -1825,14 +1830,22 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
    }
    if(nextCalDspReloadError){
     const reloadErr=nextCalDspReloadError;nextCalDspReloadError=null;
-    return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:calRev,pendingConfigurationRevision:null,dspReloadError:reloadErr})};
+    return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:null,dspReloadError:reloadErr})};
    }
    if(req.persist!==false){
     calCfg=structuredClone(req.config);
-    activeCalCfg=structuredClone(req.config);
     calRev='cal-rev-live-'+dspRequests.length;
+    if(calRunning&&calLiveApplyMode==='pending'){
+     calPendingRev=calRev;
+     calDspReloadError=null;
+     return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null})};
+    }
+    activeCalCfg=structuredClone(req.config);
+    calActiveRev=calRev;
+    calPendingRev=null;
+    calDspReloadError=null;
    }
-   return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:calRunning,pendingLive:false,activeConfigurationRevision:calRev,pendingConfigurationRevision:null,dspReloadError:null})};
+   return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:calRunning,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:calDspReloadError})};
   }
   if(url.endsWith('/presets'))return {ok:true,json:async()=>({presets:[...savedPresets.keys()].map(name=>({name,revision:'p-1',modifiedMs:1,active:false,liveCompatible:true,valid:true})),sessionRunning:calRunning,activeRevision:calRev})};
   if(url.includes('/presets/')&&options.method==='PUT'){
@@ -2044,6 +2057,95 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   clearSoloBtn().onclick();
   await flushAsync();
   assert.equal(clearSoloBtn().hidden,true);
+
+  // 8d. Pending -> confirmed -> Solo regression (including retaining baseline while pending,
+  // updating baseline on /status confirmation without folding temporary Solo mask, and failed confirmation).
+  const expectedMinus6Linear=10**(-6/20);
+  const expectedMinus3Linear=10**(-3/20);
+  const persistedMuteBeforePending=[false,false,true,false,false,false,false,false,false,false,false,false];
+  assert.equal(activeCalCfg.master,1,'Initial confirmed baseline starts at master=1');
+  calLiveApplyMode='pending';
+  byPath('master').value='-6';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(el('dirtyState').dataset.tone,'pending','Save & Apply returns pendingLive');
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const pendingMinus6Rev=calPendingRev;
+  assert.ok(pendingMinus6Rev&&pendingMinus6Rev!==calActiveRev);
+  // While still pending, /status keeps prior activeConfigurationRevision and Solo must retain master=1.
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const reqsWhilePending=dspRequests.length;
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsWhilePending+1);
+  assert.equal(dspRequests[reqsWhilePending].persist,false);
+  assert.equal(dspRequests[reqsWhilePending].config.master,1,'While pendingLive, Solo retains prior confirmed master=1 baseline');
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true);
+  // Now /status confirms the new revision and master ~0.501187 (-6 dB).
+  calActiveRev=pendingMinus6Rev;
+  calPendingRev=null;
+  calDspReloadError=null;
+  activeCalCfg=structuredClone(calCfg);
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus6Linear)<1e-6);
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'synced','/status confirmation transitions sessionRevision to synced');
+  // Pressing Solo after confirmation must send master ~0.501187 instead of stale master=1.
+  const reqsAfterConfirm=dspRequests.length;
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsAfterConfirm+1);
+  assert.equal(dspRequests[reqsAfterConfirm].persist,false);
+  assert.equal(dspRequests[reqsAfterConfirm].solo[3],true);
+  assert.ok(Math.abs(dspRequests[reqsAfterConfirm].config.master-expectedMinus6Linear)<1e-6,'Solo after pending->confirmed sends confirmed -6 dB master (~0.501187), not stale master=1');
+  assert.deepEqual(dspRequests[reqsAfterConfirm].config.outputProcessing.mute,persistedMuteBeforePending,'Solo request preserves persisted mute array');
+  // Pending -> confirmed while Solo is active: even if /status reports a temporary Solo mute mask in session.playback,
+  // confirming the new revision updates master without folding the temporary Solo mask into persisted settings or baseline.
+  byPath('master').value='-3';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  const pendingMinus3Rev=calPendingRev;
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  calActiveRev=pendingMinus3Rev;
+  calPendingRev=null;
+  calDspReloadError=null;
+  activeCalCfg=structuredClone(calCfg);
+  activeCalCfg.outputProcessing.mute=Array.from({length:12},(_,i)=>i!==3);
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'synced');
+  const reqsBeforeClearConfirmedSolo=dspRequests.length;
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeClearConfirmedSolo+1);
+  assert.equal(dspRequests[reqsBeforeClearConfirmedSolo].persist,false);
+  assert.equal(dspRequests[reqsBeforeClearConfirmedSolo].solo,null);
+  assert.ok(Math.abs(dspRequests[reqsBeforeClearConfirmedSolo].config.master-expectedMinus3Linear)<1e-6,'Clear Solo after confirmed pending save keeps new -3 dB master');
+  assert.deepEqual(dspRequests[reqsBeforeClearConfirmedSolo].config.outputProcessing.mute,persistedMuteBeforePending,'Clear Solo restores persisted mute flags without folding temporary Solo mask');
+  assert.deepEqual(calCfg.outputProcessing.mute,persistedMuteBeforePending,'Persisted playback.json mute flags remain unpolluted by Solo');
+  assert.equal(calCfg.solo,undefined,'Persisted playback.json never stores solo');
+  // Pending -> failed confirmation: baseline must stay bound to the prior confirmed revision (-3 dB), NOT the failed -12 dB edit.
+  byPath('master').value='-12';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  assert.notEqual(calPendingRev,calActiveRev);
+  calPendingRev=null;
+  calDspReloadError='NoDspPipelineAvailable';
+  activeCalCfg=structuredClone(calCfg);
+  activeCalCfg.master=expectedMinus3Linear;
+  activeCalCfg.outputProcessing.mute=persistedMuteBeforePending.slice();
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'drift','Failed confirmation reports drift/error state');
+  const reqsAfterFailedConfirm=dspRequests.length;
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsAfterFailedConfirm+1);
+  assert.equal(dspRequests[reqsAfterFailedConfirm].persist,false);
+  assert.ok(Math.abs(dspRequests[reqsAfterFailedConfirm].config.master-expectedMinus3Linear)<1e-6,'Solo after failed confirmation retains prior confirmed -3 dB baseline instead of failed -12 dB');
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true);
+  calLiveApplyMode='applied';
+  calDspReloadError=null;
 
   // 9. ZH localization renders localized headers and Clear Solo label.
   setLanguage('zh');

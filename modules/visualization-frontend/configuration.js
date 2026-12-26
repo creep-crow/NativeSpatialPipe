@@ -16,7 +16,7 @@ let delayUnit=readStoredUnit(DELAY_UNIT_STORAGE_KEY,['ms','frames'],'ms');
 let gainUnitButtons=[],delayUnitButtons=[],unitFieldBindings=[];
 let masterLabelEl=null,trimHeaderEl=null,delayHeaderEl=null;
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null,hostConnected=false,tokenRefreshPromise=null;
-let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null;
+let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null,activePlaybackBaselineRevision=null,pendingPlaybackBaseline=null,pendingPlaybackBaselineRevision=null;
 let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefreshing=false,lastStatus=null;
 const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
@@ -577,7 +577,15 @@ async function activatePreset(name){
   const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   const newerEdits=editGeneration!==startEditGen;
   if(!currentRequest){
-   if(activated.pendingLive)schedulePoll(250);
+   if(activated.appliedLive){
+    setActivePlaybackBaseline(activated.activeConfigurationRevision??activated.revision,activated.config);
+    clearPendingPlaybackBaseline();
+    confirmedSoloChannels.clear();
+   }else if(activated.pendingLive){
+    setPendingPlaybackBaseline(activated.pendingConfigurationRevision??activated.revision,activated.config);
+    confirmedSoloChannels.clear();
+    schedulePoll(250);
+   }
    return;
   }
   loaded=activated;
@@ -587,26 +595,31 @@ async function activatePreset(name){
    activeSessionRevision=activated.activeConfigurationRevision??activated.revision;
    pendingSessionRevision=null;
    dspReloadError=null;
-   activePlaybackBaseline=structuredClone(activated.config);
+   setActivePlaybackBaseline(activeSessionRevision,activated.config);
+   clearPendingPlaybackBaseline();
    confirmedSoloChannels.clear();
   }else if(activated.pendingLive){
    sessionRunning=true;
    activeSessionRevision=activated.activeConfigurationRevision??activeSessionRevision;
    pendingSessionRevision=activated.pendingConfigurationRevision??activated.revision;
    dspReloadError=null;
+   setPendingPlaybackBaseline(pendingSessionRevision,activated.config);
    confirmedSoloChannels.clear();
    schedulePoll(250);
   }else if(activated.requiresRestart||activated.apply==='restart-required'){
    pendingSessionRevision=null;
    dspReloadError=null;
+   clearPendingPlaybackBaseline();
   }else if(activated.dspReloadError){
    sessionRunning=true;
    activeSessionRevision=activated.activeConfigurationRevision??activeSessionRevision;
    pendingSessionRevision=null;
    dspReloadError=activated.dspReloadError;
+   clearPendingPlaybackBaseline();
   }else{
    pendingSessionRevision=null;
    dspReloadError=null;
+   clearPendingPlaybackBaseline();
   }
   if(newerEdits){
    if(activated.path)$('fileInfo').textContent=t('config.file.existing',{path:activated.path});
@@ -1015,9 +1028,47 @@ function replaceSet(target,source){
  target.clear();
  for(const item of source)target.add(item);
 }
+function setActivePlaybackBaseline(revision,config){
+ if(!revision||!config||typeof config!=='object'||Array.isArray(config))return;
+ activePlaybackBaselineRevision=revision;
+ activePlaybackBaseline=structuredClone(config);
+}
+function clearActivePlaybackBaseline(){
+ activePlaybackBaseline=null;
+ activePlaybackBaselineRevision=null;
+}
+function setPendingPlaybackBaseline(revision,config){
+ if(!revision||!config||typeof config!=='object'||Array.isArray(config))return;
+ pendingPlaybackBaselineRevision=revision;
+ pendingPlaybackBaseline=structuredClone(config);
+}
+function clearPendingPlaybackBaseline(){
+ pendingPlaybackBaseline=null;
+ pendingPlaybackBaselineRevision=null;
+}
+function preserveNonSoloMute(targetConfig,sourceConfig){
+ if(!targetConfig||!sourceConfig)return;
+ const useLsac=Boolean(targetConfig.outputBackend==='wasapi'||targetConfig.lsac?.enabled);
+ const srcUseLsac=Boolean(sourceConfig.outputBackend==='wasapi'||sourceConfig.lsac?.enabled);
+ if(useLsac!==srcUseLsac)return;
+ if(useLsac){
+  if(Array.isArray(sourceConfig.lsac?.mute)&&targetConfig.lsac){
+   targetConfig.lsac.mute=structuredClone(sourceConfig.lsac.mute);
+  }
+ }else if(Array.isArray(sourceConfig.outputProcessing?.mute)){
+  targetConfig.outputProcessing??={};
+  targetConfig.outputProcessing.mute=structuredClone(sourceConfig.outputProcessing.mute);
+ }
+}
 function activeSoloBaseConfig(){
- if(activePlaybackBaseline)return structuredClone(activePlaybackBaseline);
- if(lastStatus?.backend?.session?.playback)return structuredClone(lastStatus.backend.session.playback);
+ if(activePlaybackBaseline&&(!activeSessionRevision||activePlaybackBaselineRevision===activeSessionRevision)){
+  return structuredClone(activePlaybackBaseline);
+ }
+ if(lastStatus?.backend?.session?.playback){
+  const fallback=structuredClone(lastStatus.backend.session.playback);
+  if(confirmedSoloChannels.size>0&&activePlaybackBaseline)preserveNonSoloMute(fallback,activePlaybackBaseline);
+  return fallback;
+ }
  if(id==='playback'&&loaded?.config)return structuredClone(loaded.config);
  return null;
 }
@@ -2323,7 +2374,7 @@ async function load(next=id){
   if(sessionRunning)replaceSet(soloChannels,confirmedSoloChannels);
   else soloChannels.clear();
   if(value.config&&typeof value.config==='object'&&!Array.isArray(value.config)){try{working=prepare(value.config,id);}catch{working=null;}}
-  if(id==='playback'&&sessionRunning&&activeSessionRevision&&value.revision===activeSessionRevision){activePlaybackBaseline=structuredClone(value.config);}
+  if(id==='playback'&&sessionRunning&&activeSessionRevision&&value.revision===activeSessionRevision){setActivePlaybackBaseline(activeSessionRevision,value.config);}
   $('configTitle').textContent=t(id==='playback'?'config.tabs.playback':'config.tabs.backend');syncToggleGroup([$('playbackTab'),$('backendTab')],button=>button===$(id==='playback'?'playbackTab':'backendTab'));
   $('applyInfo').textContent=t(id==='playback'?'config.applyInfo.playback':'config.applyInfo.backend');
   $('fileInfo').textContent=t(value.exists?'config.file.existing':'config.file.new',{path:value.path});
@@ -2355,7 +2406,13 @@ async function applyLive(){
   const newerEdits=editGeneration!==startEditGen;
   if(applied.appliedLive||applied.pendingLive)replaceSet(confirmedSoloChannels,soloSnapshot);
   if(!currentRequest){
-   if(applied.pendingLive)schedulePoll(250);
+   if(applied.appliedLive){
+    setActivePlaybackBaseline(applied.activeConfigurationRevision??applied.revision,applied.config);
+    clearPendingPlaybackBaseline();
+   }else if(applied.pendingLive){
+    setPendingPlaybackBaseline(applied.pendingConfigurationRevision??applied.revision,applied.config);
+    schedulePoll(250);
+   }
    return;
   }
   loaded=applied;
@@ -2365,21 +2422,25 @@ async function applyLive(){
    activeSessionRevision=applied.activeConfigurationRevision??applied.revision;
    pendingSessionRevision=null;
    dspReloadError=null;
-   activePlaybackBaseline=structuredClone(applied.config);
+   setActivePlaybackBaseline(activeSessionRevision,applied.config);
+   clearPendingPlaybackBaseline();
   }else if(applied.pendingLive){
    sessionRunning=true;
    activeSessionRevision=applied.activeConfigurationRevision??activeSessionRevision;
    pendingSessionRevision=applied.pendingConfigurationRevision??applied.revision;
    dspReloadError=null;
+   setPendingPlaybackBaseline(pendingSessionRevision,applied.config);
    schedulePoll(250);
   }else if(applied.dspReloadError){
    sessionRunning=true;
    activeSessionRevision=applied.activeConfigurationRevision??activeSessionRevision;
    pendingSessionRevision=null;
    dspReloadError=applied.dspReloadError;
+   clearPendingPlaybackBaseline();
   }else{
    pendingSessionRevision=null;
    dspReloadError=null;
+   clearPendingPlaybackBaseline();
   }
   if(newerEdits){
    if(applied.path)$('fileInfo').textContent=t('config.file.existing',{path:applied.path});
@@ -2539,8 +2600,32 @@ async function poll(){
   activeSessionRevision=state.activeConfigurationRevision??null;
   pendingSessionRevision=state.pendingConfigurationRevision??null;
   dspReloadError=state.dspReloadError??null;
-  if(sessionRunning&&activeSessionRevision&&id==='playback'&&loaded?.revision===activeSessionRevision&&!activePlaybackBaseline){activePlaybackBaseline=structuredClone(loaded.config);}
-  if(!sessionRunning){activePlaybackBaseline=null;pendingSessionRevision=null;dspReloadError=null;confirmedSoloChannels.clear();}
+  if(!sessionRunning){
+   clearActivePlaybackBaseline();
+   clearPendingPlaybackBaseline();
+   pendingSessionRevision=null;
+   dspReloadError=null;
+   confirmedSoloChannels.clear();
+  }else{
+   if(activeSessionRevision&&(!activePlaybackBaseline||activePlaybackBaselineRevision!==activeSessionRevision)){
+    if(pendingPlaybackBaseline&&pendingPlaybackBaselineRevision===activeSessionRevision){
+     setActivePlaybackBaseline(activeSessionRevision,pendingPlaybackBaseline);
+    }else if(id==='playback'&&loaded?.config&&loaded.revision===activeSessionRevision){
+     setActivePlaybackBaseline(activeSessionRevision,loaded.config);
+    }else if(state.backend?.session?.playback){
+     const nextBaseline=structuredClone(state.backend.session.playback);
+     if(confirmedSoloChannels.size>0&&activePlaybackBaseline)preserveNonSoloMute(nextBaseline,activePlaybackBaseline);
+     setActivePlaybackBaseline(activeSessionRevision,nextBaseline);
+    }else{
+     clearActivePlaybackBaseline();
+    }
+   }else if(!activeSessionRevision){
+    clearActivePlaybackBaseline();
+   }
+   if(!pendingSessionRevision||pendingPlaybackBaselineRevision!==pendingSessionRevision){
+    clearPendingPlaybackBaseline();
+   }
+  }
   const dot=$('statusDot');
   if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}
   const runtime=$('runtime');
@@ -2549,7 +2634,7 @@ async function poll(){
    runtime.textContent=t(fsa.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown')+' · '+code+(fsa.message?' · '+fsa.message:'');
   }
   $('endpointInfo').textContent=fsa.endpoint?t('config.runtime.activeEndpointLine',{endpoint:fsa.endpoint}):'';
-  renderRuntimeSummary(state);updateSyncStatus();updateActionButtons();
+  renderRuntimeSummary(state);updateSyncStatus();updateCalibrationHighlights();updateActionButtons();
   if(id==='playback'&&(prevRunning!==sessionRunning||prevActiveRev!==activeSessionRevision))await loadPresets();
  }catch(error){
   if(error?.offline){hostConnected=false;setHostOfflineStatus();}
