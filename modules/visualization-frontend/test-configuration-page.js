@@ -1758,3 +1758,233 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
  }
 }
 console.log('PASS configuration page mid-session host restart token refresh, single retry on all 5 write routes, RevisionConflict preservation, and EN/ZH WriteAuthorizationRequired guidance');
+
+// Sticky live-action dock, scoped preset/EQ inline feedback, stale feedback clearing, and Ctrl+S / Cmd+S shortcut.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const dockElements=new Map();
+ const el=id=>{if(!dockElements.has(id))dockElements.set(id,new Element());return dockElements.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ const winListeners={};
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={
+  addEventListener(type,fn){
+   const prev=winListeners[type];
+   winListeners[type]=prev?(...args)=>{prev(...args);return fn(...args);}:fn;
+  },
+  removeEventListener(){}
+ };
+ globalThis.confirm=()=>true;
+ globalThis.setTimeout=()=>1;
+ globalThis.clearTimeout=()=>{};
+ let dockRev='dock-rev-1';
+ let dockLiveApplies=0;
+ let dockPlaybackSaves=0;
+ let dockBackendSaves=0;
+ let dockPresetActivateMode='applied';
+ let dockCfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},
+  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
+ };
+ let dockBackendCfg={version:1,spatialFormat:'WindowsSonic',fullTiming:false};
+ const dockPresets=new Map();
+ const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+ globalThis.fetch=async(url,options={})=>{
+  const method=options.method??'GET';
+  if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'dock-tok'})};
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:{sessionState:'running',config:structuredClone(dockBackendCfg),session:{endpoint:'ep',playback:structuredClone(dockCfg)}},activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
+  if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults})};
+  if(url.endsWith('/config/playback')&&method==='PUT'){
+   const body=JSON.parse(options.body);
+   dockPlaybackSaves++;
+   dockCfg=body.config;
+   dockRev='dock-rev-put-'+dockPlaybackSaves;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults})};
+  }
+  if(url.endsWith('/config/backend')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'backend-rev-1',config:structuredClone(dockBackendCfg)})};
+  if(url.endsWith('/config/backend')&&method==='PUT'){
+   const body=JSON.parse(options.body);
+   dockBackendSaves++;
+   dockBackendCfg=body.config;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'backend-rev-'+(dockBackendSaves+1),config:structuredClone(dockBackendCfg)})};
+  }
+  if(url.endsWith('/dsp/apply')&&method==='POST'){
+   const body=JSON.parse(options.body);
+   dockLiveApplies++;
+   dockCfg=body.config;
+   dockRev='dock-rev-live-'+dockLiveApplies;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
+  }
+  if(url.endsWith('/presets')&&method==='GET'){
+   const list=[...dockPresets.entries()].map(([name,entry])=>({name,revision:entry.revision,modifiedMs:1,active:entry.revision===dockRev,liveCompatible:!hasStructuralChanges(dockCfg,entry.config),valid:true}));
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:list,sessionRunning:true,activeRevision:dockRev})};
+  }
+  if(url.includes('/presets/')){
+   const after=url.slice(url.indexOf('/presets/')+'/presets/'.length);
+   const isActivate=after.endsWith('/activate');
+   const name=decodeURIComponent(isActivate?after.slice(0,-'/activate'.length):after);
+   if(isActivate&&method==='POST'){
+    const entry=dockPresets.get(name);
+    dockCfg=structuredClone(entry.config);
+    dockRev=entry.revision;
+    if(dockPresetActivateMode==='restart'){
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'restart-required',appliedLive:false,pendingLive:false,requiresRestart:true,liveCompatible:false,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
+    }
+    if(dockPresetActivateMode==='failed'){
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'live-failed',appliedLive:false,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:'NoDspPipelineAvailable'})};
+    }
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'live-applied',appliedLive:true,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
+   }
+   if(method==='PUT'){
+    const body=JSON.parse(options.body);
+    const presetRev='dock-preset-rev-'+(dockPresets.size+1);
+    dockPresets.set(name,{config:structuredClone(body.config),revision:presetRev});
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name,path:`D:/presets/${name}.json`,revision:presetRev,modifiedMs:1,config:structuredClone(body.config)})};
+   }
+   if(method==='DELETE'){
+    dockPresets.delete(name);
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({deleted:true,name})};
+   }
+   const entry=dockPresets.get(name);
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name,path:`D:/presets/${name}.json`,revision:entry.revision,modifiedMs:1,config:structuredClone(entry.config)})};
+  }
+  throw Error(`Unexpected dock-fixture API ${method} ${url}`);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?dock-fixture=${Date.now()}`);
+  const find=path=>el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
+  const eqFeedback=()=>el('fields').querySelector('.eq-feedback');
+  const eqAddBtn=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.eqAddBand==='true');
+  const eqImportFile=()=>el('fields').querySelectorAll('input').find(i=>i.id==='eqImportFile');
+  const eqToggle=()=>el('fields').querySelectorAll('button').find(b=>b.id==='eqEnabledToggle');
+
+  // 1. Preset inline feedback mirrors save, activate (live/warn/error), export, and delete without overwriting #presetHint.
+  el('savePresetAs').onclick();
+  el('presetNameInput').value='   ';
+  await el('confirmSavePreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'error','Empty preset name shows error tone in #presetFeedback');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on empty preset name');
+
+  // Typing clears stale preset feedback.
+  el('presetNameInput').value='Studio Ref';
+  el('presetNameInput').listeners.input();
+  assert.equal(el('presetFeedback').textContent,'','Typing in #presetNameInput clears stale #presetFeedback');
+
+  await el('confirmSavePreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'live','savePreset sets live tone in #presetFeedback');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on savePreset');
+  assert.ok(el('presetHint').textContent.length>0,'#presetHint retains static compatibility text');
+  const hintTextBeforeActivate=el('presetHint').textContent;
+
+  el('presetSelect').value='Studio Ref';
+  el('presetSelect').listeners.change();
+  assert.equal(el('presetFeedback').textContent,'','Changing #presetSelect clears stale #presetFeedback');
+
+  dockPresetActivateMode='applied';
+  await el('applyPreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'live','activatePreset (appliedLive) sets live tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on activatePreset');
+  assert.equal(el('presetHint').textContent,hintTextBeforeActivate,'activatePreset does not overwrite #presetHint');
+
+  dockPresetActivateMode='restart';
+  await el('applyPreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'warn','activatePreset (restartRequired) sets warn tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on restart-required activatePreset');
+
+  dockPresetActivateMode='failed';
+  await el('applyPreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'error','activatePreset (dspReloadError) sets error tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on failed activatePreset');
+
+  await el('exportPreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'live','exportSelectedPreset sets live tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on exportSelectedPreset');
+
+  await el('deletePreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'live','deleteSelectedPreset sets live tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on deleteSelectedPreset');
+
+  // 2. Parametric EQ inline feedback mirrors REW/APO imports (clean, warning, rejected) and 16-band limit error.
+  assert.ok(eqFeedback(),'Parametric EQ renders dedicated .eq-feedback element');
+  assert.equal(eqFeedback().id,'eqFeedback','EQ feedback element has id eqFeedback');
+  assert.equal(eqFeedback().attrs.role,undefined,'#eqFeedback omits role="status" to prevent duplicate screen-reader announcements');
+  assert.equal(eqFeedback().attrs['aria-live'],undefined,'#eqFeedback omits aria-live to prevent duplicate screen-reader announcements');
+
+  // Clean import -> live tone.
+  eqImportFile().files=[{name:'clean.txt',text:async()=>'Preamp: -2.0 dB\nFilter 1: ON PK Fc 100 Hz Gain 3.0 dB Q 1.41\n'}];
+  await eqImportFile().listeners.change();
+  assert.equal(eqFeedback().dataset.tone,'live','Clean REW/APO import sets live tone in #eqFeedback');
+  assert.equal(eqFeedback().textContent,el('result').textContent,'#eqFeedback mirrors #result on clean EQ import');
+
+  // Import with skipped line -> warn tone.
+  eqImportFile().files=[{name:'warn.txt',text:async()=>'Filter 1: ON PK Fc 250 Hz Gain -2.0 dB Q 1.2\nFilter 2: ON BADTYPE Fc 500 Hz Gain 1.0 dB Q 1.0\n'}];
+  await eqImportFile().listeners.change();
+  assert.equal(eqFeedback().dataset.tone,'warn','REW/APO import with skipped lines sets warn tone in #eqFeedback');
+  assert.equal(eqFeedback().textContent,el('result').textContent,'#eqFeedback mirrors #result on warning EQ import');
+
+  // Unsupported directive -> error tone.
+  eqImportFile().files=[{name:'bad.txt',text:async()=>'Include: other.txt\nFilter 1: ON PK Fc 100 Hz Gain 2 dB Q 1.0\n'}];
+  await eqImportFile().listeners.change();
+  assert.equal(eqFeedback().dataset.tone,'error','Unsupported REW/APO directive sets error tone in #eqFeedback');
+  assert.equal(eqFeedback().textContent,el('result').textContent,'#eqFeedback mirrors #result on rejected EQ import');
+
+  // Editing EQ clears stale #eqFeedback.
+  eqToggle().listeners.click();
+  assert.equal(eqFeedback().textContent,'','Toggling EQ clears stale #eqFeedback');
+
+  // 16-band limit error -> error tone in both #result and #eqFeedback.
+  const sixteenBands=Array.from({length:16},(_,i)=>`Filter ${i+1}: ON PK Fc ${60+i*100} Hz Gain 1.0 dB Q 1.41`).join('\n');
+  eqImportFile().files=[{name:'full16.txt',text:async()=>sixteenBands}];
+  await eqImportFile().listeners.change();
+  assert.equal(eqAddBtn().disabled,true,'Add Band button disabled at 16 bands');
+  eqAddBtn().listeners.click();
+  assert.equal(eqFeedback().dataset.tone,'error','16-band limit error sets error tone in #eqFeedback');
+  assert.equal(eqFeedback().textContent,el('result').textContent,'#eqFeedback mirrors #result on 16-band limit error');
+
+  // 3. Ctrl+S / Cmd+S keyboard shortcut invokes applyLive on playback tab when live-compatible.
+  let prevented=false;
+  const liveBeforeCtrlS=dockLiveApplies;
+  await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){prevented=true;}});
+  assert.equal(prevented,true,'Ctrl+S calls preventDefault()');
+  assert.equal(dockLiveApplies,liveBeforeCtrlS+1,'Ctrl+S invokes applyLive when Save & Apply Live is enabled');
+
+  // Cmd+S also invokes applyLive.
+  find('master').value='-3';find('master').listeners.input();
+  prevented=false;
+  await winListeners.keydown({ctrlKey:false,metaKey:true,altKey:false,shiftKey:false,key:'S',preventDefault(){prevented=true;}});
+  assert.equal(prevented,true,'Cmd+S calls preventDefault()');
+  assert.equal(dockLiveApplies,liveBeforeCtrlS+2,'Cmd+S invokes applyLive when Save & Apply Live is enabled');
+
+  // When structural change disables Save & Apply Live, Ctrl+S falls back to Save Only.
+  find('sampleRate').value='96000';find('sampleRate').listeners.input();find('sampleRate').listeners.change();
+  assert.equal(el('saveApply').disabled,true,'Structural change disables #saveApply');
+  const savesBeforeStructuralCtrlS=dockPlaybackSaves;
+  const liveBeforeStructuralCtrlS=dockLiveApplies;
+  await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
+  assert.equal(dockLiveApplies,liveBeforeStructuralCtrlS,'Ctrl+S does not invoke applyLive when #saveApply is disabled');
+  assert.equal(dockPlaybackSaves,savesBeforeStructuralCtrlS+1,'Ctrl+S falls back to Save Only when live apply is unavailable');
+
+  // 4. Switching tabs clears stale inline preset/EQ feedback and Ctrl+S saves backend tab.
+  await el('exportPreset').onclick();
+  assert.ok(el('presetFeedback').textContent.length>0,'#presetFeedback populated before tab switch');
+  await el('backendTab').onclick();
+  assert.equal(el('presetFeedback').textContent,'','Switching to backend tab clears stale #presetFeedback');
+  const backendSavesBeforeCtrlS=dockBackendSaves;
+  await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
+  assert.equal(dockBackendSaves,backendSavesBeforeCtrlS+1,'Ctrl+S saves backend tab via Save Only');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback clearing, and Ctrl+S/Cmd+S shortcut');
