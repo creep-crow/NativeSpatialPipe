@@ -711,6 +711,21 @@ impl Adapter {
             .clamp(-ASRC_MAX_PPM, ASRC_MAX_PPM);
         self.asrc_ratio = 1.0 + next;
     }
+    fn record_block_frames(&mut self, frames: usize, tail: bool) {
+        if !tail {
+            self.block_frames = self.block_frames.max(frames);
+        } else if self.block_frames == 0 {
+            self.block_frames = frames;
+        }
+    }
+    fn latch_fault(&mut self, code: u32) {
+        self.metrics.fail(code);
+        self.source.abort();
+        self.prepared.fill(None);
+        self.clear_round();
+        self.recycle_pending_msg();
+        self.faulted = true;
+    }
     fn push_block(&mut self, first: u64, frames: usize, tail: bool, drops: u64, block: Box<Block>) {
         let mut adjusted = first.wrapping_sub(self.input_frame_offset);
         if first >= self.input_frame_offset
@@ -722,13 +737,7 @@ impl Adapter {
         }
         self.seen_channel_drops = self.seen_channel_drops.max(drops);
         match self.source.push(adjusted, frames, tail, block) {
-            Ok(()) => {
-                if !tail {
-                    self.block_frames = self.block_frames.max(frames);
-                } else if self.block_frames == 0 {
-                    self.block_frames = frames;
-                }
-            }
+            Ok(()) => self.record_block_frames(frames, tail),
             Err(rejected) if rejected.error == Error::QueueFull => {
                 debug_assert!(!self.is_round_active());
                 self.metrics.overflows.fetch_add(1, Ordering::Relaxed);
@@ -736,35 +745,18 @@ impl Adapter {
                     self.sync_timeline_to_oldest(oldest);
                     if let Err(retry) = self.source.push(adjusted, frames, tail, rejected.block) {
                         recycle(retry.block);
-                        self.metrics.fail(2);
-                        self.source.abort();
-                        self.prepared.fill(None);
-                        self.clear_round();
-                        self.recycle_pending_msg();
-                        self.faulted = true;
-                    } else if !tail {
-                        self.block_frames = self.block_frames.max(frames);
-                    } else if self.block_frames == 0 {
-                        self.block_frames = frames;
+                        self.latch_fault(2);
+                    } else {
+                        self.record_block_frames(frames, tail);
                     }
                 } else {
                     recycle(rejected.block);
-                    self.metrics.fail(2);
-                    self.source.abort();
-                    self.prepared.fill(None);
-                    self.clear_round();
-                    self.recycle_pending_msg();
-                    self.faulted = true;
+                    self.latch_fault(2);
                 }
             }
             Err(rejected) => {
                 recycle(rejected.block);
-                self.metrics.fail(2);
-                self.source.abort();
-                self.prepared.fill(None);
-                self.clear_round();
-                self.recycle_pending_msg();
-                self.faulted = true;
+                self.latch_fault(2);
             }
         }
     }
@@ -784,12 +776,7 @@ impl Adapter {
         }
     }
     fn fail_invalid_config<T>(&mut self, code: u32, message: &str) -> Result<T, PrepareError> {
-        self.metrics.fail(code);
-        self.source.abort();
-        self.prepared.fill(None);
-        self.clear_round();
-        self.recycle_pending_msg();
-        self.faulted = true;
+        self.latch_fault(code);
         self.update();
         Err(PrepareError::InvalidConfiguration(message.into()))
     }
@@ -1033,12 +1020,7 @@ impl Adapter {
                 return self.silence(flow, timestamp, frames, payload);
             }
             Err(_) => {
-                self.metrics.fail(2);
-                self.source.abort();
-                self.prepared.fill(None);
-                self.clear_round();
-                self.recycle_pending_msg();
-                self.faulted = true;
+                self.latch_fault(2);
                 self.update();
                 return self.silence(flow, timestamp, frames, payload);
             }
@@ -1093,12 +1075,7 @@ impl Adapter {
                 .packet
                 .is_some_and(|packet| self.source.commit(packet).is_err())
             {
-                self.metrics.fail(2);
-                self.source.abort();
-                self.prepared.fill(None);
-                self.clear_round();
-                self.recycle_pending_msg();
-                self.faulted = true;
+                self.latch_fault(2);
             } else {
                 if slot.silence {
                     self.metrics.silence_packets.fetch_add(1, Ordering::Relaxed);
@@ -2485,6 +2462,59 @@ mod tests {
         let err = a2.prepare(0, 0, 32, &[Some(0), Some(2)], 3, &mut pcm);
         assert!(matches!(err, Err(PrepareError::InvalidConfiguration(_))));
         assert_eq!(p2.metrics.fault.load(Ordering::Acquire), 5);
+    }
+
+    #[test]
+    fn push_block_fault_teardown_recycles_rejected_queued_and_pending_blocks() {
+        let (_p, mut a, free_tx, free_rx) = setup();
+        let mut pcm = [0u8; 32 * 2 * 3];
+
+        // Register two flows at ts=0 so preparing flow 0 activates a round waiting on flow 1.
+        assert!(
+            a.prepare(0, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap()
+        );
+        a.commit(0);
+        assert!(
+            a.prepare(1, 0, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap()
+        );
+        a.commit(1);
+
+        // Queue one valid block and prepare a packet so prepared/round state is active.
+        a.push_block(0, 32, false, 0, block(&free_tx, 32));
+        assert_eq!(a.block_frames, 32);
+        assert!(
+            a.prepare(0, 32, 32, &[Some(0), Some(1)], 3, &mut pcm)
+                .unwrap()
+        );
+        assert!(a.prepared[0].is_some());
+        assert!(a.is_round_active());
+
+        // Stage a deferred pending block alongside the queued source block.
+        a.pending_msg = Some(Message::Block {
+            first: 32,
+            frames: 32,
+            tail: false,
+            drops: 0,
+            block: block(&free_tx, 32),
+        });
+
+        // Push a discontinuous block (drops == 0) to trigger push_block fault teardown.
+        a.push_block(128, 32, false, 0, block(&free_tx, 32));
+
+        assert!(a.faulted);
+        assert_eq!(a.metrics.fault.load(Ordering::Acquire), 2);
+        assert!(a.prepared.iter().all(Option::is_none));
+        assert!(!a.is_round_active());
+        assert!(a.pending_msg.is_none());
+
+        // All three blocks (queued, pending, and rejected) must be returned to the pool.
+        let mut returned = 0usize;
+        while free_rx.try_recv().is_ok() {
+            returned += 1;
+        }
+        assert_eq!(returned, 3);
     }
 
     fn run_mixed_fpp_case(
