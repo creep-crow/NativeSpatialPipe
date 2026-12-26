@@ -1771,6 +1771,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
  let calRev='cal-rev-1';
  let calActiveRev=calRev;
  let calPendingRev=null;
+ let calPendingSlot=null;
  let calDspReloadError=null;
  let calLiveApplyMode='applied';
  let calRunning=true;
@@ -1778,6 +1779,32 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
  let holdNextCalDsp=null;
  let nextCalDspHttpError=null;
  let nextCalDspReloadError=null;
+ const applySoloMaskToPlayback=(cfg,solo)=>{
+  const live=structuredClone(cfg);
+  if(Array.isArray(solo)&&solo.some(Boolean)){
+   if(live.outputBackend==='wasapi'||live.lsac?.enabled){
+    live.lsac??={};
+    live.lsac.mute=solo.map(flag=>!flag);
+   }else{
+    live.outputProcessing??={};
+    live.outputProcessing.mute=solo.map(flag=>!flag);
+   }
+  }
+  return live;
+ };
+ const ackCalPendingSlot=()=>{
+  if(!calPendingSlot)return;
+  activeCalCfg=structuredClone(calPendingSlot.playback);
+  calActiveRev=calPendingSlot.revision;
+  calPendingSlot=null;
+  calPendingRev=null;
+  calDspReloadError=null;
+ };
+ const failCalPendingSlot=(err='NoDspPipelineAvailable')=>{
+  calPendingSlot=null;
+  calPendingRev=null;
+  calDspReloadError=err;
+ };
  const dspRequests=[];
  const savedPuts=[];
  const savedPresets=new Map();
@@ -1832,16 +1859,32 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
     const reloadErr=nextCalDspReloadError;nextCalDspReloadError=null;
     return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:null,dspReloadError:reloadErr})};
    }
+   const livePlayback=applySoloMaskToPlayback(req.config,req.solo);
    if(req.persist!==false){
     calCfg=structuredClone(req.config);
     calRev='cal-rev-live-'+dspRequests.length;
     if(calRunning&&calLiveApplyMode==='pending'){
+     calPendingSlot={revision:calRev,playback:livePlayback};
      calPendingRev=calRev;
      calDspReloadError=null;
      return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null})};
     }
-    activeCalCfg=structuredClone(req.config);
+    activeCalCfg=livePlayback;
     calActiveRev=calRev;
+    calPendingSlot=null;
+    calPendingRev=null;
+    calDspReloadError=null;
+   }else if(calRunning){
+    const liveRev=calActiveRev??req.revision;
+    if(calLiveApplyMode==='pending'){
+     // Real single pending slot semantics: any reload-dsp replaces pending_playback_owner.
+     calPendingSlot={revision:liveRev,playback:livePlayback};
+     calPendingRev=liveRev;
+     calDspReloadError=null;
+     return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null})};
+    }
+    activeCalCfg=livePlayback;
+    calPendingSlot=null;
     calPendingRev=null;
     calDspReloadError=null;
    }
@@ -2058,8 +2101,8 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   await flushAsync();
   assert.equal(clearSoloBtn().hidden,true);
 
-  // 8d. Pending -> confirmed -> Solo regression (including retaining baseline while pending,
-  // updating baseline on /status confirmation without folding temporary Solo mask, and failed confirmation).
+  // 8d. Real single pending slot semantics: defer/coalesce Solo while a persistent DSP apply is pending,
+  // then apply the latest mask to the confirmed configuration (and on failed persistent apply, to the prior confirmed baseline).
   const expectedMinus6Linear=10**(-6/20);
   const expectedMinus3Linear=10**(-3/20);
   const persistedMuteBeforePending=[false,false,true,false,false,false,false,false,false,false,false,false];
@@ -2071,78 +2114,98 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(el('sessionRevision').dataset.state,'pending');
   const pendingMinus6Rev=calPendingRev;
   assert.ok(pendingMinus6Rev&&pendingMinus6Rev!==calActiveRev);
-  // While still pending, /status keeps prior activeConfigurationRevision and Solo must retain master=1.
+  assert.ok(calPendingSlot&&Math.abs(calPendingSlot.playback.master-expectedMinus6Linear)<1e-6,'Pending slot holds -6 dB persistent apply');
+  // While still pending, multiple Solo toggles must defer & coalesce without sending reload-dsp or replacing pending_playback_owner.
   await calNextPoll();
   assert.equal(el('sessionRevision').dataset.state,'pending');
   const reqsWhilePending=dspRequests.length;
   soloBtn(3).onclick();
-  await flushAsync();
-  assert.equal(dspRequests.length,reqsWhilePending+1);
-  assert.equal(dspRequests[reqsWhilePending].persist,false);
-  assert.equal(dspRequests[reqsWhilePending].config.master,1,'While pendingLive, Solo retains prior confirmed master=1 baseline');
-  clearSoloBtn().onclick();
-  await flushAsync();
-  assert.equal(clearSoloBtn().hidden,true);
-  // Now /status confirms the new revision and master ~0.501187 (-6 dB).
-  calActiveRev=pendingMinus6Rev;
-  calPendingRev=null;
-  calDspReloadError=null;
-  activeCalCfg=structuredClone(calCfg);
-  assert.ok(Math.abs(activeCalCfg.master-expectedMinus6Linear)<1e-6);
-  await calNextPoll();
-  assert.equal(el('sessionRevision').dataset.state,'synced','/status confirmation transitions sessionRevision to synced');
-  // Pressing Solo after confirmation must send master ~0.501187 instead of stale master=1.
-  const reqsAfterConfirm=dspRequests.length;
+  soloBtn(4).onclick();
   soloBtn(3).onclick();
   await flushAsync();
-  assert.equal(dspRequests.length,reqsAfterConfirm+1);
-  assert.equal(dspRequests[reqsAfterConfirm].persist,false);
-  assert.equal(dspRequests[reqsAfterConfirm].solo[3],true);
-  assert.ok(Math.abs(dspRequests[reqsAfterConfirm].config.master-expectedMinus6Linear)<1e-6,'Solo after pending->confirmed sends confirmed -6 dB master (~0.501187), not stale master=1');
-  assert.deepEqual(dspRequests[reqsAfterConfirm].config.outputProcessing.mute,persistedMuteBeforePending,'Solo request preserves persisted mute array');
-  // Pending -> confirmed while Solo is active: even if /status reports a temporary Solo mute mask in session.playback,
-  // confirming the new revision updates master without folding the temporary Solo mask into persisted settings or baseline.
+  assert.equal(dspRequests.length,reqsWhilePending,'Solo requests are deferred while persistent apply is pending');
+  assert.ok(calPendingSlot&&Math.abs(calPendingSlot.playback.master-expectedMinus6Linear)<1e-6,'Single pending slot still holds -6 dB persistent apply untouched');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true','UI reflects latest requested Solo channel while deferred');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+  // Now backend acknowledges the pending -6 dB slot; /status confirms it and flushes the single coalesced Solo mask against -6 dB.
+  ackCalPendingSlot();
+  assert.equal(calActiveRev,pendingMinus6Rev);
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus6Linear)<1e-6,'Acknowledged persistent apply activates -6 dB master');
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsWhilePending+1,'Exactly one coalesced Solo request flushes after persistent confirmation');
+  assert.equal(dspRequests[reqsWhilePending].persist,false);
+  assert.equal(dspRequests[reqsWhilePending].solo[4],true,'Flushed Solo carries latest coalesced channel 4');
+  assert.equal(dspRequests[reqsWhilePending].solo[3],false,'Intermediate channel 3 toggle was coalesced away');
+  assert.ok(Math.abs(dspRequests[reqsWhilePending].config.master-expectedMinus6Linear)<1e-6,'Flushed Solo applies against confirmed -6 dB master (~0.501187)');
+  assert.deepEqual(dspRequests[reqsWhilePending].config.outputProcessing.mute,persistedMuteBeforePending,'Flushed Solo preserves persisted mute array');
+  // Acknowledge the transient Solo pending slot and confirm via /status: master stays -6 dB and solo mask is active.
+  ackCalPendingSlot();
+  assert.equal(calActiveRev,pendingMinus6Rev,'Transient Solo keeps active revision at confirmed -6 dB revision');
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus6Linear)<1e-6,'Active DSP master stays -6 dB after Solo ack');
+  assert.equal(activeCalCfg.outputProcessing.mute[4],false,'Channel 4 is unmuted by Solo');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],true,'Non-solo channel 0 is muted by Solo');
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'synced');
+  // Pending -3 dB Save & Apply while Solo is active, followed by Clear Solo while pending:
+  // Clear Solo defers until -3 dB confirms, then clears without folding the temporary Solo mask into persisted settings or baseline.
   byPath('master').value='-3';byPath('master').listeners.input();
   await el('saveApply').onclick();
   const pendingMinus3Rev=calPendingRev;
   assert.equal(el('sessionRevision').dataset.state,'pending');
-  calActiveRev=pendingMinus3Rev;
-  calPendingRev=null;
-  calDspReloadError=null;
-  activeCalCfg=structuredClone(calCfg);
-  activeCalCfg.outputProcessing.mute=Array.from({length:12},(_,i)=>i!==3);
-  await calNextPoll();
-  assert.equal(el('sessionRevision').dataset.state,'synced');
-  const reqsBeforeClearConfirmedSolo=dspRequests.length;
+  const reqsBeforeDeferredClear=dspRequests.length;
   clearSoloBtn().onclick();
   await flushAsync();
-  assert.equal(dspRequests.length,reqsBeforeClearConfirmedSolo+1);
-  assert.equal(dspRequests[reqsBeforeClearConfirmedSolo].persist,false);
-  assert.equal(dspRequests[reqsBeforeClearConfirmedSolo].solo,null);
-  assert.ok(Math.abs(dspRequests[reqsBeforeClearConfirmedSolo].config.master-expectedMinus3Linear)<1e-6,'Clear Solo after confirmed pending save keeps new -3 dB master');
-  assert.deepEqual(dspRequests[reqsBeforeClearConfirmedSolo].config.outputProcessing.mute,persistedMuteBeforePending,'Clear Solo restores persisted mute flags without folding temporary Solo mask');
+  assert.equal(dspRequests.length,reqsBeforeDeferredClear,'Clear Solo is deferred while -3 dB persistent apply is pending');
+  assert.ok(calPendingSlot&&Math.abs(calPendingSlot.playback.master-expectedMinus3Linear)<1e-6,'Pending slot still holds -3 dB persistent apply');
+  ackCalPendingSlot();
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus3Linear)<1e-6);
+  assert.equal(activeCalCfg.outputProcessing.mute[4],false,'Confirmed -3 dB initially carries active Solo mask');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],true);
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeDeferredClear+1,'Deferred Clear Solo flushes once -3 dB confirms');
+  assert.equal(dspRequests[reqsBeforeDeferredClear].persist,false);
+  assert.equal(dspRequests[reqsBeforeDeferredClear].solo,null);
+  assert.ok(Math.abs(dspRequests[reqsBeforeDeferredClear].config.master-expectedMinus3Linear)<1e-6,'Deferred Clear Solo keeps confirmed -3 dB master');
+  assert.deepEqual(dspRequests[reqsBeforeDeferredClear].config.outputProcessing.mute,persistedMuteBeforePending,'Deferred Clear Solo restores persisted mute flags without folding temporary Solo mask');
   assert.deepEqual(calCfg.outputProcessing.mute,persistedMuteBeforePending,'Persisted playback.json mute flags remain unpolluted by Solo');
   assert.equal(calCfg.solo,undefined,'Persisted playback.json never stores solo');
-  // Pending -> failed confirmation: baseline must stay bound to the prior confirmed revision (-3 dB), NOT the failed -12 dB edit.
+  ackCalPendingSlot();
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus3Linear)<1e-6);
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,persistedMuteBeforePending,'Active DSP restores persisted mute flags after Clear Solo ack');
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'synced');
+  // Failed persistent apply (-12 dB) with Solo toggled while pending:
+  // Solo defers while -12 dB is pending; once -12 dB fails, Solo flushes against the prior confirmed -3 dB baseline
+  // and never promotes the failed -12 dB revision to activeConfigurationRevision.
   byPath('master').value='-12';byPath('master').listeners.input();
   await el('saveApply').onclick();
+  const pendingMinus12Rev=calPendingRev;
   assert.equal(el('sessionRevision').dataset.state,'pending');
-  assert.notEqual(calPendingRev,calActiveRev);
-  calPendingRev=null;
-  calDspReloadError='NoDspPipelineAvailable';
-  activeCalCfg=structuredClone(calCfg);
-  activeCalCfg.master=expectedMinus3Linear;
-  activeCalCfg.outputProcessing.mute=persistedMuteBeforePending.slice();
-  await calNextPoll();
-  assert.equal(el('sessionRevision').dataset.state,'drift','Failed confirmation reports drift/error state');
-  const reqsAfterFailedConfirm=dspRequests.length;
+  assert.notEqual(pendingMinus12Rev,calActiveRev);
+  const reqsBeforeFailedPendingSolo=dspRequests.length;
   soloBtn(3).onclick();
+  soloBtn(5).onclick();
   await flushAsync();
-  assert.equal(dspRequests.length,reqsAfterFailedConfirm+1);
-  assert.equal(dspRequests[reqsAfterFailedConfirm].persist,false);
-  assert.ok(Math.abs(dspRequests[reqsAfterFailedConfirm].config.master-expectedMinus3Linear)<1e-6,'Solo after failed confirmation retains prior confirmed -3 dB baseline instead of failed -12 dB');
+  assert.equal(dspRequests.length,reqsBeforeFailedPendingSolo,'Solo is deferred while -12 dB persistent apply is pending');
+  failCalPendingSlot('NoDspPipelineAvailable');
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeFailedPendingSolo+1,'Deferred Solo flushes after failed persistent apply settles');
+  assert.equal(dspRequests[reqsBeforeFailedPendingSolo].persist,false);
+  assert.equal(dspRequests[reqsBeforeFailedPendingSolo].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeFailedPendingSolo].solo[5],true);
+  assert.ok(Math.abs(dspRequests[reqsBeforeFailedPendingSolo].config.master-expectedMinus3Linear)<1e-6,'Solo after failed persistent apply uses prior confirmed -3 dB baseline instead of failed -12 dB');
+  ackCalPendingSlot();
+  assert.equal(calActiveRev,pendingMinus3Rev,'Transient Solo after failed persistent apply does not promote failed -12 dB revision');
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus3Linear)<1e-6,'Active DSP remains at -3 dB with Solo applied');
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'drift','Session remains in drift state because failed -12 dB disk revision is not active');
   clearSoloBtn().onclick();
   await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
   assert.equal(clearSoloBtn().hidden,true);
   calLiveApplyMode='applied';
   calDspReloadError=null;

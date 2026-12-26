@@ -802,7 +802,8 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     const suggestions = try formDefaults(ctx, arena.allocator());
     if (!parsed.value.persist) {
         if (active_matches_live) {
-            var reload = LiveReloadResult.request(ctx.home, live_playback, parsed.value.revision) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+            const live_rev = backend_status.active_revision orelse parsed.value.revision;
+            var reload = LiveReloadResult.request(ctx.home, live_playback, live_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();
             return send(stream, 200, .{
                 .id = "playback",
