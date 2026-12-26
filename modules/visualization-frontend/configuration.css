@@ -114,6 +114,22 @@
 .config-channels input[data-modified=true]{border-color:#f6c96b;color:#f6c96b}
 .config-channels td .config-field{padding:0;border:0;background:transparent}
 .config-channels input{max-width:150px;text-align:right}
+.calibration-toolbar{justify-content:space-between}
+.calibration-toolbar-units{display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px}
+.configuration button.cal-clear-solo{padding:5px 12px;border-radius:9999px;font-size:12px;font-weight:600;border:1px solid rgba(255,185,95,.45);background:rgba(255,185,95,.15);color:#ffb95f;white-space:nowrap}
+.configuration button.cal-clear-solo:hover:not(:disabled){background:rgba(255,185,95,.25);border-color:#ffb95f}
+.config-channels th.cal-toggle-col,.config-channels td.cal-toggle-cell{text-align:center;width:64px;padding-left:8px;padding-right:8px}
+.configuration button.cal-toggle{width:32px;height:28px;padding:0;border-radius:6px;border:1px solid var(--border-control);background:#0f1417;color:#bccac1;font-size:11px;font-weight:600;line-height:1;display:inline-flex;align-items:center;justify-content:center}
+.configuration button.cal-toggle:hover:not(:disabled){background:#1b2023;color:#dfe3e7}
+.configuration button.cal-toggle-mute[aria-pressed=true]{background:#ffb4ab;border-color:#ffb4ab;color:#690005}
+.configuration button.cal-toggle-mute[aria-pressed=true]:hover:not(:disabled){background:#ffc7c0;border-color:#ffc7c0}
+.configuration button.cal-toggle-solo[aria-pressed=true]{background:#ffb95f;border-color:#ffb95f;color:#472a00}
+.configuration button.cal-toggle-solo[aria-pressed=true]:hover:not(:disabled){background:#ffc882;border-color:#ffc882}
+.configuration button.cal-toggle-polarity[aria-pressed=true]{background:#4fd1a5;border-color:#4fd1a5;color:#003828}
+.configuration button.cal-toggle-polarity[aria-pressed=true]:hover:not(:disabled){background:#6feec0;border-color:#6feec0}
+.config-channels tr[data-solo=true]{background:rgba(255,185,95,.1)}
+.config-channels tr[data-solo-dimmed=true]>th,.config-channels tr[data-solo-dimmed=true]>td:not(.cal-toggle-cell){opacity:.58}
+.cal-solo-hint{margin:8px 0 0}
 .unit-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px;margin:0 0 12px}
 .unit-toggle-wrap{display:inline-flex;align-items:center;gap:8px}
 .unit-toggle-label{font-size:12px;font-weight:500;color:#bccac1}
@@ -189,5 +205,5 @@
 .configuration button.eq-delete-btn:hover:not(:disabled){background:#3a191c;border-color:#ffb4ab;color:#ffb4ab}
 .eq-empty{margin:0;padding:16px;font-size:12px;color:#8fa4aa;text-align:center}
 .eq-status{margin:0;font:12px/1.4 Consolas,'JetBrains Mono',monospace;color:#8fa4aa}
-@media(forced-colors:active){.configuration [aria-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}.configuration .unit-toggle[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}}
+@media(forced-colors:active){.configuration [aria-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}.configuration .unit-toggle[aria-pressed=true],.configuration button.cal-toggle[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}}
 @media(max-width:720px){.config-fields{grid-template-columns:1fr}.configuration main{padding:16px}.configuration header{padding:16px;gap:14px}.config-status,.config-editor{padding:16px}.config-actions{flex-direction:column;align-items:flex-start}}

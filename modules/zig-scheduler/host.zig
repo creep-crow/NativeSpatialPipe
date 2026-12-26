@@ -366,6 +366,22 @@ const Bridge = struct {
         const delays = u.field(processing, "delayFrames");
         if (delays != .array or delays.array.items.len < cfg.channels) return error.InvalidOutputConfig;
         for (0..cfg.channels) |ch| cfg.delay_frames[ch] = std.math.cast(u32, try u.number(delays.array.items[ch])) orelse return error.InvalidOutputConfig;
+        const mutes = u.field(processing, "mute");
+        if (mutes != .null) {
+            if (mutes != .array or mutes.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+            for (0..cfg.channels) |ch| {
+                if (mutes.array.items[ch] != .bool) return error.InvalidOutputConfig;
+                cfg.mute[ch] = mutes.array.items[ch].bool;
+            }
+        }
+        const inverts = u.field(processing, "invert");
+        if (inverts != .null) {
+            if (inverts != .array or inverts.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+            for (0..cfg.channels) |ch| {
+                if (inverts.array.items[ch] != .bool) return error.InvalidOutputConfig;
+                cfg.invert[ch] = inverts.array.items[ch].bool;
+            }
+        }
         const eq_val = u.field(processing, "eq");
         if (eq_val != .null) {
             if (eq_val != .object) return error.InvalidOutputConfig;
