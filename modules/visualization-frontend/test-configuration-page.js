@@ -1308,6 +1308,24 @@ try{
  await eqImport().listeners.change();
  assert.equal(element('result').dataset.error,'false');
  assert.ok(element('result').textContent.includes('1 skipped')&&element('result').textContent.includes('2 truncated'),`Expected skipped and truncated counts in result: ${element('result').textContent}`);
+ // Regression: stacked global Preamp directives sum in dB, omitted-Q NO notch defaults to Q=30, and out-of-range cumulative Preamp rejects cleanly.
+ eqScopeBtn('Global').listeners.click();
+ eqImport().files=[{text:async()=>'Preamp: -4.0 dB\nPreamp: -2.5 dB\nFilter 1: ON NO Fc 60 Hz\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false','Stacked global Preamp + omitted-Q NO import succeeds');
+ assert.equal(eqPreamp().value,'-6.5','Stacked global Preamp displays summed -6.5 dB');
+ const importedNotchQInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='q');
+ assert.equal(importedNotchQInputs.length,1,'Imported 1 notch band into Global scope');
+ assert.equal(importedNotchQInputs[0].value,'30','Omitted-Q NO filter defaults to Q=30 in UI');
+ await element('saveApply').onclick();
+ assert.equal(playback.outputProcessing.eq.preampDb,-6.5,'Saved EQ preampDb preserves summed -6.5 dB');
+ assert.deepEqual(playback.outputProcessing.eq.globalBands,[{enabled:true,type:'NO',frequencyHz:60,gainDb:0,q:30}]);
+ const eqBeforePreampOverflow=structuredClone(playback.outputProcessing.eq);
+ eqImport().files=[{text:async()=>'Preamp: -15 dB\nPreamp: -12 dB\nFilter 1: ON NO Fc 60 Hz\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'true','Out-of-range cumulative Preamp is rejected');
+ assert.equal(element('dirtyState').dataset.tone,'live','Rejected cumulative Preamp import does not mark form dirty');
+ assert.deepEqual(playback.outputProcessing.eq,eqBeforePreampOverflow);
  // Regression: blank EQ numeric fields must show invalid state and prevent Save and Save & Apply Live instead of silently submitting stale values.
  playback={
   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
