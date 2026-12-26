@@ -26,21 +26,24 @@ class AbiExportsContractTests(unittest.TestCase):
         self.assertEqual(result["problems"], [])
         self.assertEqual(result["crateVersion"], "0.2.0")
         self.assertEqual(result["abiVersion"], 2)
-        self.assertEqual(result["coreExports"], 33)
+        self.assertEqual(result["coreExports"], 36)
         self.assertEqual(result["featureExports"].get("aoip-output"), 10)
         self.assertEqual(result["removedExports"], 12)
         manifest = MOD.load_manifest(MODULE_DIR)
         core_exports = set(manifest["coreExports"])
         aoip_exports = set(manifest["featureExports"]["aoip-output"])
         self.assertIn("nsp_pipeline_update_output_dsp", core_exports)
+        self.assertIn("nsp_pipeline_set_output_convolution", core_exports)
+        self.assertIn("nsp_output_dsp_set_convolution", core_exports)
+        self.assertIn("nsp_convolution_validate", core_exports)
         self.assertIn("nsp_aoip_standby_status", aoip_exports)
         self.assertIn("nsp_aoip_standby_status_v2", aoip_exports)
-        self.assertEqual(len(MOD.expected_exports(manifest, ["aoip-output"])), 43)
+        self.assertEqual(len(MOD.expected_exports(manifest, ["aoip-output"])), 46)
 
     def test_coff_export_table_exact_match_passes(self) -> None:
         manifest = MOD.load_manifest(MODULE_DIR)
         expected = sorted(MOD.expected_exports(manifest, ["aoip-output"]))
-        self.assertEqual(len(expected), 43)
+        self.assertEqual(len(expected), 46)
         # Include a non-nsp runtime symbol to confirm only nsp_* exports are policed strictly.
         coff_text = _format_coff(expected + ["rust_eh_personality"])
         self.assertEqual(

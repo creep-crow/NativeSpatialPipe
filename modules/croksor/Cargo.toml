@@ -8,6 +8,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 nsp-lsac-adapter = { path = "../lsac-adapter" }
+rustfft = "=6.4.1"
 aom-roar = { path = "../../work/roar-product-1.1", features = ["nsp-olr-batch-experiment"] }
 inferno_aoip = { path = "../inferno-windows/inferno_aoip", optional = true }
 tokio = { version = "=1.52.1", features = ["rt", "time", "net", "sync"], optional = true }

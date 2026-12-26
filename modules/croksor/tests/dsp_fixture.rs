@@ -1,4 +1,6 @@
 //! Offline differential probe using the production Rust DSP implementation.
+#[path = "../src/dsp/convolution.rs"]
+mod convolution;
 #[path = "../src/dsp/limiter_control.rs"]
 mod limiter_control;
 #[path = "../src/dsp/output_processing.rs"]

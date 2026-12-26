@@ -1,4 +1,4 @@
-import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,linearToDb,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,MAX_LINEAR_GAIN,MAX_DELAY_FRAMES,MAX_DELAY_MS} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,MAX_LINEAR_GAIN,MAX_DELAY_FRAMES,MAX_DELAY_MS} from './configuration-model.js';
 import {t,uiReady} from './i18n.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
@@ -22,6 +22,7 @@ const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
 let eqScope='Global';
+let refreshConvolutionUi=null;
 const openDisclosures=new Set();
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
 const errorGuidance={
@@ -198,7 +199,7 @@ function syncHostConnectionUi(){
  if($('fromJson'))$('fromJson').disabled=!ready;
  if($('rawConfig'))$('rawConfig').disabled=!ready;
 }
-function findInput(path){if(!path)return null;return Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===path)??Array.from($('fields').querySelectorAll('input')).concat(Array.from($('fields').querySelectorAll('select'))).find(item=>item.dataset?.eqField===path)??null;}
+function findInput(path){if(!path)return null;return Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===path)??Array.from($('fields').querySelectorAll('input')).concat(Array.from($('fields').querySelectorAll('select'))).find(item=>item.dataset?.eqField===path||item.dataset?.convField===path)??null;}
 function clearFieldError(input){
  if(!input)return;
  input.removeAttribute?.('aria-invalid');
@@ -221,9 +222,11 @@ function clearFieldError(input){
  }
 }
 function eqFieldInputs(){return Array.from($('fields').querySelectorAll('input')).filter(item=>Boolean(item.dataset?.eqField));}
+function convFieldInputs(){return Array.from($('fields').querySelectorAll('input')).filter(item=>Boolean(item.dataset?.convField));}
 function clearFieldErrors(){
  for(const input of Array.from($('fields').querySelectorAll('[data-path]')))clearFieldError(input);
  for(const input of eqFieldInputs())clearFieldError(input);
+ for(const input of convFieldInputs())clearFieldError(input);
 }
 function expandAncestors(node){
  let cur=node?.parentElement;
@@ -1232,7 +1235,7 @@ function endpointField(container,path,label,note='',{checkCollision=false}={}){
  return input;
 }
 function render(){
- routePreview=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;$('fields').replaceChildren();if(!working)return;
+ routePreview=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();if(!working)return;
  if(id==='backend'){
   const body=group(t('config.group.backendDefaults'));
   field(body,'version',t('config.field.version'),'integer');
@@ -1287,6 +1290,11 @@ function render(){
 
  // 3b. Essential: Parametric EQ (Live Apply)
  renderParametricEq(channelLabels);
+
+ // 3c. Multichannel FIR Convolution (ASIO / AoIP only; isolated from WASAPI LSAC)
+ if(working.outputBackend!=='wasapi'){
+  renderConvolution(channelLabels);
+ }
 
  // 4. Collapsed Disclosure: Channel Calibration (Live Apply)
  const calibrationPanel=disclosure('calibration',t('config.group.calibration',{count:channelLabels.length}),true);
@@ -1937,8 +1945,11 @@ function renderParametricEq(channelLabels){
     return;
    }
    const importedChannelKeys=Object.keys(parsed.channelBands);
-   if(parsed.hasChannelDirectives){
-    const unknownChannels=importedChannelKeys.filter(ch=>!channelLabels.includes(ch));
+   const convChannelKeys=Object.keys(parsed.convolution?.channelFiles??{});
+   const convFileCount=(parsed.convolution?.globalFile?1:0)+convChannelKeys.length;
+   if(parsed.hasChannelDirectives||convChannelKeys.length>0){
+    const allImportedChannels=[...new Set([...importedChannelKeys,...convChannelKeys])];
+    const unknownChannels=allImportedChannels.filter(ch=>!channelLabels.includes(ch));
     if(unknownChannels.length>0){
      message(t('config.eq.importUnknownChannel',{channels:unknownChannels.join(', ')}),true);
      return;
@@ -1947,7 +1958,7 @@ function renderParametricEq(channelLabels){
    const importedCount=parsed.hasChannelDirectives
     ?parsed.globalBands.length+importedChannelKeys.reduce((sum,ch)=>sum+parsed.channelBands[ch].length,0)
     :parsed.bands.length;
-   if(importedCount===0&&parsed.preampDb===null){
+   if(importedCount===0&&parsed.preampDb===null&&convFileCount===0){
     message(
      parsed.skipped>0
       ?t('config.eq.importEmptySkipped',{skipped:parsed.skipped})
@@ -1965,49 +1976,244 @@ function renderParametricEq(channelLabels){
    }
    const willSwitchScope=parsed.hasChannelDirectives&&touchedScopes.length>0&&!touchedScopes.includes(eqScope);
    if(willSwitchScope&&!validateActiveEqBandFields())return;
-   const state=ensureEqState();
-   state.enabled=true;
-   toggleBtn.setAttribute('aria-checked','true');
-   if(parsed.preampDb!==null){
-    state.preampDb=parsed.preampDb;
-    preampInput.value=String(parsed.preampDb);
-    clearFieldError(preampInput);
-   }
    let scopeSummary=scopeDisplayLabel(eqScope);
-   if(parsed.hasChannelDirectives){
-    if(parsed.globalBands.length>0)state.globalBands=parsed.globalBands;
-    for(const ch of importedChannelKeys){
-     if(parsed.channelBands[ch].length>0)state.channelBands[ch]=parsed.channelBands[ch];
+   if(importedCount>0||parsed.preampDb!==null){
+    const state=ensureEqState();
+    state.enabled=true;
+    toggleBtn.setAttribute('aria-checked','true');
+    if(parsed.preampDb!==null){
+     state.preampDb=parsed.preampDb;
+     preampInput.value=String(parsed.preampDb);
+     clearFieldError(preampInput);
     }
-    if(touchedScopes.length>0){
-     scopeSummary=touchedScopes.map(scopeDisplayLabel).join(', ');
-     if(willSwitchScope){
-      eqScope=touchedScopes[0];
-      syncScopePills();
+    if(parsed.hasChannelDirectives){
+     if(parsed.globalBands.length>0)state.globalBands=parsed.globalBands;
+     for(const ch of importedChannelKeys){
+      if(parsed.channelBands[ch].length>0)state.channelBands[ch]=parsed.channelBands[ch];
      }
+     if(touchedScopes.length>0){
+      scopeSummary=touchedScopes.map(scopeDisplayLabel).join(', ');
+      if(willSwitchScope){
+       eqScope=touchedScopes[0];
+       syncScopePills();
+      }
+     }
+    }else if(parsed.bands.length>0){
+     if(eqScope==='Global')state.globalBands=parsed.bands;
+     else state.channelBands[eqScope]=parsed.bands;
     }
-   }else if(parsed.bands.length>0){
-    if(eqScope==='Global')state.globalBands=parsed.bands;
-    else state.channelBands[eqScope]=parsed.bands;
+   }
+   if(convFileCount>0&&working.outputBackend!=='wasapi'){
+    working.outputProcessing??={};
+    working.outputProcessing.convolution??={enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
+    const conv=working.outputProcessing.convolution;
+    conv.enabled=true;
+    conv.gainDb??=0;
+    conv.channelFiles??={};
+    if(parsed.convolution.globalFile)conv.globalFile=parsed.convolution.globalFile;
+    for(const ch of convChannelKeys){
+     conv.channelFiles[ch]=parsed.convolution.channelFiles[ch];
+    }
+    refreshConvolutionUi?.();
    }
    renderBandTable();
    markDirty();updateActionButtons();
    const warningParts=[];
+   if(convFileCount>0&&importedCount>0)warningParts.push(t('config.eq.importConvNote',{count:convFileCount}));
    if(parsed.skipped>0)warningParts.push(t('config.eq.importSkippedNote',{count:parsed.skipped}));
    if(parsed.truncated>0)warningParts.push(t('config.eq.importTruncatedNote',{count:parsed.truncated}));
    const suffix=warningParts.length>0
     ?t('config.eq.importWarningsSuffix',{details:warningParts.join(t('config.eq.importListSeparator'))})
     :'';
-   const baseMsg=parsed.preampDb!==null
-    ?t('config.eq.importedWithPreamp',{count:importedCount,preamp:parsed.preampDb,scope:scopeSummary})
-    :t('config.eq.imported',{count:importedCount,scope:scopeSummary});
-   message(baseMsg+suffix,false);
+   const baseMsg=importedCount===0&&parsed.preampDb===null&&convFileCount>0
+    ?t('config.eq.importConvOnly',{count:convFileCount})
+    :(parsed.preampDb!==null
+     ?t('config.eq.importedWithPreamp',{count:importedCount,preamp:parsed.preampDb,scope:scopeSummary})
+     :t('config.eq.imported',{count:importedCount,scope:scopeSummary}));
+   const relPaths=parsed.convolution?.relativePaths??[];
+   if(relPaths.length>0){
+    message(baseMsg+suffix+' '+t('config.eq.importRelativeWarning',{paths:relPaths.join(', ')}),true);
+   }else{
+    message(baseMsg+suffix,false);
+   }
   }catch(error){
    applyValidationError(error);
   }
  });
 
  renderBandTable();
+}
+function renderConvolution(channelLabels){
+ const panel=disclosure('convolution',t('config.group.convolution'),true);
+ const ensureConvState=()=>{
+  working.outputProcessing??={};
+  working.outputProcessing.convolution??={enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
+  working.outputProcessing.convolution.channelFiles??={};
+  return working.outputProcessing.convolution;
+ };
+ const conv=working.outputProcessing?.convolution??{enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
+
+ const topBar=document.createElement('div');
+ topBar.className='conv-toolbar';
+
+ const toggleWrap=document.createElement('label');
+ toggleWrap.className='conv-toggle-wrap';
+ const toggleBtn=document.createElement('button');
+ toggleBtn.type='button';
+ toggleBtn.className='eq-toggle-switch';
+ toggleBtn.setAttribute('role','switch');
+ toggleBtn.setAttribute('aria-checked',conv.enabled?'true':'false');
+ toggleBtn.dataset.convEnable='true';
+ const toggleKnob=document.createElement('span');
+ toggleKnob.className='eq-toggle-knob';
+ toggleBtn.append(toggleKnob);
+ const toggleLabel=document.createElement('span');
+ toggleLabel.textContent=t('config.conv.enable');
+ toggleWrap.append(toggleBtn,toggleLabel);
+
+ const gainWrap=document.createElement('label');
+ gainWrap.className='conv-gain-wrap';
+ const gainTitle=document.createElement('span');
+ gainTitle.textContent=t('config.conv.gainDb');
+ const gainInput=document.createElement('input');
+ gainInput.type='number';
+ gainInput.step='0.1';
+ gainInput.min='-24';
+ gainInput.max='24';
+ gainInput.value=String(conv.gainDb??0);
+ gainInput.dataset.convField='outputProcessing.convolution.gainDb';
+ gainWrap.append(gainTitle,gainInput);
+
+ const statusEl=document.createElement('span');
+ statusEl.className='conv-status';
+ statusEl.dataset.convStatus='true';
+
+ topBar.append(toggleWrap,gainWrap,statusEl);
+ panel.append(topBar);
+
+ const globalWrap=document.createElement('label');
+ globalWrap.className='conv-file-field';
+ const globalTitle=document.createElement('span');
+ globalTitle.textContent=t('config.conv.globalFile');
+ const globalInput=document.createElement('input');
+ globalInput.type='text';
+ globalInput.value=conv.globalFile??'';
+ globalInput.placeholder='C:\\RoomCorrection\\714_ir_48k.wav';
+ globalInput.dataset.convField='outputProcessing.convolution.globalFile';
+ const globalNote=document.createElement('small');
+ globalNote.textContent=t('config.conv.globalFileNote');
+ const globalErr=document.createElement('small');
+ globalErr.className='conv-field-error';
+ globalErr.hidden=true;
+ globalWrap.append(globalTitle,globalInput,globalNote,globalErr);
+ panel.append(globalWrap);
+
+ const chHeading=document.createElement('div');
+ chHeading.className='conv-channels-heading';
+ chHeading.textContent=t('config.conv.channelFiles');
+ panel.append(chHeading);
+
+ const chGrid=document.createElement('div');
+ chGrid.className='conv-channels-grid';
+ const chInputs=new Map();
+ for(const ch of channelLabels){
+  const row=document.createElement('label');
+  row.className='conv-channel-row';
+  const chTag=document.createElement('span');
+  chTag.className='conv-channel-label';
+  chTag.textContent=ch;
+  const chInput=document.createElement('input');
+  chInput.type='text';
+  chInput.value=conv.channelFiles?.[ch]??'';
+  chInput.placeholder=t('config.conv.channelPlaceholder');
+  chInput.dataset.convField=`outputProcessing.convolution.channelFiles.${ch}`;
+  const chErr=document.createElement('small');
+  chErr.className='conv-field-error';
+  chErr.hidden=true;
+  row.append(chTag,chInput,chErr);
+  chGrid.append(row);
+  chInputs.set(ch,{input:chInput,err:chErr});
+ }
+ panel.append(chGrid);
+
+ function validatePathInput(input,errEl){
+  const val=input.value.trim();
+  if(val&&!isAbsoluteFilePath(val)){
+   errEl.textContent=t('config.conv.errorRelativePath');
+   errEl.hidden=false;
+   input.setAttribute('aria-invalid','true');
+   return false;
+  }
+  errEl.textContent='';
+  errEl.hidden=true;
+  input.removeAttribute('aria-invalid');
+  return true;
+ }
+
+ function syncStatus(){
+  const cur=working.outputProcessing?.convolution??{enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
+  const chCount=Object.values(cur.channelFiles??{}).filter(v=>typeof v==='string'&&v.trim()).length;
+  const total=(cur.globalFile&&cur.globalFile.trim()?1:0)+chCount;
+  if(!cur.enabled){
+   statusEl.textContent=t('config.conv.statusInactive');
+  }else if(total===0){
+   statusEl.textContent=t('config.conv.statusNoFiles');
+  }else{
+   statusEl.textContent=t('config.conv.statusActive',{count:total});
+  }
+ }
+
+ refreshConvolutionUi=()=>{
+  const cur=working.outputProcessing?.convolution??{enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
+  toggleBtn.setAttribute('aria-checked',cur.enabled?'true':'false');
+  gainInput.value=String(cur.gainDb??0);
+  globalInput.value=cur.globalFile??'';
+  validatePathInput(globalInput,globalErr);
+  for(const [ch,{input,err}] of chInputs.entries()){
+   input.value=cur.channelFiles?.[ch]??'';
+   validatePathInput(input,err);
+  }
+  syncStatus();
+ };
+
+ toggleBtn.addEventListener('click',()=>{
+  const state=ensureConvState();
+  state.enabled=!state.enabled;
+  toggleBtn.setAttribute('aria-checked',state.enabled?'true':'false');
+  syncStatus();markDirty();updateActionButtons();
+ });
+ gainInput.addEventListener('input',()=>{
+  const state=ensureConvState();
+  const v=Number(gainInput.value);
+  if(Number.isFinite(v)&&v>=-24&&v<=24){
+   state.gainDb=v;
+   gainInput.removeAttribute('aria-invalid');
+  }else{
+   gainInput.setAttribute('aria-invalid','true');
+  }
+  markDirty();
+ });
+ gainInput.addEventListener('change',()=>{updateActionButtons();});
+ globalInput.addEventListener('input',()=>{
+  const state=ensureConvState();
+  const v=globalInput.value.trim();
+  state.globalFile=v||null;
+  validatePathInput(globalInput,globalErr);
+  syncStatus();markDirty();
+ });
+ globalInput.addEventListener('change',()=>{updateActionButtons();});
+ for(const [ch,{input,err}] of chInputs.entries()){
+  input.addEventListener('input',()=>{
+   const state=ensureConvState();
+   const v=input.value.trim();
+   if(v)state.channelFiles[ch]=v;
+   else delete state.channelFiles[ch];
+   validatePathInput(input,err);
+   syncStatus();markDirty();
+  });
+  input.addEventListener('change',()=>{updateActionButtons();});
+ }
+ refreshConvolutionUi();
 }
 function updateRoutePreview(){
  if(!routePreview)return;
@@ -2058,6 +2264,51 @@ function collect(options){
    value.outputProcessing.eq=defaultEqConfig();
   }
   setPath(value,path,parsed);
+ }
+ for(const input of convFieldInputs()){
+  if(input.disabled)continue;
+  const path=input.dataset.convField;
+  if(path==='outputProcessing.convolution.gainDb'){
+   let parsed;
+   try{
+    parsed=numeric(input.value,false);
+    if(parsed<-24||parsed>24)throw Error(t('config.conv.gainDb')+' (-24..24 dB)');
+   }catch(error){
+    error.field=path;
+    errors.push(error);
+    continue;
+   }
+   if(value.outputProcessing?.convolution||parsed!==0){
+    value.outputProcessing??={};
+    value.outputProcessing.convolution??={enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
+    value.outputProcessing.convolution.gainDb=parsed;
+   }
+  }else{
+   const v=input.value.trim();
+   if(v&&!isAbsoluteFilePath(v)){
+    const error=Error(t('config.conv.errorRelativePath'));
+    error.field=path;
+    errors.push(error);
+    continue;
+   }
+   if(path==='outputProcessing.convolution.globalFile'){
+    if(v||value.outputProcessing?.convolution){
+     value.outputProcessing??={};
+     value.outputProcessing.convolution??={enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
+     value.outputProcessing.convolution.globalFile=v||null;
+    }
+   }else if(path.startsWith('outputProcessing.convolution.channelFiles.')){
+    const ch=path.slice('outputProcessing.convolution.channelFiles.'.length);
+    if(v){
+     value.outputProcessing??={};
+     value.outputProcessing.convolution??={enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
+     value.outputProcessing.convolution.channelFiles??={};
+     value.outputProcessing.convolution.channelFiles[ch]=v;
+    }else if(value.outputProcessing?.convolution?.channelFiles){
+     delete value.outputProcessing.convolution.channelFiles[ch];
+    }
+   }
+  }
  }
  if(errors.length>0){
   const first=errors[0];

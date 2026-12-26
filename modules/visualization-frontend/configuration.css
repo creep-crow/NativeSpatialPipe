@@ -189,5 +189,17 @@
 .configuration button.eq-delete-btn:hover:not(:disabled){background:#3a191c;border-color:#ffb4ab;color:#ffb4ab}
 .eq-empty{margin:0;padding:16px;font-size:12px;color:#8fa4aa;text-align:center}
 .eq-status{margin:0;font:12px/1.4 Consolas,'JetBrains Mono',monospace;color:#8fa4aa}
+.conv-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-bottom:12px}
+.conv-toggle-wrap{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:#dfe3e7;cursor:pointer}
+.conv-gain-wrap{display:inline-flex;align-items:center;gap:8px;font-size:12px;color:#bccac1}
+.configuration .conv-gain-wrap input{width:76px;padding:6px 8px;text-align:right;font-size:13px}
+.conv-status{margin-left:auto;font:12px/1.4 Consolas,'JetBrains Mono',monospace;color:#6feec0}
+.conv-file-field{display:flex;flex-direction:column;gap:4px;margin-bottom:14px;font-size:12px;color:#bccac1}
+.conv-file-field small{font-size:11px;color:#8fa4aa}
+.conv-channels-heading{font-size:12px;font-weight:600;color:#bccac1;margin-bottom:8px}
+.conv-channels-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:8px 14px}
+.conv-channel-row{display:grid;grid-template-columns:46px 1fr;align-items:center;gap:6px 8px}
+.conv-channel-label{font:12px/1.4 Consolas,'JetBrains Mono',monospace;font-weight:600;color:#6feec0}
+.conv-field-error{grid-column:1/-1;font-size:11px;color:#ffb4ab}
 @media(forced-colors:active){.configuration [aria-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}.configuration .unit-toggle[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}}
 @media(max-width:720px){.config-fields{grid-template-columns:1fr}.configuration main{padding:16px}.configuration header{padding:16px;gap:14px}.config-status,.config-editor{padding:16px}.config-actions{flex-direction:column;align-items:flex-start}}

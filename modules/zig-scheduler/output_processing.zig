@@ -68,6 +68,8 @@ pub const Config = struct {
     eq_global_bands: [max_eq_bands]EqBand = [_]EqBand{.{}} ** max_eq_bands,
     eq_channel_counts: [32]u32 = [_]u32{0} ** 32,
     eq_channel_bands: [32][max_eq_bands]EqBand = [_][max_eq_bands]EqBand{[_]EqBand{.{}} ** max_eq_bands} ** 32,
+    conv_enabled: bool = false,
+    conv_tail_frames: u32 = 0,
     pub const true_peak_min_lookahead_frames: u32 = 6;
     pub fn eqActive(config: Config) bool {
         if (!config.eq_enabled) return false;
@@ -86,7 +88,7 @@ pub const Config = struct {
         return false;
     }
     pub fn neutral(config: Config) bool {
-        if (config.master != 1 or config.limiter or config.eqActive()) return false;
+        if (config.master != 1 or config.limiter or config.eqActive() or config.conv_enabled) return false;
         for (0..config.channels) |ch| if (config.trim[ch] != 1 or config.delay_frames[ch] != 0) return false;
         return true;
     }
@@ -139,10 +141,23 @@ pub const Config = struct {
         };
         const ahead = if (config.limiter and !config.bypass) config.lookahead_frames else 0;
         const eq_tail = if (!config.bypass) config.eqTailFrames() else 0;
-        return .{ .calibration_max_frames = delay, .lookahead_frames = ahead, .eq_tail_frames = eq_tail, .tail_frames = delay + ahead + eq_tail };
+        const conv_tail = if (!config.bypass and config.conv_enabled) config.conv_tail_frames else 0;
+        return .{
+            .calibration_max_frames = delay,
+            .lookahead_frames = ahead,
+            .eq_tail_frames = eq_tail,
+            .conv_tail_frames = conv_tail,
+            .tail_frames = delay + ahead + eq_tail + conv_tail,
+        };
     }
 };
-pub const Timing = struct { calibration_max_frames: u32, lookahead_frames: u32, eq_tail_frames: u32 = 0, tail_frames: u32 };
+pub const Timing = struct {
+    calibration_max_frames: u32,
+    lookahead_frames: u32,
+    eq_tail_frames: u32 = 0,
+    conv_tail_frames: u32 = 0,
+    tail_frames: u32,
+};
 
 pub const NativeConfig = extern struct {
     size: u32 = @sizeOf(NativeConfig),

@@ -484,6 +484,11 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
                 }
             }
             if (v.outputProcessing) |op| {
+                if (op.convolution) |conv| {
+                    if (!std.math.isFinite(conv.gainDb) or conv.gainDb < -24 or conv.gainDb > 24) {
+                        return .{ .code = code, .field = "outputProcessing.convolution.gainDb", .expected = "-24..24" };
+                    }
+                }
                 if (op.eq) |eq| {
                     if (!std.math.isFinite(eq.preampDb) or eq.preampDb < -24 or eq.preampDb > 24) {
                         return .{ .code = code, .field = "outputProcessing.eq.preampDb", .expected = "-24..24" };

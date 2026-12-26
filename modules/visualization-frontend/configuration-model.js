@@ -113,11 +113,19 @@ function parseNumericWithUnit(tokens,index,unit){
  }
  return {value:val,nextIndex:index+1};
 }
+export function isAbsoluteFilePath(filePath){
+ const s=String(filePath??'').trim();
+ if(!s)return false;
+ return /^[A-Za-z]:[\\/]/.test(s)||s.startsWith('/');
+}
 export function parseEqFilterText(text){
  const bands=[];
  const globalBands=[];
  const channelBands={};
  const unsupportedDirectives=[];
+ let convolutionGlobalFile=null;
+ const convolutionChannelFiles={};
+ const relativeConvolutionPaths=[];
  let preampDb=null;
  let skipped=0;
  let truncated=0;
@@ -181,6 +189,29 @@ export function parseEqFilterText(text){
     continue;
    }
    preampDb=nextPreamp;
+   continue;
+  }
+  const convMatch=line.match(/^Convolution\s*:(.*)$/i);
+  if(convMatch){
+   let rawPath=convMatch[1].trim();
+   if((rawPath.startsWith('"')&&rawPath.endsWith('"'))||(rawPath.startsWith("'")&&rawPath.endsWith("'"))){
+    rawPath=rawPath.slice(1,-1).trim();
+   }
+   if(!rawPath){
+    unsupportedDirectives.push(line);
+    continue;
+   }
+   if(!isAbsoluteFilePath(rawPath)&&!relativeConvolutionPaths.includes(rawPath)){
+    relativeConvolutionPaths.push(rawPath);
+   }
+   if(!hasChannelDirectives){
+    convolutionGlobalFile=rawPath;
+   }else{
+    for(const scope of activeScopes){
+     if(scope==='Global')convolutionGlobalFile=rawPath;
+     else convolutionChannelFiles[scope]=rawPath;
+    }
+   }
    continue;
   }
   if(/^Filter\b/i.test(line)){
@@ -247,7 +278,21 @@ export function parseEqFilterText(text){
    unsupportedDirectives.push(line);
   }
  }
- return {preampDb,bands,hasChannelDirectives,globalBands,channelBands,skipped,truncated,unsupportedDirectives};
+ return {
+  preampDb,
+  bands,
+  hasChannelDirectives,
+  globalBands,
+  channelBands,
+  convolution:{
+   globalFile:convolutionGlobalFile,
+   channelFiles:convolutionChannelFiles,
+   relativePaths:relativeConvolutionPaths
+  },
+  skipped,
+  truncated,
+  unsupportedDirectives
+ };
 }
 export const orders={olr:[0,1,2,3,4,5,6,7,8,9,10,11],'dvs-speakers':[0,2,1,5,4,7,6,3,10,8,9,11]};
 export function getPath(object,path){return path.split('.').reduce((value,key)=>value?.[key],object);}
@@ -311,6 +356,19 @@ export function prepare(config,id){
     }
    }
    eq.channelBands=nextChannelBands;
+  }
+  if(value.outputProcessing.convolution&&typeof value.outputProcessing.convolution==='object'){
+   const conv=value.outputProcessing.convolution;
+   conv.enabled??=false;
+   conv.gainDb??=0;
+   conv.globalFile=typeof conv.globalFile==='string'&&conv.globalFile.trim()?conv.globalFile:null;
+   const nextChannelFiles={};
+   if(conv.channelFiles&&typeof conv.channelFiles==='object'){
+    for(const [ch,filePath] of Object.entries(conv.channelFiles)){
+     if(typeof filePath==='string'&&filePath.trim())nextChannelFiles[ch]=filePath;
+    }
+   }
+   conv.channelFiles=nextChannelFiles;
   }
   value.routing??={};value.routing.physicalChannels??=Array.from({length:layoutCount},(_,i)=>i);
   value.sourceStream??=0;value.sampleRate??=48000;value.bufferFrames??=0;value.master??=1;value.clockSync??=true;value.prebufferFrames??=0;value.drainTimeoutMs??=5000;
@@ -422,6 +480,17 @@ export function finish(value,{preserveInactive=false}={}){
   eq.channelBands=cleanedChannels;
   eq.globalBands=Array.isArray(eq.globalBands)?eq.globalBands:[];
  }
+ if(value.outputProcessing?.convolution&&typeof value.outputProcessing.convolution==='object'){
+  const conv=value.outputProcessing.convolution;
+  conv.globalFile=typeof conv.globalFile==='string'&&conv.globalFile.trim()?conv.globalFile.trim():null;
+  const cleanedFiles={};
+  if(conv.channelFiles&&typeof conv.channelFiles==='object'){
+   for(const [ch,filePath] of Object.entries(conv.channelFiles)){
+    if(typeof filePath==='string'&&filePath.trim())cleanedFiles[ch]=filePath.trim();
+   }
+  }
+  conv.channelFiles=cleanedFiles;
+ }
  return value;
 }
 
@@ -459,6 +528,7 @@ function stripLiveDspFields(config){
   delete copy.outputProcessing.delayFrames;
   delete copy.outputProcessing.limiter;
   delete copy.outputProcessing.eq;
+  delete copy.outputProcessing.convolution;
   if(Object.keys(copy.outputProcessing).length===0)delete copy.outputProcessing;
  }
  if(copy.lsac){

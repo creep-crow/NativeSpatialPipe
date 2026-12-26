@@ -1,5 +1,7 @@
 //! Exercise the production Block and native source without loading a renderer,
 //! ASIO DLL, network device, Python callback or foreign pool implementation.
+#[path = "../src/dsp/convolution.rs"]
+mod convolution;
 #[path = "../src/dsp/limiter_control.rs"]
 mod limiter_control;
 #[path = "../src/output/output_pool.rs"]

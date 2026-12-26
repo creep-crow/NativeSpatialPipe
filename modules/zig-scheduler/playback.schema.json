@@ -367,6 +367,51 @@
               }
             }
           }
+        },
+        "convolution": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "gainDb": {
+              "type": "number",
+              "minimum": -24,
+              "maximum": 24,
+              "default": 0
+            },
+            "globalFile": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 1024,
+              "default": null,
+              "description": "Absolute path to a 48 kHz mono or multichannel WAV impulse response file (up to 65,536 taps)."
+            },
+            "channelFiles": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "default": {},
+              "patternProperties": {
+                "^(L|R|C|LFE|Ls|Rs|Lrs|Rrs|Ltf|Rtf|Ltr|Rtr|Lw|Rw|Ltm|Rtm)$": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 1024
+                }
+              }
+            }
+          }
         }
       }
     },

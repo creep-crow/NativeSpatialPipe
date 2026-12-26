@@ -4,7 +4,7 @@ import {
  outputLayouts,migrateLayout,layoutFor,hasStructuralChanges,
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
  linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
- parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS
+ parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath
 } from './configuration-model.js';
 const original={renderer:'roar',bridgeDll:'C:/bridge.dll',asioDll:'C:/asio.dll',driver:'asio:{test}',startupTimeoutMs:120000};
 const prepared=prepare(original,'playback');
@@ -361,4 +361,41 @@ assert.deepEqual(eqFinished.outputProcessing.eq.channelBands,{L:[parsedEq.bands[
 const eqLiveEdited=structuredClone(dspBase);
 eqLiveEdited.outputProcessing.eq={enabled:true,preampDb:-2.0,globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:-4,q:3}],channelBands:{R:[{enabled:true,type:'HS',frequencyHz:8000,gainDb:-1.5,q:0.71}]}};
 assert.equal(hasStructuralChanges(dspBase,eqLiveEdited),false);
-console.log('PASS parametric EQ REW/APO parser, frequency response evaluator, config round-trip and live-DSP classification');
+// Multichannel FIR Convolution APO parser, path validation, config round-trip, and live-DSP classification.
+assert.equal(isAbsoluteFilePath('C:\\Room\\714.wav'),true);
+assert.equal(isAbsoluteFilePath('D:/Room/L.wav'),true);
+assert.equal(isAbsoluteFilePath('relative/ir.wav'),false);
+assert.equal(isAbsoluteFilePath('..\\ir.wav'),false);
+assert.equal(isAbsoluteFilePath('\\\\server\\share\\ir.wav'),false);
+const convApoSample=`
+Preamp: -1.5 dB
+Convolution: C:\\RoomCorrection\\global_48k.wav
+Filter 1: ON PK Fc 80 Hz Gain -3.0 dB Q 2.0
+Channel: L R
+Convolution: "D:/RoomCorrection/front_lr.wav"
+Channel: LFE
+Convolution: sub_relative.wav
+`;
+const parsedConv=parseEqFilterText(convApoSample);
+assert.equal(parsedConv.preampDb,-1.5);
+assert.equal(parsedConv.globalBands.length,1);
+assert.equal(parsedConv.skipped,0);
+assert.deepEqual(parsedConv.unsupportedDirectives,[]);
+assert.equal(parsedConv.convolution.globalFile,'C:\\RoomCorrection\\global_48k.wav');
+assert.equal(parsedConv.convolution.channelFiles.L,'D:/RoomCorrection/front_lr.wav');
+assert.equal(parsedConv.convolution.channelFiles.R,'D:/RoomCorrection/front_lr.wav');
+assert.equal(parsedConv.convolution.channelFiles.LFE,'sub_relative.wav');
+assert.deepEqual(parsedConv.convolution.relativePaths,['sub_relative.wav']);
+const emptyConvParsed=parseEqFilterText('Convolution:   \n');
+assert.equal(emptyConvParsed.unsupportedDirectives.length,1);
+const convPrepared=prepare({...original,outputProcessing:{convolution:{enabled:true,gainDb:-3.5,globalFile:'C:\\Room\\714.wav',channelFiles:{L:'D:/Room/L.wav',LFE:''}}}},'playback');
+assert.equal(convPrepared.outputProcessing.convolution.enabled,true);
+assert.equal(convPrepared.outputProcessing.convolution.gainDb,-3.5);
+assert.equal(convPrepared.outputProcessing.convolution.globalFile,'C:\\Room\\714.wav');
+assert.deepEqual(convPrepared.outputProcessing.convolution.channelFiles,{L:'D:/Room/L.wav'});
+const convFinished=finish(structuredClone(convPrepared));
+assert.deepEqual(convFinished.outputProcessing.convolution,{enabled:true,gainDb:-3.5,globalFile:'C:\\Room\\714.wav',channelFiles:{L:'D:/Room/L.wav'}});
+const convLiveEdited=structuredClone(dspBase);
+convLiveEdited.outputProcessing.convolution={enabled:true,gainDb:-2.0,globalFile:'C:\\Room\\714.wav',channelFiles:{}};
+assert.equal(hasStructuralChanges(dspBase,convLiveEdited),false);
+console.log('PASS parametric EQ & FIR convolution REW/APO parser, frequency response evaluator, config round-trip and live-DSP classification');

@@ -702,3 +702,340 @@ test "WASAPI preserves non-7.1.4 layout metadata across 5.1.2 and 9.1.6 roundtri
         try std.testing.expectError(error.UnsupportedOutputLayout, invalid.validate());
     }
 }
+
+test "multichannel FIR convolution validates paths and gain while staying isolated from WASAPI LSAC" {
+    const playback = @import("desktop_playback.zig");
+    const valid_json =
+        \\{
+        \\  "outputBackend": "asio",
+        \\  "outputLayout": "7.1.4",
+        \\  "bridgeDll": "C:/nsp/nsp_croksor.dll",
+        \\  "asioDll": "C:/nsp/asio.dll",
+        \\  "driver": "asio:test",
+        \\  "outputProcessing": {
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": -3.5,
+        \\      "globalFile": "C:/room/714_ir_48k.wav",
+        \\      "channelFiles": {
+        \\        "L": "C:/room/left.wav",
+        \\        "LFE": "C:/room/sub.wav"
+        \\      }
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed = try playback.parse(std.testing.allocator, valid_json);
+    defer parsed.deinit();
+    const conv = parsed.value.outputProcessing.?.convolution.?;
+    try std.testing.expect(conv.enabled);
+    try std.testing.expectEqual(@as(f64, -3.5), conv.gainDb);
+    try std.testing.expectEqualStrings("C:/room/714_ir_48k.wav", conv.globalFile.?);
+    try std.testing.expectEqualStrings("C:/room/left.wav", conv.channelFiles.?.get("L").?);
+    try std.testing.expectEqualStrings("C:/room/sub.wav", conv.channelFiles.?.get("LFE").?);
+    try std.testing.expect(parsed.value.processingConfig().conv_enabled);
+
+    // Reject relative path in globalFile
+    const rel_json =
+        \\{
+        \\  "outputBackend": "asio",
+        \\  "outputLayout": "7.1.4",
+        \\  "bridgeDll": "C:/nsp/nsp_croksor.dll",
+        \\  "asioDll": "C:/nsp/asio.dll",
+        \\  "driver": "asio:test",
+        \\  "outputProcessing": {
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "globalFile": "relative/ir.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectError(error.InvalidDesktopPlaybackPath, playback.parse(std.testing.allocator, rel_json));
+
+    // Reject out-of-range gainDb
+    const bad_gain_json =
+        \\{
+        \\  "outputBackend": "asio",
+        \\  "outputLayout": "7.1.4",
+        \\  "bridgeDll": "C:/nsp/nsp_croksor.dll",
+        \\  "asioDll": "C:/nsp/asio.dll",
+        \\  "driver": "asio:test",
+        \\  "outputProcessing": {
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": 30.0,
+        \\      "globalFile": "C:/room/ir.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectError(error.InvalidOutputConfig, playback.parse(std.testing.allocator, bad_gain_json));
+
+    // WASAPI LSAC isolates stereo processing from inactive multichannel convolution settings
+    var wasapi_cfg = wasapi();
+    wasapi_cfg.outputProcessing = .{
+        .convolution = .{
+            .enabled = true,
+            .globalFile = "C:/room/714_ir_48k.wav",
+        },
+    };
+    try wasapi_cfg.validate();
+    try std.testing.expect(!wasapi_cfg.processingConfig().conv_enabled);
+}
+
+const live_dp = @import("desktop_playback.zig");
+
+const FakeLivePipeline = struct {
+    dsp_updates: usize = 0,
+    conv_validations: usize = 0,
+    conv_updates: usize = 0,
+    last_master: f64 = 1.0,
+    conv_enabled: bool = true,
+    last_global_file: ?[]const u8 = "C:/room/initial.wav",
+    missing_file: ?[]const u8 = null,
+
+    pub fn validateOutputConvolution(
+        self: *FakeLivePipeline,
+        conv: live_dp.ConvolutionConfig,
+        labels: []const []const u8,
+    ) !u32 {
+        _ = labels;
+        self.conv_validations += 1;
+        if (conv.enabled) {
+            if (conv.globalFile) |path| {
+                if (self.missing_file) |missing| {
+                    if (std.mem.eql(u8, path, missing)) {
+                        return error.ConvolutionFileReadFailed;
+                    }
+                }
+            }
+        }
+        return if (conv.enabled and conv.hasAnyFile()) 1024 else 0;
+    }
+
+    pub fn setOutputConvolution(
+        self: *FakeLivePipeline,
+        conv: live_dp.ConvolutionConfig,
+        labels: []const []const u8,
+    ) !u32 {
+        _ = labels;
+        if (conv.enabled) {
+            if (conv.globalFile) |path| {
+                if (self.missing_file) |missing| {
+                    if (std.mem.eql(u8, path, missing)) {
+                        return error.ConvolutionFileReadFailed;
+                    }
+                }
+            }
+        }
+        self.conv_updates += 1;
+        self.conv_enabled = conv.enabled;
+        self.last_global_file = conv.globalFile;
+        return if (conv.enabled and conv.hasAnyFile()) 1024 else 0;
+    }
+
+    pub fn updateOutputDsp(self: *FakeLivePipeline, cfg: @import("output_processing.zig").Config) !void {
+        self.dsp_updates += 1;
+        self.last_master = cfg.master;
+    }
+};
+
+test "live DSP reload rejects missing WAV before publishing master gain" {
+    const labels = [_][]const u8{ "L", "R" };
+    var p0 = FakeLivePipeline{ .missing_file = "C:/room/missing.wav" };
+    var p1 = FakeLivePipeline{ .missing_file = "C:/room/missing.wav" };
+    const pipelines = [_]?*FakeLivePipeline{ &p0, &p1 };
+
+    const req_json =
+        \\{
+        \\  "revision": 2,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 0.5,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1.0, 1.0],
+        \\    "delayFrames": [0, 0],
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": 0.0,
+        \\      "globalFile": "C:/room/missing.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, req_json, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectError(
+        error.ConvolutionFileReadFailed,
+        live_dp.applyLiveDspReload(&pipelines, parsed.value, &labels, 2, true),
+    );
+    // Neither pipeline should have published the new master gain or mutated convolution.
+    try std.testing.expectEqual(@as(usize, 0), p0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 0), p1.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 0), p0.conv_updates);
+    try std.testing.expectEqual(@as(usize, 0), p1.conv_updates);
+    try std.testing.expectEqual(@as(f64, 1.0), p0.last_master);
+    try std.testing.expect(p0.conv_enabled);
+    try std.testing.expectEqualStrings("C:/room/initial.wav", p0.last_global_file.?);
+}
+
+test "live DSP reload applies explicit bypass for legacy preset missing convolution section" {
+    const labels = [_][]const u8{ "L", "R" };
+    var p0 = FakeLivePipeline{};
+    const pipelines = [_]?*FakeLivePipeline{&p0};
+
+    const legacy_req_json =
+        \\{
+        \\  "revision": 3,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 0.75,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1.0, 1.0],
+        \\    "delayFrames": [0, 0]
+        \\  }
+        \\}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, legacy_req_json, .{});
+    defer parsed.deinit();
+
+    try live_dp.applyLiveDspReload(&pipelines, parsed.value, &labels, 2, true);
+    try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
+    try std.testing.expectEqual(@as(usize, 1), p0.conv_updates);
+    try std.testing.expect(!p0.conv_enabled);
+    try std.testing.expect(p0.last_global_file == null);
+    try std.testing.expectEqual(@as(usize, 1), p0.dsp_updates);
+    try std.testing.expectEqual(@as(f64, 0.75), p0.last_master);
+
+    // When convolution is unsupported (WASAPI/LSAC), legacy preset updates DSP without calling convolution setter.
+    var wasapi_p = FakeLivePipeline{};
+    const wasapi_pipelines = [_]?*FakeLivePipeline{&wasapi_p};
+    try live_dp.applyLiveDspReload(&wasapi_pipelines, parsed.value, &labels, 2, false);
+    try std.testing.expectEqual(@as(usize, 0), wasapi_p.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), wasapi_p.conv_updates);
+    try std.testing.expectEqual(@as(usize, 1), wasapi_p.dsp_updates);
+    try std.testing.expectEqual(@as(f64, 0.75), wasapi_p.last_master);
+}
+
+test "live DSP reload preserves 7.1.4 to stereo WASAPI LSAC device channel count and labels" {
+    const lsac_profile_json =
+        \\{
+        \\  "outputBackend": "wasapi",
+        \\  "outputLayout": "7.1.4",
+        \\  "bridgeDll": "C:/nsp/build/render-bridge/nsp_render_bridge.dll",
+        \\  "wasapi": {
+        \\    "dllPath": "C:/nsp/build/wasapi-output/nsp_wasapi_output.dll",
+        \\    "endpointId": "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}",
+        \\    "mode": "shared"
+        \\  },
+        \\  "lsac": {
+        \\    "enabled": true,
+        \\    "filterFile": "C:/nsp/filters/lsac-714.json"
+        \\  },
+        \\  "master": 1.0,
+        \\  "outputProcessing": {
+        \\    "limiter": { "enabled": true, "ceiling": 0.99, "releaseMs": 50.0, "lookaheadFrames": 48 }
+        \\  }
+        \\}
+    ;
+    var parsed_profile = try live_dp.parse(std.testing.allocator, lsac_profile_json);
+    defer parsed_profile.deinit();
+
+    // Production 7.1.4 renderer + stereo LSAC processing: renderer preset has 12 channels,
+    // while device DSP processing and liveDspTarget() use 2 stereo channels ("L", "R").
+    const renderer_preset = try parsed_profile.value.preset();
+    try std.testing.expectEqual(@as(usize, 12), renderer_preset.labels.len);
+    const proc_cfg = parsed_profile.value.processingConfig();
+    try std.testing.expectEqual(@as(u32, 2), proc_cfg.channels);
+
+    const target = try parsed_profile.value.liveDspTarget();
+    try std.testing.expectEqual(@as(u32, 2), target.channels);
+    try std.testing.expectEqualStrings("L", target.labels[0]);
+    try std.testing.expectEqualStrings("R", target.labels[1]);
+    try std.testing.expect(!target.convolution_supported);
+
+    const live_edit_json =
+        \\{
+        \\  "revision": 4,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 0.6,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1.0, 0.9],
+        \\    "delayFrames": [0, 0],
+        \\    "eq": {
+        \\      "enabled": true,
+        \\      "preampDb": -1.5,
+        \\      "globalBands": [
+        \\        { "enabled": true, "type": "PK", "frequencyHz": 1000.0, "gainDb": -2.0, "q": 1.4 }
+        \\      ]
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed_req = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, live_edit_json, .{});
+    defer parsed_req.deinit();
+
+    var p = FakeLivePipeline{};
+    const pipelines = [_]?*FakeLivePipeline{&p};
+    try live_dp.applyLiveDspReload(
+        &pipelines,
+        parsed_req.value,
+        target.labels[0..target.channels],
+        target.channels,
+        target.convolution_supported,
+    );
+    try std.testing.expectEqual(@as(usize, 0), p.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), p.conv_updates);
+    try std.testing.expectEqual(@as(usize, 1), p.dsp_updates);
+    try std.testing.expectEqual(@as(f64, 0.6), p.last_master);
+
+    // A 12-channel reload request must still be rejected against the 2-channel LSAC target.
+    const mismatch_req_json =
+        \\{
+        \\  "revision": 5,
+        \\  "processing": {
+        \\    "channels": 12,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 0.6,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1,1,1,1,1,1,1,1,1,1,1,1],
+        \\    "delayFrames": [0,0,0,0,0,0,0,0,0,0,0,0]
+        \\  }
+        \\}
+    ;
+    var parsed_mismatch = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, mismatch_req_json, .{});
+    defer parsed_mismatch.deinit();
+    try std.testing.expectError(
+        error.OutputDspChannelMismatch,
+        live_dp.applyLiveDspReload(
+            &pipelines,
+            parsed_mismatch.value,
+            target.labels[0..target.channels],
+            target.channels,
+            target.convolution_supported,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 1), p.dsp_updates);
+}

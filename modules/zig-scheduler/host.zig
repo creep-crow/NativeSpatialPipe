@@ -146,6 +146,9 @@ const Bridge = struct {
     routeError: ?[]const u8 = null,
     dspPipelines: [4]?*n.Pipeline = .{ null, null, null, null },
     dspPipelineCount: usize = 0,
+    dspChannels: u32 = 0,
+    dspConvolutionSupported: bool = false,
+    dspLabels: [16][]const u8 = [_][]const u8{""} ** 16,
     dspRevision: u64 = 0,
     dspAppliedRevision: u64 = 0,
     dspAppliedConfigRevisionBuf: [64]u8 = undefined,
@@ -228,25 +231,15 @@ const Bridge = struct {
                                 if (revision > self.dspRevision) {
                                     const config_rev: ?[]const u8 = u.string(u.field(parsed.value, "configRevision")) catch null;
                                     var apply_err: ?anyerror = null;
-                                    if (self.dspPipelineCount == 0) {
-                                        apply_err = error.NoDspPipelineAvailable;
-                                    } else if (parseDspConfig(parsed.value)) |cfg| {
-                                        var applied_count: usize = 0;
-                                        for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
-                                            if (maybe_pipeline) |pipeline| {
-                                                pipeline.updateOutputDsp(cfg) catch |err| {
-                                                    apply_err = err;
-                                                    continue;
-                                                };
-                                                applied_count += 1;
-                                            }
-                                        }
-                                        if (apply_err == null and applied_count == 0) {
-                                            apply_err = error.NoDspPipelineAvailable;
-                                        }
-                                    } else |err| {
+                                    @import("desktop_playback.zig").applyLiveDspReload(
+                                        self.dspPipelines[0..self.dspPipelineCount],
+                                        parsed.value,
+                                        self.dspLabels[0..self.dspChannels],
+                                        self.dspChannels,
+                                        self.dspConvolutionSupported,
+                                    ) catch |err| {
                                         apply_err = err;
-                                    }
+                                    };
                                     self.dspRevision = revision;
                                     self.dspError = if (apply_err) |err| @errorName(err) else null;
                                     if (apply_err == null) {
@@ -309,91 +302,6 @@ const Bridge = struct {
         defer if (receiver_status) |*parsed| parsed.deinit();
         const applied_cfg_rev: ?[]const u8 = if (self.dspAppliedConfigRevisionLen > 0) self.dspAppliedConfigRevisionBuf[0..self.dspAppliedConfigRevisionLen] else null;
         try u.writeJson(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = applied_cfg_rev, .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .adapter = if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
-    }
-    fn jsonFloat(v: u.Value) !f64 {
-        return switch (v) {
-            .float => v.float,
-            .integer => @floatFromInt(v.integer),
-            else => error.ExpectedNumber,
-        };
-    }
-    fn parseEqBand(v: u.Value) !@import("output_processing.zig").EqBand {
-        if (v != .object) return error.InvalidOutputConfig;
-        const enabled_val = u.field(v, "enabled");
-        const enabled: u32 = switch (enabled_val) {
-            .bool => |b| @intFromBool(b),
-            .integer => |enabled_int| if (enabled_int == 0 or enabled_int == 1) @intCast(enabled_int) else return error.InvalidOutputConfig,
-            else => return error.InvalidOutputConfig,
-        };
-        const filter_type: u32 = blk: {
-            const ft_num = u.field(v, "filter_type");
-            if (ft_num != .null) {
-                break :blk std.math.cast(u32, try u.number(ft_num)) orelse return error.InvalidOutputConfig;
-            }
-            const ft_str = try u.string(u.field(v, "type"));
-            const parsed_type = @import("output_processing.zig").EqFilterType.fromName(ft_str) orelse return error.InvalidOutputConfig;
-            break :blk @intFromEnum(parsed_type);
-        };
-        const freq_val = if (u.field(v, "frequency_hz") != .null) u.field(v, "frequency_hz") else u.field(v, "frequencyHz");
-        const gain_val = if (u.field(v, "gain_db") != .null) u.field(v, "gain_db") else u.field(v, "gainDb");
-        const band = @import("output_processing.zig").EqBand{
-            .enabled = enabled,
-            .filter_type = filter_type,
-            .frequency_hz = try jsonFloat(freq_val),
-            .gain_db = try jsonFloat(gain_val),
-            .q = try jsonFloat(u.field(v, "q")),
-        };
-        try band.validate();
-        return band;
-    }
-    fn parseDspConfig(v: u.Value) !@import("output_processing.zig").Config {
-        const processing = u.field(v, "processing");
-        if (processing != .object) return error.InvalidDspReloadRequest;
-        var cfg = @import("output_processing.zig").Config{
-            .channels = std.math.cast(u32, try u.number(u.field(processing, "channels"))) orelse return error.InvalidOutputConfig,
-            .sample_rate = std.math.cast(u32, try u.number(u.field(processing, "sampleRate"))) orelse return error.InvalidOutputConfig,
-            .bypass = u.yes(u.field(processing, "bypass")),
-            .master = try jsonFloat(u.field(processing, "master")),
-            .limiter = u.yes(u.field(processing, "limiter")),
-            .ceiling = try jsonFloat(u.field(processing, "ceiling")),
-            .release_ms = try jsonFloat(u.field(processing, "releaseMs")),
-            .lookahead_frames = std.math.cast(u32, try u.number(u.field(processing, "lookaheadFrames"))) orelse return error.InvalidOutputConfig,
-        };
-        if (cfg.channels == 0 or cfg.channels > 32) return error.InvalidOutputConfig;
-        const trims = u.field(processing, "trim");
-        if (trims != .array or trims.array.items.len < cfg.channels) return error.InvalidOutputConfig;
-        for (0..cfg.channels) |ch| cfg.trim[ch] = try jsonFloat(trims.array.items[ch]);
-        const delays = u.field(processing, "delayFrames");
-        if (delays != .array or delays.array.items.len < cfg.channels) return error.InvalidOutputConfig;
-        for (0..cfg.channels) |ch| cfg.delay_frames[ch] = std.math.cast(u32, try u.number(delays.array.items[ch])) orelse return error.InvalidOutputConfig;
-        const eq_val = u.field(processing, "eq");
-        if (eq_val != .null) {
-            if (eq_val != .object) return error.InvalidOutputConfig;
-            cfg.eq_enabled = u.yes(u.field(eq_val, "enabled"));
-            const preamp_val = u.field(eq_val, "preampDb");
-            if (preamp_val != .null) cfg.eq_preamp_db = try jsonFloat(preamp_val);
-            const gbands = u.field(eq_val, "globalBands");
-            if (gbands != .null) {
-                if (gbands != .array or gbands.array.items.len > @import("output_processing.zig").max_eq_bands) return error.InvalidOutputConfig;
-                cfg.eq_global_count = @intCast(gbands.array.items.len);
-                for (gbands.array.items, 0..) |item, i| {
-                    cfg.eq_global_bands[i] = try parseEqBand(item);
-                }
-            }
-            const cbands = u.field(eq_val, "channelBands");
-            if (cbands != .null) {
-                if (cbands != .array or cbands.array.items.len > cfg.channels) return error.InvalidOutputConfig;
-                for (cbands.array.items, 0..) |ch_arr, ch| {
-                    if (ch_arr != .array or ch_arr.array.items.len > @import("output_processing.zig").max_eq_bands) return error.InvalidOutputConfig;
-                    cfg.eq_channel_counts[ch] = @intCast(ch_arr.array.items.len);
-                    for (ch_arr.array.items, 0..) |item, i| {
-                        cfg.eq_channel_bands[ch][i] = try parseEqBand(item);
-                    }
-                }
-            }
-        }
-        try cfg.validate();
-        return cfg;
     }
     fn send(self: *Bridge, bytes: []const u8) void {
         const result = c.sendto(self.socket, @ptrCast(bytes.ptr), @intCast(bytes.len), 0, @ptrCast(&self.telemetry.udp.any), @intCast(self.telemetry.udp.getOsSockLen()));
@@ -629,7 +537,18 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         const processing = if (desktop) |settings| settings.value.processingConfig() else @import("output_processing.zig").Config{ .channels = @intCast(output_channels) };
         const network = try @import("aoip_config.zig").parse(a, json);
         outputRoute = try @import("output_route.zig").Route.init(dll, network, @intCast(output_channels));
-        for (pipelines, 0..) |*pipeline, i| try pipeline.bindAoipRoute(processing, outputRoute.?.handle, @intCast(i));
+        for (pipelines, 0..) |*pipeline, i| {
+            try pipeline.bindAoipRoute(processing, outputRoute.?.handle, @intCast(i));
+            if (desktop) |settings| {
+                if (settings.value.outputProcessing) |op| {
+                    if (op.convolution) |conv| {
+                        if (conv.enabled and conv.hasAnyFile()) {
+                            _ = try pipeline.setOutputConvolution(conv, preset.labels);
+                        }
+                    }
+                }
+            }
+        }
         if (!aoip_automatic) {
             try outputRoute.?.select(source);
             aoip_selected = source;
@@ -664,6 +583,20 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             audio = null;
             return err;
         };
+        if (desktop) |settings| {
+            if (settings.value.outputProcessing) |op| {
+                if (op.convolution) |conv| {
+                    if (conv.enabled and conv.hasAnyFile()) {
+                        _ = pipelines[source].setOutputConvolution(conv, preset.labels) catch |err| {
+                            audio.?.finish();
+                            audio.?.destroy();
+                            audio = null;
+                            return err;
+                        };
+                    }
+                }
+            }
+        }
     }
     defer if (audio) |session| {
         const can_retry = !capture_may_have_started or producer_stopped;
@@ -755,17 +688,28 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
     var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected };
+    if (desktop) |settings| {
+        const dsp_target = try settings.value.liveDspTarget();
+        bridge.dspLabels = dsp_target.labels;
+        bridge.dspChannels = dsp_target.channels;
+    } else {
+        @memcpy(bridge.dspLabels[0..output_channels], preset.labels);
+        bridge.dspChannels = @intCast(output_channels);
+    }
     if (aoip_enabled) {
         for (pipelines, 0..) |*pipeline, i| {
             bridge.dspPipelines[i] = pipeline;
         }
         bridge.dspPipelineCount = pipelines.len;
+        bridge.dspConvolutionSupported = true;
     } else if (wasapi_profile != null) {
         bridge.dspPipelines[0] = wasapi_pipeline;
         bridge.dspPipelineCount = 1;
+        bridge.dspConvolutionSupported = false;
     } else if (audio != null) {
         bridge.dspPipelines[0] = &pipelines[audio_source];
         bridge.dspPipelineCount = 1;
+        bridge.dspConvolutionSupported = true;
     }
     var thread = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
     errdefer if (!capture_may_have_started) {

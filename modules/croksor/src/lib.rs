@@ -7,6 +7,8 @@
 mod capture_input;
 #[path = "input/compact_storage.rs"]
 mod compact_storage;
+#[path = "dsp/convolution.rs"]
+mod convolution;
 #[path = "dsp/joint.rs"]
 mod joint;
 #[path = "render/layouts.rs"]

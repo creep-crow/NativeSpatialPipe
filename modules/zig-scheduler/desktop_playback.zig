@@ -117,6 +117,94 @@ pub const EqConfig = struct {
     }
 };
 
+pub const ConvolutionChannelFiles = struct {
+    L: ?[]const u8 = null,
+    R: ?[]const u8 = null,
+    C: ?[]const u8 = null,
+    LFE: ?[]const u8 = null,
+    Ls: ?[]const u8 = null,
+    Rs: ?[]const u8 = null,
+    Lrs: ?[]const u8 = null,
+    Rrs: ?[]const u8 = null,
+    Ltf: ?[]const u8 = null,
+    Rtf: ?[]const u8 = null,
+    Ltr: ?[]const u8 = null,
+    Rtr: ?[]const u8 = null,
+    Lw: ?[]const u8 = null,
+    Rw: ?[]const u8 = null,
+    Ltm: ?[]const u8 = null,
+    Rtm: ?[]const u8 = null,
+
+    pub fn get(self: ConvolutionChannelFiles, label: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, label, "L")) return self.L;
+        if (std.mem.eql(u8, label, "R")) return self.R;
+        if (std.mem.eql(u8, label, "C")) return self.C;
+        if (std.mem.eql(u8, label, "LFE")) return self.LFE;
+        if (std.mem.eql(u8, label, "Ls")) return self.Ls;
+        if (std.mem.eql(u8, label, "Rs")) return self.Rs;
+        if (std.mem.eql(u8, label, "Lrs")) return self.Lrs;
+        if (std.mem.eql(u8, label, "Rrs")) return self.Rrs;
+        if (std.mem.eql(u8, label, "Ltf")) return self.Ltf;
+        if (std.mem.eql(u8, label, "Rtf")) return self.Rtf;
+        if (std.mem.eql(u8, label, "Ltr")) return self.Ltr;
+        if (std.mem.eql(u8, label, "Rtr")) return self.Rtr;
+        if (std.mem.eql(u8, label, "Lw")) return self.Lw;
+        if (std.mem.eql(u8, label, "Rw")) return self.Rw;
+        if (std.mem.eql(u8, label, "Ltm")) return self.Ltm;
+        if (std.mem.eql(u8, label, "Rtm")) return self.Rtm;
+        return null;
+    }
+
+    pub fn hasAnyFile(self: ConvolutionChannelFiles) bool {
+        const all = [_]?[]const u8{
+            self.L,   self.R,   self.C,   self.LFE,
+            self.Ls,  self.Rs,  self.Lrs, self.Rrs,
+            self.Ltf, self.Rtf, self.Ltr, self.Rtr,
+            self.Lw,  self.Rw,  self.Ltm, self.Rtm,
+        };
+        for (all) |maybe_path| {
+            if (maybe_path) |path| if (path.len != 0) return true;
+        }
+        return false;
+    }
+
+    pub fn validate(self: ConvolutionChannelFiles) !void {
+        const all = [_]?[]const u8{
+            self.L,   self.R,   self.C,   self.LFE,
+            self.Ls,  self.Rs,  self.Lrs, self.Rrs,
+            self.Ltf, self.Rtf, self.Ltr, self.Rtr,
+            self.Lw,  self.Rw,  self.Ltm, self.Rtm,
+        };
+        for (all) |maybe_path| {
+            if (maybe_path) |path| {
+                if (path.len != 0) try module_guard.validateSafeDrivePath(path);
+            }
+        }
+    }
+};
+
+pub const ConvolutionConfig = struct {
+    enabled: bool = false,
+    gainDb: f64 = 0,
+    globalFile: ?[]const u8 = null,
+    channelFiles: ?ConvolutionChannelFiles = null,
+
+    pub fn hasAnyFile(self: ConvolutionConfig) bool {
+        if (self.globalFile) |path| if (path.len != 0) return true;
+        if (self.channelFiles) |channels| if (channels.hasAnyFile()) return true;
+        return false;
+    }
+
+    pub fn validate(self: ConvolutionConfig) !void {
+        if (!std.math.isFinite(self.gainDb) or self.gainDb < -24 or self.gainDb > 24)
+            return error.InvalidOutputConfig;
+        if (self.globalFile) |path| {
+            if (path.len != 0) try module_guard.validateSafeDrivePath(path);
+        }
+        if (self.channelFiles) |channels| try channels.validate();
+    }
+};
+
 pub const OutputProcessing = struct {
     bypass: bool = false,
     // Always renderer-standard order, before device routing; source is 48 kHz.
@@ -125,6 +213,7 @@ pub const OutputProcessing = struct {
     limiter: Limiter = .{},
     loudness: ?Loudness = null,
     eq: ?EqConfig = null,
+    convolution: ?ConvolutionConfig = null,
 };
 pub const PositionMapping = struct { mode: []const u8 = "scaled", reference: f64 = 1 };
 pub const Routing = struct { sourceChannelIndices: ?[]const u32 = null, physicalChannels: ?[]const u32 = null };
@@ -296,6 +385,11 @@ pub const Config = struct {
                 }
             }
         }
+        if (!lsac_enabled) {
+            if (supplied.convolution) |conv| {
+                result.conv_enabled = conv.enabled and conv.hasAnyFile();
+            }
+        }
         return result;
     }
     pub fn loudness(self: Config) ?Loudness {
@@ -330,6 +424,22 @@ pub const Config = struct {
             for (indices[0..i]) |previous| if (previous == index) return error.DuplicatePhysicalChannel;
         }
         return indices;
+    }
+    pub const LiveDspTarget = struct {
+        channels: u32,
+        labels: [16][]const u8 = [_][]const u8{""} ** 16,
+        convolution_supported: bool,
+    };
+    pub fn liveDspTarget(self: Config) !LiveDspTarget {
+        const stereo = [_][]const u8{ "L", "R" };
+        const definition = try self.preset();
+        const device_labels: []const []const u8 = if (self.lsacEnabled()) &stereo else definition.labels;
+        var target = LiveDspTarget{
+            .channels = @intCast(device_labels.len),
+            .convolution_supported = !std.mem.eql(u8, self.outputBackend, "wasapi"),
+        };
+        @memcpy(target.labels[0..device_labels.len], device_labels);
+        return target;
     }
     pub fn labels(self: Config) ![16][]const u8 {
         var result: [16][]const u8 = [_][]const u8{""} ** 16;
@@ -509,6 +619,7 @@ pub const Config = struct {
         _ = try self.physical();
         if (self.outputProcessing) |dsp| {
             if (dsp.eq) |eq| try eq.validate();
+            if (dsp.convolution) |conv| try conv.validate();
         }
         try self.processingConfig().validate();
         if (self.positionMapping) |mapping| {
@@ -638,4 +749,195 @@ pub fn parseConfined(allocator: std.mem.Allocator, bytes: []const u8, root: []co
     try result.value.confineToInstallRoot(result.arena.allocator(), root);
     try result.value.validate();
     return result;
+}
+
+fn jsonField(v: std.json.Value, key: []const u8) std.json.Value {
+    return if (v == .object) v.object.get(key) orelse .null else .null;
+}
+
+fn jsonBool(v: std.json.Value) bool {
+    return v == .bool and v.bool;
+}
+
+fn jsonInt(v: std.json.Value) !u64 {
+    return if (v == .integer and v.integer >= 0) @intCast(v.integer) else error.ExpectedInteger;
+}
+
+fn jsonString(v: std.json.Value) ![]const u8 {
+    return if (v == .string) v.string else error.ExpectedString;
+}
+
+fn jsonFloat(v: std.json.Value) !f64 {
+    return switch (v) {
+        .float => v.float,
+        .integer => @floatFromInt(v.integer),
+        else => error.ExpectedNumber,
+    };
+}
+
+fn parseLiveEqBand(v: std.json.Value) !processing.EqBand {
+    if (v != .object) return error.InvalidOutputConfig;
+    const enabled_val = jsonField(v, "enabled");
+    const enabled: u32 = switch (enabled_val) {
+        .bool => |b| @intFromBool(b),
+        .integer => |enabled_int| if (enabled_int == 0 or enabled_int == 1) @intCast(enabled_int) else return error.InvalidOutputConfig,
+        else => return error.InvalidOutputConfig,
+    };
+    const filter_type: u32 = blk: {
+        const ft_num = jsonField(v, "filter_type");
+        if (ft_num != .null) {
+            break :blk std.math.cast(u32, try jsonInt(ft_num)) orelse return error.InvalidOutputConfig;
+        }
+        const ft_str = try jsonString(jsonField(v, "type"));
+        const parsed_type = processing.EqFilterType.fromName(ft_str) orelse return error.InvalidOutputConfig;
+        break :blk @intFromEnum(parsed_type);
+    };
+    const freq_val = if (jsonField(v, "frequency_hz") != .null) jsonField(v, "frequency_hz") else jsonField(v, "frequencyHz");
+    const gain_val = if (jsonField(v, "gain_db") != .null) jsonField(v, "gain_db") else jsonField(v, "gainDb");
+    const band = processing.EqBand{
+        .enabled = enabled,
+        .filter_type = filter_type,
+        .frequency_hz = try jsonFloat(freq_val),
+        .gain_db = try jsonFloat(gain_val),
+        .q = try jsonFloat(jsonField(v, "q")),
+    };
+    try band.validate();
+    return band;
+}
+
+pub fn parseLiveDspConfig(v: std.json.Value) !processing.Config {
+    const proc_val = jsonField(v, "processing");
+    if (proc_val != .object) return error.InvalidDspReloadRequest;
+    var cfg = processing.Config{
+        .channels = std.math.cast(u32, try jsonInt(jsonField(proc_val, "channels"))) orelse return error.InvalidOutputConfig,
+        .sample_rate = std.math.cast(u32, try jsonInt(jsonField(proc_val, "sampleRate"))) orelse return error.InvalidOutputConfig,
+        .bypass = jsonBool(jsonField(proc_val, "bypass")),
+        .master = try jsonFloat(jsonField(proc_val, "master")),
+        .limiter = jsonBool(jsonField(proc_val, "limiter")),
+        .ceiling = try jsonFloat(jsonField(proc_val, "ceiling")),
+        .release_ms = try jsonFloat(jsonField(proc_val, "releaseMs")),
+        .lookahead_frames = std.math.cast(u32, try jsonInt(jsonField(proc_val, "lookaheadFrames"))) orelse return error.InvalidOutputConfig,
+    };
+    if (cfg.channels == 0 or cfg.channels > 32) return error.InvalidOutputConfig;
+    const trims = jsonField(proc_val, "trim");
+    if (trims != .array or trims.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+    for (0..cfg.channels) |ch| cfg.trim[ch] = try jsonFloat(trims.array.items[ch]);
+    const delays = jsonField(proc_val, "delayFrames");
+    if (delays != .array or delays.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+    for (0..cfg.channels) |ch| cfg.delay_frames[ch] = std.math.cast(u32, try jsonInt(delays.array.items[ch])) orelse return error.InvalidOutputConfig;
+    const eq_val = jsonField(proc_val, "eq");
+    if (eq_val != .null) {
+        if (eq_val != .object) return error.InvalidOutputConfig;
+        cfg.eq_enabled = jsonBool(jsonField(eq_val, "enabled"));
+        const preamp_val = jsonField(eq_val, "preampDb");
+        if (preamp_val != .null) cfg.eq_preamp_db = try jsonFloat(preamp_val);
+        const gbands = jsonField(eq_val, "globalBands");
+        if (gbands != .null) {
+            if (gbands != .array or gbands.array.items.len > processing.max_eq_bands) return error.InvalidOutputConfig;
+            cfg.eq_global_count = @intCast(gbands.array.items.len);
+            for (gbands.array.items, 0..) |item, i| {
+                cfg.eq_global_bands[i] = try parseLiveEqBand(item);
+            }
+        }
+        const cbands = jsonField(eq_val, "channelBands");
+        if (cbands != .null) {
+            if (cbands != .array or cbands.array.items.len > cfg.channels) return error.InvalidOutputConfig;
+            for (cbands.array.items, 0..) |ch_arr, ch| {
+                if (ch_arr != .array or ch_arr.array.items.len > processing.max_eq_bands) return error.InvalidOutputConfig;
+                cfg.eq_channel_counts[ch] = @intCast(ch_arr.array.items.len);
+                for (ch_arr.array.items, 0..) |item, i| {
+                    cfg.eq_channel_bands[ch][i] = try parseLiveEqBand(item);
+                }
+            }
+        }
+    }
+    try cfg.validate();
+    return cfg;
+}
+
+pub fn parseLiveConvolutionConfig(root_val: std.json.Value) !?ConvolutionConfig {
+    const proc_val = jsonField(root_val, "processing");
+    if (proc_val != .object) return null;
+    const conv_val = jsonField(proc_val, "convolution");
+    if (conv_val == .null) return null;
+    if (conv_val != .object) return error.InvalidOutputConfig;
+    var conv = ConvolutionConfig{
+        .enabled = jsonBool(jsonField(conv_val, "enabled")),
+    };
+    const gain_val = jsonField(conv_val, "gainDb");
+    if (gain_val != .null) conv.gainDb = try jsonFloat(gain_val);
+    const global_val = jsonField(conv_val, "globalFile");
+    if (global_val == .string and global_val.string.len > 0) conv.globalFile = global_val.string;
+    const ch_val = jsonField(conv_val, "channelFiles");
+    if (ch_val == .object) {
+        var files = ConvolutionChannelFiles{};
+        if (jsonField(ch_val, "L") == .string) files.L = jsonField(ch_val, "L").string;
+        if (jsonField(ch_val, "R") == .string) files.R = jsonField(ch_val, "R").string;
+        if (jsonField(ch_val, "C") == .string) files.C = jsonField(ch_val, "C").string;
+        if (jsonField(ch_val, "LFE") == .string) files.LFE = jsonField(ch_val, "LFE").string;
+        if (jsonField(ch_val, "Ls") == .string) files.Ls = jsonField(ch_val, "Ls").string;
+        if (jsonField(ch_val, "Rs") == .string) files.Rs = jsonField(ch_val, "Rs").string;
+        if (jsonField(ch_val, "Lrs") == .string) files.Lrs = jsonField(ch_val, "Lrs").string;
+        if (jsonField(ch_val, "Rrs") == .string) files.Rrs = jsonField(ch_val, "Rrs").string;
+        if (jsonField(ch_val, "Ltf") == .string) files.Ltf = jsonField(ch_val, "Ltf").string;
+        if (jsonField(ch_val, "Rtf") == .string) files.Rtf = jsonField(ch_val, "Rtf").string;
+        if (jsonField(ch_val, "Ltr") == .string) files.Ltr = jsonField(ch_val, "Ltr").string;
+        if (jsonField(ch_val, "Rtr") == .string) files.Rtr = jsonField(ch_val, "Rtr").string;
+        if (jsonField(ch_val, "Lw") == .string) files.Lw = jsonField(ch_val, "Lw").string;
+        if (jsonField(ch_val, "Rw") == .string) files.Rw = jsonField(ch_val, "Rw").string;
+        if (jsonField(ch_val, "Ltm") == .string) files.Ltm = jsonField(ch_val, "Ltm").string;
+        if (jsonField(ch_val, "Rtm") == .string) files.Rtm = jsonField(ch_val, "Rtm").string;
+        conv.channelFiles = files;
+    }
+    try conv.validate();
+    return conv;
+}
+
+/// Prepares and validates the complete live DSP + convolution reload request before
+/// publishing any change to any pipeline. On convolution-capable backends (ASIO/AoIP),
+/// an omitted or disabled `convolution` section applies an explicit bypass so legacy
+/// presets never leave a previously loaded IR active.
+pub fn applyLiveDspReload(
+    pipelines: anytype,
+    request_val: std.json.Value,
+    labels: []const []const u8,
+    expected_channels: u32,
+    convolution_supported: bool,
+) !void {
+    var first_pipeline: @TypeOf(pipelines[0]) = null;
+    for (pipelines) |maybe_pipeline| {
+        if (maybe_pipeline != null) {
+            first_pipeline = maybe_pipeline;
+            break;
+        }
+    }
+    const validator = first_pipeline orelse return error.NoDspPipelineAvailable;
+
+    const cfg = try parseLiveDspConfig(request_val);
+    if (expected_channels > 0 and cfg.channels != expected_channels) {
+        return error.OutputDspChannelMismatch;
+    }
+    if (cfg.channels > labels.len) {
+        return error.InvalidOutputConfig;
+    }
+
+    var effective_conv: ?ConvolutionConfig = null;
+    if (convolution_supported) {
+        const parsed_conv = try parseLiveConvolutionConfig(request_val);
+        const conv = if (parsed_conv) |c|
+            (if (c.enabled) c else ConvolutionConfig{ .enabled = false })
+        else
+            ConvolutionConfig{ .enabled = false };
+        _ = try validator.validateOutputConvolution(conv, labels[0..cfg.channels]);
+        effective_conv = conv;
+    }
+
+    for (pipelines) |maybe_pipeline| {
+        if (maybe_pipeline) |pipeline| {
+            if (effective_conv) |conv| {
+                _ = try pipeline.setOutputConvolution(conv, labels[0..cfg.channels]);
+            }
+            try pipeline.updateOutputDsp(cfg);
+        }
+    }
 }
