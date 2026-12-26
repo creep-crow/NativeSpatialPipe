@@ -3282,6 +3282,133 @@ mod tests {
     }
 
     #[test]
+    fn eq_queued_in_place_retune_during_crossfade_drains_matching_continuous_render() {
+        let base_cfg = Config {
+            channels: 1,
+            sample_rate: 48000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 0,
+            eq_global_count: 0,
+            ..Config::default()
+        };
+        let mut boost_cfg = base_cfg;
+        boost_cfg.eq_enabled = 1;
+        boost_cfg.eq_global_count = 1;
+        boost_cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 60.0,
+            gain_db: 12.0,
+            q: 10.0,
+        };
+        let mut zero_db_cfg = boost_cfg;
+        zero_db_cfg.eq_global_bands[0].gain_db = 0.0;
+
+        // Subcase 1: finish() while the structural crossfade is still in flight and the in-place
+        // 0 dB retune is queued in pending_config.
+        // Subcase 2: feed silent frames through the remainder of the crossfade + queued 256-frame
+        // retune ramp, then finish() once settled.
+        for &finish_after_settle in &[false, true] {
+            let mut p_drain = Processor::new(base_cfg).unwrap();
+            let live_drain = p_drain.attach_live_control();
+            let mut p_cont = Processor::new(base_cfg).unwrap();
+            let live_cont = p_cont.attach_live_control();
+
+            // Prime with a short 60 Hz sine before triggering the structural EQ-on crossfade.
+            let mut lead = vec![0.0_f32; 256];
+            for (i, sample) in lead.iter_mut().enumerate() {
+                let t = i as f64 / 48000.0;
+                *sample = (2.0 * std::f64::consts::PI * 60.0 * t).sin() as f32 * 0.25;
+            }
+            let mut lead_cont = lead.clone();
+            p_drain.process(&mut lead).unwrap();
+            p_cont.process(&mut lead_cont).unwrap();
+
+            // Trigger structural crossfade from EQ off -> 60 Hz / Q=10 / +12 dB PK, then feed
+            // 128 frames of 60 Hz sine so active_bank has warm state while xfade_left == 128.
+            live_drain.publish(boost_cfg).unwrap();
+            live_cont.publish(boost_cfg).unwrap();
+            let mut mid_sine = vec![0.0_f32; (XFADE_FRAMES / 2) as usize];
+            for (i, sample) in mid_sine.iter_mut().enumerate() {
+                let t = (256 + i) as f64 / 48000.0;
+                *sample = (2.0 * std::f64::consts::PI * 60.0 * t).sin() as f32 * 0.25;
+            }
+            let mut mid_sine_cont = mid_sine.clone();
+            p_drain.process(&mut mid_sine).unwrap();
+            p_cont.process(&mut mid_sine_cont).unwrap();
+            assert!(!p_drain.is_settled());
+
+            // Queue an in-place retune to 0 dB while the crossfade is still active, and process
+            // 1 frame so both processors ingest the live update into EqState.pending_config.
+            live_drain.publish(zero_db_cfg).unwrap();
+            live_cont.publish(zero_db_cfg).unwrap();
+            let mut ingest_drain = [0.0_f32; 1];
+            let mut ingest_cont = [0.0_f32; 1];
+            p_drain.process(&mut ingest_drain).unwrap();
+            p_cont.process(&mut ingest_cont).unwrap();
+            assert!(!p_drain.is_settled());
+
+            if finish_after_settle {
+                // Feed silent frames for the remaining crossfade + queued in-place ramp.
+                let settle_frames = (XFADE_FRAMES / 2 - 1 + EQ_PARAM_RAMP_FRAMES) as usize;
+                let mut silence_drain = vec![0.0_f32; settle_frames];
+                let mut silence_cont = vec![0.0_f32; settle_frames];
+                p_drain.process(&mut silence_drain).unwrap();
+                p_cont.process(&mut silence_cont).unwrap();
+                assert!(p_drain.is_settled());
+                assert!(p_cont.is_settled());
+            }
+
+            p_drain.finish();
+            let mut drained_samples = Vec::new();
+            let mut chunk = vec![0.0_f32; 1024];
+            loop {
+                let n = p_drain.drain(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                drained_samples.extend_from_slice(&chunk[..n]);
+            }
+            let drained = drained_samples.len();
+            assert!(
+                drained > 4800 && drained <= MAX_EQ_TAIL_FRAMES as usize,
+                "expected queued-retune tail between 4800 and MAX_EQ_TAIL_FRAMES (settled={finish_after_settle}), got {drained}"
+            );
+
+            let mut cont_tail = vec![0.0_f32; drained];
+            p_cont.process(&mut cont_tail).unwrap();
+            let first_cycle_peak = cont_tail[..800.min(drained)]
+                .iter()
+                .fold(0.0_f32, |m, &s| m.max(s.abs()));
+            assert!(
+                first_cycle_peak > 1e-2,
+                "expected significant ringing in first 60 Hz cycle (settled={finish_after_settle}), got {first_cycle_peak}"
+            );
+            for (idx, (&d, &c)) in drained_samples.iter().zip(cont_tail.iter()).enumerate() {
+                assert!(
+                    (d - c).abs() <= 1e-6,
+                    "queued-retune drained mismatch at frame {idx} (settled={finish_after_settle}): drain={d}, cont={c}"
+                );
+            }
+
+            let mut post_tail = vec![0.0_f32; 256];
+            p_cont.process(&mut post_tail).unwrap();
+            let post_tail_peak = post_tail.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+            assert!(
+                post_tail_peak < 1e-4,
+                "expected continuous-render output after drain end below -80 dBFS (settled={finish_after_settle}), got {post_tail_peak}"
+            );
+
+            if finish_after_settle {
+                p_cont.finish();
+                assert_eq!(p_cont.drain(&mut chunk).unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn ffi_boundary_rejects_legacy_v1_440_byte_config_before_copy() {
         #[repr(C)]
         struct LegacyConfigV1 {
@@ -4446,6 +4573,9 @@ impl EqState {
                     .max(ramp_and_decay)
                     .min(MAX_EQ_TAIL_FRAMES);
             } else {
+                if post_ramp_pole_tail > target.tail_frames {
+                    meta.state_decay_frames = meta.state_decay_frames.max(post_ramp_pole_tail);
+                }
                 meta.tail_frames = target
                     .tail_frames
                     .max(meta.state_decay_frames)
