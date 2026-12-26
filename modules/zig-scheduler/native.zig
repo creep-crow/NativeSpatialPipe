@@ -317,14 +317,6 @@ pub const Pipeline = struct {
         try stream.holdLibrary(self.dll_path);
         if (bind(self.handle, &config, pool.publishPool, stream) != 0) return error.OutputPoolBind;
     }
-    pub fn bindAoip(self: *Pipeline, processing: @import("output_processing.zig").Config, json: []const u8) !void {
-        const Config = @import("output_processing.zig").NativeConfig;
-        const network = try @import("aoip_config.zig").parse(a, json);
-        const Bind = *const fn (?*anyopaque, *const Config, *const @import("aoip_config.zig").Native) callconv(.C) c_int;
-        const bind = try u.symbol(Bind, &self.lib, "nsp_pipeline_set_aoip_output");
-        const config = Config.from(processing);
-        if (bind(self.handle, &config, &network) != 0) return error.AoipOutputBind;
-    }
     pub fn aoipFault(self: *Pipeline) !u32 {
         const Fault = *const fn (?*anyopaque) callconv(.C) u32;
         const fault = try u.symbol(Fault, &self.lib, "nsp_pipeline_aoip_fault");

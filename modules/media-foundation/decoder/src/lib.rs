@@ -130,6 +130,22 @@ pub struct Decoder {
     error: String,
 }
 impl Decoder {
+    fn reset_stream_state(&mut self) {
+        self.pipe = pipeline(self.codec, self.drc_mode);
+        self.queue.clear();
+        self.mapping.clear();
+        self.pending_events.clear();
+        self.anchor = None;
+        self.cursor = 0;
+        self.rate = 0;
+    }
+
+    fn fail_ingest(&mut self, msg: &str) -> i32 {
+        self.error = msg.into();
+        self.reset_stream_state();
+        -3
+    }
+
     fn ingest_frames(&mut self, frames: impl IntoIterator<Item = RDecodedFrame>) -> i32 {
         let mut bytes = 0usize;
         for mut f in frames {
@@ -142,10 +158,7 @@ impl Decoder {
                 || f.pcm.len() != channels * n
                 || f.channel_labels.len() > channels
             {
-                self.error = "invalid frame dimensions".into();
-                self.queue.clear();
-                self.pending_events.clear();
-                return -3;
+                return self.fail_ingest("invalid frame dimensions");
             }
             // Early TrueHD frames may precede the first channel declaration.
             while f.channel_labels.len() < channels {
@@ -153,16 +166,10 @@ impl Decoder {
             }
             bytes += f.pcm.len() * 4;
             if bytes > 16 * 1024 * 1024 {
-                self.error = "decoded input exceeds 16 MiB".into();
-                self.queue.clear();
-                self.pending_events.clear();
-                return -3;
+                return self.fail_ingest("decoded input exceeds 16 MiB");
             }
             if self.rate != 0 && self.rate != f.sampling_frequency {
-                self.error = "mid-segment rate change".into();
-                self.queue.clear();
-                self.pending_events.clear();
-                return -3;
+                return self.fail_ingest("mid-segment rate change");
             }
             self.rate = f.sampling_frequency;
             if f.is_new_segment {
@@ -174,16 +181,10 @@ impl Decoder {
                 if !m.object_channels.is_empty() {
                     for o in m.object_channels.iter() {
                         if o.channel >= f.channel_count {
-                            self.error = "object channel outside PCM".into();
-                            self.queue.clear();
-                            self.pending_events.clear();
-                            return -3;
+                            return self.fail_ingest("object channel outside PCM");
                         }
                         if f.channel_labels[o.channel as usize] != RChannelLabel::Object {
-                            self.error = "object channel targets non-object label".into();
-                            self.queue.clear();
-                            self.pending_events.clear();
-                            return -3;
+                            return self.fail_ingest("object channel targets non-object label");
                         }
                     }
                     self.mapping.clear();
@@ -193,10 +194,7 @@ impl Decoder {
                 }
                 for cg in m.channel_gains.iter() {
                     if cg.channel >= f.channel_count {
-                        self.error = "bed gain channel outside PCM".into();
-                        self.queue.clear();
-                        self.pending_events.clear();
-                        return -3;
+                        return self.fail_ingest("bed gain channel outside PCM");
                     }
                     frame_events.push(Event {
                         id: BED_EVENT_ID_FLAG | cg.channel,
@@ -210,10 +208,7 @@ impl Decoder {
                 }
                 for e in m.events.iter() {
                     if !e.pos.iter().chain(e.size.iter()).all(|x| x.is_finite()) {
-                        self.error = "nonfinite metadata".into();
-                        self.queue.clear();
-                        self.pending_events.clear();
-                        return -3;
+                        return self.fail_ingest("nonfinite metadata");
                     }
                     frame_events.push(Event {
                         id: e.id,
@@ -319,13 +314,7 @@ pub unsafe extern "C" fn nsp_decoder_reset(p: *mut Decoder) -> i32 {
     }
     catch_unwind(AssertUnwindSafe(|| {
         let d = unsafe { &mut *p };
-        d.pipe = pipeline(d.codec, d.drc_mode);
-        d.queue.clear();
-        d.mapping.clear();
-        d.pending_events.clear();
-        d.anchor = None;
-        d.cursor = 0;
-        d.rate = 0;
+        d.reset_stream_state();
         d.error.clear();
         0
     }))
@@ -368,9 +357,6 @@ pub unsafe extern "C" fn nsp_decoder_push(
             return -2;
         }
         d.error.clear();
-        if d.anchor.is_none() {
-            d.anchor = Some(pts);
-        }
         let result = d.pipe.push_packet(
             RSlice::from_slice(unsafe { std::slice::from_raw_parts(data, len) }),
             RInputTransport::Raw,
@@ -381,8 +367,11 @@ pub unsafe extern "C" fn nsp_decoder_push(
             if d.error.is_empty() {
                 d.error = "decoder reset".into();
             }
-            d.pending_events.clear();
+            d.reset_stream_state();
             return -3;
+        }
+        if d.anchor.is_none() {
+            d.anchor = Some(pts);
         }
         d.ingest_frames(result.frames)
     }))
@@ -1488,6 +1477,435 @@ mod tests {
             unsafe { nsp_frame_drc_events(ptr::null(), &mut ptr_owned, &mut count_owned) },
             -1
         );
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    // Valid TrueHD access unit (2 frames = 80 samples at 48 kHz), matching
+    // `truehd::process::EXAMPLE_DATA`.
+    const TRUEHD_EXAMPLE_AU: &[u8] = &[
+        0x01, 0x10, 0x00, 0x01, 0x00, 0x23, 0x00, 0x45, 0x00, 0x16, 0x00, 0x19, 0x00, 0x11, 0x80,
+        0x00, 0xF0, 0x2A, 0xFF, 0xAC, 0xF8, 0x72, 0x6F, 0xBA, 0x00, 0x00, 0x80, 0x01, 0xB7, 0x52,
+        0x00, 0x00, 0x00, 0x00, 0x80, 0x80, 0x10, 0x14, 0x03, 0x80, 0x3F, 0x1F, 0xE3, 0x07, 0xE3,
+        0x00, 0x52, 0x98, 0xB0, 0x18, 0x03, 0xF0, 0xF1, 0xEA, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00,
+        0x02, 0x09, 0x52, 0x80, 0x00, 0x00, 0x00, 0x02, 0xB4, 0x44, 0x01, 0xE8, 0xC4, 0x40, 0x88,
+        0xD1, 0xFE, 0x91, 0x00, 0x63, 0x03, 0xE9, 0x18, 0x33, 0x86, 0x20, 0x68, 0xFF, 0xCB, 0x6E,
+        0xDB, 0x6D, 0xB6, 0xDB, 0x6D, 0xB7, 0x80, 0x00, 0x64, 0xF9, 0x50, 0x0A, 0x00, 0x00, 0x70,
+        0x07, 0x91, 0x40, 0x48, 0x00, 0x11, 0x3D, 0xDB, 0xEF, 0xF3, 0xDE, 0xD0, 0x00, 0xD5, 0x04,
+    ];
+
+    fn read_error(p: *const Decoder) -> String {
+        let mut buf = [0u8; 256];
+        let len = unsafe { nsp_decoder_error(p, buf.as_mut_ptr(), buf.len()) };
+        let capped = len.min(buf.len() - 1);
+        std::str::from_utf8(&buf[..capped]).unwrap().to_owned()
+    }
+
+    fn build_minimal_eac3_frame(fscod: u8) -> Vec<u8> {
+        const FRAME_SIZE: usize = 256;
+        let mut bits = Vec::new();
+        let mut push_bits = |val: u32, count: usize| {
+            for shift in (0..count).rev() {
+                bits.push(((val >> shift) & 1) as u8);
+            }
+        };
+        let frmsiz = ((FRAME_SIZE / 2) - 1) as u32;
+        push_bits(0x0B77, 16); // syncword
+        push_bits(0, 2); // strmtyp = Independent
+        push_bits(0, 3); // substreamid = 0
+        push_bits(frmsiz, 11);
+        push_bits(u32::from(fscod), 2); // 0 = 48 kHz, 1 = 44.1 kHz
+        push_bits(0, 2); // numblkscod = 0 (1 block = 256 samples)
+        push_bits(2, 3); // acmod = 2 (2/0 stereo)
+        push_bits(0, 1); // lfeon = false
+        push_bits(16, 5); // bsid = 16 (E-AC-3)
+        push_bits(31, 5); // dialnorm = -31 dB
+        push_bits(0, 1); // compre = false
+        push_bits(0, 1); // mixmdate = false
+        push_bits(0, 1); // infomdate = false
+        push_bits(0, 1); // convsync
+        push_bits(0, 1); // addbsie = false
+        push_bits(2, 2); // snroffststr = 2
+        push_bits(0, 1); // transproce = false
+        push_bits(0, 1); // blkswe = false
+        push_bits(1, 1); // dithflage = true
+        push_bits(0, 1); // bamode = false
+        push_bits(0, 1); // frmfgaincode = false
+        push_bits(0, 1); // dbaflde = false
+        push_bits(0, 1); // skipflde = false
+        push_bits(0, 1); // spxattene = false
+        push_bits(0, 1); // cplinu[0] = false
+        push_bits(3, 2); // expstr ch0 = D45
+        push_bits(3, 2); // expstr ch1 = D45
+        push_bits(0, 1); // convexpstre = false
+        push_bits(0, 1); // dithflag[0] = false
+        push_bits(0, 1); // dithflag[1] = false
+        push_bits(0, 1); // dynrnge = false
+        push_bits(0, 1); // spxinu = false
+        for _ in 0..4 {
+            push_bits(0, 1); // rematrix flags
+        }
+        push_bits(0, 6); // chbwcod[0] = 0 -> end_mantissa = 73
+        push_bits(0, 6); // chbwcod[1] = 0
+        for _ in 0..2 {
+            push_bits(15, 4); // absexp = 15 (silent)
+            for _ in 0..6 {
+                push_bits(124, 7); // D45 groups for 73 mantissas
+            }
+            push_bits(0, 2); // gainrng
+        }
+        push_bits(1, 1); // snroffste = true
+        push_bits(0, 6); // csnroffst = 0
+        push_bits(0, 4); // fsnroffst[0] = 0
+        push_bits(0, 4); // fsnroffst[1] = 0
+        push_bits(0, 1); // convsnroffste = false
+
+        let mut bytes = vec![0u8; FRAME_SIZE];
+        for (i, &bit) in bits.iter().enumerate() {
+            if bit != 0 {
+                bytes[i / 8] |= 1 << (7 - (i % 8));
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn truehd_decode_error_resets_pipeline_cursor_and_preserves_error() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+
+        // Decode a valid TrueHD packet first and drain its frames.
+        assert_eq!(
+            unsafe {
+                nsp_decoder_push(
+                    p,
+                    TRUEHD_EXAMPLE_AU.as_ptr(),
+                    TRUEHD_EXAMPLE_AU.len(),
+                    1_000_000,
+                )
+            },
+            0
+        );
+        assert_eq!(d.cursor, 80);
+        assert_eq!(d.rate, 48_000);
+        assert_eq!(d.anchor, Some(1_000_000));
+        while unsafe { nsp_decoder_pop(p) } == 1 {}
+
+        // Feed a multi-frame packet: valid TrueHD AU (advances internal total_samples)
+        // followed by a corrupted TrueHD AU that triggers a strict parse error + reset.
+        let mut bad_packet = TRUEHD_EXAMPLE_AU.to_vec();
+        let mut corrupt_au = TRUEHD_EXAMPLE_AU.to_vec();
+        corrupt_au[60] ^= 0xFF;
+        bad_packet.extend_from_slice(&corrupt_au);
+
+        assert_eq!(
+            unsafe { nsp_decoder_push(p, bad_packet.as_ptr(), bad_packet.len(), 5_000_000) },
+            -3
+        );
+        let err = read_error(p);
+        assert!(!err.is_empty(), "expected non-empty error after -3");
+        assert!(d.queue.is_empty());
+        assert!(d.mapping.is_empty());
+        assert!(d.pending_events.is_empty());
+        assert_eq!(d.anchor, None);
+        assert_eq!(d.cursor, 0);
+        assert_eq!(d.rate, 0);
+        assert_eq!(d.pipe.shared().total_samples, 0);
+
+        // Next valid packet must re-anchor cleanly at sample 0 with no +80 offset.
+        assert_eq!(
+            unsafe {
+                nsp_decoder_push(
+                    p,
+                    TRUEHD_EXAMPLE_AU.as_ptr(),
+                    TRUEHD_EXAMPLE_AU.len(),
+                    20_000_000,
+                )
+            },
+            0
+        );
+        assert!(read_error(p).is_empty());
+        let owned = unsafe { nsp_decoder_take(p) };
+        assert!(!owned.is_null());
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_frame_view(owned, &mut view) }, 1);
+        assert_eq!(unsafe { nsp_frame_start(owned) }, 0);
+        assert_eq!(view.pts, 20_000_000);
+        assert_eq!(view.rate, 48_000);
+        assert_eq!(d.pipe.shared().total_samples, d.cursor);
+
+        unsafe {
+            nsp_frame_release(owned);
+            nsp_decoder_destroy(p);
+        }
+    }
+
+    #[test]
+    fn eac3_decode_error_resets_pipeline_mapping_and_allows_rate_change() {
+        let p = nsp_decoder_create(1);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+
+        let frame_48k = build_minimal_eac3_frame(0);
+        let mut two_48k = frame_48k.clone();
+        two_48k.extend_from_slice(&frame_48k);
+        assert_eq!(
+            unsafe { nsp_decoder_push(p, two_48k.as_ptr(), two_48k.len(), 1_000_000) },
+            0
+        );
+        assert_eq!(d.rate, 48_000);
+        assert_eq!(d.cursor, 256);
+        assert_eq!(d.anchor, Some(1_000_000));
+        while unsafe { nsp_decoder_pop(p) } == 1 {}
+
+        // Simulate a pre-reset E-AC-3 JOC object mapping.
+        d.mapping.insert(7, 2);
+
+        // Push valid 48 kHz frames (advancing internal eac3_total_samples) followed by a
+        // malformed syncframe with an invalid fscod/bsid that forces an E-AC-3 error + reset.
+        let mut bad_packet = two_48k.clone();
+        let mut invalid_eac3 = frame_48k.clone();
+        invalid_eac3[4] |= 0xC0; // invalid fscod == 3 -> extractor/parse error
+        invalid_eac3[5] = 0xFF; // invalid bsid
+        bad_packet.extend_from_slice(&invalid_eac3);
+
+        assert_eq!(
+            unsafe { nsp_decoder_push(p, bad_packet.as_ptr(), bad_packet.len(), 5_000_000) },
+            -3
+        );
+        let err = read_error(p);
+        assert!(!err.is_empty(), "expected non-empty error after E-AC-3 -3");
+        assert!(d.queue.is_empty());
+        assert!(d.mapping.is_empty());
+        assert!(d.pending_events.is_empty());
+        assert_eq!(d.anchor, None);
+        assert_eq!(d.cursor, 0);
+        assert_eq!(d.rate, 0);
+
+        // Post-reset E-AC-3 packets at 44.1 kHz must succeed without "mid-segment rate change"
+        // and re-anchor cleanly at sample 0.
+        let frame_44k = build_minimal_eac3_frame(1);
+        let mut two_44k = frame_44k.clone();
+        two_44k.extend_from_slice(&frame_44k);
+        assert_eq!(
+            unsafe { nsp_decoder_push(p, two_44k.as_ptr(), two_44k.len(), 50_000_000) },
+            0
+        );
+        let owned = unsafe { nsp_decoder_take(p) };
+        assert!(!owned.is_null());
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_frame_view(owned, &mut view) }, 1);
+        assert_eq!(unsafe { nsp_frame_start(owned) }, 0);
+        assert_eq!(view.pts, 50_000_000);
+        assert_eq!(view.rate, 44_100);
+        unsafe { nsp_frame_release(owned) };
+
+        // Even with is_new_segment: false (as E-AC-3 always emits), pre-reset object
+        // mappings must not leak onto post-reset Object channels.
+        let mut post_obj = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::Object],
+            256,
+            RVec::new(),
+            false,
+        );
+        post_obj.sampling_frequency = 44_100;
+        assert_eq!(d.ingest_frames([post_obj]), 0);
+        assert_eq!(unsafe { nsp_decoder_front(p, &mut view) }, 1);
+        assert_eq!(view.object_count, 0);
+
+        unsafe { nsp_decoder_destroy(p) };
+    }
+
+    #[test]
+    fn rejected_first_packet_clears_anchor_and_preserves_error() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        assert_eq!(d.anchor, None);
+
+        let mut corrupt_au = TRUEHD_EXAMPLE_AU.to_vec();
+        corrupt_au[60] ^= 0xFF;
+        assert_eq!(
+            unsafe { nsp_decoder_push(p, corrupt_au.as_ptr(), corrupt_au.len(), 40_000_000) },
+            -3
+        );
+        assert_eq!(d.anchor, None);
+        assert!(!read_error(p).is_empty());
+
+        assert_eq!(
+            unsafe {
+                nsp_decoder_push(
+                    p,
+                    TRUEHD_EXAMPLE_AU.as_ptr(),
+                    TRUEHD_EXAMPLE_AU.len(),
+                    80_000_000,
+                )
+            },
+            0
+        );
+        let owned = unsafe { nsp_decoder_take(p) };
+        assert!(!owned.is_null());
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_frame_view(owned, &mut view) }, 1);
+        assert_eq!(unsafe { nsp_frame_start(owned) }, 0);
+        assert_eq!(view.pts, 80_000_000);
+
+        unsafe {
+            nsp_frame_release(owned);
+            nsp_decoder_destroy(p);
+        }
+    }
+
+    #[test]
+    fn mid_batch_ingest_validation_failure_resets_all_stream_state() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+        d.anchor = Some(10_000_000);
+
+        let mut obj_channels = RVec::new();
+        obj_channels.push(RObjectChannel { id: 10, channel: 2 });
+        let mut future_gains = RVec::new();
+        future_gains.push(RChannelGain {
+            channel: 0,
+            gain_db: -6,
+        });
+        let mut good_meta = RVec::new();
+        good_meta.push(RMetadataFrame {
+            events: RVec::new(),
+            object_channels: obj_channels,
+            channel_gains: future_gains,
+            name_updates: RVec::new(),
+            sample_pos: 120,
+            ramp_duration: 0,
+        });
+        let good_frame = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::Object],
+            40,
+            good_meta,
+            false,
+        );
+
+        let mut bad_events = RVec::new();
+        bad_events.push(REvent {
+            id: 10,
+            sample_pos: 40,
+            has_pos: true,
+            pos: [f64::NAN, 0.0, 0.0],
+            gain_db: 0,
+            size: [0.0; 3],
+            ramp_duration: 0,
+        });
+        let mut bad_meta = RVec::new();
+        bad_meta.push(RMetadataFrame {
+            events: bad_events,
+            object_channels: RVec::new(),
+            channel_gains: RVec::new(),
+            name_updates: RVec::new(),
+            sample_pos: 40,
+            ramp_duration: 0,
+        });
+        let bad_frame = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::Object],
+            40,
+            bad_meta,
+            false,
+        );
+
+        assert_eq!(d.ingest_frames([good_frame, bad_frame]), -3);
+        let err = read_error(p);
+        assert!(
+            err.contains("nonfinite metadata"),
+            "unexpected error: {err}"
+        );
+        assert!(d.queue.is_empty());
+        assert!(d.mapping.is_empty());
+        assert!(d.pending_events.is_empty());
+        assert_eq!(d.anchor, None);
+        assert_eq!(d.cursor, 0);
+        assert_eq!(d.rate, 0);
+
+        // Post-error recovery accepts a new sample rate and re-anchors cleanly.
+        d.anchor = Some(90_000_000);
+        let mut recovered = labeled_frame(
+            &[RChannelLabel::L, RChannelLabel::R, RChannelLabel::Object],
+            40,
+            RVec::new(),
+            false,
+        );
+        recovered.sampling_frequency = 44_100;
+        assert_eq!(d.ingest_frames([recovered]), 0);
+        let owned = unsafe { nsp_decoder_take(p) };
+        assert!(!owned.is_null());
+        let mut view = unsafe { std::mem::zeroed::<View>() };
+        assert_eq!(unsafe { nsp_frame_view(owned, &mut view) }, 1);
+        assert_eq!(unsafe { nsp_frame_start(owned) }, 0);
+        assert_eq!(view.pts, 90_000_000);
+        assert_eq!(view.rate, 44_100);
+        assert_eq!(view.object_count, 0);
+        assert_eq!(view.event_count, 0);
+
+        unsafe {
+            nsp_frame_release(owned);
+            nsp_decoder_destroy(p);
+        }
+    }
+
+    #[test]
+    fn push_invalid_args_and_nonempty_queue_preserve_stream_state() {
+        let p = nsp_decoder_create(2);
+        assert!(!p.is_null());
+        let d = unsafe { &mut *p };
+
+        assert_eq!(
+            unsafe {
+                nsp_decoder_push(
+                    p,
+                    TRUEHD_EXAMPLE_AU.as_ptr(),
+                    TRUEHD_EXAMPLE_AU.len(),
+                    12_345_678,
+                )
+            },
+            0
+        );
+        let queued = d.queue.len();
+        assert!(queued > 0);
+        assert_eq!(d.cursor, 80);
+        assert_eq!(d.rate, 48_000);
+        assert_eq!(d.anchor, Some(12_345_678));
+
+        // -1 (invalid arguments) must not reset stream state.
+        assert_eq!(unsafe { nsp_decoder_push(p, ptr::null(), 4, 0) }, -1);
+        assert_eq!(
+            unsafe { nsp_decoder_push(p, TRUEHD_EXAMPLE_AU.as_ptr(), 0, 0) },
+            -1
+        );
+        assert_eq!(
+            unsafe { nsp_decoder_push(p, TRUEHD_EXAMPLE_AU.as_ptr(), 65537, 0) },
+            -1
+        );
+        assert_eq!(d.queue.len(), queued);
+        assert_eq!(d.cursor, 80);
+        assert_eq!(d.rate, 48_000);
+        assert_eq!(d.anchor, Some(12_345_678));
+
+        // -2 (queue not empty) must not reset stream state.
+        assert_eq!(
+            unsafe {
+                nsp_decoder_push(
+                    p,
+                    TRUEHD_EXAMPLE_AU.as_ptr(),
+                    TRUEHD_EXAMPLE_AU.len(),
+                    99_000_000,
+                )
+            },
+            -2
+        );
+        assert_eq!(d.queue.len(), queued);
+        assert_eq!(d.cursor, 80);
+        assert_eq!(d.rate, 48_000);
+        assert_eq!(d.anchor, Some(12_345_678));
 
         unsafe { nsp_decoder_destroy(p) };
     }
