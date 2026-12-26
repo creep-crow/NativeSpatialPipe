@@ -274,6 +274,13 @@ struct Mapping {
     discontinuities: u64,
     resync_count: u64,
 }
+#[derive(Clone, Copy, Default)]
+struct BlockDiscontinuity {
+    seq_gap: bool,
+    accepted_lanes: u16,
+    discontinuous_lanes: u16,
+}
+
 /// ROAR's OLR mode and its dedicated adapter; not a generic ROAR engine.
 pub struct Engine {
     layout: crate::layouts::Preset,
@@ -292,8 +299,7 @@ pub struct Engine {
     last: Option<u64>,
     discontinuities: AtomicU64,
     resync_count: AtomicU64,
-    last_full_discontinuity: bool,
-    active_lanes: u16,
+    last_block_discontinuity: BlockDiscontinuity,
     bed_active: bool,
     signature: Option<Vec<(usize, u64)>>,
     pcm: Vec<f32>,
@@ -387,8 +393,7 @@ impl Engine {
             last: None,
             discontinuities: AtomicU64::new(0),
             resync_count: AtomicU64::new(0),
-            last_full_discontinuity: false,
-            active_lanes: 0,
+            last_block_discontinuity: BlockDiscontinuity::default(),
             bed_active: false,
             signature: None,
             pcm: if allocate_legacy_storage {
@@ -1037,13 +1042,10 @@ impl Engine {
         if upmixed_bed.is_some() {
             accepted_lanes |= 1u16 << crate::unified_input::PCM;
         }
-        let live_lanes = self.active_lanes | accepted_lanes;
-        self.last_full_discontinuity =
-            seq_discontinuity || (accepted_lanes != 0 && discontinuous_lanes == live_lanes);
-        self.active_lanes = if self.last_full_discontinuity {
-            accepted_lanes
-        } else {
-            live_lanes
+        self.last_block_discontinuity = BlockDiscontinuity {
+            seq_gap: seq_discontinuity,
+            accepted_lanes,
+            discontinuous_lanes,
         };
         if let Some(tap) = object_tap.filter(|tap| tap.active() && count != 0) {
             if count > SLOTS {
@@ -1345,7 +1347,7 @@ impl Stats {
 // ROAR is the backend; this integration currently exposes only its OLR mode.
 #[path = "render/backend.rs"]
 mod backend;
-use backend::{Backend, OutputLayout, RoarMode};
+use backend::{Backend, OutputLayout, RoarMode, StageLaneState};
 
 struct Pipeline {
     layout: OutputLayout,
@@ -3110,6 +3112,7 @@ fn lsac_backend(
         stage,
         vec![0.; n * 12],
         vec![0.; n * 12],
+        StageLaneState::default(),
     ))
 }
 
@@ -4910,6 +4913,53 @@ mod source_lease_tests {
                 assert!(
                     stereo.iter().all(|&s| s == 0.0),
                     "sole-source lease replacement after bus gap leaked FIR tail (compact={compact})"
+                );
+            }
+
+            // 2g. Retired/fully-drained lane expiry: feed lanes 0 and 1 together, retire lane 1,
+            //     keep lane 0 running alone for many blocks beyond the 1023-frame FIR tail, then
+            //     feed a new impulse to lane 0 and change its lease on the next consecutive block.
+            //     Lane 1 must have expired so Stage resets and no impulse leaks at offset 120.
+            {
+                let mut packets: [Option<Packet>; crate::unified_input::LANES] =
+                    std::array::from_fn(|_| None);
+                packets[0] = Some(make_packet(0, 25, &fl_loud, 4, false));
+                packets[1] = Some(make_packet(1, 25, &fr_loud, 5, false));
+                backend
+                    .process_unified(25, &packets, &mut producer, &mut stereo, None)
+                    .unwrap();
+            }
+            for seq in 26u64..32 {
+                let mut packets: [Option<Packet>; crate::unified_input::LANES] =
+                    std::array::from_fn(|_| None);
+                packets[0] = Some(make_packet(0, seq, &fl_silent, 4, false));
+                backend
+                    .process_unified(seq, &packets, &mut producer, &mut stereo, None)
+                    .unwrap();
+            }
+            {
+                let mut packets: [Option<Packet>; crate::unified_input::LANES] =
+                    std::array::from_fn(|_| None);
+                packets[0] = Some(make_packet(0, 32, &fl_impulse, 4, false));
+                backend
+                    .process_unified(32, &packets, &mut producer, &mut stereo, None)
+                    .unwrap();
+                assert!(
+                    stereo.iter().all(|&s| s.abs() < 1e-6),
+                    "impulse arrived prematurely before 600-frame delay (compact={compact})"
+                );
+            }
+            {
+                let mut packets: [Option<Packet>; crate::unified_input::LANES] =
+                    std::array::from_fn(|_| None);
+                packets[0] = Some(make_packet(0, 33, &fl_silent, 5, false));
+                backend
+                    .process_unified(33, &packets, &mut producer, &mut stereo, None)
+                    .unwrap();
+                assert!(
+                    stereo.iter().all(|&s| s == 0.0),
+                    "retired lane 1 prevented Stage reset on lane 0 lease change; impulse leaked at offset 120 (compact={compact}): {}",
+                    stereo[120 * 2]
                 );
             }
         }
