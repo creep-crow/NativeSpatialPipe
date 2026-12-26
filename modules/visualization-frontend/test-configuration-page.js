@@ -1638,7 +1638,104 @@ try{
    assert.equal(winListeners.get('pointermove')?.size??0,0,'lostpointercapture removes window pointermove listener');
    assert.equal(winListeners.get('pointercancel')?.size??0,0,'lostpointercapture removes window pointercancel listener');
 
-   // 8. Verify Chinese legend & scale labels.
+   // 8. Non-920×240 letterboxed SVG drag tests (xMidYMid meet fallback + inverse getScreenCTM) preserving grab offset.
+   const freqInput0=()=>element('fields').querySelector('[data-eq-row="0"][data-eq-prop="frequencyHz"]');
+   const freqToXFor=hz=>48+852*((Math.log10(Math.min(20000,Math.max(20,hz)))-Math.log10(20))/(Math.log10(20000)-Math.log10(20)));
+   // Reset band 0 to 100 Hz, +3 dB and ±15 dB scale.
+   freqInput0().value='100';freqInput0().listeners.input();
+   gainInput0().value='3';gainInput0().listeners.input();
+   scaleBtn(15).listeners.click();
+   assert.equal(lSvg.attrs['data-scale-db'],'15');
+
+   // 8a. Wide rendered SVG (1200×210 at left=40, top=120): horizontal letterboxing padding = 197.5 px, scale = 0.875.
+   // Purely vertical drag on 100 Hz handle (grabbed off-center by +4 SVG x, +2 SVG y) must keep frequency at 100 Hz
+   // instead of jumping to ~176.8 Hz, and apply the exact +3 dB gain delta.
+   const wideLeft=40,wideTop=120,wideW=1200,wideH=210;
+   const wideScale=Math.min(wideW/920,wideH/240); // 0.875
+   const wideOffX=(wideW-920*wideScale)/2; // 197.5
+   const wideOffY=(wideH-240*wideScale)/2; // 0
+   const wideToClient=(sx,sy)=>({
+    clientX:wideLeft+wideOffX+sx*wideScale,
+    clientY:wideTop+wideOffY+sy*wideScale
+   });
+   delete lSvg.getScreenCTM;
+   delete lSvg.createSVGPoint;
+   lSvg.getBoundingClientRect=()=>({left:wideLeft,top:wideTop,width:wideW,height:wideH});
+   const wideHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [wideStartX,wideStartY]=parseTransform(wideHandle0);
+   const wideGrab=wideToClient(wideStartX+4,wideStartY+2);
+   wideHandle0.listeners.pointerdown({...wideGrab,pointerId:10,preventDefault(){}});
+   // Purely vertical move up by +3 dB in ±15 dB mode: -19.6 SVG units = -17.15 CSS px.
+   dispatchWindow('pointermove',{clientX:wideGrab.clientX,clientY:wideGrab.clientY-19.6*wideScale});
+   assert.equal(freqInput0().value,'100','Wide 1200×210 purely vertical drag keeps frequency at 100 Hz');
+   assert.equal(gainInput0().value,'6','Wide 1200×210 vertical drag scales gain accurately to +6 dB');
+   // Purely horizontal move from 100 Hz to 1000 Hz preserving the +4 SVG px grab offset.
+   const wideDxCss=(freqToXFor(1000)-freqToXFor(100))*wideScale;
+   dispatchWindow('pointermove',{clientX:wideGrab.clientX+wideDxCss,clientY:wideGrab.clientY-19.6*wideScale});
+   assert.equal(freqInput0().value,'1000','Wide 1200×210 horizontal drag maps accurately to 1000 Hz preserving grab offset');
+   assert.equal(gainInput0().value,'6','Wide 1200×210 horizontal drag keeps gain at +6 dB');
+   dispatchWindow('pointerup',{});
+
+   // 8b. Narrow rendered SVG (460×240 at left=16, top=80): vertical letterboxing padding = 60 px, scale = 0.5.
+   // Purely vertical drag must scale by 0.5 (not 1.0), and horizontal drag must preserve grab offset.
+   const narrowLeft=16,narrowTop=80,narrowW=460,narrowH=240;
+   const narrowScale=Math.min(narrowW/920,narrowH/240); // 0.5
+   const narrowOffX=(narrowW-920*narrowScale)/2; // 0
+   const narrowOffY=(narrowH-240*narrowScale)/2; // 60
+   const narrowToClient=(sx,sy)=>({
+    clientX:narrowLeft+narrowOffX+sx*narrowScale,
+    clientY:narrowTop+narrowOffY+sy*narrowScale
+   });
+   lSvg.getBoundingClientRect=()=>({left:narrowLeft,top:narrowTop,width:narrowW,height:narrowH});
+   const narrowHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [narrowStartX,narrowStartY]=parseTransform(narrowHandle0);
+   const narrowGrab=narrowToClient(narrowStartX-3,narrowStartY+2);
+   narrowHandle0.listeners.pointerdown({...narrowGrab,pointerId:11,preventDefault(){}});
+   // Purely vertical move down by -3 dB in ±15 dB mode: +19.6 SVG units = +9.8 CSS px.
+   dispatchWindow('pointermove',{clientX:narrowGrab.clientX,clientY:narrowGrab.clientY+19.6*narrowScale});
+   assert.equal(freqInput0().value,'1000','Narrow 460×240 purely vertical drag keeps frequency at 1000 Hz');
+   assert.equal(gainInput0().value,'3','Narrow 460×240 vertical drag accounts for vertical letterboxing (-3 dB -> +3 dB)');
+   // Purely horizontal move from 1000 Hz back to 100 Hz preserving the -3 SVG px grab offset.
+   const narrowDxCss=(freqToXFor(100)-freqToXFor(1000))*narrowScale;
+   dispatchWindow('pointermove',{clientX:narrowGrab.clientX+narrowDxCss,clientY:narrowGrab.clientY+19.6*narrowScale});
+   assert.equal(freqInput0().value,'100','Narrow 460×240 horizontal drag maps accurately back to 100 Hz');
+   assert.equal(gainInput0().value,'3','Narrow 460×240 horizontal drag keeps gain at +3 dB');
+   dispatchWindow('pointerup',{});
+
+   // 8c. Inverse SVG screen CTM path (getScreenCTM().inverse() + createSVGPoint) with 1200×210 letterboxed matrix.
+   let ctmCalls=0;
+   lSvg.getBoundingClientRect=()=>({left:0,top:0,width:1,height:1}); // Deliberately wrong rect to prove CTM is preferred.
+   lSvg.getScreenCTM=()=>{
+    ctmCalls++;
+    return {
+     a:wideScale,b:0,c:0,d:wideScale,e:wideLeft+wideOffX,f:wideTop+wideOffY,
+     inverse(){
+      return {
+       a:1/wideScale,b:0,c:0,d:1/wideScale,
+       e:-(wideLeft+wideOffX)/wideScale,f:-(wideTop+wideOffY)/wideScale
+      };
+     }
+    };
+   };
+   lSvg.createSVGPoint=()=>({
+    x:0,y:0,
+    matrixTransform(m){return {x:m.a*this.x+m.c*this.y+m.e,y:m.b*this.x+m.d*this.y+m.f};}
+   });
+   const ctmHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [ctmStartX,ctmStartY]=parseTransform(ctmHandle0);
+   const ctmGrab=wideToClient(ctmStartX+5,ctmStartY-2);
+   ctmHandle0.listeners.pointerdown({...ctmGrab,pointerId:12,preventDefault(){}});
+   dispatchWindow('pointermove',{clientX:ctmGrab.clientX,clientY:ctmGrab.clientY-19.6*wideScale});
+   assert.ok(ctmCalls>=2,'Both pointerdown and pointermove convert coordinates via getScreenCTM()');
+   assert.equal(freqInput0().value,'100','Screen CTM purely vertical drag keeps frequency at 100 Hz');
+   assert.equal(gainInput0().value,'6','Screen CTM vertical drag updates gain to +6 dB');
+   dispatchWindow('pointermove',{clientX:ctmGrab.clientX+(freqToXFor(500)-freqToXFor(100))*wideScale,clientY:ctmGrab.clientY-19.6*wideScale});
+   assert.equal(freqInput0().value,'500','Screen CTM horizontal drag updates frequency to 500 Hz preserving grab offset');
+   dispatchWindow('pointerup',{});
+   delete lSvg.getScreenCTM;
+   delete lSvg.createSVGPoint;
+
+   // 9. Verify Chinese legend & scale labels.
    setLanguage('zh');
    eqScopeBtn('Global').listeners.click();
    eqScopeBtn('L').listeners.click();

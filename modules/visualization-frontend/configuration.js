@@ -1654,6 +1654,7 @@ function renderParametricEq(channelLabels){
  statusEl.id='eqStatusText';
  eqBody.append(statusEl);
 
+ const svgViewW=920,svgViewH=240;
  const plotX0=48,plotX1=900,plotW=plotX1-plotX0;
  const plotY0=16,plotY1=212,plotMidY=114,plotHalfH=98;
  const logMin=Math.log10(20),logMax=Math.log10(20000);
@@ -1662,7 +1663,46 @@ function renderParametricEq(channelLabels){
  const freqToX=hz=>plotX0+plotW*((Math.log10(Math.min(20000,Math.max(20,hz)))-logMin)/(logMax-logMin));
  const xToFreq=x=>20*10**(((Math.min(plotX1,Math.max(plotX0,x))-plotX0)/plotW)*(logMax-logMin));
  const dbToY=(db,scaleDb=activeScaleDb)=>plotMidY-(Math.min(scaleDb,Math.max(-scaleDb,db))/scaleDb)*plotHalfH;
- const yToDb=(y,scaleDb=activeScaleDb)=>Math.min(24,Math.max(-24,((plotMidY-Math.min(plotY1,Math.max(plotY0,y)))/plotHalfH)*scaleDb));
+ const yToDb=(y,scaleDb=activeScaleDb)=>((plotMidY-y)/plotHalfH)*scaleDb;
+ function clientToSvgPoint(clientX,clientY){
+  if(!Number.isFinite(clientX)||!Number.isFinite(clientY))return null;
+  if(typeof svg.getScreenCTM==='function'){
+   try{
+    const ctm=svg.getScreenCTM();
+    if(ctm&&typeof ctm.inverse==='function'){
+     const inv=ctm.inverse();
+     if(typeof svg.createSVGPoint==='function'){
+      const pt=svg.createSVGPoint();
+      pt.x=clientX;
+      pt.y=clientY;
+      const mapped=pt.matrixTransform(inv);
+      if(Number.isFinite(mapped?.x)&&Number.isFinite(mapped?.y))return {x:mapped.x,y:mapped.y};
+     }else if(typeof DOMPoint==='function'){
+      const mapped=new DOMPoint(clientX,clientY).matrixTransform(inv);
+      if(Number.isFinite(mapped?.x)&&Number.isFinite(mapped?.y))return {x:mapped.x,y:mapped.y};
+     }else if(
+      Number.isFinite(inv.a)&&Number.isFinite(inv.b)&&
+      Number.isFinite(inv.c)&&Number.isFinite(inv.d)&&
+      Number.isFinite(inv.e)&&Number.isFinite(inv.f)
+     ){
+      const x=inv.a*clientX+inv.c*clientY+inv.e;
+      const y=inv.b*clientX+inv.d*clientY+inv.f;
+      if(Number.isFinite(x)&&Number.isFinite(y))return {x,y};
+     }
+    }
+   }catch{}
+  }
+  const rect=svg.getBoundingClientRect?.();
+  if(!rect||rect.width<=0||rect.height<=0)return null;
+  const scale=Math.min(rect.width/svgViewW,rect.height/svgViewH);
+  if(!(scale>0))return null;
+  const offsetX=(rect.width-svgViewW*scale)/2;
+  const offsetY=(rect.height-svgViewH*scale)/2;
+  return {
+   x:(clientX-rect.left-offsetX)/scale,
+   y:(clientY-rect.top-offsetY)/scale
+  };
+ }
 
  function appendLegendItem(swatchClass,labelText,kind){
   const item=document.createElement('span');
@@ -1889,9 +1929,8 @@ function renderParametricEq(channelLabels){
     );
    }
    g.addEventListener('pointerdown',event=>{
-    if(!svg.getBoundingClientRect)return;
-    const startRect=svg.getBoundingClientRect();
-    if(!startRect||startRect.width<=0||startRect.height<=0)return;
+    const startPt=clientToSvgPoint(event.clientX,event.clientY);
+    if(!startPt)return;
     const startBand=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
     if(!startBand)return;
     event.preventDefault?.();
@@ -1899,24 +1938,29 @@ function renderParametricEq(channelLabels){
     if(pointerId!==undefined&&typeof svg.setPointerCapture==='function'){
      try{svg.setPointerCapture(pointerId);}catch{}
     }
-    const startSy=((event.clientY-startRect.top)/startRect.height)*240;
+    const anchorFreqHz=Number.isFinite(Number(startBand.frequencyHz))?Number(startBand.frequencyHz):1000;
+    const anchorFreqX=freqToX(anchorFreqHz);
+    const anchorPointerX=startPt.x;
     let anchorGainDb=Number.isFinite(Number(startBand.gainDb))?Number(startBand.gainDb):0;
-    let anchorPointerDb=yToDb(startSy,activeScaleDb);
+    let anchorPointerDb=yToDb(startPt.y,activeScaleDb);
     let finished=false;
     activeDragBandIndex=idx;
     drawGraph();
     const onMove=moveEvent=>{
      if(finished)return;
-     const rect=svg.getBoundingClientRect();
-     if(!rect||rect.width<=0||rect.height<=0)return;
-     const sx=((moveEvent.clientX-rect.left)/rect.width)*920;
-     const sy=((moveEvent.clientY-rect.top)/rect.height)*240;
-     const nextFreq=Math.round(xToFreq(sx)*10)/10;
+     const pt=clientToSvgPoint(moveEvent.clientX,moveEvent.clientY);
+     if(!pt)return;
      const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
      if(!target)return;
-     target.frequencyHz=Math.min(23900,Math.max(10,nextFreq));
+     const dx=pt.x-anchorPointerX;
+     if(Math.abs(dx)<1e-6){
+      target.frequencyHz=anchorFreqHz;
+     }else{
+      const nextFreq=Math.round(xToFreq(anchorFreqX+dx)*10)/10;
+      target.frequencyHz=Math.min(23900,Math.max(10,nextFreq));
+     }
      if(eqBandUsesGain(target.type)){
-      const pointerDb=yToDb(sy,activeScaleDb);
+      const pointerDb=yToDb(pt.y,activeScaleDb);
       const nextGain=Math.round(Math.min(24,Math.max(-24,anchorGainDb+(pointerDb-anchorPointerDb)))*10)/10;
       target.gainDb=nextGain;
      }
@@ -1928,7 +1972,7 @@ function renderParametricEq(channelLabels){
      drawGraph();
      if(activeScaleDb!==prevScale&&eqBandUsesGain(target.type)){
       anchorGainDb=target.gainDb;
-      anchorPointerDb=yToDb(sy,activeScaleDb);
+      anchorPointerDb=yToDb(pt.y,activeScaleDb);
      }
      markDirty();
     };
